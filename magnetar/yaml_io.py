@@ -295,7 +295,7 @@ def loads_yaml(text: str) -> Any:
     stripped = text.strip()
     if not stripped:
         return None
-    if stripped.startswith("{") or stripped.startswith("["):
+    if stripped.startswith(("{", "[")):
         return json.loads(stripped)
 
     parsed_lines: list[tuple[int, str]] = []

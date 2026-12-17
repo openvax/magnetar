@@ -16,25 +16,25 @@ Combines Snakemake's readability (``sh(...)`` shell blocks + ``Out(...)`` + ``te
 with Nextflow / Prefect / Redun Python dataflow (``@task`` + ``@workflow`` with automatic
 dependency inference and ``.map(...)`` scatter/gather over variable patient YAML configs)::
 
-    from magnetar.dsl import Out, sh, task, temp, workflow
+    from magnetar.dsl import sh, task, temp, workflow
 
-    @task(tool="parabricks", cpu=16, ram_gb=32, vram_gb=16)
-    def align_dna(r1, r2, ref, bam=Out("{sample}.markdup.bam")):
+    @task(tool="parabricks", cpu=16, ram_gb=32, vram_gb=16, out="{sample}.markdup.bam")
+    def align_dna(r1, r2, ref):
         return sh(\"\"\"
-            pbrun fq2bam --ref {ref} --in-fq {r1} {r2} --out-bam {bam}
+            pbrun fq2bam --ref {ref} --in-fq {r1} {r2} --out-bam {out}
         \"\"\")
 
-    @task(tool="mutect2", cpu=4, ram_gb=16, retries=2)
-    def call_mutect2(tumor, normal, ref, chrom, vcf=temp(Out("{sample}.mutect2.{chrom}.vcf.gz"))):
+    @task(tool="mutect2", cpu=4, ram_gb=16, retries=2, out=temp("{sample}.mutect2.{chrom}.vcf.gz"))
+    def call_mutect2(tumor, normal, ref, chrom):
         return sh(\"\"\"
-            gatk Mutect2 -R {ref} -I {tumor} -I {normal} -L {chrom} -O {vcf}
+            gatk Mutect2 -R {ref} -I {tumor} -I {normal} -L {chrom} -O {out}
         \"\"\")
 
-    @task(tool="bcftools-germline", cpu=4, ram_gb=8)
-    def merge_vcfs(vcfs, merged=Out("{sample}.somatic.vcf.gz")):
+    @task(tool="bcftools-germline", cpu=4, ram_gb=8, out="{sample}.somatic.vcf.gz")
+    def merge_vcfs(vcfs):
         return sh(\"\"\"
-            bcftools concat -Oz -o {merged} {vcfs}
-            tabix -p vcf {merged}
+            bcftools concat -Oz -o {out} {vcfs}
+            tabix -p vcf {out}
         \"\"\")
 
     @workflow
@@ -629,6 +629,10 @@ def _resolve_gpu_requirements(
     return resolved_vram, runtime.gpu_model
 
 
+def _coerce_out(val: Out | str) -> Out:
+    return val if isinstance(val, Out) else Out(str(val))
+
+
 class Task:
     """A decorated ``@task`` step usable inside ``@workflow`` functions."""
 
@@ -637,6 +641,8 @@ class Task:
         fn: Callable[..., Any],
         *,
         tool: str | None = None,
+        out: Out | str | None = None,
+        outputs: Mapping[str, Out | str] | None = None,
         cpu: int = 8,
         ram_gb: int = 16,
         vram_gb: int | None = None,
@@ -649,6 +655,8 @@ class Task:
         modality: str | None = None,
         notes: str = "",
     ) -> None:
+        if out is not None and outputs is not None:
+            raise ValueError("@task cannot specify both out= and outputs=.")
         self.fn = fn
         fn_name = str(getattr(fn, "__name__", "task"))
         self.__name__ = fn_name
@@ -666,6 +674,12 @@ class Task:
         self.modality = modality
         self.notes = notes
         self._signature = inspect.signature(fn)
+        declared: dict[str, Out] = {}
+        if out is not None:
+            declared["out"] = _coerce_out(out)
+        elif outputs is not None:
+            declared = {str(k): _coerce_out(v) for k, v in outputs.items()}
+        self._declared_outputs: dict[str, Out] = declared
         self._out_defaults: dict[str, Out] = {
             pname: param.default
             for pname, param in self._signature.parameters.items()
@@ -719,7 +733,8 @@ class Task:
         inputs: dict[str, str] = {}
         params: dict[str, str] = {}
         file_lists: dict[str, tuple[str, ...]] = {}
-        out_specs: dict[str, Out] = {}
+        # Start with outputs declared on @task(out=..., outputs=...)
+        out_specs: dict[str, Out] = dict(self._declared_outputs)
 
         # Explicit ordering dependencies via after=...
         raw_after = overrides.get("after") or ()
@@ -761,7 +776,8 @@ class Task:
             resolved_outputs[oname] = resolved_path
             if ospec.is_temp:
                 temp_outputs.append(resolved_path)
-            fn_call_args[oname] = _BoundOutput(name=oname, path=resolved_path, is_temp=ospec.is_temp)
+            if oname in sig_params or self._accepts_var_kw:
+                fn_call_args[oname] = _BoundOutput(name=oname, path=resolved_path, is_temp=ospec.is_temp)
 
         if scatter_by is not None and scatter_by in fn_call_args:
             fn_call_args[scatter_by] = f"{{{scatter_by}}}"
@@ -910,6 +926,8 @@ def task(
     fn: None = None,
     *,
     tool: str | None = None,
+    out: Out | str | None = None,
+    outputs: Mapping[str, Out | str] | None = None,
     cpu: int = 8,
     ram_gb: int = 16,
     vram_gb: int | None = None,
@@ -928,6 +946,8 @@ def task(
     fn: Callable[..., Any] | None = None,
     *,
     tool: str | None = None,
+    out: Out | str | None = None,
+    outputs: Mapping[str, Out | str] | None = None,
     cpu: int = 8,
     ram_gb: int = 16,
     vram_gb: int | None = None,
@@ -942,6 +962,9 @@ def task(
 ) -> Task | Callable[[Callable[..., Any]], Task]:
     """Decorate a Python function as a containerized NGS ``@task`` step.
 
+    Declare outputs cleanly via ``out="{sample}.bam"`` (single output -> ``{out}``) or
+    ``outputs={"bam": "{sample}.bam", "metrics": "{sample}.txt"}`` (multi-output).
+    Wrap ephemeral outputs with ``temp(...)`` for automatic cleanup after downstream waves.
     Declare GPU capability with ``vram_gb=16`` (or ``gpu=True``) rather than hardcoding
     a GPU SKU so ``runplz`` can select the cheapest eligible GPU at runtime.
     """
@@ -950,6 +973,8 @@ def task(
         return Task(
             func,
             tool=tool,
+            out=out,
+            outputs=outputs,
             cpu=cpu,
             ram_gb=ram_gb,
             vram_gb=vram_gb,

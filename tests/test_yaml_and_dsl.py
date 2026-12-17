@@ -23,7 +23,6 @@ import types
 import pytest
 
 from magnetar import (
-    Out,
     PatientManifest,
     PipelineTemplate,
     RuntimeProfile,
@@ -289,23 +288,29 @@ truth:
 def test_friendly_dsl_infers_dag_supports_variable_patients_and_yaml_spec(tmp_path, monkeypatch):
     _force_stdlib_yaml(monkeypatch)
 
-    @task(tool="parabricks", cpu=16, ram_gb=32, vram_gb=16)
-    def align_dna(r1, r2, ref, bam=Out("{sample}.markdup.bam"), metrics=Out("{sample}.metrics.txt")):
+    @task(
+        tool="parabricks",
+        cpu=16,
+        ram_gb=32,
+        vram_gb=16,
+        outputs={"bam": "{sample}.markdup.bam", "metrics": "{sample}.metrics.txt"},
+    )
+    def align_dna(r1, r2, ref):
         return sh("""
             pbrun fq2bam --ref {ref} --in-fq {r1} {r2} --out-bam {bam} --out-duplicate-metrics {metrics}
         """)
 
-    @task(tool="mutect2", cpu=4, ram_gb=16, retries=2)
-    def call_mutect2(tumor, normal, ref, chrom, vcf=temp(Out("{sample}.mutect2.{chrom}.vcf.gz"))):
+    @task(tool="mutect2", cpu=4, ram_gb=16, retries=2, out=temp("{sample}.mutect2.{chrom}.vcf.gz"))
+    def call_mutect2(tumor, normal, ref, chrom):
         return sh("""
-            gatk Mutect2 -R {ref} -I {tumor} -I {normal} -L {chrom} -O {vcf}
+            gatk Mutect2 -R {ref} -I {tumor} -I {normal} -L {chrom} -O {out}
         """)
 
-    @task(tool="bcftools-germline", cpu=4, ram_gb=8)
-    def merge_vcfs(vcfs, merged=Out("{sample}.somatic.vcf.gz")):
+    @task(tool="bcftools-germline", cpu=4, ram_gb=8, out="{sample}.somatic.vcf.gz")
+    def merge_vcfs(vcfs):
         return sh("""
-            bcftools concat -Oz -o {merged} {vcfs}
-            tabix -p vcf {merged}
+            bcftools concat -Oz -o {out} {vcfs}
+            tabix -p vcf {out}
         """)
 
     @workflow
@@ -457,24 +462,29 @@ shared_fs_root: /work/users/igi
 def test_friendly_dsl_executes_real_shell_dag_with_bash_vars_scatter_gather_and_temp_cleanup(tmp_path):
     """Execute a compiled @workflow locally via importlib (proving sh(), Bash ${VAR}, awk, scatter-gather, caching, temp cleanup)."""
 
-    @task(tool="samtools", cpu=2, ram_gb=4)
-    def prep_reads(raw_in, raw_tmp=temp(Out("{sample}.raw.txt")), kept=Out("{sample}.kept.txt")):
+    @task(
+        tool="samtools",
+        cpu=2,
+        ram_gb=4,
+        outputs={"raw_tmp": temp("{sample}.raw.txt"), "kept": "{sample}.kept.txt"},
+    )
+    def prep_reads(raw_in):
         return sh("""
             TAG=${MAGNETAR_TEST_TAG:-default_tag}
             printf "%s:%s\\n" "$TAG" "$(cat {raw_in})" > {raw_tmp}
             cp {raw_tmp} {kept}
         """)
 
-    @task(tool="mutect2", cpu=2, ram_gb=4, retries=1)
-    def call_shard(prep_file, chrom, shard_vcf=temp(Out("{sample}.{chrom}.vcf"))):
+    @task(tool="mutect2", cpu=2, ram_gb=4, retries=1, out=temp("{sample}.{chrom}.vcf"))
+    def call_shard(prep_file, chrom):
         return sh("""
-            awk -F: '{print $1}' {prep_file} | sed "s/$/:{chrom}/" > {shard_vcf}
+            awk -F: '{print $1}' {prep_file} | sed "s/$/:{chrom}/" > {out}
         """)
 
-    @task(tool="bcftools-germline", cpu=2, ram_gb=4)
-    def gather_vcfs(vcfs, merged=Out("{sample}.merged.vcf")):
+    @task(tool="bcftools-germline", cpu=2, ram_gb=4, out="{sample}.merged.vcf")
+    def gather_vcfs(vcfs):
         return sh("""
-            cat {vcfs} > {merged}
+            cat {vcfs} > {out}
         """)
 
     @workflow
