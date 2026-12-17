@@ -1981,11 +1981,14 @@ from collections import defaultdict
 import concurrent.futures
 from contextlib import ExitStack, contextmanager
 import csv
+from datetime import datetime, timezone
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import resource
 import shlex
 import shutil
 import statistics
@@ -2022,9 +2025,67 @@ if HAS_RUNPLZ:
     )
 
 
+_ACTIVE_LOG_DIR: Path | None = None
+
+
+def _log_event(event: str, message: str, *, level: str = "INFO", details: dict | None = None) -> None:
+    ts = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    print(f"[magnetar {{ts}}] {{level}} {{message}}", flush=True)
+    if _ACTIVE_LOG_DIR is not None:
+        _ACTIVE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+        rec = {{"timestamp": ts, "level": level, "event": event, "message": message}}
+        if details:
+            rec["details"] = details
+        with open(_ACTIVE_LOG_DIR / "events.jsonl", "a", encoding="utf-8") as efh:
+            efh.write(json.dumps(rec, sort_keys=True) + "\\n")
+        with open(_ACTIVE_LOG_DIR / "magnetar.log", "a", encoding="utf-8") as mfh:
+            mfh.write(f"{{ts}} {{level:<5s}} {{message}}\\n")
+
+
+def _peak_rss_mb() -> float:
+    raw = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+    return round(raw / divisor, 2)
+
+
+def _write_artifact_manifest(out_dir: Path, sample: str) -> str:
+    items = []
+    skip_dirs = {{"_work", "_staging", "__pycache__"}}
+    for p in sorted(out_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(out_dir)
+        if any(part in skip_dirs for part in rel.parts) or p.name == "artifact_manifest.json":
+            continue
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            h.update(fh.read(1024 * 1024))
+        sz = p.stat().st_size
+        items.append({{"rel_path": rel.as_posix(), "size_bytes": sz, "sha256_prefix": h.hexdigest()[:16]}})
+    dest = out_dir / "artifact_manifest.json"
+    dest.write_text(
+        json.dumps(
+            {{
+                "schema": "magnetar.artifact_manifest.v1",
+                "sample": sample,
+                "total_artifacts": len(items),
+                "total_bytes": sum(i["size_bytes"] for i in items),
+                "artifacts": items,
+            }},
+            indent=2,
+        ) + "\\n",
+        encoding="utf-8",
+    )
+    return str(dest.relative_to(out_dir))
+
+
 def run_cmd(cmd: list[str] | str, *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
-    print(f"[magnetar] $ {{cmd}}", flush=True)
+    t_cmd = time.time()
+    cmd_str = cmd if isinstance(cmd, str) else shlex.join(cmd)
+    _log_event("command_start", f"$ {{cmd_str}}")
     res = subprocess.run(cmd, cwd=str(cwd) if cwd else None, shell=isinstance(cmd, str))
+    dt = round(time.time() - t_cmd, 2)
+    _log_event("command_end", f"rc={{res.returncode}} elapsed={{dt}}s: {{cmd_str}}", details={{"returncode": res.returncode, "elapsed_s": dt}})
     if check and res.returncode != 0:
         raise RuntimeError(f"Command failed (rc={{res.returncode}}): {{cmd}}")
     return res
@@ -2522,9 +2583,12 @@ def rollup_oarfish_to_gene_tpm(quant_path: Path, tx_to_gene: dict[str, tuple[str
 
 
 def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail_fast: bool = False) -> dict:
+    global _ACTIVE_LOG_DIR
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
+    _ACTIVE_LOG_DIR = out_dir / "_logs"
+    _ACTIVE_LOG_DIR.mkdir(parents=True, exist_ok=True)
     ncpu = max(1, os.cpu_count() or 2)
 
     inputs = PLAN["inputs"]
@@ -2534,6 +2598,7 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         "human", "homo_sapiens", "homo sapiens", "hsapiens", "9606"
     )
     stages = [s["tool"] for s in PLAN["stages"]]
+    _log_event("pipeline_start", f"Starting magnetar pipeline sample={{sample}} preset={{PLAN['preset']}} stages={{stages}}", details={{"ncpu": ncpu, "genome_build": genome_build}})
 
     manifest_path = out_dir / "magnetar_manifest.json"
     prior_stages: dict = {{}}
@@ -2644,7 +2709,10 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         tx_to_gene = parse_cdna_tx_to_gene(cdna_fa)
 {stage_code}
     manifest["elapsed_s"] = round(time.time() - t0, 1)
+    manifest["peak_rss_mb"] = _peak_rss_mb()
+    manifest["artifact_manifest"] = _write_artifact_manifest(out_dir, sample)
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    _log_event("pipeline_complete", f"Completed magnetar pipeline in {{manifest['elapsed_s']}}s (peak_rss_mb={{manifest['peak_rss_mb']}})", details={{"stages": {{k: v.get("status") for k, v in manifest["stages"].items()}}}})
     manifest["cloud_sync"] = sync_outputs_to_cloud(out_dir, PLAN["output"])
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest

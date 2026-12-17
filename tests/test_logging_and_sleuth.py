@@ -1,0 +1,252 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for generous structured logging, artifact inventory, and holistic sample sleuthing QC."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from magnetar import (
+    ARTIFACT_MANIFEST_SCHEMA,
+    SLEUTH_REPORT_SCHEMA,
+    RunAuditLogger,
+    analyze_multisite_clonality,
+    check_replicate_agreement,
+    check_sample_swaps,
+    inventory_artifacts,
+    load_trufflepig_sleuthing_summary,
+    run_holistic_sleuth,
+    sleuth_bulk_rna,
+)
+from magnetar.cli import main as cli_main
+
+
+def _lines(*rows: str) -> str:
+    return "\n".join(rows) + "\n"
+
+
+def _write_germline_vcf(path: Path, genotypes: list[str]) -> Path:
+    rows = [
+        "##fileformat=VCFv4.2",
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tSAMPLE",
+    ]
+    for idx, gt in enumerate(genotypes, start=1):
+        rows.append(f"chr1\t{1000 * idx}\t.\tA\tG\t50\tPASS\t.\tGT\t{gt}")
+    path.write_text(_lines(*rows), encoding="utf-8")
+    return path
+
+
+def test_structured_logging_and_artifact_inventory(tmp_path):
+    run_dir = tmp_path / "run_out"
+    run_dir.mkdir()
+    (run_dir / "mutect2").mkdir()
+    (run_dir / "mutect2" / "PT1.somatic.vcf").write_text("##fileformat=VCFv4.2\n", encoding="utf-8")
+    (run_dir / "_work").mkdir()
+    (run_dir / "_work" / "scratch.tmp").write_text("ignored", encoding="utf-8")
+
+    logger = RunAuditLogger(run_dir, sample="PT1")
+    logger.emit("stage_start", "Running mutect2", stage="mutect2", details={"threads": 8})
+    logger.emit("stage_ok", "Finished mutect2", stage="mutect2", details={"elapsed_s": 12.3})
+
+    events = [json.loads(line) for line in logger.events_path.read_text(encoding="utf-8").splitlines()]
+    assert len(events) == 2
+    assert events[0]["stage"] == "mutect2"
+    assert (run_dir / "_logs" / "mutect2.log").is_file()
+    assert (run_dir / "_logs" / "magnetar.log").is_file()
+
+    artifacts = inventory_artifacts(run_dir, sample="PT1")
+    rel_paths = [a.rel_path for a in artifacts]
+    assert "mutect2/PT1.somatic.vcf" in rel_paths
+    assert not any("_work" in r for r in rel_paths)
+    manifest = json.loads((run_dir / "artifact_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema"] == ARTIFACT_MANIFEST_SCHEMA
+    assert manifest["total_artifacts"] == len(artifacts)
+
+
+def test_sample_swap_and_tumor_in_normal_detection(tmp_path):
+    base_gts = ["0/1", "1/1", "0/0", "0/1", "1/1", "0/1", "0/0", "1/1", "0/1", "0/0"]
+    swapped_gts = ["1/1", "0/0", "1/1", "0/0", "0/1", "0/0", "1/1", "0/0", "1/1", "0/1"]
+
+    norm = _write_germline_vcf(tmp_path / "norm.vcf", base_gts)
+    tum_ok = _write_germline_vcf(tmp_path / "tum_ok.vcf", base_gts)
+    tum_swap = _write_germline_vcf(tmp_path / "tum_swap.vcf", swapped_gts)
+
+    pairs_ok, f_ok = check_sample_swaps({"NORMAL": norm, "TUMOR": tum_ok})
+    assert pairs_ok[0]["status"] == "MATCH"
+    assert any(f.code == "PATIENT_IDENTITY_VERIFIED" for f in f_ok)
+
+    pairs_bad, f_bad = check_sample_swaps({"NORMAL": norm, "TUMOR": tum_swap})
+    assert pairs_bad[0]["status"] == "POSSIBLE_SAMPLE_SWAP"
+    assert any(f.severity == "ALERT" and f.code == "POSSIBLE_SAMPLE_SWAP" for f in f_bad)
+
+    # Tumor-in-Normal (TiN) contamination + short-vs-long replicate discordance
+    tin_vcf = tmp_path / "ilmn_tin.vcf"
+    tin_vcf.write_text(
+        _lines(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPT_TUMOR\tPT_NORMAL",
+            "chr1\t100\t.\tA\tT\t.\tPASS\t.\tGT:AF:DP\t0/1:0.40:80\t0/0:0.06:80",
+            "chr1\t200\t.\tC\tG\t.\tPASS\t.\tGT:AF:DP\t0/1:0.35:70\t0/0:0.05:75",
+            "chr1\t300\t.\tG\tA\t.\tPASS\t.\tGT:AF:DP\t0/1:0.30:60\t0/0:0.04:70",
+            "chr1\t400\t.\tT\tC\t.\tPASS\t.\tGT:AF:DP\t0/1:0.38:90\t0/0:0.05:85",
+            "chr1\t500\t.\tA\tG\t.\tPASS\t.\tGT:AF:DP\t0/1:0.25:60\t0/0:0.04:65",
+        ),
+        encoding="utf-8",
+    )
+    discordant_lr = tmp_path / "pb_wrong_sample.vcf"
+    discordant_lr.write_text(
+        _lines(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tPT_TUMOR",
+            "chr2\t1100\t.\tA\tT\t.\tPASS\t.\tGT:AF:DP\t0/1:0.35:40",
+            "chr2\t1200\t.\tC\tG\t.\tPASS\t.\tGT:AF:DP\t0/1:0.30:40",
+            "chr2\t1300\t.\tG\tA\t.\tPASS\t.\tGT:AF:DP\t0/1:0.28:40",
+            "chr2\t1400\t.\tT\tC\t.\tPASS\t.\tGT:AF:DP\t0/1:0.33:40",
+            "chr2\t1500\t.\tA\tG\t.\tPASS\t.\tGT:AF:DP\t0/1:0.29:40",
+        ),
+        encoding="utf-8",
+    )
+    matrix, rep_findings, _ = check_replicate_agreement({"ILMN_WGS": tin_vcf, "PB_WGS": discordant_lr})
+    assert matrix[0]["overlap_coefficient"] == 0.0
+    assert any(f.code == "TUMOR_IN_NORMAL" for f in rep_findings)
+    assert any(f.severity == "ALERT" and f.code == "REPLICATE_DISCORDANCE" for f in rep_findings)
+
+
+def test_multisite_clonal_sharing_drivers_and_immune_escape(tmp_path):
+    primary = tmp_path / "primary.vcf"
+    liver_met = tmp_path / "liver_met.vcf"
+    relapse = tmp_path / "relapse.vcf"
+
+    primary.write_text(
+        _lines(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tT",
+            "chr7\t140753336\t.\tA\tT\t.\tPASS\t.\tGT:AF:DP\t0/1:0.42:90",
+            "chr17\t7674220\t.\tC\tT\t.\tPASS\t.\tGT:AF:DP\t0/1:0.38:85",
+            "chr3\t50000\t.\tG\tA\t.\tPASS\t.\tGT:AF:DP\t0/1:0.12:80",
+        ),
+        encoding="utf-8",
+    )
+    liver_met.write_text(
+        _lines(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tT",
+            "chr7\t140753336\t.\tA\tT\t.\tPASS\t.\tGT:AF:DP\t0/1:0.39:75",
+            "chr17\t7674220\t.\tC\tT\t.\tPASS\t.\tGT:AF:DP\t0/1:0.35:70",
+        ),
+        encoding="utf-8",
+    )
+    relapse.write_text(
+        _lines(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tT",
+            "chr7\t140753336\t.\tA\tT\t.\tPASS\t.\tGT:AF:DP\t0/1:0.45:95",
+            "chr17\t7674220\t.\tC\tT\t.\tPASS\t.\tGT:AF:DP\t0/1:0.41:90",
+            "chr15\t44711580\t.\tG\tA\t.\tPASS\tGENE=B2M\tGT:AF:DP\t0/1:0.36:80",
+        ),
+        encoding="utf-8",
+    )
+
+    summary, findings = analyze_multisite_clonality(
+        {"primary": primary, "liver_met": liver_met, "relapse": relapse},
+        annotated_cancer_type="SKCM",
+    )
+    assert summary["truncal_count"] == 2
+    assert summary["private_count"] == 2
+    assert any(d["gene"] == "BRAF" and d["clonality"] == "truncal" and d["hotspot"] == "BRAF p.V600E" for d in summary["drivers_detected"])
+    assert any(f.code == "TRUNCAL_CLONE_CONFIRMED" for f in findings)
+    assert any(f.code == "EXPECTED_DRIVERS_PRESENT" and "BRAF" in f.summary for f in findings)
+    assert any(f.code == "IMMUNE_ESCAPE_DRIVER_MUTATED" and "B2M" in f.summary for f in findings)
+
+
+def test_bulk_rna_lineage_trufflepig_deconvolution_and_sleuth_cli(tmp_path, capsys):
+    # Melanoma RNA inside a liver metastasis biopsy (strong MLANA/PMEL/TYR/SOX10 + liver ALB/APOB background + low B2M)
+    expr = tmp_path / "gene_expression.tsv"
+    expr.write_text(
+        _lines(
+            "gene_id\tgene_symbol\ttpm",
+            "ENSG1\tMLANA\t420.0",
+            "ENSG2\tPMEL\t380.0",
+            "ENSG3\tTYR\t150.0",
+            "ENSG4\tSOX10\t95.0",
+            "ENSG5\tMITF\t65.0",
+            "ENSG6\tDCT\t110.0",
+            "ENSG7\tALB\t900.0",
+            "ENSG8\tAPOB\t250.0",
+            "ENSG9\tHP\t300.0",
+            "ENSG10\tFGA\t180.0",
+            "ENSG11\tFGB\t140.0",
+            "ENSG12\tCD3D\t18.0",
+            "ENSG13\tCD8A\t22.0",
+            "ENSG14\tHLA-A\t3.0",
+            "ENSG15\tB2M\t2.5",
+        ),
+        encoding="utf-8",
+    )
+
+    # Trufflepig output containing BOTH sample sleuthing AND therapy recommendations (which must be excluded!)
+    tp_dir = tmp_path / "trufflepig"
+    tp_dir.mkdir()
+    (tp_dir / "PT1_summary.json").write_text(
+        json.dumps({
+            "inferred_cancer_type": "SKCM",
+            "overall_estimate": 0.58,
+            "overall_lower": 0.48,
+            "overall_upper": 0.68,
+            "deconvolution": {"tumor_melanoma": 0.58, "hepatocyte": 0.24, "t_cell": 0.12, "fibroblast": 0.06},
+            "therapy_recommendations": [{"drug": "nivolumab", "score": 0.99}],
+            "drugs": ["vemurafenib"],
+        }),
+        encoding="utf-8",
+    )
+
+    tp_clean = load_trufflepig_sleuthing_summary(tp_dir)
+    assert tp_clean["therapy_recommendations_excluded"] is True
+    assert "therapy_recommendations" not in tp_clean
+    assert "drugs" not in tp_clean
+    assert tp_clean["inferred_cancer_type"] == "SKCM"
+    assert tp_clean["deconvolution_fractions"]["hepatocyte"] == 0.24
+
+    # 1. Unknown cancer type -> cleanly infers SKCM + detects liver met background + low APM
+    rna_res, rna_findings = sleuth_bulk_rna(gene_expression_tsv=expr, trufflepig_path=tp_dir, annotated_cancer_type=None)
+    assert rna_res["inferred_cancer_type"] == "SKCM"
+    assert any(f.code == "CANCER_TYPE_INFERRED" and "SKCM" in f.summary for f in rna_findings)
+    assert any(f.code == "LIVER_BACKGROUND_DETECTED" for f in rna_findings)
+    assert any(f.code == "APM_DOWNREGULATED" for f in rna_findings)
+
+    # 2. Misannotated LUAD triggers ALERT: CANCER_TYPE_MISMATCH via full holistic sleuth + CLI
+    out_dir = tmp_path / "sleuth_out"
+    rc = cli_main([
+        "sleuth",
+        "--sample", "PT_MEL",
+        "--cancer-type", "LUAD",
+        "--gene-expression", str(expr),
+        "--trufflepig", str(tp_dir),
+        "--output-dir", str(out_dir),
+        "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == SLEUTH_REPORT_SCHEMA
+    assert payload["verdict"] == "ALERT"
+    assert payload["inferred_cancer_type"] == "SKCM"
+    assert any(f["code"] == "CANCER_TYPE_MISMATCH" for f in payload["findings"])
+    assert (out_dir / "PT_MEL.sleuth_report.json").is_file()
+    md_text = (out_dir / "PT_MEL.sleuth_report.md").read_text(encoding="utf-8")
+    assert "therapy recs excluded" in md_text
+    assert "nivolumab" not in md_text
+
+    # 3. Correctly annotated SKCM confirms cancer type
+    rep_ok = run_holistic_sleuth(sample="PT_MEL", annotated_cancer_type="SKCM", gene_expression_tsv=expr, trufflepig_path=tp_dir)
+    assert any(f.code == "CANCER_TYPE_CONFIRMED" for f in rep_ok.findings)

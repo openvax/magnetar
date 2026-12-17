@@ -42,6 +42,7 @@ from .purity import (
 )
 from .registry import PRESETS, VALID_BACKENDS, list_presets, list_tools
 from .runner import run_pipeline
+from .sleuth import run_holistic_sleuth
 from .version import __version__
 from .workflow import (
     BackendRuntimeConfig,
@@ -292,6 +293,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--baseline-label", default="openvax-v1")
     p_cmp.add_argument("--output-md", default=None, help="Optional path to write Markdown comparison report.")
     p_cmp.add_argument("--json", dest="output_json", action="store_true")
+
+    # sleuth (holistic sample-set QC: swaps, TiN, replicate concordance, multi-site clonality, RNA lineage & Trufflepig deconvolution)
+    p_sl = sub.add_parser(
+        "sleuth",
+        help="Holistic sample-set biological QC (sample swaps, TiN, long-vs-short agreement, multi-site clonality, RNA lineage & Trufflepig deconvolution).",
+    )
+    p_sl.add_argument("--sample", default="patient", help="Patient / cohort identifier.")
+    p_sl.add_argument("--cancer-type", default=None, help="Annotated cancer type (e.g. SKCM, LUAD, COAD); inferred from RNA if omitted.")
+    p_sl.add_argument("--germline", action="append", default=None, metavar="LABEL=VCF", help="Germline/fingerprint VCF for swap checks (repeatable).")
+    p_sl.add_argument("--somatic", action="append", default=None, metavar="LABEL=VCF", help="Per-assay somatic VCF for replicate/long-vs-short agreement & TiN check (repeatable).")
+    p_sl.add_argument("--site", action="append", default=None, metavar="LABEL=VCF", help="Per-site or per-timepoint somatic VCF for clonal sharing & driver checks (repeatable).")
+    p_sl.add_argument("--gene-expression", default=None, help="Bulk RNA gene_expression.tsv for lineage, contamination & MHC/APM sleuthing.")
+    p_sl.add_argument("--trufflepig", default=None, help="Trufflepig output dir or JSON (deconvolution, purity, cancer-type inference; therapy recs excluded).")
+    p_sl.add_argument("--output-dir", "-o", default=None, help="Directory to write <sample>.sleuth_report.json and .md.")
+    p_sl.add_argument("--json", dest="output_json", action="store_true")
     return parser
 
 
@@ -632,6 +648,42 @@ def main(argv: Sequence[str] | None = None) -> int:
                 md_p = Path(args.output_md).expanduser().resolve()
                 md_p.parent.mkdir(parents=True, exist_ok=True)
                 md_p.write_text(report.render_markdown(), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+
+        if args.output_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(report.render_markdown())
+        return 0
+
+    if args.command == "sleuth":
+        from pathlib import Path
+
+        def _parse_kv(entries: Sequence[str] | None, flag_name: str) -> dict[str, Path]:
+            out: dict[str, Path] = {}
+            for raw in entries or ():
+                if "=" not in raw:
+                    raise ValueError(f"{flag_name} expects LABEL=PATH; got {raw!r}")
+                lbl, pth = raw.split("=", 1)
+                out[lbl.strip()] = Path(pth.strip())
+            return out
+
+        try:
+            germ_map = _parse_kv(args.germline, "--germline")
+            som_map = _parse_kv(args.somatic, "--somatic")
+            site_map = _parse_kv(args.site, "--site")
+            report = run_holistic_sleuth(
+                sample=args.sample,
+                annotated_cancer_type=args.cancer_type,
+                germline_vcfs=germ_map or None,
+                assay_somatic_vcfs=som_map or None,
+                site_vcfs=site_map or None,
+                gene_expression_tsv=args.gene_expression,
+                trufflepig_path=args.trufflepig,
+                output_dir=args.output_dir,
+            )
         except (OSError, ValueError) as exc:
             print(f"magnetar: error: {exc}", file=sys.stderr)
             raise SystemExit(2) from exc
