@@ -294,6 +294,7 @@ def test_friendly_dsl_infers_dag_supports_variable_patients_and_yaml_spec(tmp_pa
         cpu=16,
         ram_gb=32,
         vram_gb=16,
+        local_nvme_gb=200,
         outputs={"bam": "{sample}.markdup.bam", "metrics": "{sample}.metrics.txt"},
     )
     def align_dna(r1, r2, ref):
@@ -424,13 +425,15 @@ shared_fs_root: /work/users/igi
         "pt1_tum.mutect2.chr17.vcf.gz",
     )
 
-    # Rendered runplz script uses min_gpu_memory=16, Slurm per-function GPU partition, and OOM memory-escalating retries
+    # Rendered runplz 5.0 script uses min_gpu_memory, local_nvme_gb, Slurm GPU partition, Retries(...), and .spawn()/gather()
     rendered_gpu = wf_gpu.render_runplz()
     ast.parse(rendered_gpu)
     assert "min_gpu_memory=16" in rendered_gpu
+    assert "local_nvme_gb=200" in rendered_gpu
     assert 'backend_config={"slurm": {"partition": \'l40-gpu\'}}' in rendered_gpu
-    assert "retries=2" in rendered_gpu
-    assert "retry_memory_multiplier=2.0" in rendered_gpu
+    assert "retries=Retries(2, memory_multiplier=2.0, timeout_multiplier=1.5)" in rendered_gpu
+    assert "retry_memory_multiplier=" not in rendered_gpu
+    assert ".spawn()" in rendered_gpu and "gather(wave_1_futures)" in rendered_gpu
     assert "vram>=16G" in wf_gpu.render_summary()
 
     # Save & reload WorkflowSpec as YAML (with literal shell: |- blocks) with zero PyYAML
@@ -525,6 +528,9 @@ def test_friendly_dsl_executes_real_shell_dag_with_bash_vars_scatter_gather_and_
         def remote(self, *args, **kwargs):
             return self._fn(*args, **kwargs)
 
+        def spawn(self, *args, **kwargs):
+            return self._fn(*args, **kwargs)
+
         def map(self, items, **kwargs):
             return [self._fn(item) for item in items]
 
@@ -545,6 +551,8 @@ def test_friendly_dsl_executes_real_shell_dag_with_bash_vars_scatter_gather_and_
 
     fake_runplz.App = _FakeApp  # type: ignore[attr-defined]
     fake_runplz.Image = _FakeImage  # type: ignore[attr-defined]
+    fake_runplz.Retries = lambda *args, **kwargs: (args, kwargs)  # type: ignore[attr-defined]
+    fake_runplz.gather = lambda futs: list(futs)  # type: ignore[attr-defined]
 
     script_file = tmp_path / "mini_pipe_runplz.py"
     script_file.write_text(script, encoding="utf-8")
