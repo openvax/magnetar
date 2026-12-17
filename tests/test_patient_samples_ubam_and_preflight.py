@@ -170,6 +170,42 @@ mirrors:
     assert reloaded.normal_specimen_types == ("lcl",)
     assert reloaded.effective_tumor_specimen_type == "cell_line"
 
+    # Also accepts flat list under samples: with benchmark: and patient.hla: aliases
+    flat_yaml = tmp_path / "flat_colo829.yaml"
+    flat_yaml.write_text(
+        """patient:
+  id: COLO829
+  cancer_type: SKCM
+  hla: [HLA-A*01:01, HLA-B*40:02]
+reference:
+  build: GRCh38
+  genome: gs://raft-refs/GRCh38.fa
+benchmark:
+  somatic_vcf: gs://b/truth_snv.vcf
+  sv_vcf: gs://b/truth_sv.vcf
+samples:
+  - id: pb_t
+    role: tumor
+    specimen_type: cell_line
+    platform: pacbio_hifi
+    assay: wgs
+    bam: gs://b/COLO829.bam
+  - id: pb_n
+    role: normal
+    specimen_type: lcl
+    platform: pacbio_hifi
+    assay: wgs
+    bam: gs://b/COLO829BL.bam
+""",
+        encoding="utf-8",
+    )
+    m_flat = load_patient_manifest(flat_yaml)
+    assert len(m_flat.assays) == 2
+    assert m_flat.existing_mhc_alleles == ("HLA-A*01:01", "HLA-B*40:02")
+    assert m_flat.truth_somatic_vcf == "gs://b/truth_snv.vcf"
+    assert m_flat.truth_sv_vcf == "gs://b/truth_sv.vcf"
+    assert m_flat.normal_specimen_types == ("lcl",)
+
 
 def test_brace_expansion_cloud_glob_and_r1_r2_lockstep():
     # 1. Deterministic 24-lane brace expansion

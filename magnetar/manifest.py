@@ -940,13 +940,18 @@ class PatientManifest:
         inp_raw = payload.get("input")
         smp_raw = payload.get("samples")
         pat: Mapping[str, Any] = pat_raw if isinstance(pat_raw, Mapping) else (inp_raw if isinstance(inp_raw, Mapping) else {})
+        smp_list: list[Mapping[str, Any]] = (
+            [item for item in smp_raw if isinstance(item, Mapping)]
+            if isinstance(smp_raw, list)
+            else []
+        )
         smp: Mapping[str, Any] = smp_raw if isinstance(smp_raw, Mapping) else (inp_raw if isinstance(inp_raw, Mapping) else {})
-        if not pat and not smp:
+        if not pat and not smp and not smp_list:
             raise TypeError("OpenVax config requires a mapping under 'patient:'/'samples:' or 'input:'.")
 
         ref_raw = payload.get("reference")
         ref: Mapping[str, Any] = ref_raw if isinstance(ref_raw, Mapping) else {}
-        truth_raw = payload.get("truth")
+        truth_raw = payload.get("truth") or payload.get("benchmark")
         truth: Mapping[str, Any] = truth_raw if isinstance(truth_raw, Mapping) else {}
         existing_raw = payload.get("existing")
         existing: Mapping[str, Any] = existing_raw if isinstance(existing_raw, Mapping) else {}
@@ -960,6 +965,9 @@ class PatientManifest:
 
         # Group fragments/lanes by logical library key so multi-lane L001+L002 merge automatically
         grouped: dict[tuple[str, str, str, str | None, str | None, str | None, str | None], dict[str, Any]] = {}
+        section_batches: list[tuple[str, str, str, list[Any]]] = []
+        if smp_list:
+            section_batches.append(("sample", "tumor", "wgs", list(smp_list)))
         section_defaults = (
             ("normal", "normal", "wes"),
             ("tumor", "tumor", "wes"),
@@ -974,6 +982,9 @@ class PatientManifest:
                 continue
             if isinstance(entries, Mapping):
                 entries = [entries]
+            if isinstance(entries, list):
+                section_batches.append((section, default_role, default_assay, entries))
+        for section, default_role, default_assay, entries in section_batches:
             for idx, item in enumerate(entries, start=1):
                 if not isinstance(item, Mapping):
                     continue
@@ -1127,7 +1138,13 @@ class PatientManifest:
             existing_sv_vcf=existing.get("sv_vcf") or pat.get("existing_sv_vcf"),
             existing_germline_vcf=existing.get("germline_vcf") or pat.get("existing_germline_vcf"),
             existing_fusions=existing.get("fusions") or pat.get("existing_fusions"),
-            existing_mhc_alleles=tuple(pat.get("mhc_alleles") or existing.get("mhc_alleles") or ()),
+            existing_mhc_alleles=tuple(
+                pat.get("mhc_alleles")
+                or pat.get("hla")
+                or existing.get("mhc_alleles")
+                or existing.get("hla")
+                or ()
+            ),
             existing_mhc_status=existing.get("mhc_status") or pat.get("mhc_allele_status"),
             existing_gene_expression=existing.get("gene_expression") or pat.get("gene_expression"),
             existing_clonality_input=existing.get("clonality_input"),

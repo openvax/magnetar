@@ -28,6 +28,7 @@ from .consensus import (
     _open_vcf_text,
     _parse_info_field,
     _pick_tumor_sample_index,
+    canonical_chrom,
     normalize_allele,
 )
 
@@ -126,7 +127,7 @@ def _load_sv_events(vcf_paths: list[Path]) -> list[tuple[str, int, str, int | No
                     continue
                 info_map = _parse_info_field(cols[7])
                 svtype, end, _, mate_chr, mate_pos = _infer_sv_fields(cols[0], pos, cols[3], cols[4], info_map)
-                events.append((cols[0], pos, svtype, end, mate_chr, mate_pos))
+                events.append((canonical_chrom(cols[0]), pos, svtype, end, canonical_chrom(mate_chr) if mate_chr else None, mate_pos))
     return events
 
 
@@ -393,12 +394,12 @@ def _load_bed_intervals(bed_path: Path) -> dict[str, list[tuple[int, int]]]:
                 end = int(cols[2])
             except ValueError:
                 continue
-            intervals.setdefault(cols[0], []).append((start, end))
+            intervals.setdefault(canonical_chrom(cols[0]), []).append((start, end))
     return intervals
 
 
 def _in_bed_intervals(chrom: str, pos: int, intervals: dict[str, list[tuple[int, int]]]) -> bool:
-    return any(start <= pos <= end for start, end in intervals.get(chrom, ()))
+    return any(start <= pos <= end for start, end in intervals.get(canonical_chrom(chrom), ()))
 
 
 @dataclass(frozen=True)
