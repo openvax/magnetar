@@ -205,6 +205,10 @@ def test_brace_expansion_cloud_glob_and_r1_r2_lockstep():
     with pytest.raises(ValueError, match="brace ranges"):
         expand_uri_pattern("https://pub-123.r2.dev/COLO829_*_R1.fq.gz")
 
+    # Bare R1/R2 filenames (no leading separator before R1/R2) also pair cleanly
+    validate_paired_read_lockstep(["gs://b/r1.fq.gz"], ["gs://b/r2.fq.gz"], assay_id="bare_r1_r2")
+    validate_paired_read_lockstep(["/tmp/1.fastq.gz"], ["/tmp/2.fastq.gz"], assay_id="bare_1_2")
+
     # 3. R1/R2 mismatch caught immediately
     with pytest.raises(ValueError, match="count mismatch"):
         validate_paired_read_lockstep(lanes_r1, lanes_r2[:-1], assay_id="colo829")

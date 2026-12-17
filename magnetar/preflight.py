@@ -63,8 +63,8 @@ _BUILD_CONTIG_SIGNATURES: dict[str, dict[str, int]] = {
 }
 
 # Read-pair mate token normalization for strict R1 <-> R2 lockstep checks
-_R1_TOKEN_RE = re.compile(r"([._-])R?1([._-]|$)", re.IGNORECASE)
-_R2_TOKEN_RE = re.compile(r"([._-])R?2([._-]|$)", re.IGNORECASE)
+_R1_TOKEN_RE = re.compile(r"(^|[._-])R?1([._-]|$)", re.IGNORECASE)
+_R2_TOKEN_RE = re.compile(r"(^|[._-])R?2([._-]|$)", re.IGNORECASE)
 
 UriLister = Callable[[str], Sequence[str]]
 
