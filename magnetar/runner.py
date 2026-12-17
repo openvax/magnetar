@@ -308,6 +308,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 bam_dir = out_dir / "dna_bam"
                 bam_dir.mkdir(exist_ok=True)
                 produced_bams: list[str] = []
+                allow_stream = bool(inputs.get("stream_inputs", True))
+                input_modes: list[str] = []
                 for role, fq1_k, fq2_k in [
                     ("normal", "normal_dna_fastq_1", "normal_dna_fastq_2"),
                     ("tumor", "tumor_dna_fastq_1", "tumor_dna_fastq_2"),
@@ -315,25 +317,31 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     fq1_raw = inputs.get(fq1_k)
                     if not fq1_raw or (role == "normal" and norm_full_bam) or (role == "tumor" and tum_full_bam):
                         continue
-                    fq1 = fetch_local(fq1_raw, work_dir)
                     fq2_raw = inputs.get(fq2_k)
-                    fq2 = fetch_local(fq2_raw, work_dir) if fq2_raw else None
                     rg = f"@RG\\\\tID:{sample}_{role}\\\\tSM:{sample}_{role}\\\\tPL:ILLUMINA"
                     out_bam = bam_dir / f"{sample}_{role}.sorted.markdup.bam"
-                    fq_args = f"{shlex.quote(str(fq1))} {shlex.quote(str(fq2))}" if fq2 else shlex.quote(str(fq1))
-                    run_cmd(
-                        f"{shlex.quote(mb_bin)} map -t {ncpu} -R {shlex.quote(rg)} {shlex.quote(str(mb_idx_prefix))} {fq_args} "
-                        f"| samtools fixmate -@ {ncpu} -m - - "
-                        f"| samtools sort -@ {ncpu} - "
-                        f"| samtools markdup -@ {ncpu} - {shlex.quote(str(out_bam))} "
-                        f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
-                    )
+                    with ExitStack() as stack:
+                        fq1, m1 = stack.enter_context(open_streamed_input(fq1_raw, work_dir, allow_stream=allow_stream))
+                        input_modes.append(m1)
+                        if fq2_raw:
+                            fq2, m2 = stack.enter_context(open_streamed_input(fq2_raw, work_dir, allow_stream=allow_stream))
+                            input_modes.append(m2)
+                            fq_args = f"{shlex.quote(str(fq1))} {shlex.quote(str(fq2))}"
+                        else:
+                            fq_args = shlex.quote(str(fq1))
+                        run_cmd(
+                            f"{shlex.quote(mb_bin)} map -t {ncpu} -R {shlex.quote(rg)} {shlex.quote(str(mb_idx_prefix))} {fq_args} "
+                            f"| samtools fixmate -@ {ncpu} -m - - "
+                            f"| samtools sort -@ {ncpu} - "
+                            f"| samtools markdup -@ {ncpu} - {shlex.quote(str(out_bam))} "
+                            f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
+                        )
                     if role == "normal":
                         norm_full_bam = out_bam
                     else:
                         tum_full_bam = out_bam
                     produced_bams.append(str(out_bam.relative_to(out_dir)))
-                manifest["stages"]["minibwa"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_bams}
+                manifest["stages"]["minibwa"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "input_mode": sorted(set(input_modes)), "outputs": produced_bams}
             except Exception as exc:
                 record_stage_error("minibwa", exc)
 ''')
@@ -358,6 +366,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 bam_dir = out_dir / "dna_bam"
                 bam_dir.mkdir(exist_ok=True)
                 produced_bams = []
+                allow_stream = bool(inputs.get("stream_inputs", True))
+                input_modes = []
                 for role, fq1_k, fq2_k in [
                     ("normal", "normal_dna_fastq_1", "normal_dna_fastq_2"),
                     ("tumor", "tumor_dna_fastq_1", "tumor_dna_fastq_2"),
@@ -365,25 +375,31 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     fq1_raw = inputs.get(fq1_k)
                     if not fq1_raw or (role == "normal" and norm_full_bam) or (role == "tumor" and tum_full_bam):
                         continue
-                    fq1 = fetch_local(fq1_raw, work_dir)
                     fq2_raw = inputs.get(fq2_k)
-                    fq2 = fetch_local(fq2_raw, work_dir) if fq2_raw else None
                     rg = f"@RG\\\\tID:{sample}_{role}\\\\tSM:{sample}_{role}\\\\tPL:ILLUMINA"
                     out_bam = bam_dir / f"{sample}_{role}.sorted.markdup.bam"
-                    fq_args = f"{shlex.quote(str(fq1))} {shlex.quote(str(fq2))}" if fq2 else shlex.quote(str(fq1))
-                    run_cmd(
-                        f"{shlex.quote(bwa_bin)} mem -t {ncpu} -R {shlex.quote(rg)} {shlex.quote(str(ref_fa))} {fq_args} "
-                        f"| samtools fixmate -@ {ncpu} -m - - "
-                        f"| samtools sort -@ {ncpu} - "
-                        f"| samtools markdup -@ {ncpu} - {shlex.quote(str(out_bam))} "
-                        f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
-                    )
+                    with ExitStack() as stack:
+                        fq1, m1 = stack.enter_context(open_streamed_input(fq1_raw, work_dir, allow_stream=allow_stream))
+                        input_modes.append(m1)
+                        if fq2_raw:
+                            fq2, m2 = stack.enter_context(open_streamed_input(fq2_raw, work_dir, allow_stream=allow_stream))
+                            input_modes.append(m2)
+                            fq_args = f"{shlex.quote(str(fq1))} {shlex.quote(str(fq2))}"
+                        else:
+                            fq_args = shlex.quote(str(fq1))
+                        run_cmd(
+                            f"{shlex.quote(bwa_bin)} mem -t {ncpu} -R {shlex.quote(rg)} {shlex.quote(str(ref_fa))} {fq_args} "
+                            f"| samtools fixmate -@ {ncpu} -m - - "
+                            f"| samtools sort -@ {ncpu} - "
+                            f"| samtools markdup -@ {ncpu} - {shlex.quote(str(out_bam))} "
+                            f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
+                        )
                     if role == "normal":
                         norm_full_bam = out_bam
                     else:
                         tum_full_bam = out_bam
                     produced_bams.append(str(out_bam.relative_to(out_dir)))
-                manifest["stages"]["bwa-mem2"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_bams}
+                manifest["stages"]["bwa-mem2"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "input_mode": sorted(set(input_modes)), "outputs": produced_bams}
             except Exception as exc:
                 record_stage_error("bwa-mem2", exc)
 ''')
@@ -402,29 +418,32 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 bam_dir = out_dir / "dna_bam"
                 bam_dir.mkdir(exist_ok=True)
                 produced_bams = []
+                allow_stream = bool(inputs.get("stream_inputs", True))
+                input_modes = []
                 for role, fq_k in [("normal", "normal_dna_fastq_1"), ("tumor", "tumor_dna_fastq_1")]:
                     fq_raw = inputs.get(fq_k)
                     if not fq_raw or (role == "normal" and norm_full_bam) or (role == "tumor" and tum_full_bam):
                         continue
-                    fq = fetch_local(fq_raw, work_dir)
                     fq_low = str(fq_raw).lower()
                     mm_preset = inputs.get("minimap2_preset") or (
                         "map-hifi" if any(tok in fq_low for tok in ("pacbio", "hifi", "pbmm2", "revio", "ccs")) else "map-ont"
                     )
                     rg = f"@RG\\\\tID:{sample}_{role}\\\\tSM:{sample}_{role}"
                     out_bam = bam_dir / f"{sample}_{role}.longread.sorted.bam"
-                    run_cmd(
-                        f"{shlex.quote(str(mm_bin))} -ax {shlex.quote(str(mm_preset))} -t {ncpu} -R {shlex.quote(rg)} "
-                        f"{shlex.quote(str(ref_fa))} {shlex.quote(str(fq))} "
-                        f"| samtools sort -@ {ncpu} -o {shlex.quote(str(out_bam))} - "
-                        f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
-                    )
+                    with open_streamed_input(fq_raw, work_dir, allow_stream=allow_stream) as (fq, mode):
+                        input_modes.append(mode)
+                        run_cmd(
+                            f"{shlex.quote(str(mm_bin))} -ax {shlex.quote(str(mm_preset))} -t {ncpu} -R {shlex.quote(rg)} "
+                            f"{shlex.quote(str(ref_fa))} {shlex.quote(str(fq))} "
+                            f"| samtools sort -@ {ncpu} -o {shlex.quote(str(out_bam))} - "
+                            f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
+                        )
                     if role == "normal":
                         norm_full_bam = out_bam
                     else:
                         tum_full_bam = out_bam
                     produced_bams.append(str(out_bam.relative_to(out_dir)))
-                manifest["stages"]["minimap2"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_bams}
+                manifest["stages"]["minimap2"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "input_mode": sorted(set(input_modes)), "outputs": produced_bams}
             except Exception as exc:
                 record_stage_error("minimap2", exc)
 ''')
@@ -1960,6 +1979,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import concurrent.futures
+from contextlib import ExitStack, contextmanager
 import csv
 import gzip
 import json
@@ -2053,6 +2073,54 @@ def fetch_local(src: str, work: Path) -> Path:
                 pass
             break
     return local_p
+
+
+@contextmanager
+def open_streamed_input(src: str, work: Path, *, allow_stream: bool = True):
+    """Yield a POSIX FIFO streaming remote S3/GCS/HTTP reads directly, or a local file path."""
+    if not is_remote_uri(src):
+        yield Path(src), "local"
+        return
+    if not allow_stream:
+        yield fetch_local(src, work), "staged_download"
+        return
+    low = src.lower()
+    if low.startswith("s3://"):
+        stream_cmd = ["aws", "s3", "cp", src, "-"]
+    elif low.startswith("gs://"):
+        stream_cmd = ["gcloud", "storage", "cat", src] if shutil.which("gcloud") else ["gsutil", "cat", src]
+    elif low.startswith(("http://", "https://")):
+        stream_cmd = ["curl", "-4", "-fsSL", src]
+    else:
+        yield fetch_local(src, work), "staged_download"
+        return
+    fifo_dir = Path(tempfile.mkdtemp(prefix="magnetar_fifo_", dir=str(work)))
+    ext = ".fq.gz" if low.split("?", 1)[0].endswith(".gz") else ".fq"
+    fifo_path = fifo_dir / f"stream{{ext}}"
+    os.mkfifo(fifo_path)
+    err_log = fifo_dir / "stream.stderr.log"
+    writer = f"{{shlex.join(stream_cmd)}} > {{shlex.quote(str(fifo_path))}}"
+    print(f"[magnetar] streaming {{src}} -> FIFO {{fifo_path.name}} (zero download wait)", flush=True)
+    with open(err_log, "wb") as err_fh:
+        proc = subprocess.Popen(["bash", "-c", writer], stderr=err_fh)
+        consumer_exc = None
+        try:
+            yield fifo_path, "stream_fifo"
+        except BaseException as exc:
+            consumer_exc = exc
+            if proc.poll() is None:
+                proc.terminate()
+            raise
+        finally:
+            try:
+                rc = proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                rc = proc.wait()
+            stderr_msg = err_log.read_text(encoding="utf-8", errors="replace").strip() if err_log.is_file() else ""
+            shutil.rmtree(fifo_dir, ignore_errors=True)
+            if consumer_exc is None and rc != 0:
+                raise RuntimeError(f"Streaming download failed (exit {{rc}}) for {{src}}: {{stderr_msg}}")
 
 
 def sync_outputs_to_cloud(out_dir: Path, output_meta: dict) -> dict:

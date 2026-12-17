@@ -883,6 +883,26 @@ PRESETS: dict[str, PresetSpec] = {
         ),
         recommended_ram_gb=36,
     ),
+    "openvax-v1": PresetSpec(
+        name="openvax-v1",
+        summary=(
+            "Legacy OpenVax v1 sanity-check comparison baseline: classic bwa-mem2 + Mutect2 + Strelka2 + "
+            "bcftools germline + Manta SVs + STAR + Arriba + LILAC + T1K RNA + Kallisto TPM."
+        ),
+        tools=(
+            "bwa-mem2",
+            "mutect2",
+            "strelka2",
+            "bcftools-germline",
+            "manta",
+            "lilac",
+            "star",
+            "arriba",
+            "t1k-rna",
+            "kallisto",
+        ),
+        recommended_ram_gb=36,
+    ),
     "openvax-gpu": PresetSpec(
         name="openvax-gpu",
         summary=(

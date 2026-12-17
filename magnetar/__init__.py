@@ -22,6 +22,11 @@ from .assemble import (
     rollup_oarfish_gencode_to_gene_tsv,
     run_vaxrank,
 )
+from .compare import (
+    COMPARE_REPORT_SCHEMA,
+    RunComparisonReport,
+    compare_pipeline_runs,
+)
 from .consensus import (
     CONSENSUS_SUMMARY_SCHEMA,
     AssaySVCall,
@@ -122,6 +127,16 @@ from .runner import (
     render_runplz_script,
     run_pipeline,
 )
+from .streaming import (
+    RANDOM_ACCESS_TOOL_REASONS,
+    STREAMABLE_TOOLS,
+    StreamingInputPlan,
+    build_stream_argv,
+    build_stream_shell_cmd,
+    can_stream_uri,
+    open_streamed_fifo,
+    plan_streaming_for_stage,
+)
 from .version import __version__
 from .workflow import (
     DEFAULT_HUMAN_CHROMOSOMES,
@@ -139,6 +154,7 @@ from .workflow import (
 )
 
 __all__ = [
+    "COMPARE_REPORT_SCHEMA",
     "CONSENSUS_SUMMARY_SCHEMA",
     "DEFAULT_HUMAN_CHROMOSOMES",
     "PATIENT_MANIFEST_SCHEMA",
@@ -146,6 +162,8 @@ __all__ = [
     "PRESETS",
     "PURITY_EVIDENCE_SCHEMA",
     "PURITY_EVIDENCE_SCHEMA_VERSION",
+    "RANDOM_ACCESS_TOOL_REASONS",
+    "STREAMABLE_TOOLS",
     "TOOLS",
     "TOOL_CONTAINER_IMAGES",
     "TOOL_RESOURCE_URLS",
@@ -189,18 +207,24 @@ __all__ = [
     "PuritySelectionResult",
     "PurityUncertainty",
     "ResourceProfile",
+    "RunComparisonReport",
     "SourceReceipt",
     "SpecimenIdentity",
     "StageSpec",
+    "StreamingInputPlan",
     "ToolSpec",
     "WorkflowSpec",
     "__version__",
     "assemble_vaxrank_inputs",
     "build_command",
     "build_plan",
+    "build_stream_argv",
+    "build_stream_shell_cmd",
     "build_vaxrank_command",
+    "can_stream_uri",
     "classify_assay_platform",
     "classify_clinical_uris",
+    "compare_pipeline_runs",
     "compile_manifest_to_workflow",
     "compute_ccf_purity_sensitivity",
     "detect_file_format",
@@ -224,6 +248,8 @@ __all__ = [
     "manifest_from_intake",
     "normalize_allele",
     "normalize_ensembl_id",
+    "open_streamed_fifo",
+    "plan_streaming_for_stage",
     "purity_estimate_from_purple_tsv",
     "purity_estimate_from_trufflepig_result",
     "reconcile_somatic_vcfs",
