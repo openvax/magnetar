@@ -1,0 +1,79 @@
+# Workflow DSL, Runtime Profiles & `runplz 5.0`
+
+`magnetar` provides a clean Python DSL (`@task`, `@workflow`, `sh()`, `temp()`, `.map()`) that keeps **scientific workflow logic completely separate from cluster/GPU configuration** and compiles strictly to **[`runplz`](https://github.com/pirl-unc/runplz) (`>=5.0.0`)**.
+
+## Writing a Reusable Workflow
+
+```python
+from magnetar import RuntimeProfile, sh, task, temp, workflow
+
+@task(tool="parabricks", out="{sample}.markdup.cram", cpu=16, ram_gb=32, vram_gb=16, local_nvme_gb=400)
+def align_dna(sample, r1, r2, ref):
+    return sh("""
+        pbrun fq2bam --ref {ref} --in-fq {r1} {r2} --out-bam {out} --tmp-dir {scratch}
+    """)
+
+@task(tool="mutect2", out=temp("{sample}.mutect2.{chrom}.vcf.gz"), cpu=4, ram_gb=16, retries=2)
+def call_mutect2(sample, tumor_cram, normal_cram, ref, chrom):
+    return sh("""
+        gatk Mutect2 -R {ref} -I {tumor_cram} -I {normal_cram} -L {chrom} -O {out}
+    """)
+
+@task(tool="samtools", out="{sample}.somatic.vcf.gz", cpu=2, ram_gb=4)
+def merge_vcfs(sample, vcfs):
+    return sh("bcftools concat -a -O z -o {out} {vcfs}")
+
+@workflow
+def somatic_dna(patient, chroms=("chr1", "chr17")):
+    normal = align_dna(sample="normal", r1=patient.normal.r1, r2=patient.normal.r2, ref=patient.ref)
+    for tumor in patient.tumors:
+        t_aln = align_dna(sample=tumor.id, r1=tumor.r1, r2=tumor.r2, ref=patient.ref)
+        shards = call_mutect2.map(
+            chrom=chroms,
+            sample=tumor.id,
+            tumor_cram=t_aln.out,
+            normal_cram=normal.out,
+            ref=patient.ref,
+        )
+        merge_vcfs(sample=tumor.id, vcfs=shards.out)
+```
+
+- **Bash-safe `sh(...)`**: `{var}` placeholders are shell-quoted automatically while Bash `${VAR}` and `awk '{print $1}'` stay untouched.
+- **Automatic DAG inference**: passing `t_aln.out` or `shards.out` into a downstream task wires `depends_on` and scatter-gather lists automatically.
+- **Automatic `temp(...)` cleanup**: files wrapped in `temp(...)` are deleted once every downstream consumer wave succeeds.
+- **Cohort fan-out**: compile the exact same `@workflow` over any variable list of patient YAML files via `somatic_dna.compile_cohort([pt1_yaml, pt2_yaml, ...], runtime="unc-slurm.yaml")`.
+
+## Decoupled Cluster / Cloud `RuntimeProfile` YAML
+
+Keep backend, partition, mirror, and S3/R2 endpoint details out of your scientific code:
+
+```yaml
+# unc-slurm.yaml
+backend: slurm
+use_gpu: true
+slurm_partition: general
+slurm_gpu_partition: l40-gpu
+slurm_runtime: apptainer
+shared_fs_root: /work/users/igi
+mirror: r2
+r2_endpoint_url: https://<account-id>.r2.cloudflarestorage.com
+```
+
+```bash
+magnetar workflow build --manifest colo829.yaml --profile unc-slurm.yaml --output ./wf_out
+```
+
+## Capability-Based GPU Scheduling
+
+Stages declare **`vram_gb`** (`min_gpu_memory_gb`) instead of hardcoding a GPU SKU. `runplz`'s cost-aware machine selector picks the cheapest/most-available GPU meeting that VRAM floor (e.g., T4 16 GB on Colab, L4 24 GB on GCP/Modal, L40S on UNC Slurm). Only if you explicitly set `gpu_model:` in `RuntimeProfile` will a specific SKU be pinned.
+
+## `runplz 5.0` Features Emitted Automatically
+
+| Feature | How `magnetar` wires it |
+|---|---|
+| **Retries & OOM escalation** | `retries=Retries(n, memory_multiplier=2.0, timeout_multiplier=1.5)` |
+| **Concurrent wave dispatch** | Independent stages within a DAG wave launch concurrently via `.spawn()` + `gather(wave_N_futures)` |
+| **Scatter-gather** | `.map(scatter_items, retries=...)` for chromosome-scattered Mutect2 shards |
+| **Local NVMe scratch** | Heavy staging stages (Parabricks 400 GB, STAR / `hifiasm` 250 GB, `isoseq` 200 GB) request `local_nvme_gb`; generated wrappers point `TMPDIR`, `MAGNETAR_SCRATCH_DIR`, and `{scratch}` at `$RUNPLZ_SCRATCH` |
+| **Durable cloud publication** | `r2://`, `s3://`, and `gs://` output URIs emit `runplz.storage.output(..., endpoint_url=...)` |
+| **Caching & receipts** | Deterministic SHA-256 stage fingerprints, atomic `os.replace` commits, and peak child RSS + walltime JSON receipts |

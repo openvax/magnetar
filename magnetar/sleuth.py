@@ -359,6 +359,7 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
     pan_from_gene_sets: set[str] = set()
     get_data_fn = getattr(mod, "get_data", None)
     gene_set_symbols_fn = getattr(mod, "gene_set_symbols", None)
+    immune_escape_fn = getattr(mod, "immune_escape_gene_symbols", None)
     if callable(gene_set_symbols_fn):
         try:
             mhc1_raw = gene_set_symbols_fn("MHC1_presentation")
@@ -367,15 +368,28 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
                 if cleaned_apm:
                     apm_markers = cleaned_apm
                     panel_sources["apm_class_i_markers"] = "pirlygenes:gene_set_symbols(MHC1_presentation)"
-            esc_syms: list[str] = list(apm_markers)
-            for cat in ("Interferon_response", "Immune_escape"):
-                got = gene_set_symbols_fn(cat)
-                if isinstance(got, Iterable) and not isinstance(got, (str, bytes)):
-                    esc_syms.extend(str(g) for g in got)
-            cleaned_esc = _clean_symbols(esc_syms)
-            if cleaned_esc:
-                immune_escape = frozenset(cleaned_esc)
-                panel_sources["immune_escape_genes"] = "pirlygenes:gene_set_symbols(MHC1+IFN)"
+            esc_syms: list[str] = []
+            if callable(immune_escape_fn):
+                raw_ie = immune_escape_fn()
+                if isinstance(raw_ie, Iterable) and not isinstance(raw_ie, (str, bytes)):
+                    esc_syms.extend(str(g) for g in raw_ie)
+            if esc_syms:
+                immune_escape = frozenset(_clean_symbols(esc_syms))
+                panel_sources["immune_escape_genes"] = "pirlygenes:immune_escape_gene_symbols"
+            else:
+                esc_syms = list(apm_markers)
+                for cat in ("Interferon_response", "Immune_escape"):
+                    got = gene_set_symbols_fn(cat)
+                    if isinstance(got, Iterable) and not isinstance(got, (str, bytes)):
+                        esc_syms.extend(str(g) for g in got)
+                cleaned_esc = _clean_symbols(esc_syms)
+                if cleaned_esc:
+                    immune_escape = frozenset(cleaned_esc)
+                    panel_sources["immune_escape_genes"] = "pirlygenes:gene_set_symbols(MHC1+IFN)"
+            for cat in _PAN_CANCER_GENE_SET_CATEGORIES:
+                got_pan = gene_set_symbols_fn(cat)
+                if isinstance(got_pan, Iterable) and not isinstance(got_pan, (str, bytes)):
+                    pan_from_gene_sets.update(_clean_symbols(got_pan))
         except _PIRLYGENES_LOOKUP_ERRORS as exc:
             logger.debug("pirlygenes gene_set_symbols unavailable: %s", exc)
     elif callable(get_data_fn):
