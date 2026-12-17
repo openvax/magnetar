@@ -34,6 +34,7 @@ from .manifest import (
     save_patient_manifest,
 )
 from .planner import VALID_DEEPSOMATIC_MODELS, PipelineInputs, build_plan
+from .postprocess import run_postprocess_pipeline
 from .preflight import run_preflight_checks
 from .purity import (
     VALID_CONFLICT_POLICIES,
@@ -223,6 +224,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_asm.add_argument("--vaxrank-output-dir", default=None, help="Output directory for Vaxrank when --run-vaxrank is set.")
     p_asm.add_argument("--vaxrank-arg", action="append", default=None, metavar="ARG", help="Extra flag/value forwarded to Vaxrank (repeatable).")
     p_asm.add_argument("--json", dest="output_json", action="store_true")
+
+    # finalize / postprocess (single unified command: consensus + sleuth + benchmark + assemble + vaxrank preserving isovar/topiary)
+    p_fin = sub.add_parser(
+        "finalize",
+        aliases=["postprocess"],
+        help="Single unified post-NGS command: reconcile VCFs, run sleuth QC + truth benchmark, assemble, and run Vaxrank preserving standalone Isovar/Topiary outputs.",
+    )
+    p_fin.add_argument("output_dir", help="Directory containing completed NGS outputs.")
+    p_fin.add_argument("--manifest", default=None, help="Optional PatientManifest YAML/JSON providing patient HLA, cancer type, and truth VCFs.")
+    p_fin.add_argument("--sample", default=None, help="Sample/patient ID override.")
+    p_fin.add_argument("--cancer-type", default=None, help="Annotated cancer type (e.g. SKCM, LUAD).")
+    p_fin.add_argument("--specimen-type", default=None, help="Specimen type (e.g. cell_line, fresh_frozen, ffpe).")
+    p_fin.add_argument("--mhc-alleles", default=None, help="Comma-separated patient HLA alleles.")
+    p_fin.add_argument("--tumor-purity", type=float, default=None, help="Tumor purity in [0, 1].")
+    p_fin.add_argument("--no-reconcile", dest="reconcile_vcfs", action="store_false", default=True)
+    p_fin.add_argument("--no-sleuth", dest="run_sleuth", action="store_false", default=True)
+    p_fin.add_argument("--run-vaxrank", action="store_true", help="Execute Vaxrank directly (preserving isovar/ and topiary/ outputs).")
+    p_fin.add_argument("--vaxrank-bin", default=None)
+    p_fin.add_argument("--vaxrank-output-dir", default=None)
+    p_fin.add_argument("--mhc-predictor", default=None, help="MHC predictor for Vaxrank (default: mhcflurry).")
+    p_fin.add_argument("--vaxrank-arg", action="append", default=None, metavar="ARG")
+    p_fin.add_argument("--json", dest="output_json", action="store_true")
 
     # purity
     p_pur = sub.add_parser("purity", help="Inspect or resolve shared specimen/aliquot tumor purity evidence records.")
@@ -797,6 +820,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(bm.to_dict(), indent=2))
         else:
             print(bm.render_markdown())
+        return 0
+
+    if args.command in ("finalize", "postprocess"):
+        alleles_t = tuple(tok.strip() for tok in (args.mhc_alleles or "").split(",") if tok.strip())
+        try:
+            res = run_postprocess_pipeline(
+                args.output_dir,
+                sample=args.sample,
+                manifest=args.manifest,
+                cancer_type=args.cancer_type,
+                specimen_type=args.specimen_type,
+                mhc_alleles=alleles_t,
+                tumor_purity=args.tumor_purity,
+                reconcile_vcfs=bool(args.reconcile_vcfs),
+                run_sleuth=bool(args.run_sleuth),
+                execute_vaxrank=bool(args.run_vaxrank),
+                vaxrank_bin=args.vaxrank_bin,
+                vaxrank_output_dir=args.vaxrank_output_dir,
+                vaxrank_extra_args=args.vaxrank_arg or (),
+                mhc_predictor=args.mhc_predictor,
+            )
+        except (OSError, ValueError, FileNotFoundError, RuntimeError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        if args.output_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(f"magnetar finalize for {res.sample} -> {res.output_dir}")
+            if res.sleuth_verdict:
+                print(f"  Sleuth QC: {res.sleuth_verdict} ({res.sleuth_md_path})")
+            for b_key, b_path in res.benchmark_reports.items():
+                print(f"  Benchmark ({b_key}): {b_path}")
+            if res.vaxrank_command:
+                print(f"  Vaxrank ({'executed' if res.vaxrank_executed else 'ready'}): {shlex.join(res.vaxrank_command)}")
+            print(f"  Summary: {res.summary_path}")
         return 0
 
     if args.command == "run":
