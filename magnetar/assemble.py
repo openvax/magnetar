@@ -265,12 +265,12 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
             found["lohhla"].append(path)
         elif name_l.endswith(".quant.tsv") and "arcas" in rel_l:
             found["arcashla"].append(path)
+        elif name_l in ("gene_expression.tsv", "gene_expression.csv"):
+            found["gene_expression"].append(path)
         elif name_l.endswith(("_genotype.tsv", "_expression.tsv")):
             found["t1k_dna" if "dna" in rel_l else "t1k_rna"].append(path)
         elif name_l == "mhc_baf_audit.json":
             found["mhc_baf"].append(path)
-        elif name_l in ("gene_expression.tsv", "gene_expression.csv"):
-            found["gene_expression"].append(path)
         elif (name_l.endswith(".quant") or name_l == "quant.sf") and "piscem" in rel_l:
             found["piscem"].append(path)
         elif name_l.endswith(".quant") and "oarfish" in rel_l:

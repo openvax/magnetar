@@ -23,6 +23,7 @@ import sys
 from collections.abc import Sequence
 
 from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, run_vaxrank
+from .compare import compare_pipeline_runs
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
 from .doctor import run_doctor
 from .intake import intake_from_sources
@@ -113,6 +114,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=list(VALID_MINIMAP2_PRESETS),
         help="Explicit minimap2 -x preset (default: auto-detects map-hifi vs map-ont).",
     )
+    p_run.add_argument("--no-stream", dest="no_stream", action="store_true", help="Disable streaming cloud FASTQ downloads via FIFOs (stage locally first).")
     p_run.add_argument("--gpu", dest="use_gpu", action="store_true", help="Enable GPU acceleration for Parabricks, DeepSomatic, ClairS, or Mutect2.")
     p_run.add_argument("--gpu-type", default=None, help="GPU model requested when --gpu is enabled (e.g. L4, A100, T4; default: L4).")
     p_run.add_argument(
@@ -278,6 +280,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--slop-bp", type=int, default=500, help="Breakpoint clustering tolerance in bp for SVs (default: 500).")
     p_cons.add_argument("--include-filtered", action="store_true", help="Include non-PASS VCF records during reconciliation.")
     p_cons.add_argument("--json", dest="output_json", action="store_true")
+
+    # compare (head-to-head sanity check, e.g. modern magnetar vs legacy openvax-v1)
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Compare two pipeline output directories (e.g. modern magnetar vs legacy openvax-v1 baseline).",
+    )
+    p_cmp.add_argument("modern_dir", help="Modern magnetar run output directory.")
+    p_cmp.add_argument("baseline_dir", help="Baseline / legacy openvax-v1 run output directory.")
+    p_cmp.add_argument("--modern-label", default="modern")
+    p_cmp.add_argument("--baseline-label", default="openvax-v1")
+    p_cmp.add_argument("--output-md", default=None, help="Optional path to write Markdown comparison report.")
+    p_cmp.add_argument("--json", dest="output_json", action="store_true")
     return parser
 
 
@@ -604,6 +618,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         return 0
 
+    if args.command == "compare":
+        from pathlib import Path
+
+        try:
+            report = compare_pipeline_runs(
+                args.modern_dir,
+                args.baseline_dir,
+                modern_label=args.modern_label,
+                baseline_label=args.baseline_label,
+            )
+            if args.output_md:
+                md_p = Path(args.output_md).expanduser().resolve()
+                md_p.parent.mkdir(parents=True, exist_ok=True)
+                md_p.write_text(report.render_markdown(), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+
+        if args.output_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(report.render_markdown())
+        return 0
+
     if args.command == "run":
         merged_kwargs: dict = {}
         if args.manifest:
@@ -646,6 +684,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             merged_kwargs["genome_build"] = args.genome_build
         if args.long_reads:
             merged_kwargs["long_reads"] = True
+        if args.no_stream:
+            merged_kwargs["stream_inputs"] = False
         if args.use_gpu:
             merged_kwargs["use_gpu"] = True
         if args.mutect2_chromosomes:

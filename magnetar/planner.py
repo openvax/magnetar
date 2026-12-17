@@ -27,6 +27,7 @@ from .registry import (
     get_preset,
     get_tool,
 )
+from .streaming import plan_streaming_for_stage
 
 HUMAN_SPECIES_TOKENS = frozenset({"human", "homo_sapiens", "homo sapiens", "hsapiens", "9606"})
 _DNA_ALIGNER_TOOLS = frozenset({"parabricks", "minibwa", "bwa-mem2", "minimap2"})
@@ -70,6 +71,7 @@ class PipelineInputs:
     snp_panel_vcf: str | None = None
     long_reads: bool = False
     minimap2_preset: str | None = None
+    stream_inputs: bool = True
     use_gpu: bool = False
     gpu_type: str | None = None
     deepsomatic_model: str | None = None
@@ -490,6 +492,27 @@ def build_plan(
         notes.append(
             f"ClairS will call paired somatic SNVs/indels ({inputs.clairs_platform or 'auto-detected platform'})."
         )
+    remote_fqs = [
+        u for u in (
+            inputs.tumor_dna_fastq_1,
+            inputs.tumor_dna_fastq_2,
+            inputs.normal_dna_fastq_1,
+            inputs.normal_dna_fastq_2,
+            inputs.rna_fastq_1,
+            inputs.rna_fastq_2,
+        )
+        if u
+    ]
+    if remote_fqs:
+        streamed_tools = [
+            st.tool
+            for st in stages
+            if plan_streaming_for_stage(st.tool, remote_fqs, stream_enabled=inputs.stream_inputs).mode == "stream_fifo"
+        ]
+        if streamed_tools:
+            notes.append(
+                f"Streaming remote cloud inputs via POSIX FIFOs (zero download wait) into: {', '.join(streamed_tools)}."
+            )
     if out_loc.is_cloud:
         notes.append(f"Outputs will sync directly from worker to {out_loc.raw} ({out_loc.scheme.upper()}).")
     if backend_norm != "local":
