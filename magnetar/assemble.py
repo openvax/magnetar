@@ -206,6 +206,8 @@ class AssembledVaxrankInputs:
     mhc_allele_status_path: str | None = None
     mhc_baf_audit_path: str | None = None
     gene_expression_table_path: str | None = None
+    tcrsift_candidates_path: str | None = None
+    scrna_outputs: dict[str, list[str]] = field(default_factory=dict)
     manifest_path: str | None = None
     discovered_outputs: dict[str, list[str]] = field(default_factory=dict)
     recommended_vaxrank_flags: tuple[str, ...] = field(default_factory=tuple)
@@ -249,6 +251,11 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         "oarfish": [],
         "kallisto": [],
         "salmon": [],
+        "scrna_counts": [],
+        "cellsnp_lite": [],
+        "longcallr": [],
+        "vdj_contigs": [],
+        "tcrsift": [],
         "qc": [],
     }
     for path in sorted(root.rglob("*")):
@@ -282,7 +289,11 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         elif name_l.endswith((".vcf", ".vcf.gz")) and not name_l.endswith(".tbi"):
             if "t1k" in rel_l:
                 continue
-            if any(tok in rel_l for tok in ("somaticsv", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles", "somatic_sv")):
+            if "cellsnp" in rel_l or name_l.startswith("cellsnp"):
+                found["cellsnp_lite"].append(path)
+            elif "longcallr" in rel_l:
+                found["longcallr"].append(path)
+            elif any(tok in rel_l for tok in ("somaticsv", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles", "somatic_sv")):
                 if "candidate" not in name_l and "diploid" not in name_l and ".raw." not in name_l:
                     found["sv_vcf"].append(path)
             elif "germline" in rel_l:
@@ -292,10 +303,23 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
             elif any(tok in rel_l for tok in ("mutect2", "strelka2", "deepsomatic", "clairs", "somatic_snv", "somatic.snvs", "somatic.indels", "consensus")):
                 found["somatic_vcf"].append(path)
         elif name_l.endswith((".bam", ".cram")):
-            if "star" in rel_l or "aligned.sortedbycoord.out.bam" in name_l or "tumor_rna" in name_l:
+            if "star" in rel_l or "isoseq" in rel_l or "aligned.sortedbycoord.out.bam" in name_l or "tumor_rna" in name_l:
                 found["rna_bam"].append(path)
-        elif name_l in ("fusions.tsv", "star-fusion.fusion_predictions.tsv", "star-fusion.fusion_predictions.abridged.tsv"):
+        elif (
+            name_l in ("fusions.tsv", "star-fusion.fusion_predictions.tsv", "star-fusion.fusion_predictions.abridged.tsv")
+            or name_l.endswith(".breakpoints.groups.bed")
+        ):
             found["fusions"].append(path)
+        elif name_l in ("candidate_clones.csv", "full_sequences.csv") and "tcrsift" in rel_l:
+            found["tcrsift"].append(path)
+        elif name_l in ("filtered_contig_annotations.csv", "all_contig_annotations.csv", "trust_airr.tsv"):
+            found["vdj_contigs"].append(path)
+        elif name_l in ("matrix.mtx", "matrix.mtx.gz", "quants_mat.mtx", "quants_mat.mtx.gz") and any(
+            tok in rel_l for tok in ("simpleaf", "starsolo", "solo.out", "alevin", "gex")
+        ):
+            found["scrna_counts"].append(path)
+        elif "longcallr" in rel_l and name_l.endswith((".tsv", ".bed")):
+            found["longcallr"].append(path)
         elif (
             name_l.endswith(".purple.purity.tsv")
             or (("purity_evidence" in name_l or "purity-evidence" in name_l) and name_l.endswith(".json"))
@@ -680,6 +704,15 @@ def assemble_vaxrank_inputs(
             flags.append("--allow-rna-purity-proxy")
 
     manifest_path = root / "vaxrank_inputs.json"
+    tcrsift_cand = next(
+        (str(p) for p in discovered["tcrsift"] if p.name.lower() == "candidate_clones.csv"),
+        str(discovered["tcrsift"][0]) if discovered["tcrsift"] else None,
+    )
+    scrna_out_summary = {
+        key: [str(p.relative_to(root)) for p in discovered[key]]
+        for key in ("scrna_counts", "cellsnp_lite", "longcallr", "vdj_contigs", "tcrsift")
+        if discovered[key]
+    }
     result = AssembledVaxrankInputs(
         output_dir=str(root),
         sample=sample,
@@ -700,6 +733,8 @@ def assemble_vaxrank_inputs(
         mhc_allele_status_path=str(mhc_status_path) if mhc_status_path else None,
         mhc_baf_audit_path=mhc_baf_path,
         gene_expression_table_path=str(gene_expr_path) if gene_expr_path else None,
+        tcrsift_candidates_path=tcrsift_cand,
+        scrna_outputs=scrna_out_summary,
         manifest_path=str(manifest_path),
         discovered_outputs={
             key: [str(p.relative_to(root)) for p in paths]

@@ -146,6 +146,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--annotation-gtf", default=None)
     p_run.add_argument("--star-index", default=None)
     p_run.add_argument("--snp-panel-vcf", default=None, help="Common-SNP VCF for FACETS snp-pileup.")
+    p_run.add_argument("--scrna-chemistry", default=None, help="10x scRNA chemistry (e.g. 10xv3, 10xv2, 5prime).")
+    p_run.add_argument("--barcode-whitelist", default=None, help="10x cell barcode whitelist for STARsolo / PacBio isoseq.")
+    p_run.add_argument("--kinnex-adapters", default=None, help="PacBio Kinnex MAS-Seq adapter FASTA for skera split.")
+    p_run.add_argument("--isoseq-primers", default=None, help="PacBio Iso-Seq 5'/3' primer FASTA for lima / isoseq refine.")
+    p_run.add_argument("--vdj-fastq-1", default=None, help="10x 5' V(D)J TCR repertoire R1 FASTQ.")
+    p_run.add_argument("--vdj-fastq-2", default=None, help="10x 5' V(D)J TCR repertoire R2 FASTQ.")
+    p_run.add_argument("--vdj-dir", default=None, help="Pre-built Cell Ranger / TRUST4 V(D)J directory feeding tcrsift.")
+    p_run.add_argument("--gex-dir", default=None, help="Pre-built 10x GEX MEX directory feeding tcrsift.")
+    p_run.add_argument("--vdj-reference", default=None, help="Cell Ranger V(D)J reference or TRUST4 IMGT reference FASTA.")
+    p_run.add_argument("--tcrsift-context", default=None, help="tcrsift biological context (solid-tumor, blood, mpe, marrow, stimulated).")
     p_run.add_argument("--cancer-type", default=None, help="Optional cancer type (e.g. SKCM, LUAD) for Trufflepig and Vaxrank.")
     p_run.add_argument("--existing-vcf", default=None)
     p_run.add_argument("--existing-sv-vcf", default=None)
@@ -246,6 +256,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
     p_wf_build.add_argument("--gpu-model", default="L4", help="GPU model label when --gpu is enabled (default: L4).")
     p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
+    p_wf_build.add_argument("--scrna-quantifier", default="simpleaf", choices=("simpleaf", "starsolo"), help="Illumina 10x scRNA quantifier (default: simpleaf; starsolo adds cellsnp-lite).")
+    p_wf_build.add_argument("--vdj-caller", default="cellranger-vdj", choices=("cellranger-vdj", "trust4"), help="10x 5' V(D)J TCR repertoire assembler feeding tcrsift.")
     p_wf_build.add_argument("--slurm-partition", default=None, help="Slurm CPU partition name.")
     p_wf_build.add_argument("--slurm-gpu-partition", default=None, help="Slurm GPU partition name.")
     p_wf_build.add_argument("--slurm-host", default=None, help="Optional remote Slurm login host over SSH.")
@@ -545,6 +557,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     output=str(out_dir),
                     runtime=rt,
                     include_hifiasm_minisv=bool(args.hifiasm_minisv),
+                    scrna_quantifier=args.scrna_quantifier,
+                    vdj_caller=args.vdj_caller,
                 )
                 spec_path = save_workflow_spec(wf_spec, out_dir / "workflow_spec.json")
                 script_path = out_dir / f"{wf_spec.name}.py"
@@ -722,6 +736,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "existing_gene_expression", "existing_clonality_input",
             "existing_cn_segments", "existing_purity_evidence",
             "tumor_purity", "purity_aliquot_id",
+            "scrna_chemistry", "barcode_whitelist", "kinnex_adapters", "isoseq_primers",
+            "vdj_fastq_1", "vdj_fastq_2", "vdj_dir", "gex_dir", "vdj_reference", "tcrsift_context",
         )
         for field_name in explicit_fields:
             val = getattr(args, field_name)
