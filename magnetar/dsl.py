@@ -329,6 +329,18 @@ class AssayView:
         return self.assay.aliquot_id
 
     @property
+    def specimen_type(self) -> str | None:
+        return self.assay.specimen_type
+
+    @property
+    def cancer_type(self) -> str | None:
+        return self.assay.cancer_type
+
+    @property
+    def tumor_purity(self) -> float | None:
+        return self.assay.tumor_purity
+
+    @property
     def r1(self) -> str | None:
         return self.assay.fastq_1
 
@@ -355,6 +367,30 @@ class AssayView:
     @property
     def bam_files(self) -> tuple[str, ...]:
         return self.assay.all_bams
+
+    @property
+    def ubam(self) -> str | None:
+        return self.assay.ubam
+
+    @property
+    def ubam_files(self) -> tuple[str, ...]:
+        return self.assay.all_ubams
+
+    @property
+    def has_ubam(self) -> bool:
+        return self.assay.has_ubam
+
+    @property
+    def has_cram(self) -> bool:
+        return self.assay.has_cram
+
+    @property
+    def realign(self) -> bool:
+        return self.assay.realign
+
+    @property
+    def reference_build(self) -> str | None:
+        return self.assay.reference_build
 
     @property
     def is_long_read(self) -> bool:
@@ -428,6 +464,10 @@ class PatientContext:
     @property
     def cancer_type(self) -> str | None:
         return self.manifest.cancer_type
+
+    @property
+    def sex(self) -> str | None:
+        return self.manifest.sex
 
     @property
     def specimen_type(self) -> str:

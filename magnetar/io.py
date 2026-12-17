@@ -82,7 +82,7 @@ def detect_file_format(path_or_uri: str) -> str:
     """Classify a sequencing/genomics file format from its path or URI."""
     cleaned = str(path_or_uri or "").strip().split("?", 1)[0].split("#", 1)[0]
     low = cleaned.lower()
-    if low.endswith(".bam"):
+    if low.endswith((".bam", ".ubam")):
         return "bam"
     if low.endswith(".cram"):
         return "cram"

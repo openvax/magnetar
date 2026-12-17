@@ -1054,6 +1054,17 @@ def sleuth_bulk_rna(
                     )
                 )
 
+        elif spec_type == "ffpe":
+            findings.append(
+                SleuthFinding(
+                    severity="INFO",
+                    category="specimen_context",
+                    code="FFPE_SPECIMEN_CONTEXT",
+                    summary="Sample is annotated as FFPE; evaluate low-VAF C>T deamination bias and RNA DV200/fragmentation.",
+                    detail="FFPE preservation can introduce strand-biased C>T DNA artifacts and 3'-biased RNA dropout.",
+                )
+            )
+
         # MHC Class I / APM silencing check
         core_apm_vals = [sym_tpm[g] for g in ("HLA-A", "HLA-B", "HLA-C", "B2M") if g in sym_tpm]
         if core_apm_vals and statistics.median(core_apm_vals) < 5.0:
@@ -1210,6 +1221,7 @@ def run_holistic_sleuth(
     sample: str = "patient",
     annotated_cancer_type: str | None = None,
     specimen_type: str = "tissue",
+    normal_specimen_type: str | None = None,
     germline_vcfs: Mapping[str, str | Path] | None = None,
     assay_somatic_vcfs: Mapping[str, str | Path] | None = None,
     site_vcfs: Mapping[str, str | Path] | None = None,
@@ -1226,6 +1238,20 @@ def run_holistic_sleuth(
     rep_rows: list[dict[str, Any]] = []
     clonality_summary: dict[str, Any] = {}
     rna_summary: dict[str, Any] = {}
+
+    if normal_specimen_type and str(normal_specimen_type).strip().lower().replace("-", "_") == "lcl":
+        all_findings.append(
+            SleuthFinding(
+                severity="INFO",
+                category="specimen_context",
+                code="NORMAL_IS_LCL_CELL_LINE",
+                summary="Matched normal is an EBV-immortalized B-lymphoblastoid cell line (LCL, e.g. COLO829BL).",
+                detail=(
+                    "Expect clonal B-cell IgH/IgK/IgL V(D)J deletions (chr14/chr2/chr22) and possible EBV reads "
+                    "in the matched normal; do not interpret normal immunoglobulin locus rearrangements as somatic SVs."
+                ),
+            )
+        )
 
     if germline_vcfs and len(germline_vcfs) >= 2:
         swap_rows, swap_findings = check_sample_swaps(germline_vcfs)
