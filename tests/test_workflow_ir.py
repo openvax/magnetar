@@ -307,7 +307,8 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
     assert "stage_call_sv.map(['chr1', 'chr2'], retries=2)" in script
     assert "cleanup_temp_outputs('align')" in script
 
-    # Execute the generated helper functions directly in a local namespace (mocking runplz App)
+    # Import the rendered workflow module cleanly via importlib (mocking runplz App)
+    import importlib.util
     import sys
     import types
 
@@ -332,11 +333,16 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
     fake_runplz.Image = _FakeImage  # type: ignore[attr-defined]
     fake_runplz.SlurmConfig = lambda **kw: kw  # type: ignore[attr-defined]
 
+    script_file = tmp_path / "pt_dsl_workflow.py"
+    script_file.write_text(script, encoding="utf-8")
+    mod_spec = importlib.util.spec_from_file_location("_magnetar_dsl_mod", script_file)
+    assert mod_spec is not None and mod_spec.loader is not None
+    dsl_mod = importlib.util.module_from_spec(mod_spec)
+
     old_mod = sys.modules.get("runplz")
     sys.modules["runplz"] = fake_runplz
     try:
-        ns: dict = {}
-        exec(compile(script, "<magnetar_dsl_test>", "exec"), ns)
+        mod_spec.loader.exec_module(dsl_mod)
     finally:
         if old_mod is None:
             sys.modules.pop("runplz", None)
@@ -345,8 +351,8 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
 
     out_dir = tmp_path / "dsl_run"
     out_dir.mkdir()
-    exec_fn = ns["execute_stage_command"]
-    cleanup_fn = ns["cleanup_temp_outputs"]
+    exec_fn = dsl_mod.execute_stage_command
+    cleanup_fn = dsl_mod.cleanup_temp_outputs
     align_cmd = list(wf.stage_map()["align"].command_template)
 
     # 1. First run commits aligned.bam atomically and creates intermediate.sam
