@@ -381,3 +381,43 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
     assert removed == ["intermediate.sam"]
     assert not (out_dir / "intermediate.sam").exists()
     assert (out_dir / "aligned.bam").is_file()
+
+
+def test_runplz_5_r2_storage_output_nvme_and_scratch(tmp_path):
+    """Verify runplz 5.0 R2 endpoint_url outputs, local_nvme_gb defaults, and $RUNPLZ_SCRATCH wiring."""
+    manifest = _igi_multimodal_manifest()
+    rt = BackendRuntimeConfig.from_dict({
+        "backend": "gcp",
+        "use_gpu": True,
+        "r2_endpoint_url": "https://acct123.r2.cloudflarestorage.com",
+    })
+    assert rt.s3_endpoint_url == "https://acct123.r2.cloudflarestorage.com"
+
+    wf = compile_manifest_to_workflow(
+        manifest,
+        output="r2://colo829-out/PT01",
+        runtime=rt,
+        include_hifiasm_minisv=True,
+    )
+    by_id = wf.stage_map()
+    assert by_id["align_illumina_wes"].resources.local_nvme_gb == 400
+    assert by_id["star_ilmn_bulk_rna"].resources.local_nvme_gb == 250
+    assert by_id["hifiasm_normal_pacbio_hifi_wgs"].resources.local_nvme_gb == 250
+    assert by_id["isoseq_pb_kinnex_scrna"].resources.local_nvme_gb == 200
+
+    script = render_multicontainer_runplz_script(wf)
+    ast.parse(script)
+    assert "from runplz import storage as runplz_storage" in script
+    assert "_OUTPUT_ENDPOINT_URL = 'https://acct123.r2.cloudflarestorage.com'" in script
+    assert "outputs=runplz_storage.output('r2://colo829-out/PT01/align_illumina_wes', endpoint_url=_OUTPUT_ENDPOINT_URL)" in script
+    assert "local_nvme_gb=400" in script
+    assert "RUNPLZ_SCRATCH" in script
+    assert '"TMPDIR": str(stage_scratch)' in script
+
+    # gs:// output uses runplz_storage.output without endpoint_url
+    wf_gs = compile_manifest_to_workflow(manifest, output="gs://colo829-out/PT01", runtime=BackendRuntimeConfig(backend="gcp"))
+    script_gs = render_multicontainer_runplz_script(wf_gs)
+    ast.parse(script_gs)
+    assert "from runplz import storage as runplz_storage" in script_gs
+    assert "outputs=runplz_storage.output('gs://colo829-out/PT01/assemble_vaxrank')" in script_gs
+    assert "_OUTPUT_ENDPOINT_URL" not in script_gs

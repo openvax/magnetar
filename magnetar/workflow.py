@@ -233,6 +233,7 @@ class BackendRuntimeConfig:
     gcp_zone: str | None = None
     modal_volume: str | None = None
     shared_fs_root: str | None = None
+    s3_endpoint_url: str | None = None
     use_gpu: bool = False
     gpu_model: str | None = None
 
@@ -249,6 +250,8 @@ class BackendRuntimeConfig:
         object.__setattr__(self, "gpu_model", gm or None)
         mr = str(self.mirror).strip() if self.mirror else None
         object.__setattr__(self, "mirror", mr or None)
+        ep = str(self.s3_endpoint_url).strip() if self.s3_endpoint_url else None
+        object.__setattr__(self, "s3_endpoint_url", ep or None)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -256,6 +259,7 @@ class BackendRuntimeConfig:
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> BackendRuntimeConfig:
         raw_gm = payload.get("gpu_model")
+        raw_ep = payload.get("s3_endpoint_url") or payload.get("r2_endpoint_url")
         return cls(
             backend=str(payload.get("backend", "slurm")),
             mirror=payload.get("mirror"),
@@ -267,6 +271,7 @@ class BackendRuntimeConfig:
             gcp_zone=payload.get("gcp_zone"),
             modal_volume=payload.get("modal_volume"),
             shared_fs_root=payload.get("shared_fs_root"),
+            s3_endpoint_url=str(raw_ep).strip() if raw_ep else None,
             use_gpu=bool(payload.get("use_gpu", False)),
             gpu_model=str(raw_gm).strip() if raw_gm else None,
         )
@@ -764,6 +769,7 @@ def compile_manifest_to_workflow(
                                     min_memory_gb=32,
                                     min_gpu_memory_gb=16,
                                     gpu=rt.gpu_model,
+                                    local_nvme_gb=400,
                                     timeout_seconds=7200,
                                 ),
                                 inputs={"tumor_in": " ".join(tum_src_list), "normal_in": " ".join(norm_src_list), "ref": ref_fa},
@@ -806,6 +812,7 @@ def compile_manifest_to_workflow(
                                 min_memory_gb=32,
                                 min_gpu_memory_gb=16,
                                 gpu=rt.gpu_model,
+                                local_nvme_gb=400,
                                 timeout_seconds=7200,
                             ),
                             inputs={"tumor_r1": tum_f1_str, "normal_r1": norm_f1_str, "ref": ref_fa},
@@ -1011,6 +1018,7 @@ def compile_manifest_to_workflow(
                                 min_memory_gb=24,
                                 min_gpu_memory_gb=16 if rt.use_gpu else None,
                                 gpu=rt.gpu_model if rt.use_gpu else None,
+                                local_nvme_gb=300 if rt.use_gpu else None,
                                 timeout_seconds=14400,
                             ),
                             inputs={"tumor_fq": tum.fastq_1 or "", "normal_fq": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
@@ -1119,7 +1127,7 @@ def compile_manifest_to_workflow(
                         tool="hifiasm",
                         modality=mod_key,
                         container_image=_container_for("hifiasm"),
-                        resources=ResourceProfile(min_cpu=24, min_memory_gb=64, timeout_seconds=28800),
+                        resources=ResourceProfile(min_cpu=24, min_memory_gb=64, local_nvme_gb=250, timeout_seconds=28800),
                         inputs={"normal_fq": norm.fastq_1},
                         outputs={"hap1_fa": f"{mod_slug}/normal.hap1.fa", "hap2_fa": f"{mod_slug}/normal.hap2.fa"},
                         command_template=("hifiasm", "-t", "{cpus}", "-o", "normal.asm", "{normal_fq}"),
@@ -1167,6 +1175,7 @@ def compile_manifest_to_workflow(
                                 min_memory_gb=36,
                                 min_gpu_memory_gb=24,
                                 gpu=rt.gpu_model,
+                                local_nvme_gb=250,
                                 timeout_seconds=3600,
                             ),
                             inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "ref": ref_fa, "gtf": gtf},
@@ -1186,7 +1195,7 @@ def compile_manifest_to_workflow(
                             tool="star",
                             modality=rna.modality_key,
                             container_image=_container_for("star"),
-                            resources=ResourceProfile(min_cpu=16, min_memory_gb=36, timeout_seconds=7200),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=36, local_nvme_gb=250, timeout_seconds=7200),
                             inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "gtf": gtf},
                             outputs={"rna_bam": rna_bam_ref},
                             command_template=("STAR", "--twopassMode", "Basic", "--chimSegmentMin", "12"),
@@ -1260,7 +1269,7 @@ def compile_manifest_to_workflow(
                         tool="starsolo",
                         modality=rna.modality_key,
                         container_image=_container_for("starsolo"),
-                        resources=ResourceProfile(min_cpu=16, min_memory_gb=36, timeout_seconds=10800),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=36, local_nvme_gb=250, timeout_seconds=10800),
                         inputs={
                             "rna_r1": rna.fastq_1 or "",
                             "rna_r2": rna.fastq_2 or "",
@@ -1354,7 +1363,7 @@ def compile_manifest_to_workflow(
                         tool="isoseq",
                         modality=rna.modality_key,
                         container_image=_container_for("isoseq"),
-                        resources=ResourceProfile(min_cpu=16, min_memory_gb=80, timeout_seconds=28800),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=80, local_nvme_gb=200, timeout_seconds=28800),
                         depends_on=(skera_id,),
                         inputs={"segmented_bam": skera_bam, "ref": ref_fa},
                         outputs={"dedup_bam": f"{mod_slug}/isoseq.dedup.bam", "aligned_bam": lr_aligned_bam},
@@ -1665,6 +1674,20 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     if uses_spawn_gather:
         config_imports.append("gather")
 
+    out_uri_clean = str(spec.output_uri or "").strip().rstrip("/")
+    is_remote_output = out_uri_clean.startswith(("gs://", "s3://", "r2://"))
+    is_s3_or_r2_output = out_uri_clean.startswith(("s3://", "r2://"))
+    storage_import_line = "from runplz import storage as runplz_storage\n" if is_remote_output else ""
+    if is_s3_or_r2_output:
+        ep_expr = (
+            f"{rt.s3_endpoint_url!r}"
+            if rt.s3_endpoint_url
+            else '(os.environ.get("MAGNETAR_S3_ENDPOINT_URL") or os.environ.get("R2_ENDPOINT_URL") or os.environ.get("AWS_ENDPOINT_URL") or None)'
+        )
+        output_endpoint_line = f"_OUTPUT_ENDPOINT_URL = {ep_expr}\n"
+    else:
+        output_endpoint_line = ""
+
     for st in spec.stages:
         dec_args = [
             f"image=Image.from_registry({st.container_image!r})",
@@ -1693,6 +1716,12 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
             dec_args.append(f'volumes={{"/out": {rt.modal_volume!r}}}')
         elif rt.backend == "slurm" and rt.shared_fs_root:
             dec_args.append(f'volumes={{"/shared": {rt.shared_fs_root!r}}}')
+        if is_remote_output:
+            stage_out_uri = f"{out_uri_clean}/{st.stage_id}"
+            if is_s3_or_r2_output:
+                dec_args.append(f"outputs=runplz_storage.output({stage_out_uri!r}, endpoint_url=_OUTPUT_ENDPOINT_URL)")
+            else:
+                dec_args.append(f"outputs=runplz_storage.output({stage_out_uri!r})")
 
         if st.is_scattered:
             sig = f"def stage_{st.stage_id}(shard: str) -> dict:"
@@ -1793,7 +1822,7 @@ import sys
 import time
 
 from runplz import {", ".join(sorted(set(config_imports)))}
-
+{storage_import_line}{output_endpoint_line}
 WORKFLOW_SPEC = json.loads({spec_json!r})
 STAGE_BY_ID = {{st["stage_id"]: st for st in WORKFLOW_SPEC["stages"]}}
 _PLACEHOLDER_RE = re.compile(r"(?<!\\$)\\{{([A-Za-z_][A-Za-z0-9_]*)\\}}")
@@ -1942,10 +1971,13 @@ def execute_stage_command(
 
     stage_tmp = out_dir / "_staging" / f"{{stage_id}}__{{shard}}.{{os.getpid()}}"
     stage_tmp.mkdir(parents=True, exist_ok=True)
+    scratch_root = Path(os.environ["RUNPLZ_SCRATCH"]) if os.environ.get("RUNPLZ_SCRATCH") else (out_dir / "_scratch")
+    stage_scratch = scratch_root / f"{{stage_id}}__{{shard}}.{{os.getpid()}}"
+    stage_scratch.mkdir(parents=True, exist_ok=True)
 
     run_cmd = list(logical_cmd)
     if shell_template:
-        exec_ctx = dict(logical_ctx or {{}})
+        exec_ctx = {{**dict(logical_ctx or {{}}), "scratch": str(stage_scratch)}}
 
         def _resolve_in(val: str) -> str:
             if not val or _is_uri_or_abs(val):
@@ -1974,7 +2006,13 @@ def execute_stage_command(
     rc = 0
     try:
         if not dry_run and run_cmd:
-            env = {{**os.environ, "MAGNETAR_STAGE_TMP": str(stage_tmp), "MAGNETAR_OUT_DIR": str(out_dir)}}
+            env = {{
+                **os.environ,
+                "MAGNETAR_STAGE_TMP": str(stage_tmp),
+                "MAGNETAR_SCRATCH_DIR": str(stage_scratch),
+                "MAGNETAR_OUT_DIR": str(out_dir),
+                "TMPDIR": str(stage_scratch),
+            }}
             proc = subprocess.run(run_cmd, env=env, check=False)
             rc = proc.returncode
             if rc != 0:
@@ -1989,6 +2027,7 @@ def execute_stage_command(
                 os.replace(staged, dest_p)
     finally:
         shutil.rmtree(stage_tmp, ignore_errors=True)
+        shutil.rmtree(stage_scratch, ignore_errors=True)
 
     receipt = {{
         "stage_id": stage_id,
