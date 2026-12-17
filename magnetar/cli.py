@@ -26,7 +26,6 @@ from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, run_vaxran
 from .compare import compare_pipeline_runs
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
 from .doctor import run_doctor
-from .sleuth import run_holistic_sleuth
 from .intake import intake_from_sources
 from .manifest import (
     VALID_MINIMAP2_PRESETS,
@@ -43,6 +42,7 @@ from .purity import (
 )
 from .registry import PRESETS, VALID_BACKENDS, list_presets, list_tools
 from .runner import run_pipeline
+from .sleuth import run_holistic_sleuth
 from .version import __version__
 from .workflow import (
     BackendRuntimeConfig,
