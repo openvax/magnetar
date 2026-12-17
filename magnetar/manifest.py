@@ -43,8 +43,8 @@ PATIENT_MANIFEST_SCHEMA = "magnetar.patient_manifest.v1"
 PATIENT_MANIFEST_SCHEMA_VERSION = 1
 
 VALID_PLATFORMS = ("illumina", "ont", "pacbio_hifi")
-VALID_ASSAY_TYPES = ("wes", "wgs", "bulk_rna", "scrna")
-VALID_ROLES = ("tumor", "normal")
+VALID_ASSAY_TYPES = ("wes", "wgs", "bulk_rna", "scrna", "scrna_vdj")
+VALID_ROLES = ("tumor", "normal", "til", "tcell", "pbmc")
 VALID_MINIMAP2_PRESETS = ("map-ont", "map-hifi", "lr:hq", "sr", "splice", "splice:hq")
 
 _PLATFORM_ALIASES: dict[str, str] = {
@@ -78,12 +78,22 @@ _ASSAY_ALIASES: dict[str, str] = {
     "single_cell_rna": "scrna",
     "single-cell-rna": "scrna",
     "10x": "scrna",
+    "10x_gex": "scrna",
+    "gex": "scrna",
     "kinnex": "scrna",
+    "scrna_vdj": "scrna_vdj",
+    "scrna-vdj": "scrna_vdj",
+    "vdj": "scrna_vdj",
+    "vdj_t": "scrna_vdj",
+    "tcr": "scrna_vdj",
+    "tcr_vdj": "scrna_vdj",
+    "10x_vdj": "scrna_vdj",
 }
 
 _PACBIO_TOKENS = ("pacbio", "hifi", "pbmm2", "revio", "kinnex", "mas-seq", "masseq", "isoseq", "ccs")
 _ONT_TOKENS = ("ont", "nanopore", "promethion", "minion", "gridion", "dorado", "guppy")
 _SCRNA_TOKENS = ("scrna", "sc_rna", "sc-rna", "10x", "chromium", "kinnex", "mas-seq", "masseq", "single_cell", "singlecell", "cellranger")
+_VDJ_TOKENS = ("vdj", "tcr_vdj", "vdj_t", "tcrseq", "tcr-seq", "repertoire")
 _WES_TOKENS = ("wes", "exome", "wxs", "capture", "twist", "agilent", "idt_xgen")
 
 
@@ -131,7 +141,7 @@ def _clean_slug(raw: str, fallback: str) -> str:
 
 @dataclass(frozen=True)
 class AssayInput:
-    """One sequencing assay/library belonging to a patient (e.g. PacBio HiFi tumor WGS)."""
+    """One sequencing assay/library belonging to a patient (e.g. PacBio HiFi tumor WGS or 10x TIL VDJ)."""
 
     assay_id: str
     platform: str
@@ -142,6 +152,9 @@ class AssayInput:
     fastq_2: str | None = None
     bam: str | None = None
     sra_url: str | None = None
+    vdj_dir: str | None = None
+    gex_dir: str | None = None
+    tcr_context: str | None = None
     chemistry: str | None = None
     target_bed: str | None = None
     barcode_whitelist: str | None = None
@@ -152,11 +165,17 @@ class AssayInput:
         object.__setattr__(self, "platform", normalize_platform(self.platform))
         object.__setattr__(self, "assay_type", normalize_assay_type(self.assay_type))
 
-        role_norm = str(self.role or "tumor").strip().lower()
+        role_norm = str(self.role or "tumor").strip().lower().replace("-", "_")
         if role_norm in ("tumour", "somatic"):
             role_norm = "tumor"
         elif role_norm in ("control", "germline", "blood"):
             role_norm = "normal"
+        elif role_norm in ("til", "tils", "tumor_infiltrating_lymphocytes"):
+            role_norm = "til"
+        elif role_norm in ("tcell", "t_cell", "tcells", "t_cells", "tc", "cd8", "cd4"):
+            role_norm = "tcell"
+        elif role_norm in ("pbmc", "pbmcs", "peripheral_blood"):
+            role_norm = "pbmc"
         if role_norm not in VALID_ROLES:
             raise ValueError(f"Unknown role {self.role!r}; choose from: {', '.join(VALID_ROLES)}")
         object.__setattr__(self, "role", role_norm)
@@ -164,9 +183,9 @@ class AssayInput:
         if self.sra_url:
             object.__setattr__(self, "sra_url", expand_sra_accession(self.sra_url))
 
-        if not any((self.fastq_1, self.bam, self.sra_url)):
+        if not any((self.fastq_1, self.bam, self.sra_url, self.vdj_dir, self.gex_dir)):
             raise ValueError(
-                f"Assay {self.assay_id!r} must provide at least one of fastq_1, bam, or sra_url."
+                f"Assay {self.assay_id!r} must provide at least one of fastq_1, bam, sra_url, vdj_dir, or gex_dir."
             )
 
     @property
@@ -183,7 +202,11 @@ class AssayInput:
 
     @property
     def is_single_cell(self) -> bool:
-        return self.assay_type == "scrna"
+        return self.assay_type in ("scrna", "scrna_vdj")
+
+    @property
+    def is_vdj(self) -> bool:
+        return self.assay_type == "scrna_vdj"
 
     @property
     def modality_key(self) -> str:
@@ -208,6 +231,9 @@ class AssayInput:
             fastq_2=payload.get("fastq_2"),
             bam=payload.get("bam"),
             sra_url=payload.get("sra_url"),
+            vdj_dir=payload.get("vdj_dir"),
+            gex_dir=payload.get("gex_dir"),
+            tcr_context=payload.get("tcr_context"),
             chemistry=payload.get("chemistry"),
             target_bed=payload.get("target_bed"),
             barcode_whitelist=payload.get("barcode_whitelist"),
@@ -305,6 +331,43 @@ class PatientManifest:
     def rna_assays(self) -> tuple[AssayInput, ...]:
         return tuple(a for a in self.assays if a.is_rna)
 
+    def scrna_vdj_assays(self) -> tuple[AssayInput, ...]:
+        """Return all 10x single-cell V(D)J TCR repertoire assays."""
+        return tuple(a for a in self.assays if a.is_vdj)
+
+    def has_til_vdj_data(self) -> bool:
+        """Return True if any 10x V(D)J TCR repertoire assay or pre-built ``vdj_dir`` is present."""
+        return any(a.is_vdj or bool(a.vdj_dir) for a in self.assays)
+
+    def til_vdj_gex_pairs(self) -> tuple[tuple[AssayInput, AssayInput | None], ...]:
+        """Pair each 10x V(D)J assay with its matched 10x GEX ``scrna`` assay when present.
+
+        Matching priority:
+        1. Same ``aliquot_id`` (when set on VDJ assay)
+        2. Same biological ``role`` (e.g. ``til`` / ``tcell`` / ``pbmc`` / ``tumor``)
+        3. Single available short-read ``scrna`` assay (when VDJ has no pre-built ``gex_dir``)
+        VDJ-only entries are also preserved with ``gex=None`` since ``tcrsift`` supports VDJ-only.
+        """
+        vdj_assays = [a for a in self.assays if a.is_vdj or bool(a.vdj_dir)]
+        if not vdj_assays:
+            return ()
+        gex_pool = [a for a in self.assays if a.assay_type == "scrna" and not a.is_long_read]
+        pairs: list[tuple[AssayInput, AssayInput | None]] = []
+        for vdj in vdj_assays:
+            if vdj.assay_type == "scrna":
+                # Combined GEX + pre-built vdj_dir on one AssayInput
+                pairs.append((vdj, vdj))
+                continue
+            matched_gex: AssayInput | None = None
+            if vdj.aliquot_id:
+                matched_gex = next((g for g in gex_pool if g.aliquot_id == vdj.aliquot_id), None)
+            if matched_gex is None:
+                matched_gex = next((g for g in gex_pool if g.role == vdj.role), None)
+            if matched_gex is None and not vdj.gex_dir and len(gex_pool) == 1:
+                matched_gex = gex_pool[0]
+            pairs.append((vdj, matched_gex))
+        return tuple(pairs)
+
     def has_long_read_dna(self) -> bool:
         return any(a.is_dna and a.is_long_read for a in self.assays)
 
@@ -378,6 +441,10 @@ class PatientManifest:
         elif chosen_norm_dna and chosen_norm_dna.is_long_read:
             mm_preset = chosen_norm_dna.minimap2_preset
 
+        til_pairs = self.til_vdj_gex_pairs()
+        chosen_vdj: AssayInput | None = til_pairs[0][0] if til_pairs else None
+        chosen_til_gex: AssayInput | None = til_pairs[0][1] if til_pairs else None
+
         return PipelineInputs(
             sample=self.patient_id,
             species=self.species,
@@ -413,6 +480,21 @@ class PatientManifest:
             purity_aliquot_id=chosen_tum_dna.aliquot_id if chosen_tum_dna else None,
             allow_rna_purity_proxy=self.allow_rna_purity_proxy,
             cancer_type=self.cancer_type,
+            scrna_chemistry=chosen_rna.chemistry if chosen_rna else None,
+            barcode_whitelist=chosen_rna.barcode_whitelist if chosen_rna else None,
+            vdj_fastq_1=chosen_vdj.fastq_1 if (chosen_vdj and chosen_vdj.is_vdj) else None,
+            vdj_fastq_2=chosen_vdj.fastq_2 if (chosen_vdj and chosen_vdj.is_vdj) else None,
+            vdj_dir=chosen_vdj.vdj_dir if chosen_vdj else None,
+            gex_dir=(
+                chosen_vdj.gex_dir
+                if (chosen_vdj and chosen_vdj.gex_dir)
+                else (chosen_til_gex.gex_dir if chosen_til_gex else (chosen_rna.gex_dir if chosen_rna else None))
+            ),
+            tcrsift_context=(
+                chosen_vdj.tcr_context
+                if (chosen_vdj and chosen_vdj.tcr_context)
+                else ("blood" if (chosen_vdj and chosen_vdj.role == "pbmc") else "solid-tumor")
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -487,8 +569,22 @@ def _infer_platform_and_assay(uri: str, role_slot: str) -> tuple[str, str, str]:
         platform = "illumina"
 
     if role_slot.startswith("rna_"):
-        assay_type = "scrna" if any(tok in low for tok in _SCRNA_TOKENS) else "bulk_rna"
-        bio_role = "normal" if ("normal" in low and "tumor" not in low) else "tumor"
+        if any(tok in low for tok in _VDJ_TOKENS):
+            assay_type = "scrna_vdj"
+        elif any(tok in low for tok in _SCRNA_TOKENS):
+            assay_type = "scrna"
+        else:
+            assay_type = "bulk_rna"
+        if any(tok in low for tok in ("til", "tils")):
+            bio_role = "til"
+        elif any(tok in low for tok in ("tcell", "t_cell", "t-cell")):
+            bio_role = "tcell"
+        elif "pbmc" in low:
+            bio_role = "pbmc"
+        elif "normal" in low and "tumor" not in low:
+            bio_role = "normal"
+        else:
+            bio_role = "tumor"
     else:
         assay_type = "wes" if any(tok in low for tok in _WES_TOKENS) else "wgs"
         bio_role = "normal" if role_slot.startswith("normal_") else "tumor"

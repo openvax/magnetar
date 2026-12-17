@@ -28,6 +28,7 @@ from .registry import (
     get_tool,
 )
 from .streaming import plan_streaming_for_stage
+from .tcrsift_bridge import normalize_tcrsift_context
 
 HUMAN_SPECIES_TOKENS = frozenset({"human", "homo_sapiens", "homo sapiens", "hsapiens", "9606"})
 _DNA_ALIGNER_TOOLS = frozenset({"parabricks", "minibwa", "bwa-mem2", "minimap2"})
@@ -92,6 +93,16 @@ class PipelineInputs:
     purity_aliquot_id: str | None = None
     allow_rna_purity_proxy: bool = False
     cancer_type: str | None = None
+    scrna_chemistry: str | None = None
+    barcode_whitelist: str | None = None
+    kinnex_adapters: str | None = None
+    isoseq_primers: str | None = None
+    vdj_fastq_1: str | None = None
+    vdj_fastq_2: str | None = None
+    vdj_dir: str | None = None
+    gex_dir: str | None = None
+    vdj_reference: str | None = None
+    tcrsift_context: str = "solid-tumor"
 
     def __post_init__(self) -> None:
         sample_clean = re.sub(r"[^A-Za-z0-9._-]+", "_", str(self.sample or "patient").strip())
@@ -133,6 +144,8 @@ class PipelineInputs:
             clean_chroms = tuple(str(c).strip() for c in self.mutect2_chromosomes if str(c).strip())
             object.__setattr__(self, "mutect2_chromosomes", clean_chroms)
 
+        object.__setattr__(self, "tcrsift_context", normalize_tcrsift_context(self.tcrsift_context))
+
     @property
     def is_human(self) -> bool:
         return self.species in HUMAN_SPECIES_TOKENS
@@ -150,6 +163,10 @@ class PipelineInputs:
             "rna_fastq_2",
             "rna_sra_url",
             "rna_bam",
+            "vdj_fastq_1",
+            "vdj_fastq_2",
+            "vdj_dir",
+            "gex_dir",
         ):
             if getattr(self, name):
                 slots.add(name)
@@ -373,6 +390,9 @@ def build_plan(
                 or (tool_name == "sequenza" and "cn_segments" not in missing_set and "purity_evidence" not in missing_set)
                 or (tool_name == "purple" and "clonality_input" not in missing_set and "purity_evidence" not in missing_set)
                 or (tool_name == "trufflepig" and bool(inputs.existing_purity_evidence))
+                or (tool_name in ("simpleaf", "starsolo") and "gex_dir" in simulated)
+                or (tool_name in ("cellranger-vdj", "trust4") and "vdj_dir" in simulated)
+                or (tool_name == "skera" and "kinnex_segmented_bam" in simulated)
             ):
                 continue
 
@@ -491,6 +511,18 @@ def build_plan(
     if "clairs" in stage_set:
         notes.append(
             f"ClairS will call paired somatic SNVs/indels ({inputs.clairs_platform or 'auto-detected platform'})."
+        )
+    if "simpleaf" in stage_set:
+        notes.append(
+            f"simpleaf (Rust piscem + alevin-fry) will quantify 10x scRNA ({inputs.scrna_chemistry or '10xv3'}, ~4-8 GB RAM)."
+        )
+    if "starsolo" in stage_set and "cellsnp-lite" in stage_set:
+        notes.append("STARsolo barcoded BAM + filtered cell barcodes will feed cellsnp-lite per-cell mutant allele genotyping.")
+    if "skera" in stage_set and "isoseq" in stage_set:
+        notes.append("PacBio Kinnex skera -> lima/isoseq (80G isolated) will feed pbfusion, oarfish, and longcallR.")
+    if "tcrsift" in stage_set:
+        notes.append(
+            f"10x V(D)J + GEX TIL/T-cell repertoire outputs will be prioritized and assembled via tcrsift (context={inputs.tcrsift_context})."
         )
     remote_fqs = [
         u for u in (

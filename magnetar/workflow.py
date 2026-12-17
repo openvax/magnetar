@@ -36,6 +36,7 @@ from typing import Any
 
 from .manifest import PatientManifest
 from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS
+from .tcrsift_bridge import normalize_tcrsift_context
 
 WORKFLOW_SPEC_SCHEMA = "magnetar.workflow_spec.v1"
 WORKFLOW_SPEC_SCHEMA_VERSION = 1
@@ -457,18 +458,32 @@ def compile_manifest_to_workflow(
     runtime: BackendRuntimeConfig | None = None,
     scatter_chromosomes: Sequence[str] = DEFAULT_HUMAN_CHROMOSOMES,
     include_hifiasm_minisv: bool = False,
+    scrna_quantifier: str = "simpleaf",
+    vdj_caller: str = "cellranger-vdj",
+    include_cellsnp_lite: bool = False,
 ) -> WorkflowSpec:
     """Compile a multi-modality :class:`PatientManifest` into a multi-container :class:`WorkflowSpec` DAG.
 
     Each modality gets right-sized containers and realistic RAM ceilings:
     - GPU nodes only for stages with real 10-60x GPU wins (Parabricks ``fq2bam``, ``deepsomatic``, ``clairs``)
     - Chromosome-scattered ``mutect2`` on CPU so WGS never hits 24-36h single-threaded runtimes
-    - Isolated high-RAM step ONLY for PacBio Kinnex ``isoseq`` (64-96 GB), never inflating small stages
+    - Lightweight Rust ``simpleaf`` (~8 GB) or opt-in ``STARsolo`` + ``cellsnp-lite`` for 10x scRNA
+    - PacBio Kinnex ``skera`` -> isolated 80 GB ``isoseq`` -> parallel ``pbfusion`` + ``oarfish`` + ``longcallR``
+    - Paired 10x V(D)J + GEX TIL / T-cell repertoire pipeline converging into ``tcrsift`` when present
     """
+    sc_quant = str(scrna_quantifier or "simpleaf").strip().lower()
+    if sc_quant not in ("simpleaf", "starsolo"):
+        raise ValueError(f"Unknown scrna_quantifier {scrna_quantifier!r}; choose 'simpleaf' or 'starsolo'.")
+    vdj_tool = str(vdj_caller or "cellranger-vdj").strip().lower()
+    if vdj_tool not in ("cellranger-vdj", "trust4"):
+        raise ValueError(f"Unknown vdj_caller {vdj_caller!r}; choose 'cellranger-vdj' or 'trust4'.")
+
     rt = runtime or BackendRuntimeConfig()
     stages: list[StageSpec] = []
     leaf_stage_ids: list[str] = []
+    snv_stage_ids: list[str] = []
     sv_stage_ids: list[str] = []
+    gex_stage_by_assay_id: dict[str, tuple[str | None, str]] = {}
     chroms = tuple(str(c) for c in scatter_chromosomes if str(c).strip())
     ref_fa = manifest.reference_fasta or f"reference/{manifest.genome_build}.fa"
     gtf = manifest.annotation_gtf or f"reference/{manifest.genome_build}.gtf"
@@ -563,6 +578,7 @@ def compile_manifest_to_workflow(
                         notes="Chromosome-scattered GATK Mutect2 avoiding single-threaded WGS CPU bottlenecks.",
                     )
                 )
+            snv_stage_ids.append(snv_id)
             leaf_stage_ids.append(snv_id)
 
             # Somatic SVs (Manta)
@@ -733,6 +749,7 @@ def compile_manifest_to_workflow(
                         notes="PacBio HiFi DeepSomatic somatic SNV/indel calling.",
                     )
                 )
+            snv_stage_ids.append(snv_id)
             leaf_stage_ids.append(snv_id)
 
             # Long-read somatic SVs: Severus (~20-36 min, ~23 GB RAM on COLO829)
@@ -864,27 +881,105 @@ def compile_manifest_to_workflow(
                 leaf_stage_ids.append(piscem_id)
 
         elif not rna.is_long_read and rna.is_single_cell:
-            # Illumina 10x scRNA: lightweight Rust simpleaf (~6-8 GB RAM!)
-            sc_id = f"simpleaf_{mod_slug}"
-            stages.append(
-                StageSpec(
-                    stage_id=sc_id,
-                    tool="simpleaf",
-                    modality=rna.modality_key,
-                    container_image=_container_for("simpleaf"),
-                    resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=3600),
-                    inputs={"rna_r1": rna.fastq_1 or "", "rna_r2": rna.fastq_2 or ""},
-                    outputs={"counts_dir": f"{mod_slug}/simpleaf_quant"},
-                    command_template=("simpleaf", "quant", "-c", rna.chemistry or "10xv3"),
-                    notes="Rust piscem + alevin-fry 10x scRNA quantification (~4-8 GB RAM).",
+            # Illumina 10x scRNA: lightweight Rust simpleaf (~8 GB) or STARsolo + cellsnp-lite
+            if rna.gex_dir and not rna.fastq_1:
+                gex_stage_by_assay_id[rna.assay_id] = (None, rna.gex_dir)
+            elif sc_quant == "starsolo":
+                solo_id = f"starsolo_{mod_slug}"
+                solo_bam = f"{mod_slug}/Aligned.sortedByCoord.out.bam"
+                solo_mex = f"{mod_slug}/Solo.out/Gene/filtered"
+                stages.append(
+                    StageSpec(
+                        stage_id=solo_id,
+                        tool="starsolo",
+                        modality=rna.modality_key,
+                        container_image=_container_for("starsolo"),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=36, timeout_seconds=10800),
+                        inputs={
+                            "rna_r1": rna.fastq_1 or "",
+                            "rna_r2": rna.fastq_2 or "",
+                            "whitelist": rna.barcode_whitelist or "whitelist.txt",
+                        },
+                        outputs={"scrna_bam": solo_bam, "counts_dir": solo_mex},
+                        command_template=(
+                            "STAR", "--soloType", "CB_UMI_Simple",
+                            "--soloCBwhitelist", "{whitelist}",
+                            "--readFilesIn", "{rna_r2}", "{rna_r1}",
+                            "--outSAMtype", "BAM", "SortedByCoordinate",
+                        ),
+                        notes="10x scRNA STARsolo alignment producing barcoded BAM + filtered MEX counts.",
+                    )
                 )
-            )
-            leaf_stage_ids.append(sc_id)
+                gex_stage_by_assay_id[rna.assay_id] = (solo_id, solo_mex)
+                leaf_stage_ids.append(solo_id)
+
+                preferred_snv = snv_stage_ids[0] if snv_stage_ids else None
+                if preferred_snv or manifest.existing_vcf or include_cellsnp_lite:
+                    csnp_id = f"cellsnp_lite_{mod_slug}"
+                    csnp_deps = tuple(d for d in (solo_id, preferred_snv) if d)
+                    vcf_in = manifest.existing_vcf or (f"{preferred_snv}/somatic.vcf.gz" if preferred_snv else "")
+                    stages.append(
+                        StageSpec(
+                            stage_id=csnp_id,
+                            tool="cellsnp-lite",
+                            modality=rna.modality_key,
+                            container_image=_container_for("cellsnp-lite"),
+                            resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=7200),
+                            depends_on=csnp_deps,
+                            inputs={
+                                "scrna_bam": solo_bam,
+                                "barcodes": f"{solo_mex}/barcodes.tsv",
+                                "somatic_vcf": vcf_in,
+                            },
+                            outputs={"cell_vcf": f"{mod_slug}/cellsnp_lite/cellSNP.cells.vcf.gz"},
+                            command_template=(
+                                "cellsnp-lite", "-s", "{scrna_bam}", "-b", "{barcodes}",
+                                "-R", "{somatic_vcf}", "-p", "{cpus}", "--gzip",
+                            ),
+                            notes="Per-cell somatic mutant allele genotyping on STARsolo barcoded BAM.",
+                        )
+                    )
+                    leaf_stage_ids.append(csnp_id)
+            else:
+                sc_id = f"simpleaf_{mod_slug}"
+                sc_out_dir = f"{mod_slug}/simpleaf_quant"
+                stages.append(
+                    StageSpec(
+                        stage_id=sc_id,
+                        tool="simpleaf",
+                        modality=rna.modality_key,
+                        container_image=_container_for("simpleaf"),
+                        resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=3600),
+                        inputs={"rna_r1": rna.fastq_1 or "", "rna_r2": rna.fastq_2 or ""},
+                        outputs={"counts_dir": sc_out_dir},
+                        command_template=("simpleaf", "quant", "-c", rna.chemistry or "10xv3"),
+                        notes="Rust piscem + alevin-fry 10x scRNA quantification (~4-8 GB RAM).",
+                    )
+                )
+                gex_stage_by_assay_id[rna.assay_id] = (sc_id, sc_out_dir)
+                leaf_stage_ids.append(sc_id)
 
         else:
             # Long-read RNA (PacBio Kinnex scRNA or ONT/PacBio bulk RNA)
             lr_deps: tuple[str, ...] = ()
+            lr_aligned_bam = rna.bam or f"{mod_slug}/isoseq.aligned.bam"
             if rna.is_single_cell and rna.platform == "pacbio_hifi":
+                skera_id = f"skera_{mod_slug}"
+                skera_bam = f"{mod_slug}/skera.segmented.bam"
+                stages.append(
+                    StageSpec(
+                        stage_id=skera_id,
+                        tool="skera",
+                        modality=rna.modality_key,
+                        container_image=_container_for("skera"),
+                        resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=7200),
+                        inputs={"input_reads": rna.bam or rna.fastq_1 or ""},
+                        outputs={"segmented_bam": skera_bam},
+                        temp_outputs=(skera_bam,),
+                        command_template=("skera", "split", "{input_reads}", "mas_adapters.fasta", "{segmented_bam}"),
+                        notes="PacBio Kinnex S-read splitting ahead of lima/isoseq (auto-cleaned intermediate).",
+                    )
+                )
                 iso_id = f"isoseq_{mod_slug}"
                 stages.append(
                     StageSpec(
@@ -893,15 +988,21 @@ def compile_manifest_to_workflow(
                         modality=rna.modality_key,
                         container_image=_container_for("isoseq"),
                         resources=ResourceProfile(min_cpu=16, min_memory_gb=80, timeout_seconds=28800),
-                        inputs={"input_reads": rna.bam or rna.fastq_1 or ""},
-                        outputs={"dedup_bam": f"{mod_slug}/isoseq.dedup.bam"},
+                        depends_on=(skera_id,),
+                        inputs={"segmented_bam": skera_bam, "ref": ref_fa},
+                        outputs={"dedup_bam": f"{mod_slug}/isoseq.dedup.bam", "aligned_bam": lr_aligned_bam},
                         command_template=("isoseq", "correct", "--barcodes", rna.barcode_whitelist or "whitelist.txt"),
-                        notes="Isolated high-RAM PacBio Kinnex scRNA demux/barcode-correction step.",
+                        notes="Isolated high-RAM PacBio Kinnex scRNA lima -> tag -> refine -> correct -> groupdedup + splice:hq align.",
                     )
                 )
                 lr_deps = (iso_id,)
 
             oar_id = f"oarfish_{mod_slug}"
+            oar_cmd: tuple[str, ...] = (
+                ("oarfish", "--single-cell", "--model-coverage")
+                if rna.is_single_cell
+                else ("oarfish", "--model-coverage")
+            )
             stages.append(
                 StageSpec(
                     stage_id=oar_id,
@@ -912,7 +1013,7 @@ def compile_manifest_to_workflow(
                     depends_on=lr_deps,
                     inputs={"reads": f"{mod_slug}/isoseq.dedup.bam" if lr_deps else (rna.fastq_1 or rna.bam or "")},
                     outputs={"quant": f"{mod_slug}/oarfish.quant"},
-                    command_template=("oarfish", "--model-coverage"),
+                    command_template=oar_cmd,
                     notes="Rust coverage-aware long-read RNA transcript quantification.",
                 )
             )
@@ -928,13 +1029,121 @@ def compile_manifest_to_workflow(
                         container_image=_container_for("pbfusion"),
                         resources=ResourceProfile(min_cpu=16, min_memory_gb=16, timeout_seconds=3600),
                         depends_on=lr_deps,
-                        inputs={"reads": f"{mod_slug}/isoseq.dedup.bam" if lr_deps else (rna.bam or rna.fastq_1 or ""), "gtf": gtf},
+                        inputs={"reads": lr_aligned_bam if lr_deps else (rna.bam or rna.fastq_1 or ""), "gtf": gtf},
                         outputs={"fusions": f"{mod_slug}/pbfusion.breakpoints.groups.bed"},
-                        command_template=("pbfusion", "discover", "--gtf", "{gtf}"),
+                        command_template=("pbfusion", "discover", "--gtf", "{gtf}", "{reads}"),
                         notes="Rust PacBio long-read full-length gene fusion discovery.",
                     )
                 )
                 leaf_stage_ids.append(pbf_id)
+
+            lcr_id = f"longcallr_{mod_slug}"
+            lcr_preset = "hifi-isoseq" if rna.platform == "pacbio_hifi" else "ont-cdna"
+            stages.append(
+                StageSpec(
+                    stage_id=lcr_id,
+                    tool="longcallr",
+                    modality=rna.modality_key,
+                    container_image=_container_for("longcallr"),
+                    resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=7200),
+                    depends_on=lr_deps,
+                    inputs={"aligned_bam": lr_aligned_bam if lr_deps else (rna.bam or rna.fastq_1 or ""), "ref": ref_fa},
+                    outputs={"ase_vcf": f"{mod_slug}/longcallr.phased.vcf.gz", "ase_tsv": f"{mod_slug}/longcallr.ase.tsv"},
+                    command_template=("longcallR", "-b", "{aligned_bam}", "-f", "{ref}", "-p", lcr_preset, "-t", "{cpus}"),
+                    notes="Rust long-read RNA variant calling, cis-phasing & mutant allele-specific expression (ASE).",
+                )
+            )
+            leaf_stage_ids.append(lcr_id)
+
+    # --- 10x V(D)J + GEX TIL / T-Cell Repertoire Pipeline -> tcrsift ---
+    til_pairs = manifest.til_vdj_gex_pairs()
+    if til_pairs:
+        tcrsift_deps: list[str] = []
+        tcrsift_inputs: dict[str, str] = {}
+        tcrsift_ctx: str | None = None
+        for idx, (vdj_assay, matched_gex) in enumerate(til_pairs, start=1):
+            vdj_slug = _slug_id(vdj_assay.assay_id)
+            if vdj_assay.tcr_context and tcrsift_ctx is None:
+                tcrsift_ctx = normalize_tcrsift_context(vdj_assay.tcr_context)
+            elif tcrsift_ctx is None and vdj_assay.role == "pbmc":
+                tcrsift_ctx = "blood"
+
+            if vdj_assay.vdj_dir:
+                vdj_out_dir = vdj_assay.vdj_dir
+            else:
+                vdj_stage_id = f"{_slug_id(vdj_tool)}_{vdj_slug}"
+                vdj_out_dir = f"{vdj_slug}/vdj_out"
+                if vdj_tool == "cellranger-vdj":
+                    stages.append(
+                        StageSpec(
+                            stage_id=vdj_stage_id,
+                            tool="cellranger-vdj",
+                            modality=vdj_assay.modality_key,
+                            container_image=_container_for("cellranger-vdj"),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=10800),
+                            inputs={"vdj_r1": vdj_assay.fastq_1 or "", "vdj_r2": vdj_assay.fastq_2 or ""},
+                            outputs={"vdj_dir": vdj_out_dir, "contigs_csv": f"{vdj_out_dir}/filtered_contig_annotations.csv"},
+                            command_template=("cellranger", "vdj", f"--id={vdj_slug}", "--localcores={cpus}"),
+                            notes="10x 5' V(D)J TCR repertoire assembly feeding tcrsift.",
+                        )
+                    )
+                else:
+                    stages.append(
+                        StageSpec(
+                            stage_id=vdj_stage_id,
+                            tool="trust4",
+                            modality=vdj_assay.modality_key,
+                            container_image=_container_for("trust4"),
+                            resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=7200),
+                            inputs={"vdj_r1": vdj_assay.fastq_1 or "", "vdj_r2": vdj_assay.fastq_2 or ""},
+                            outputs={"vdj_dir": vdj_out_dir, "contigs_csv": f"{vdj_out_dir}/filtered_contig_annotations.csv"},
+                            command_template=("run-trust4", "-t", "{cpus}", "-1", "{vdj_r1}", "-2", "{vdj_r2}", "-o", "{vdj_dir}"),
+                            notes="Open-source TRUST4 10x barcode-aware TCR V(D)J assembly feeding tcrsift.",
+                        )
+                    )
+                tcrsift_deps.append(vdj_stage_id)
+
+            tcrsift_inputs[f"vdj_dir_{idx}"] = vdj_out_dir
+            if vdj_assay.gex_dir:
+                tcrsift_inputs[f"gex_dir_{idx}"] = vdj_assay.gex_dir
+            elif matched_gex is not None:
+                if matched_gex.assay_id in gex_stage_by_assay_id:
+                    gex_stage_id, gex_out_dir = gex_stage_by_assay_id[matched_gex.assay_id]
+                    if gex_stage_id:
+                        tcrsift_deps.append(gex_stage_id)
+                    tcrsift_inputs[f"gex_dir_{idx}"] = gex_out_dir
+                elif matched_gex.gex_dir:
+                    tcrsift_inputs[f"gex_dir_{idx}"] = matched_gex.gex_dir
+
+        resolved_ctx = tcrsift_ctx or "solid-tumor"
+        sp_flag = "mouse" if manifest.species in ("mouse", "mus_musculus", "mm10", "mm39") else "human"
+        tcr_cmd = (
+            ("tcrsift", "run", "--sample-sheet", "{sample_sheet}", "--output-dir", "tcrsift")
+            if resolved_ctx == "stimulated"
+            else (
+                "tcrsift", "prioritize", "{sample_sheet}", "-o", "tcrsift",
+                "--context", resolved_ctx, "--species", sp_flag, "--assemble",
+            )
+        )
+        tcr_id = "tcrsift_til_repertoire"
+        stages.append(
+            StageSpec(
+                stage_id=tcr_id,
+                tool="tcrsift",
+                modality="illumina_scrna_vdj",
+                container_image=_container_for("tcrsift"),
+                resources=ResourceProfile(min_cpu=4, min_memory_gb=8, timeout_seconds=3600),
+                depends_on=tuple(dict.fromkeys(tcrsift_deps)),
+                inputs={"sample_sheet": "tcrsift/tcrsift_samples.yaml", **tcrsift_inputs},
+                outputs={
+                    "candidates": "tcrsift/candidate_clones.csv",
+                    "full_sequences": "tcrsift/data/full_sequences.csv",
+                },
+                command_template=tcr_cmd,
+                notes=f"pirl-unc/tcrsift TIL/T-cell candidate TCR prioritization & full-length assembly (context={resolved_ctx}).",
+            )
+        )
+        leaf_stage_ids.append(tcr_id)
 
     # Final convergence stage: assemble multi-modality outputs for Vaxrank
     stages.append(

@@ -162,6 +162,14 @@ from .streaming import (
     open_streamed_fifo,
     plan_streaming_for_stage,
 )
+from .tcrsift_bridge import (
+    VALID_TCRSIFT_CONTEXTS,
+    TcrSiftSampleEntry,
+    build_tcrsift_command,
+    normalize_tcrsift_context,
+    render_tcrsift_samples_yaml,
+    write_tcrsift_sample_sheet,
+)
 from .version import __version__
 from .workflow import (
     DEFAULT_HUMAN_CHROMOSOMES,
@@ -205,6 +213,7 @@ __all__ = [
     "VALID_MINIMAP2_PRESETS",
     "VALID_PLATFORMS",
     "VALID_ROLES",
+    "VALID_TCRSIFT_CONTEXTS",
     "VAXRANK_INPUT_TARGETS",
     "WORKFLOW_SPEC_SCHEMA",
     "WORKFLOW_SPEC_SCHEMA_VERSION",
@@ -248,6 +257,7 @@ __all__ = [
     "SpecimenIdentity",
     "StageSpec",
     "StreamingInputPlan",
+    "TcrSiftSampleEntry",
     "ToolSpec",
     "WorkflowSpec",
     "__version__",
@@ -257,6 +267,7 @@ __all__ = [
     "build_plan",
     "build_stream_argv",
     "build_stream_shell_cmd",
+    "build_tcrsift_command",
     "build_vaxrank_command",
     "can_stream_uri",
     "check_replicate_agreement",
@@ -290,6 +301,7 @@ __all__ = [
     "manifest_from_intake",
     "normalize_allele",
     "normalize_ensembl_id",
+    "normalize_tcrsift_context",
     "open_streamed_fifo",
     "plan_streaming_for_stage",
     "purity_estimate_from_purple_tsv",
@@ -298,6 +310,7 @@ __all__ = [
     "reconcile_sv_vcfs",
     "render_multicontainer_runplz_script",
     "render_runplz_script",
+    "render_tcrsift_samples_yaml",
     "repair_wrapped_uris",
     "resolve_cancer_type_code",
     "rollup_gencode_quant_to_gene_tsv",
@@ -314,4 +327,5 @@ __all__ = [
     "tool_inputs_satisfied",
     "utc_now_iso",
     "validate_manifest_uris",
+    "write_tcrsift_sample_sheet",
 ]

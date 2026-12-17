@@ -144,7 +144,8 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
         "minibwa", "bwa-mem2", "minimap2", "mutect2", "strelka2", "bcftools-germline",
         "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana",
         "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple",
-        "lilac", "t1k-dna", "mhc-baf", "lohhla", "star", "arriba", "arcashla", "oarfish",
+        "lilac", "t1k-dna", "mhc-baf", "lohhla", "star", "starsolo", "arriba",
+        "arcashla", "oarfish", "isoseq", "longcallr",
     } or plan.inputs.rna_bam or plan.inputs.existing_rna_bam:
         apt.append("samtools")
     if tools & {
@@ -176,11 +177,13 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
         pip.append("sequenza-utils")
     if "trufflepig" in tools:
         pip.append("trufflepig")
+    if "tcrsift" in tools:
+        pip.append("tcrsift")
     if tools & {"arcashla", "lohhla"}:
         apt.extend(["git", "bedtools", "pigz"])
     if tools & {"facets", "lohhla"}:
         apt.append("r-base")
-    if "star" in tools:
+    if tools & {"star", "starsolo"}:
         apt.extend(["build-essential", "zlib1g-dev"])
 
     return list(dict.fromkeys(apt)), list(dict.fromkeys(pip))
@@ -1829,10 +1832,117 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             record_stage_error("piscem", exc)
 ''')
 
+    if "skera" in tools:
+        blocks.append('''
+    # --- Stage: PacBio skera (Kinnex / MAS-Iso-Seq S-read deconcatenation) ---
+    if "skera" in stages and not stage_already_done("skera"):
+        st_t0 = time.time()
+        try:
+            skera_bin = shutil.which("skera")
+            if skera_bin is None:
+                raise RuntimeError("skera not found on PATH; run inside quay.io/biocontainers/pbskera:1.4.0--h9ee0642_0.")
+            src_raw = inputs.get("rna_bam") or inputs.get("rna_fastq_1")
+            if not src_raw:
+                raise RuntimeError("skera requires --rna-bam or --rna-fastq-1 (PacBio Kinnex HiFi reads).")
+            src_local = fetch_local(src_raw, work_dir)
+            adapters_raw = inputs.get("kinnex_adapters")
+            adapters_p = fetch_local(adapters_raw, work_dir) if adapters_raw else (work_dir / "mas_adapters.fasta")
+            if not adapters_p.exists():
+                adapters_p.write_text(">mas_adapter_stub\\nAAGCAGTGGTATCAACGCAGAGT\\n", encoding="utf-8")
+            skera_dir = out_dir / "skera"
+            skera_dir.mkdir(exist_ok=True)
+            kinnex_seg_bam = skera_dir / f"{sample}.skera.segmented.bam"
+            run_cmd([skera_bin, "split", "-j", str(ncpu), str(src_local), str(adapters_p), str(kinnex_seg_bam)])
+            manifest["stages"]["skera"] = {
+                "status": "ok",
+                "elapsed_s": round(time.time() - st_t0, 1),
+                "outputs": [str(kinnex_seg_bam.relative_to(out_dir))] if kinnex_seg_bam.is_file() else [],
+            }
+        except Exception as exc:
+            record_stage_error("skera", exc)
+''')
+
+    if "isoseq" in tools:
+        blocks.append('''
+    # --- Stage: PacBio Iso-Seq (lima -> tag -> refine -> correct [isolated high-RAM] -> groupdedup -> splice:hq align) ---
+    if "isoseq" in stages and not stage_already_done("isoseq"):
+        st_t0 = time.time()
+        try:
+            lima_bin = shutil.which("lima")
+            iso_bin = shutil.which("isoseq")
+            if lima_bin is None or iso_bin is None:
+                raise RuntimeError("lima and isoseq must be on PATH; run inside ajslee/isoseq:4.0.0.")
+            seg_src = kinnex_seg_bam or (fetch_local(inputs["rna_bam"], work_dir) if inputs.get("rna_bam") else (fetch_local(inputs["rna_fastq_1"], work_dir) if inputs.get("rna_fastq_1") else None))
+            if seg_src is None:
+                raise RuntimeError("isoseq requires Kinnex segmented BAM (from skera) or --rna-bam / --rna-fastq-1.")
+            iso_dir = out_dir / "isoseq"
+            iso_dir.mkdir(exist_ok=True)
+            primers_raw = inputs.get("isoseq_primers")
+            primers_p = fetch_local(primers_raw, work_dir) if primers_raw else (work_dir / "10x_primers.fasta")
+            if not primers_p.exists():
+                primers_p.write_text(">5p\\nAAGCAGTGGTATCAACGCAGAGTACATGGG\\n>3p\\nCTACACGACGCTCTTCCGATCT\\n", encoding="utf-8")
+            wl_raw = inputs.get("barcode_whitelist")
+            wl_p = fetch_local(wl_raw, work_dir) if wl_raw else (work_dir / "10x_whitelist.txt")
+            if not wl_p.exists():
+                wl_p.write_text("AAACCCAAGAAACACT\\n", encoding="utf-8")
+            fl_bam = work_dir / f"{sample}.fl.bam"
+            flt_bam = work_dir / f"{sample}.flt.bam"
+            fltnc_bam = work_dir / f"{sample}.fltnc.bam"
+            corr_bam = work_dir / f"{sample}.corrected.bam"
+            dedup_bam = iso_dir / f"{sample}.isoseq.dedup.bam"
+            run_cmd([lima_bin, "--isoseq", "--num-threads", str(ncpu), str(seg_src), str(primers_p), str(fl_bam)])
+            run_cmd([iso_bin, "tag", "--design", "T-12U-16B", "-j", str(ncpu), str(fl_bam), str(flt_bam)])
+            run_cmd([iso_bin, "refine", "--require-polya", "-j", str(ncpu), str(flt_bam), str(primers_p), str(fltnc_bam)])
+            run_cmd([iso_bin, "correct", "--barcodes", str(wl_p), "-j", str(ncpu), str(fltnc_bam), str(corr_bam)])
+            run_cmd([iso_bin, "groupdedup", "-j", str(ncpu), str(corr_bam), str(dedup_bam)])
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            mm_bin = ensure_minimap2(work_dir)
+            isoseq_bam = iso_dir / f"{sample}.isoseq.aligned.bam"
+            run_cmd(
+                f"samtools fastq -@ {ncpu} {shlex.quote(str(dedup_bam))} "
+                f"| {shlex.quote(str(mm_bin))} -ax splice:hq -uf --secondary=no -t {ncpu} {shlex.quote(str(ref_fa))} - "
+                f"| samtools sort -@ {ncpu} -o {shlex.quote(str(isoseq_bam))} - "
+                f"&& samtools index -@ {ncpu} {shlex.quote(str(isoseq_bam))}"
+            )
+            rna_bam_path = isoseq_bam
+            manifest["stages"]["isoseq"] = {
+                "status": "ok",
+                "elapsed_s": round(time.time() - st_t0, 1),
+                "outputs": [str(p.relative_to(out_dir)) for p in (dedup_bam, isoseq_bam) if p.is_file()],
+            }
+        except Exception as exc:
+            record_stage_error("isoseq", exc)
+''')
+
+    if "pbfusion" in tools:
+        blocks.append('''
+    # --- Stage: PacBio pbfusion (Rust full-length long-read RNA gene fusion discovery) ---
+    if "pbfusion" in stages and not stage_already_done("pbfusion"):
+        st_t0 = time.time()
+        try:
+            pbf_bin = shutil.which("pbfusion")
+            if pbf_bin is None:
+                raise RuntimeError("pbfusion not found on PATH; run inside ajslee/pbfusion:0.5.1.")
+            bam_in = isoseq_bam or rna_bam_path
+            if bam_in is None:
+                raise RuntimeError("pbfusion requires an aligned PacBio RNA BAM (from isoseq or --rna-bam).")
+            gtf_p = ensure_annotation_gtf(genome_build, inputs.get("annotation_gtf"), work_dir, is_human=is_human)
+            if gtf_p is None:
+                raise RuntimeError("pbfusion requires --annotation-gtf.")
+            pbf_dir = out_dir / "pbfusion"
+            pbf_dir.mkdir(exist_ok=True)
+            out_pref = pbf_dir / sample
+            run_cmd([pbf_bin, "discover", "--threads", str(ncpu), "--gtf", str(gtf_p), "--output-prefix", str(out_pref), str(bam_in)])
+            produced = [str(p.relative_to(out_dir)) for p in sorted(pbf_dir.glob("*")) if p.is_file()]
+            manifest["stages"]["pbfusion"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("pbfusion", exc)
+''')
+
     if "oarfish" in tools:
         blocks.append('''
     # --- Stage: COMBINE-lab oarfish (Rust coverage-aware long-read RNA-seq TPM) ---
-    if "oarfish" in stages and rna_r1 is not None and cdna_fa is not None and not stage_already_done("oarfish"):
+    if "oarfish" in stages and (rna_r1 is not None or isoseq_bam is not None) and cdna_fa is not None and not stage_already_done("oarfish"):
         st_t0 = time.time()
         try:
             oarfish_bin = shutil.which("oarfish")
@@ -1841,14 +1951,24 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 oarfish_bin = str(Path.home() / ".cargo" / "bin" / "oarfish")
             mm_bin = ensure_minimap2(work_dir)
             tx_bam = work_dir / f"{sample}.longread_tx.bam"
-            run_cmd(
-                f"{shlex.quote(str(mm_bin))} -ax map-ont -N 100 -t {ncpu} {shlex.quote(str(cdna_fa))} {shlex.quote(str(rna_r1))} "
-                f"| samtools view -@ {ncpu} -b -o {shlex.quote(str(tx_bam))} -"
-            )
+            if isoseq_bam is not None:
+                run_cmd(
+                    f"samtools fastq -@ {ncpu} {shlex.quote(str(isoseq_bam))} "
+                    f"| {shlex.quote(str(mm_bin))} -ax map-hifi -N 100 -t {ncpu} {shlex.quote(str(cdna_fa))} - "
+                    f"| samtools view -@ {ncpu} -b -o {shlex.quote(str(tx_bam))} -"
+                )
+            else:
+                run_cmd(
+                    f"{shlex.quote(str(mm_bin))} -ax map-ont -N 100 -t {ncpu} {shlex.quote(str(cdna_fa))} {shlex.quote(str(rna_r1))} "
+                    f"| samtools view -@ {ncpu} -b -o {shlex.quote(str(tx_bam))} -"
+                )
             oar_out = out_dir / "oarfish"
             oar_out.mkdir(exist_ok=True)
             out_pref = oar_out / sample
-            run_cmd([oarfish_bin, "--alignments", str(tx_bam), "--threads", str(ncpu), "--output", str(out_pref), "--model-coverage"])
+            oar_cmd = [oarfish_bin, "--alignments", str(tx_bam), "--threads", str(ncpu), "--output", str(out_pref), "--model-coverage"]
+            if isoseq_bam is not None:
+                oar_cmd.append("--single-cell")
+            run_cmd(oar_cmd)
             quant_file = Path(f"{out_pref}.quant")
             gene_tsv = out_dir / "gene_expression.tsv"
             if tx_to_gene and quant_file.is_file() and not gene_tsv.is_file():
@@ -1912,6 +2032,239 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             manifest["stages"]["salmon"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (quant_sf, gene_tsv) if p.is_file()]}
         except Exception as exc:
             record_stage_error("salmon", exc)
+''')
+
+    if "simpleaf" in tools:
+        blocks.append('''
+    # --- Stage: simpleaf (COMBINE-lab Rust piscem + alevin-fry 10x scRNA quantification) ---
+    if "simpleaf" in stages and not stage_already_done("simpleaf"):
+        st_t0 = time.time()
+        try:
+            saf_bin = shutil.which("simpleaf")
+            if saf_bin is None:
+                raise RuntimeError("simpleaf not found on PATH; run inside quay.io/biocontainers/simpleaf:0.17.3--ha6fb395_0.")
+            if rna_r1 is None or rna_r2 is None:
+                raise RuntimeError("simpleaf requires paired 10x scRNA FASTQs (--rna-fastq-1 and --rna-fastq-2).")
+            saf_out = out_dir / "simpleaf_quant"
+            saf_out.mkdir(exist_ok=True)
+            chem = inputs.get("scrna_chemistry") or "10xv3"
+            cmd = [
+                saf_bin, "quant",
+                "-c", str(chem),
+                "-t", str(ncpu),
+                "-1", str(rna_r1),
+                "-2", str(rna_r2),
+                "-r", "cr-like",
+                "-o", str(saf_out),
+            ]
+            if inputs.get("transcriptome_fasta"):
+                cmd.extend(["-i", str(fetch_local(inputs["transcriptome_fasta"], work_dir))])
+            run_cmd(cmd)
+            scrna_gex_dir = saf_out
+            produced = [str(p.relative_to(out_dir)) for p in sorted(saf_out.rglob("*")) if p.is_file()]
+            manifest["stages"]["simpleaf"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("simpleaf", exc)
+''')
+
+    if "starsolo" in tools:
+        blocks.append('''
+    # --- Stage: STARsolo (10x scRNA spliced alignment + barcoded BAM + filtered MEX counts) ---
+    if "starsolo" in stages and not stage_already_done("starsolo"):
+        st_t0 = time.time()
+        try:
+            star_bin = shutil.which("STAR")
+            if star_bin is None:
+                raise RuntimeError("STAR not found on PATH; run inside ajslee/star:2.7.11b.")
+            if rna_r1 is None or rna_r2 is None:
+                raise RuntimeError("starsolo requires paired 10x scRNA FASTQs (--rna-fastq-1 and --rna-fastq-2).")
+            solo_dir = out_dir / "starsolo"
+            solo_dir.mkdir(exist_ok=True)
+            idx_dir = fetch_local(inputs["star_index"], work_dir) if inputs.get("star_index") else (work_dir / "star_index")
+            idx_dir.mkdir(parents=True, exist_ok=True)
+            wl_raw = inputs.get("barcode_whitelist")
+            wl_arg = str(fetch_local(wl_raw, work_dir)) if wl_raw else "None"
+            read_cmd = ["--readFilesCommand", "zcat"] if str(rna_r1).endswith(".gz") else []
+            run_cmd([
+                star_bin,
+                "--runThreadN", str(ncpu),
+                "--genomeDir", str(idx_dir),
+                "--readFilesIn", str(rna_r2), str(rna_r1),
+                *read_cmd,
+                "--soloType", "CB_UMI_Simple",
+                "--soloCBwhitelist", wl_arg,
+                "--outSAMtype", "BAM", "SortedByCoordinate",
+                "--outSAMattributes", "NH", "HI", "nM", "AS", "CR", "UR", "CB", "UB",
+                "--outFileNamePrefix", str(solo_dir / f"{sample}."),
+            ])
+            cand_bam = solo_dir / f"{sample}.Aligned.sortedByCoord.out.bam"
+            if cand_bam.is_file():
+                if not Path(str(cand_bam) + ".bai").is_file():
+                    run_cmd(["samtools", "index", "-@", str(ncpu), str(cand_bam)])
+                scrna_bam_path = cand_bam
+                rna_bam_path = cand_bam
+            filt_mex = solo_dir / f"{sample}.Solo.out" / "Gene" / "filtered"
+            scrna_gex_dir = filt_mex if filt_mex.is_dir() else solo_dir
+            produced = [str(p.relative_to(out_dir)) for p in sorted(solo_dir.rglob("*")) if p.is_file()]
+            manifest["stages"]["starsolo"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("starsolo", exc)
+''')
+
+    if "cellsnp-lite" in tools:
+        blocks.append('''
+    # --- Stage: cellsnp-lite (per-cell somatic mutant allele genotyping on STARsolo/10x BAM) ---
+    if "cellsnp-lite" in stages and not stage_already_done("cellsnp-lite"):
+        st_t0 = time.time()
+        try:
+            csnp_bin = shutil.which("cellsnp-lite")
+            if csnp_bin is None:
+                raise RuntimeError("cellsnp-lite not found on PATH; run inside quay.io/biocontainers/cellsnp-lite:1.2.3--h919a2d8_2.")
+            bam_in = scrna_bam_path or rna_bam_path
+            if bam_in is None or somatic_vcf_path is None:
+                raise RuntimeError("cellsnp-lite requires a barcoded scRNA BAM (from starsolo or --rna-bam) and a somatic VCF.")
+            csnp_dir = out_dir / "cellsnp_lite"
+            csnp_dir.mkdir(exist_ok=True)
+            bc_file: Path | None = None
+            if scrna_gex_dir is not None:
+                for cand_name in ("barcodes.tsv", "barcodes.tsv.gz"):
+                    c_p = scrna_gex_dir / cand_name
+                    if c_p.is_file():
+                        bc_file = c_p
+                        break
+            if bc_file is None and inputs.get("barcode_whitelist"):
+                bc_file = fetch_local(inputs["barcode_whitelist"], work_dir)
+            cmd = [csnp_bin, "-s", str(bam_in), "-R", str(somatic_vcf_path), "-O", str(csnp_dir), "-p", str(ncpu), "--gzip"]
+            if bc_file is not None:
+                cmd.extend(["-b", str(bc_file)])
+            run_cmd(cmd)
+            produced = [str(p.relative_to(out_dir)) for p in sorted(csnp_dir.glob("*")) if p.is_file()]
+            manifest["stages"]["cellsnp-lite"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("cellsnp-lite", exc)
+''')
+
+    if "longcallr" in tools:
+        blocks.append('''
+    # --- Stage: longcallR (Rust long-read RNA variant calling, cis-phasing & ASE) ---
+    if "longcallr" in stages and not stage_already_done("longcallr"):
+        st_t0 = time.time()
+        try:
+            lcr_bin = shutil.which("longcallR") or shutil.which("longcallr")
+            if lcr_bin is None:
+                raise RuntimeError("longcallR not found on PATH; run inside ajslee/longcallr:2.0.0.")
+            bam_in = isoseq_bam or rna_bam_path
+            if bam_in is None:
+                raise RuntimeError("longcallr requires an aligned long-read RNA BAM (from isoseq or --rna-bam).")
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            lcr_dir = out_dir / "longcallr"
+            lcr_dir.mkdir(exist_ok=True)
+            lcr_preset = "hifi-isoseq" if (isoseq_bam is not None or "pacbio" in str(bam_in).lower() or "hifi" in str(bam_in).lower()) else "ont-cdna"
+            out_pref = lcr_dir / sample
+            run_cmd([lcr_bin, "-b", str(bam_in), "-f", str(ref_fa), "-o", str(out_pref), "-p", lcr_preset, "-t", str(ncpu)])
+            produced = [str(p.relative_to(out_dir)) for p in sorted(lcr_dir.glob("*")) if p.is_file()]
+            manifest["stages"]["longcallr"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("longcallr", exc)
+''')
+
+    if "cellranger-vdj" in tools:
+        blocks.append('''
+    # --- Stage: Cell Ranger V(D)J (10x 5' TCR repertoire assembly -> tcrsift) ---
+    if "cellranger-vdj" in stages and not stage_already_done("cellranger-vdj"):
+        st_t0 = time.time()
+        try:
+            cr_bin = shutil.which("cellranger")
+            if cr_bin is None:
+                raise RuntimeError("cellranger not found on PATH; run inside cumulusprod/cellranger:8.0.1 or use trust4.")
+            vdj_r1 = fetch_local(inputs["vdj_fastq_1"], work_dir) if inputs.get("vdj_fastq_1") else None
+            if vdj_r1 is None:
+                raise RuntimeError("cellranger-vdj requires --vdj-fastq-1.")
+            vdj_ref = fetch_local(inputs["vdj_reference"], work_dir) if inputs.get("vdj_reference") else (work_dir / "vdj_ref")
+            cr_root = out_dir / "cellranger_vdj"
+            cr_root.mkdir(exist_ok=True)
+            run_cmd(
+                [
+                    cr_bin, "vdj",
+                    f"--id={sample}_vdj",
+                    f"--reference={vdj_ref}",
+                    f"--fastqs={vdj_r1.parent}",
+                    f"--localcores={ncpu}",
+                ],
+                cwd=cr_root,
+            )
+            outs_cand = cr_root / f"{sample}_vdj" / "outs"
+            vdj_out_dir = outs_cand if outs_cand.is_dir() else cr_root
+            produced = [str(p.relative_to(out_dir)) for p in sorted(cr_root.rglob("*")) if p.is_file()]
+            manifest["stages"]["cellranger-vdj"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("cellranger-vdj", exc)
+''')
+
+    if "trust4" in tools:
+        blocks.append('''
+    # --- Stage: TRUST4 (open-source 10x barcode-aware TCR V(D)J assembly -> tcrsift) ---
+    if "trust4" in stages and not stage_already_done("trust4"):
+        st_t0 = time.time()
+        try:
+            t4_bin = shutil.which("run-trust4")
+            if t4_bin is None:
+                raise RuntimeError("run-trust4 not found on PATH; run inside quay.io/biocontainers/trust4:1.1.5--h5ca1c30_0.")
+            t4_dir = out_dir / "trust4"
+            t4_dir.mkdir(exist_ok=True)
+            v1 = fetch_local(inputs["vdj_fastq_1"], work_dir) if inputs.get("vdj_fastq_1") else rna_r1
+            v2 = fetch_local(inputs["vdj_fastq_2"], work_dir) if inputs.get("vdj_fastq_2") else rna_r2
+            cmd = [t4_bin, "-t", str(ncpu), "-o", str(t4_dir / sample)]
+            if inputs.get("vdj_reference"):
+                cmd.extend(["-f", str(fetch_local(inputs["vdj_reference"], work_dir))])
+            if v1 is not None and v2 is not None:
+                cmd.extend(["-1", str(v1), "-2", str(v2)])
+            elif v1 is not None:
+                cmd.extend(["-u", str(v1)])
+            elif rna_bam_path is not None:
+                cmd.extend(["-b", str(rna_bam_path)])
+            else:
+                raise RuntimeError("trust4 requires --vdj-fastq-1, --rna-fastq-1, or --rna-bam.")
+            run_cmd(cmd)
+            vdj_out_dir = t4_dir
+            produced = [str(p.relative_to(out_dir)) for p in sorted(t4_dir.glob("*")) if p.is_file()]
+            manifest["stages"]["trust4"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("trust4", exc)
+''')
+
+    if "tcrsift" in tools:
+        blocks.append('''
+    # --- Stage: pirl-unc/tcrsift (10x V(D)J + GEX TIL / T-cell candidate TCR prioritization & assembly) ---
+    if "tcrsift" in stages and not stage_already_done("tcrsift"):
+        st_t0 = time.time()
+        try:
+            if vdj_out_dir is None:
+                raise RuntimeError("tcrsift requires a V(D)J directory (from cellranger-vdj, trust4, or --vdj-dir).")
+            tcr_dir = out_dir / "tcrsift"
+            tcr_dir.mkdir(exist_ok=True)
+            sheet_path = tcr_dir / "tcrsift_samples.yaml"
+            yaml_lines = [
+                "samples:",
+                f"  - sample: {json.dumps(sample)}",
+                f"    vdj_dir: {json.dumps(str(vdj_out_dir))}",
+            ]
+            if scrna_gex_dir is not None:
+                yaml_lines.append(f"    gex_dir: {json.dumps(str(scrna_gex_dir))}")
+            sheet_path.write_text("\\n".join(yaml_lines) + "\\n", encoding="utf-8")
+            tcr_bin = shutil.which("tcrsift")
+            tcr_cmd = [tcr_bin] if tcr_bin else [sys.executable, "-m", "tcrsift"]
+            ctx = str(inputs.get("tcrsift_context") or "solid-tumor")
+            if ctx == "stimulated":
+                tcr_cmd.extend(["run", "--sample-sheet", str(sheet_path), "--output-dir", str(tcr_dir)])
+            else:
+                sp_arg = "mouse" if str(inputs.get("species") or "human").strip().lower() in ("mouse", "mus_musculus", "mm10", "mm39") else "human"
+                tcr_cmd.extend(["prioritize", str(sheet_path), "-o", str(tcr_dir), "--context", ctx, "--species", sp_arg, "--assemble"])
+            run_cmd(tcr_cmd)
+            produced = [str(p.relative_to(out_dir)) for p in sorted(tcr_dir.rglob("*")) if p.is_file()]
+            manifest["stages"]["tcrsift"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("tcrsift", exc)
 ''')
 
     if "trufflepig" in tools:
@@ -2676,26 +3029,32 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
     personal_normal_fa: Path | None = None
     rna_aln_src = inputs.get("rna_bam") or inputs.get("existing_rna_bam")
     rna_bam_path: Path | None = fetch_local(rna_aln_src, work_dir) if rna_aln_src else None
+    kinnex_seg_bam: Path | None = None
+    isoseq_bam: Path | None = None
+    scrna_bam_path: Path | None = None
+    scrna_gex_dir: Path | None = fetch_local(inputs["gex_dir"], work_dir) if inputs.get("gex_dir") else None
+    vdj_out_dir: Path | None = fetch_local(inputs["vdj_dir"], work_dir) if inputs.get("vdj_dir") else None
     discovered_alleles: list[str] = list(inputs.get("existing_mhc_alleles") or [])
     norm_slice: Path | None = None
     tum_slice: Path | None = None
 
     rna_r1: Path | None = None
     rna_r2: Path | None = None
-    if any(t in stages for t in ("star", "star-fusion", "t1k-rna", "piscem", "oarfish", "kallisto", "salmon")):
-        rna_ref_fa: Path | None = None
-        if (
-            not inputs.get("rna_fastq_1")
-            and not inputs.get("rna_sra_url")
-            and rna_aln_src
-            and str(rna_aln_src).lower().split("?", 1)[0].endswith(".cram")
-        ):
-            rna_ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
-        rna_r1, rna_r2 = materialize_rna_fastqs(inputs, work_dir, ncpu, ref_fa=rna_ref_fa)
+    if any(t in stages for t in ("star", "star-fusion", "t1k-rna", "piscem", "oarfish", "kallisto", "salmon", "simpleaf", "starsolo")):
+        if inputs.get("rna_fastq_1") or inputs.get("rna_sra_url") or (rna_aln_src and "skera" not in stages and "isoseq" not in stages):
+            rna_ref_fa: Path | None = None
+            if (
+                not inputs.get("rna_fastq_1")
+                and not inputs.get("rna_sra_url")
+                and rna_aln_src
+                and str(rna_aln_src).lower().split("?", 1)[0].endswith(".cram")
+            ):
+                rna_ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            rna_r1, rna_r2 = materialize_rna_fastqs(inputs, work_dir, ncpu, ref_fa=rna_ref_fa)
 
     cdna_fa: Path | None = None
     tx_to_gene: dict[str, tuple[str, str]] = {{}}
-    if any(t in stages for t in ("piscem", "oarfish", "kallisto", "salmon")) and rna_r1 is not None:
+    if any(t in stages for t in ("piscem", "oarfish", "kallisto", "salmon")) and (rna_r1 is not None or "isoseq" in stages):
         custom_cdna = inputs.get("transcriptome_fasta")
         if custom_cdna:
             cdna_fa = fetch_local(custom_cdna, work_dir)
