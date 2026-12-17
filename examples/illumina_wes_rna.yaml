@@ -1,0 +1,38 @@
+# Minimal Standard Pipeline Example 1: Paired Illumina WES/WGS + Bulk RNA
+# Run with ONE command:
+#   openvax run --manifest examples/illumina_wes_rna.yaml --gpu -o gs://my-bucket/PT01
+
+patient:
+  id: PT01
+  cancer_type: LUAD
+  hla: [HLA-A*02:01, HLA-B*07:02, HLA-C*07:02]  # optional; LILAC + T1K auto-call if omitted
+
+reference:
+  build: GRCh38
+  genome: gs://my-bucket/ref/GRCh38.fa
+  gtf: gs://my-bucket/ref/gencode.v46.gtf
+
+samples:
+  - id: tumor_wes
+    role: tumor
+    specimen_type: fresh_frozen
+    platform: illumina
+    assay: wes
+    r1: gs://my-bucket/PT01/tumor_L{001..004}_R1.fq.gz
+    r2: gs://my-bucket/PT01/tumor_L{001..004}_R2.fq.gz
+
+  - id: normal_blood
+    role: normal
+    specimen_type: whole_blood
+    platform: illumina
+    assay: wes
+    r1: gs://my-bucket/PT01/normal_L{001..004}_R1.fq.gz
+    r2: gs://my-bucket/PT01/normal_L{001..004}_R2.fq.gz
+
+  - id: tumor_rna
+    role: tumor
+    specimen_type: fresh_frozen
+    platform: illumina
+    assay: bulk_rna
+    r1: gs://my-bucket/PT01/rna_R1.fq.gz
+    r2: gs://my-bucket/PT01/rna_R2.fq.gz

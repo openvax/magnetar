@@ -1,0 +1,40 @@
+# Minimal Standard Pipeline Example 2: Ultra-Fast PacBio HiFi WGS + PacBio Kinnex RNA (<1 hr on GPU)
+# Streams directly from GCS/R2, preserves 5mC MM/ML tags, calls DeepVariant + DeepSomatic on GPU,
+# phases with Rust HiPhase, calls SVs with Severus, quantifies RNA with Rust oarfish + pbfusion,
+# sleuths with pirlygenes, and runs GPU Vaxrank preserving standalone Isovar & Topiary outputs.
+#
+# Run with ONE command:
+#   openvax run --manifest examples/pacbio_wgs_kinnex.yaml --gpu -o gs://my-bucket/COLO829
+
+patient:
+  id: COLO829
+  cancer_type: SKCM
+  hla: [HLA-A*01:01, HLA-B*08:01, HLA-B*40:02, HLA-C*03:04, HLA-C*07:06]
+
+reference:
+  build: GRCh38
+  genome: gs://raft-refs/references/Homo_sapiens.assembly38.fa
+  gtf: gs://igi-sbx-984037-refs/raft/references/gencode.v44.annotation.gtf
+
+samples:
+  - id: colo829_hifi_wgs
+    role: tumor
+    specimen_type: cell_line
+    tumor_purity: 1.0
+    platform: pacbio_hifi
+    assay: wgs
+    ubam: gs://my-bucket/COLO829/COLO829.hifi_reads.ubam
+
+  - id: colo829bl_hifi_wgs
+    role: normal
+    specimen_type: lcl
+    platform: pacbio_hifi
+    assay: wgs
+    ubam: gs://my-bucket/COLO829/COLO829BL.hifi_reads.ubam
+
+  - id: colo829_kinnex_rna
+    role: tumor
+    specimen_type: cell_line
+    platform: pacbio_hifi
+    assay: bulk_rna
+    ubam: gs://my-bucket/COLO829/COLO829.kinnex_flnc.ubam

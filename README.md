@@ -7,168 +7,163 @@
 [![Zero core dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)](https://github.com/openvax/magnetar/blob/main/pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/openvax/magnetar/blob/main/LICENSE)
 
-**Multi-modality cancer NGS pipeline** from [OpenVax](https://github.com/openvax) — built around a readable Python workflow DSL running on a **single execution backend: [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.0.0`)** across UNC Slurm HPC (Apptainer/Singularity), GCP, Modal, Brev, AWS, Google Colab, SSH, and local machines.
+**Fast, zero-bloat multi-modality cancer NGS pipeline** from [OpenVax](https://github.com/openvax) — turning raw DNA & RNA reads into verified, Vaxrank/Topiary/Isovar-ready tumor-specific antigen (TSA) inputs on a **single execution backend: [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.0.0`)** (GCP, Modal, UNC Slurm HPC, Brev, AWS, Colab, or local).
 
-`magnetar` performs the heavy raw-sequencing work (**everything upstream of vaccine design**) across up to **7 concurrent modalities per patient** plus TIL scRNA VDJ/GEX:
+## One Command. One Default Fast Pipeline.
 
-1. Illumina WES (tumor + normal)
-2. Illumina WGS (tumor + normal)
-3. Oxford Nanopore (ONT) WGS (tumor + normal, FASTQ / CRAM / methylation-preserving uBAM)
-4. PacBio HiFi WGS (tumor + normal, FASTQ / CRAM / methylation-preserving uBAM)
-5. Illumina bulk RNA (tumor)
-6. Illumina 10x single-cell RNA (tumor + optional TIL VDJ/GEX -> [`tcrsift`](https://github.com/pirl-unc/tcrsift))
-7. PacBio Kinnex / MAS-Iso-Seq single-cell RNA (tumor)
+You do **not** need to memorize six separate subcommands. Point **`openvax`** (or **`magnetar`**) at a patient YAML manifest and one output directory or cloud bucket:
 
-Its canonical outputs — reconciled somatic SNV/indel + SV VCFs, matched germline VCF, chimeric RNA BAM, fusions, HLA Class I/II typing + LOH + RNA ASE, gene TPM, holistic QC (`sleuth`), and shared DNA+RNA `purity_evidence.json` — hand off directly to [`vaxrank`](https://github.com/openvax/vaxrank), [`topiary`](https://github.com/openvax/topiary), [`isovar`](https://github.com/openvax/isovar), and the lightweight [`openvax`](https://github.com/openvax/openvax) front-door CLI.
+```bash
+# Recommended front door (runs Magnetar NGS + Sleuth QC + Vaxrank preserving Isovar & Topiary outputs)
+openvax run --manifest patient.yaml --gpu -o gs://my-bucket/PT01
 
-## Documentation
+# Or invoke magnetar directly
+magnetar run --manifest patient.yaml --gpu --run-vaxrank -o gs://my-bucket/PT01
+```
 
-| Guide | What it covers |
-|---|---|
-| **[Architecture & Overview](docs/index.md)** | 7-modality DAG layout, OpenVax ecosystem split, legacy `openvax-v1` parity mode |
-| **[Curated Tool Reference](docs/tools.md)** | Every tool's GitHub repo, primary paper / DOI, container image, CRAM/uBAM support, and GPU speedup |
-| **[Patient Manifests & Preflight](docs/manifests.md)** | `patient:` + `samples:` YAML schema, brace ranges (`L{001..024}`), cloud globs, GCS/R2 mirrors, and `magnetar preflight` |
-| **[Workflow DSL & `runplz 5.0`](docs/dsl.md)** | `@task` / `@workflow` / `sh()` / `temp()` / `.map()`, decoupled `RuntimeProfile` YAML, capability-based GPU VRAM scheduling, `Retries(...)`, `.spawn()`/`gather()`, `$RUNPLZ_SCRATCH`, and R2/GCS `outputs=` |
-| **[CRAM & uBAM Guide](docs/cram-and-ubam.md)** | CRAM-native WGS chain, BAM-only exceptions, streaming ONT/PacBio uBAM with `MM`/`ML`/`RG` preservation, and OpenVax downstream status |
-| **[Holistic QC (`sleuth`) & Benchmarking](docs/sleuth.md)** | Sample-swap/TiN checks, short-vs-long concordance, clonal sharing, [`pirlygenes`](https://github.com/pirl-unc/pirlygenes) panels, [`trufflepig`](https://github.com/pirl-unc/trufflepig) deconvolution, cell-line/LCL/FFPE context, and truth-set scoring |
+That single default pipeline automatically adapts to **whatever data your patient has**:
 
-## Friendly Python DSL & Patient YAML
+- **Short reads AND long reads**: Illumina WES/WGS (`Parabricks` GPU / `bwa-mem2` + `DeepSomatic` GPU + `Manta`), PacBio HiFi WGS (`minimap2` streaming preserving 5mC `MM`/`ML` + `DeepVariant`/`DeepSomatic` GPU + Rust `HiPhase` + `Severus` + Rust `modkit`), and ONT R10.4.1 WGS (`minimap2` + `ClairS` GPU + `Severus`).
+- **Bulk RNA AND single-cell RNA + TIL V(D)J**: Illumina bulk (`STAR` Pass-1 tee-streaming + `Arriba -d` + Rust `piscem`), PacBio Kinnex / ONT RNA (single-pass genome+transcriptome `tee` + Rust `oarfish` + Rust `pbfusion`), 10x Illumina scRNA (Rust `simpleaf` / `STARsolo` + `cellsnp-lite`), PacBio Kinnex scRNA (`skera` -> `lima` -> `isoseq` + `oarfish` + `longcallR`), and 10x 5' TIL V(D)J/GEX -> [`tcrsift`](https://github.com/pirl-unc/tcrsift).
+- **Multi-site, multi-timepoint, multiple normals & cancer-type priors**: Automatically checks sample swaps & tumor-in-normal contamination across multiple normals and tumor biopsies, measures short-vs-long concordance, splits somatic variants into truncal vs branch vs private across sites/timepoints, verifies lineage expression & coding drivers/immune-escape against cancer-type priors via [`pirlygenes`](https://github.com/pirl-unc/pirlygenes) + [`trufflepig`](https://github.com/pirl-unc/trufflepig) deconvolution.
+- **Overlapped streaming I/O with zero bucket bloat**: Streams inputs from `gs://`, `s3://`, `r2://` (Cloudflare R2 zero-egress), or `https://`; starts fast RNA/QC stages while WGS is still aligning; continuously publishes **only final curated artifacts + live logs & RAM/VRAM/disk telemetry** back to your bucket (never scratch BAM/FASTQ/TFRecord/CellRanger bloat); and runs [`vaxrank`](https://github.com/openvax/vaxrank) preserving standalone [`isovar`](https://github.com/openvax/isovar) (`isovar/*.csv`) and [`topiary`](https://github.com/openvax/topiary) (`topiary/*.tsv`) outputs in a single pass.
 
-Define a patient in familiar OpenVax YAML (with per-sample specimen types, brace-range multi-lane patterns, CRAM/uBAM inputs, and zero-egress Cloudflare R2 mirrors):
+## Minimal Standard Examples
+
+### 1. Paired Illumina WES/WGS + Bulk RNA ([`examples/illumina_wes_rna.yaml`](examples/illumina_wes_rna.yaml))
+
+```yaml
+patient:
+  id: PT01
+  cancer_type: LUAD
+
+reference:
+  build: GRCh38
+  genome: gs://my-bucket/ref/GRCh38.fa
+  gtf: gs://my-bucket/ref/gencode.v46.gtf
+
+samples:
+  - id: tumor_wes
+    role: tumor
+    specimen_type: fresh_frozen
+    platform: illumina
+    assay: wes
+    r1: gs://my-bucket/PT01/tumor_L{001..004}_R1.fq.gz
+    r2: gs://my-bucket/PT01/tumor_L{001..004}_R2.fq.gz
+
+  - id: normal_blood
+    role: normal
+    specimen_type: whole_blood
+    platform: illumina
+    assay: wes
+    r1: gs://my-bucket/PT01/normal_L{001..004}_R1.fq.gz
+    r2: gs://my-bucket/PT01/normal_L{001..004}_R2.fq.gz
+
+  - id: tumor_rna
+    role: tumor
+    specimen_type: fresh_frozen
+    platform: illumina
+    assay: bulk_rna
+    r1: gs://my-bucket/PT01/rna_R1.fq.gz
+    r2: gs://my-bucket/PT01/rna_R2.fq.gz
+```
+
+### 2. PacBio HiFi WGS + PacBio Kinnex RNA ([`examples/pacbio_wgs_kinnex.yaml`](examples/pacbio_wgs_kinnex.yaml))
 
 ```yaml
 patient:
   id: COLO829
   cancer_type: SKCM
-  hla: [HLA-A*01:01, HLA-B*07:02, HLA-C*07:02]
+  hla: [HLA-A*01:01, HLA-B*08:01, HLA-B*40:02, HLA-C*03:04, HLA-C*07:06]
 
 reference:
   build: GRCh38
-  genome: gs://my-bucket/ref/GRCh38_no_alt.fa
-  gtf: gs://my-bucket/ref/gencode.v46.gtf
-
-mirrors:
-  gcp: gs://my-bucket/colo829
-  r2: https://pub-colo829.r2.dev
+  genome: gs://raft-refs/references/Homo_sapiens.assembly38.fa
+  gtf: gs://igi-sbx-984037-refs/raft/references/gencode.v44.annotation.gtf
 
 samples:
-  - id: colo829_ilmn_wgs
+  - id: colo829_hifi_wgs
     role: tumor
     specimen_type: cell_line
-    platform: illumina
+    tumor_purity: 1.0
+    platform: pacbio_hifi
     assay: wgs
-    cram: gs://my-bucket/colo829/ilmn/COLO829.cram
+    ubam: gs://my-bucket/COLO829/COLO829.hifi_reads.ubam
 
-  - id: colo829bl_ilmn_wgs
+  - id: colo829bl_hifi_wgs
     role: normal
     specimen_type: lcl
-    platform: illumina
+    platform: pacbio_hifi
     assay: wgs
-    cram: gs://my-bucket/colo829/ilmn/COLO829BL.cram
+    ubam: gs://my-bucket/COLO829/COLO829BL.hifi_reads.ubam
 
-  - id: colo829_pb_wgs
+  - id: colo829_kinnex_rna
     role: tumor
     specimen_type: cell_line
     platform: pacbio_hifi
-    assay: wgs
-    ubam: gs://my-bucket/colo829/pb/COLO829.cell{1..2}.hifi.ubam
-
-  - id: colo829_bulk_rna
-    role: tumor
-    specimen_type: cell_line
-    platform: illumina
     assay: bulk_rna
-    r1: gs://my-bucket/colo829/rna/COLO829_L{001..004}_R1.fq.gz
-    r2: gs://my-bucket/colo829/rna/COLO829_L{001..004}_R2.fq.gz
+    ubam: gs://my-bucket/COLO829/COLO829.kinnex_flnc.ubam
 ```
 
-And write scientific workflows cleanly separated from cluster/GPU hardware details (no hardcoded GPU SKUs — stages declare `vram_gb`, letting `runplz` pick the cheapest eligible GPU):
+### 3. Multi-Site, Longitudinal, Multiple Normals + Short/Long + scRNA & TIL V(D)J
+
+See [`examples/multisite_multimodal.yaml`](examples/multisite_multimodal.yaml) — runs with the **exact same single command** (`openvax run --manifest examples/multisite_multimodal.yaml --gpu -o gs://my-bucket/PT42`).
+
+## Documentation & Complete Stage Reference
+
+| Guide | What it covers |
+|---|---|
+| **[Stage & Tool Reference (`docs/stages.md`)](docs/stages.md)** | Every typed `Stage` class and its exact properties (tool, language/Rust/CUDA, GPU speedup, streaming mode, CRAM & 5mC support, CPU/RAM/VRAM defaults, runtime, repo & paper links) |
+| **[Curated Tool Catalog (`docs/tools.md`)](docs/tools.md)** | Full citations, DOIs, container images, and external production benchmarks |
+| **[Patient Manifests & Preflight (`docs/manifests.md`)](docs/manifests.md)** | `patient:` + `samples:` YAML schema, brace ranges (`L{001..024}`), cloud globs, GCS/R2 mirrors, multiple normals, and preflight checks |
+| **[Holistic QC (`sleuth`) & Benchmarking (`docs/sleuth.md`)](docs/sleuth.md)** | Sample-swap/TiN checks, short-vs-long concordance, multi-site/timepoint clonality, `pirlygenes` cancer-type priors, `trufflepig` TME deconvolution, and truth-set scoring |
+| **[CRAM & uBAM Guide (`docs/cram-and-ubam.md`)](docs/cram-and-ubam.md)** | CRAM-native WGS chain, streaming ONT/PacBio uBAM preserving `MM`/`ML`/`RG` tags, and OpenVax downstream support |
+| **[Architecture & Legacy `openvax-v1` (`docs/index.md`)](docs/index.md)** | Multi-container `runplz 5.0` architecture, streaming artifact publisher / watchdog, and legacy parity mode |
+| **[Composing Custom Pipelines (`docs/dsl.md`)](docs/dsl.md)** | Typed `Stage` classes, `@task`/`@workflow`, decoupled `RuntimeProfile` YAML, and `runplz 5.0` primitives |
+
+## Advanced: Composing Custom Pipelines with Typed `Stage` Classes
+
+When you need to customize or build a brand-new workflow beyond `DefaultFastPipeline`, every pipeline step is a strongly-typed, instantiatable Python class in `magnetar.stages` with inspectable `.tool`, `.container`, `.gpu_accelerated`, `.streaming_mode`, `.cram_native`, `.preserves_methylation`, `.default_cpus`, and `.default_ram_gb` properties — no raw CLI command strings required:
 
 ```python
-from magnetar import RuntimeProfile, sh, task, temp, workflow
+from magnetar.stages import (
+    AlignLongReads,
+    AlignAndQuantLongRNA,
+    CallGermlineDeepVariant,
+    CallSomaticDeepSomatic,
+    CallSomaticSVSeverus,
+    DefaultFastPipeline,
+    HolisticSleuth,
+    PhaseAndHaplotagHiPhase,
+    RunOpenVax,
+)
 
-@task(tool="parabricks", out="{sample}.markdup.cram", cpu=16, ram_gb=32, vram_gb=16, local_nvme_gb=400)
-def align_dna(sample, r1, r2, ref):
-    return sh("pbrun fq2bam --ref {ref} --in-fq {r1} {r2} --out-bam {out}")
+# Inspect what the default fast pipeline schedules for any patient YAML:
+pipe = DefaultFastPipeline.from_manifest("examples/pacbio_wgs_kinnex.yaml", output_uri="gs://my-bucket/COLO829", gpu=True)
+for st in pipe.stages:
+    print(f"{st.__class__.__name__:<26s} tool={st.tool:<22s} gpu={st.gpu_accelerated!s:<5s} stream={st.streaming_mode}")
 
-@task(tool="mutect2", out=temp("{sample}.mutect2.{chrom}.vcf.gz"), cpu=4, ram_gb=16, retries=2)
-def call_mutect2(sample, tumor_cram, normal_cram, ref, chrom):
-    return sh("gatk Mutect2 -R {ref} -I {tumor_cram} -I {normal_cram} -L {chrom} -O {out}")
-
-@workflow
-def somatic_dna(patient, chroms=("chr1", "chr17")):
-    normal = align_dna(sample="normal", r1=patient.normal.r1, r2=patient.normal.r2, ref=patient.ref)
-    for tumor in patient.tumors:
-        t_aln = align_dna(sample=tumor.id, r1=tumor.r1, r2=tumor.r2, ref=patient.ref)
-        call_mutect2.map(chrom=chroms, sample=tumor.id, tumor_cram=t_aln.out, normal_cram=normal.out, ref=patient.ref)
-
-wf = somatic_dna.compile("colo829.yaml", runtime=RuntimeProfile(backend="slurm", use_gpu=True, mirror="r2"))
-Path("colo829_runplz.py").write_text(wf.render_runplz())
+# Or instantiate and tune individual typed stages directly:
+align = AlignLongReads(preset="map-hifi", minibatch_size="2G", fast_bam_compression=True)
+germline = CallGermlineDeepVariant(model_type="PACBIO", multi_gpu_shards=True)
+somatic = CallSomaticDeepSomatic(model_type="PACBIO", multi_gpu_shards=True)
+phase = PhaseAndHaplotagHiPhase()
+sv = CallSomaticSVSeverus()
+rna = AlignAndQuantLongRNA()
+sleuth = HolisticSleuth()
+openvax = RunOpenVax(preserve_isovar_topiary=True)
 ```
 
-Every compiled `runplz 5.0` script automatically provides:
-- **Per-stage pinned containers** (reusing [`pirl-unc/nexus`](https://github.com/pirl-unc/nexus) `ajslee/*` images plus upstream vendor containers)
-- **Concurrent DAG wave dispatch** via `Function.spawn()` + `runplz.gather()`
-- **OOM/timeout retry escalation** via `Retries(n, memory_multiplier=2.0, timeout_multiplier=1.5)`
-- **Local NVMe scratch** via `local_nvme_gb` + `$RUNPLZ_SCRATCH` (`TMPDIR` / `MAGNETAR_SCRATCH_DIR`)
-- **Cloud durable publication** via `runplz.storage.output(..., endpoint_url=...)` for `r2://`, `s3://`, and `gs://`
-- **Content-hash stage caching**, atomic staging, `temp_outputs` cleanup, and peak child RSS / walltime receipts
+Power-user standalone subcommands (`magnetar preflight`, `magnetar finalize`, `magnetar sleuth`, `magnetar consensus`, `magnetar benchmark`, `magnetar intake`, `magnetar doctor`) remain available whenever you want to re-run or inspect a single phase independently — see **[docs/dsl.md](docs/dsl.md)**.
 
-## CLI Quick Start
+## Installation
 
 ```bash
-# 1. Inspect tools, presets, and local environment
-magnetar tools
-magnetar presets
-magnetar doctor --preset openvax --backend slurm
-
-# 2. Preflight check: expand brace/glob patterns, verify R1<->R2 pairing, BGZF EOF, BAM/CRAM headers & genome build
-magnetar preflight --manifest colo829.yaml --resolve-out colo829.resolved.yaml
-
-# 3. Compile a patient manifest with a decoupled cluster/cloud RuntimeProfile YAML
-magnetar workflow build --manifest colo829.yaml --profile unc-slurm.yaml --mirror r2 -o ./wf_out
-
-# 4. Reconcile somatic SNVs/indels & SVs across Illumina + PacBio + ONT without pooling raw BAMs
-magnetar consensus \
-  --somatic ILMN_WGS=ilmn.deepsomatic.vcf.gz \
-  --somatic PB_WGS=pb.deepsomatic.vcf.gz \
-  --somatic ONT_WGS=ont.clairs.vcf.gz \
-  --sv PB_SEVERUS=pb.severus.vcf.gz \
-  --sv ILMN_MANTA=ilmn.manta.vcf.gz \
-  -o ./consensus_out
-
-# 5. Holistic biological QC (sample swaps, replicate agreement, clonal sharing, cancer lineage & TME)
-magnetar sleuth --sample COLO829 --cancer-type SKCM --gene-expression expr.tsv \
-  --assay-somatic ILMN=ilmn.vcf.gz --assay-somatic ONT=ont.vcf.gz -o ./sleuth_out
-
-# 6. Score calls against a benchmark truth set (e.g. NYGC / Valle-Inclan COLO829)
-magnetar benchmark consensus.somatic.vcf.gz colo829_truth.vcf.gz --label COLO829
-
-# 7. Assemble canonical downstream / Vaxrank inputs
-magnetar assemble ./run_out --sample COLO829 --reconcile-vcfs
-```
-
-## Curated Tool Stack
-
-Full citations, DOIs, container images, CRAM/uBAM compatibility, and GPU speedups are in **[docs/tools.md](docs/tools.md)**.
-
-- **Orchestration & OpenVax / PIRL ecosystem:** [`runplz`](https://github.com/pirl-unc/runplz), [`openvax`](https://github.com/openvax/openvax), [`vaxrank`](https://github.com/openvax/vaxrank), [`isovar`](https://github.com/openvax/isovar), [`topiary`](https://github.com/openvax/topiary), [`varcode`](https://github.com/openvax/varcode), [`pirlygenes`](https://github.com/pirl-unc/pirlygenes), [`trufflepig`](https://github.com/pirl-unc/trufflepig), [`tcrsift`](https://github.com/pirl-unc/tcrsift), [`nexus`](https://github.com/pirl-unc/nexus)
-- **DNA alignment & QC:** [NVIDIA Clara Parabricks](https://docs.nvidia.com/clara/parabricks/) (`fq2bam` / `minimap2` GPU), [`bwa-mem2`](https://github.com/bwa-mem2/bwa-mem2), [`minibwa`](https://github.com/lh3/minibwa), [`minimap2`](https://github.com/lh3/minimap2), [`samtools`](https://github.com/samtools/samtools), Rust [`chopper`](https://github.com/wdecoster/chopper) & [`cramino`](https://github.com/wdecoster/cramino)
-- **Somatic SNVs/indels & germline:** [`DeepSomatic`](https://github.com/google/deepsomatic), [`ClairS`](https://github.com/HKU-BAL/ClairS), [`GATK Mutect2`](https://github.com/broadinstitute/gatk), [`Strelka2`](https://github.com/Illumina/strelka), [`bcftools`](https://github.com/samtools/bcftools)
-- **Personal normal assembly, phasing & SVs:** [`hifiasm`](https://github.com/chhylp123/hifiasm) + [`minisv`](https://github.com/lh3/minisv) (`vg`-free), Rust [`HiPhase`](https://github.com/PacificBiosciences/HiPhase), [`LongPhase`](https://github.com/twolinin/longphase), [`Severus`](https://github.com/KolmogorovLab/Severus), [`Manta`](https://github.com/Illumina/manta), [`DELLY`](https://github.com/dellytools/delly), [`SAVANA`](https://github.com/cortes-ciriano-lab/savana), [`nanomonsv`](https://github.com/friend1ws/nanomonsv), [`Sniffles2`](https://github.com/fritzsedlazeck/Sniffles)
-- **Epigenetics & tandem repeats (Rust):** [`modkit`](https://github.com/nanoporetech/modkit) (5mC/5hmC from ONT/PacBio), [`TRGT`](https://github.com/PacificBiosciences/trgt)
-- **Purity, copy number & HLA/MHC:** Hartwig [`AMBER` / `COBALT` / `PURPLE` / `LILAC`](https://github.com/hartwigmedical/hmftools), [`T1K`](https://github.com/mourisl/T1K), [`FACETS`](https://github.com/mskcc/facets), [`Sequenza`](https://sequenza-utils.readthedocs.io/), [`LOHHLA`](https://bitbucket.org/mcgranahanlab/lohhla/), [`arcasHLA`](https://github.com/RabadanLab/arcasHLA)
-- **Bulk RNA, fusions, scRNA & TIL VDJ:** [`STAR` / `STARsolo`](https://github.com/alexdobin/STAR), [`Arriba`](https://github.com/suhrig/arriba), [`STAR-Fusion`](https://github.com/STAR-Fusion/STAR-Fusion), Rust [`piscem`](https://github.com/COMBINE-lab/piscem) + [`piscem-infer`](https://github.com/COMBINE-lab/piscem-infer), [`simpleaf`](https://github.com/COMBINE-lab/simpleaf), [`cellsnp-lite`](https://github.com/single-cell-genetics/cellsnp-lite), [`skera`](https://skera.how/) / [`isoseq`](https://isoseq.how/) / [`pbfusion`](https://github.com/PacificBiosciences/pbfusion), Rust [`oarfish`](https://github.com/COMBINE-lab/oarfish), [`longcallR`](https://github.com/huangnengCSU/longcallR), [`kallisto`](https://github.com/pachterlab/kallisto), [`salmon`](https://github.com/COMBINE-lab/salmon), [`TRUST4`](https://github.com/liulab-dfci/TRUST4), [Cell Ranger VDJ](https://www.10xgenomics.com/support/software/cell-ranger)
-
-## Quality, Linting, Type Checking & Tests
-
-Every PR and push to `main` is verified across **Python 3.11, 3.12, 3.13, and 3.14** in [`.github/workflows/checks.yml`](.github/workflows/checks.yml):
-
-```bash
-./lint.sh   # ruff check magnetar tests  +  ty check --error-on-warning magnetar
-./test.sh   # pytest unit suite (69 tests covering YAML/DSL, preflight, CRAM/uBAM, consensus, sleuth, runplz 5.0)
+pip install magnetar                  # zero core dependencies (pure Python stdlib)
+pip install "magnetar[runplz]"        # adds runplz>=5.0.0 cloud/HPC execution
+pip install "magnetar[sleuth]"        # adds pirlygenes>=6.5.0 biological gene panels
 ```
 
 ## License
 
-Apache License 2.0.
+Apache License 2.0. See [LICENSE](LICENSE).
