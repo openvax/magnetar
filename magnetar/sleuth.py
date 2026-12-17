@@ -28,6 +28,7 @@ from __future__ import annotations
 import csv
 import importlib
 import json
+import logging
 import math
 import statistics
 from collections import defaultdict
@@ -44,6 +45,9 @@ from .consensus import (
     _pick_tumor_sample_index,
     normalize_allele,
 )
+
+logger = logging.getLogger(__name__)
+_PIRLYGENES_LOOKUP_ERRORS = (AttributeError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError)
 
 SLEUTH_REPORT_SCHEMA = "magnetar.sleuth_report.v1"
 
@@ -225,8 +229,8 @@ def resolve_cancer_type_code(
                 resolved = resolver(raw, strict=False)
                 if isinstance(resolved, str) and resolved.strip():
                     return resolved.strip().upper()
-            except Exception:
-                pass
+            except _PIRLYGENES_LOOKUP_ERRORS as exc:
+                logger.debug("pirlygenes resolve_cancer_type failed for %r: %s", raw, exc)
     return raw.upper()
 
 
@@ -276,8 +280,8 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
                 if parsed_lin:
                     lineage_panels = parsed_lin
                     panel_sources["lineage_panels"] = "pirlygenes:lineage_genes_by_cancer_type"
-        except Exception:
-            pass
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes lineage_genes_by_cancer_type unavailable: %s", exc)
 
     # 2. TME immune & stromal markers
     immune_markers = IMMUNE_MARKERS
@@ -306,8 +310,8 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
             if cleaned_str:
                 stromal_markers = cleaned_str
                 panel_sources["stromal_markers"] = "pirlygenes:tme_marker_gene_names"
-        except Exception:
-            pass
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes tme_marker_gene_names unavailable: %s", exc)
 
     # 3. Hemoglobin / blood contamination markers
     blood_markers = BLOOD_BACKGROUND_MARKERS
@@ -321,8 +325,8 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
                 if cleaned_hb:
                     blood_markers = cleaned_hb
                     panel_sources["blood_background_markers"] = "pirlygenes:hemoglobin_gene_symbols"
-        except Exception:
-            pass
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes hemoglobin_gene_symbols unavailable: %s", exc)
 
     # 4. Normal adult hepatocyte / liver background markers (prefers future pirlygenes#704 panel,
     # otherwise derives from pirlygenes LIHC lineage panel excluding oncofetal AFP)
@@ -339,8 +343,8 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
                     if cleaned_liv:
                         liver_markers = cleaned_liv
                         panel_sources["liver_background_markers"] = "pirlygenes:host_organ_background_panels"
-        except Exception:
-            pass
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes host_organ_background_panels unavailable: %s", exc)
     if panel_sources["liver_background_markers"] == "builtin_fallback" and "LIHC" in lineage_panels:
         adult_liv = tuple(g for g in lineage_panels["LIHC"] if g != "AFP")
         if adult_liv:
@@ -372,8 +376,8 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
             if cleaned_esc:
                 immune_escape = frozenset(cleaned_esc)
                 panel_sources["immune_escape_genes"] = "pirlygenes:gene_set_symbols(MHC1+IFN)"
-        except Exception:
-            pass
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes gene_set_symbols unavailable: %s", exc)
     elif callable(get_data_fn):
         try:
             gs_rows = _iter_table_rows(get_data_fn("gene-sets"))
@@ -392,8 +396,8 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
                 panel_sources["immune_escape_genes"] = "pirlygenes:gene-sets(MHC1+Interferon_response)"
             for cat in _PAN_CANCER_GENE_SET_CATEGORIES:
                 pan_from_gene_sets.update(_clean_symbols(by_cat.get(cat, [])))
-        except Exception:
-            pass
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes gene-sets dataset unavailable: %s", exc)
 
     # 6. Per-cancer expected drivers from cancer-type-genes.csv (reads table directly to avoid
     # pirlygenes#702 missing return in cancer_type_gene_sets())
@@ -412,8 +416,8 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
             if by_ct:
                 expected_drivers = {ct: frozenset(syms) for ct, syms in by_ct.items()}
                 panel_sources["cancer_type_expected_drivers"] = "pirlygenes:cancer-type-genes"
-        except Exception:
-            pass
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes cancer-type-genes dataset unavailable: %s", exc)
 
     pan_drivers = frozenset().union(*expected_drivers.values()) | pan_from_gene_sets | immune_escape
     used_pg = any(v.startswith("pirlygenes:") for v in panel_sources.values())
