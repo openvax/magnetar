@@ -15,15 +15,56 @@ and sequencing format detection (BAM, CRAM, FASTQ, VCF, SRA, PDF, tables)."""
 
 from __future__ import annotations
 
+import os
 import re
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-CLOUD_SCHEMES = frozenset({"s3", "gs", "az", "abfs", "abfss", "http", "https", "ftp"})
-SYNCABLE_OUTPUT_SCHEMES = frozenset({"local", "s3", "gs"})
+CLOUD_SCHEMES = frozenset({"s3", "r2", "gs", "az", "abfs", "abfss", "http", "https", "ftp"})
+SYNCABLE_OUTPUT_SCHEMES = frozenset({"local", "s3", "r2", "gs"})
 SRA_ACCESSION_RE = re.compile(r"^[SED]RR\d{5,}$")
+
+
+def resolve_s3_endpoint_url(uri: str, *, env: Mapping[str, str] | None = None) -> str | None:
+    """Resolve an S3-compatible endpoint URL for ``r2://`` or custom ``s3://`` URIs.
+
+    For ``r2://bucket/key`` (Cloudflare R2), checks ``MAGNETAR_R2_ENDPOINT_URL``,
+    ``R2_ENDPOINT_URL``, ``MAGNETAR_S3_ENDPOINT_URL``, ``AWS_ENDPOINT_URL``, or builds
+    ``https://<CLOUDFLARE_ACCOUNT_ID>.r2.cloudflarestorage.com`` when ``CLOUDFLARE_ACCOUNT_ID``
+    is set. For ``s3://``, returns ``MAGNETAR_S3_ENDPOINT_URL`` or ``AWS_ENDPOINT_URL`` if set.
+    """
+    environ = os.environ if env is None else env
+    low = str(uri or "").strip().lower()
+    if low.startswith("r2://"):
+        for key in ("MAGNETAR_R2_ENDPOINT_URL", "R2_ENDPOINT_URL", "MAGNETAR_S3_ENDPOINT_URL", "AWS_ENDPOINT_URL"):
+            val = (environ.get(key) or "").strip()
+            if val:
+                return val
+        acct = (environ.get("CLOUDFLARE_ACCOUNT_ID") or environ.get("R2_ACCOUNT_ID") or "").strip()
+        if acct:
+            return f"https://{acct}.r2.cloudflarestorage.com"
+        return None
+    if low.startswith("s3://"):
+        for key in ("MAGNETAR_S3_ENDPOINT_URL", "AWS_ENDPOINT_URL"):
+            val = (environ.get(key) or "").strip()
+            if val:
+                return val
+    return None
+
+
+def is_cloudflare_r2_uri(uri: str | None) -> bool:
+    """Return True for ``r2://`` URIs or Cloudflare R2 HTTPS endpoints (``*.r2.dev`` / ``*.r2.cloudflarestorage.com``)."""
+    if not uri:
+        return False
+    low = str(uri).strip().lower()
+    if low.startswith("r2://"):
+        return True
+    parsed = urlparse(low)
+    host = (parsed.hostname or "").lower()
+    return host.endswith((".r2.dev", ".r2.cloudflarestorage.com"))
 
 
 def expand_sra_accession(uri_or_accession: str) -> str:
@@ -151,7 +192,7 @@ class OutputLocation:
             raise ValueError("Output location must be non-empty")
         parsed = urlparse(raw)
         scheme = (parsed.scheme or "").lower()
-        if scheme in ("s3", "gs"):
+        if scheme in ("s3", "r2", "gs"):
             if not parsed.netloc:
                 raise ValueError(f"Cloud output URI {raw!r} is missing a bucket name")
             staging = (
@@ -168,7 +209,7 @@ class OutputLocation:
             )
         if scheme and scheme != "file":
             raise ValueError(
-                f"Unsupported output scheme {scheme!r} in {raw!r}; use a local path, s3://..., or gs://..."
+                f"Unsupported output scheme {scheme!r} in {raw!r}; use a local path, s3://..., r2://..., or gs://..."
             )
         local_path = parsed.path if scheme == "file" else raw
         resolved = str(Path(local_path).expanduser().resolve())
@@ -182,7 +223,7 @@ class OutputLocation:
 
     @property
     def is_cloud(self) -> bool:
-        return self.scheme in ("s3", "gs")
+        return self.scheme in ("s3", "r2", "gs")
 
     @property
     def cloud_uri(self) -> str | None:

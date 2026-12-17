@@ -947,12 +947,14 @@ def sleuth_bulk_rna(
     gene_expression_tsv: str | Path | None = None,
     trufflepig_path: str | Path | None = None,
     annotated_cancer_type: str | None = None,
+    specimen_type: str = "tissue",
     gene_panels: SleuthGenePanels | None = None,
 ) -> tuple[dict[str, Any], list[SleuthFinding]]:
     """Audit bulk RNA lineage identity, organ contamination, MHC/APM health, and Trufflepig deconvolution."""
     panels = gene_panels or load_sleuth_gene_panels()
+    spec_type = str(specimen_type or "tissue").strip().lower().replace("-", "_")
     findings: list[SleuthFinding] = []
-    result: dict[str, Any] = {"gene_list_source": panels.source}
+    result: dict[str, Any] = {"gene_list_source": panels.source, "specimen_type": spec_type}
     ann_ct = resolve_cancer_type_code(annotated_cancer_type) if annotated_cancer_type else None
 
     tp_summary: dict[str, Any] = {}
@@ -1023,6 +1025,34 @@ def sleuth_bulk_rna(
                     detail="Blood contamination can reduce effective tumor RNA transcript depth for Isovar.",
                 )
             )
+
+        # Cell-line TME expectation check (e.g. COLO829 purity ~1.0, near-zero immune/stroma expected)
+        if spec_type == "cell_line":
+            if imm_sc < 2.5 and str_sc < 2.5:
+                findings.append(
+                    SleuthFinding(
+                        severity="PASS",
+                        category="specimen_context",
+                        code="CELL_LINE_PURE_PROFILE",
+                        summary=(
+                            f"Near-zero immune ({imm_sc:.2f}) and stromal ({str_sc:.2f}) TME expression "
+                            "matches expected pure cell-line profile (purity ~1.0)."
+                        ),
+                    )
+                )
+            else:
+                findings.append(
+                    SleuthFinding(
+                        severity="WARN",
+                        category="specimen_context",
+                        code="CELL_LINE_UNEXPECTED_TME",
+                        summary=(
+                            f"Unexpected immune ({imm_sc:.2f}) or stromal ({str_sc:.2f}) TME signal "
+                            "in a sample annotated as cell_line."
+                        ),
+                        detail="Verify sample label (possible tissue biopsy swapped with cell line or feeder contamination).",
+                    )
+                )
 
         # MHC Class I / APM silencing check
         core_apm_vals = [sym_tpm[g] for g in ("HLA-A", "HLA-B", "HLA-C", "B2M") if g in sym_tpm]
@@ -1179,6 +1209,7 @@ def run_holistic_sleuth(
     *,
     sample: str = "patient",
     annotated_cancer_type: str | None = None,
+    specimen_type: str = "tissue",
     germline_vcfs: Mapping[str, str | Path] | None = None,
     assay_somatic_vcfs: Mapping[str, str | Path] | None = None,
     site_vcfs: Mapping[str, str | Path] | None = None,
@@ -1217,6 +1248,7 @@ def run_holistic_sleuth(
             gene_expression_tsv=gene_expression_tsv,
             trufflepig_path=trufflepig_path,
             annotated_cancer_type=resolved_ct,
+            specimen_type=specimen_type,
             gene_panels=panels,
         )
         all_findings.extend(rna_findings)

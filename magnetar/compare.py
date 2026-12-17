@@ -32,6 +32,7 @@ from .consensus import (
 )
 
 COMPARE_REPORT_SCHEMA = "magnetar.run_comparison.v1"
+TRUTH_BENCHMARK_SCHEMA = "magnetar.truth_benchmark.v1"
 
 
 def _pearson(xs: list[float], ys: list[float]) -> float | None:
@@ -371,4 +372,158 @@ def compare_pipeline_runs(
         expression_metrics=expr_metrics,
         hla_metrics=hla_metrics,
         notes=tuple(notes),
+    )
+
+
+def _load_bed_intervals(bed_path: Path) -> dict[str, list[tuple[int, int]]]:
+    """Load 0-based half-open BED intervals per chromosome (converted to 1-based inclusive)."""
+    intervals: dict[str, list[tuple[int, int]]] = {}
+    with _open_vcf_text(bed_path) as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "track", "browser")):
+                continue
+            cols = stripped.split("\t")
+            if len(cols) < 3:
+                cols = stripped.split()
+            if len(cols) < 3:
+                continue
+            try:
+                start = int(cols[1]) + 1
+                end = int(cols[2])
+            except ValueError:
+                continue
+            intervals.setdefault(cols[0], []).append((start, end))
+    return intervals
+
+
+def _in_bed_intervals(chrom: str, pos: int, intervals: dict[str, list[tuple[int, int]]]) -> bool:
+    return any(start <= pos <= end for start, end in intervals.get(chrom, ()))
+
+
+@dataclass(frozen=True)
+class TruthBenchmarkReport:
+    """Precision / recall / F1 benchmark of a called VCF against a truth set (e.g. COLO829 NYGC/Valle-Inclan)."""
+
+    label: str
+    variant_class: str  # "snv_indel" | "sv"
+    called_vcf: str
+    truth_vcf: str
+    truth_regions_bed: str | None
+    tp: int
+    fp: int
+    fn: int
+    precision: float
+    recall: float
+    f1: float
+    called_total: int
+    truth_total: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": TRUTH_BENCHMARK_SCHEMA,
+            **asdict(self),
+        }
+
+    def render_markdown(self) -> str:
+        lines = [
+            f"# Magnetar Truth-Set Benchmark — `{self.label}` ({self.variant_class})",
+            "",
+            f"- **Called VCF:** `{self.called_vcf}`",
+            f"- **Truth VCF:** `{self.truth_vcf}`",
+        ]
+        if self.truth_regions_bed:
+            lines.append(f"- **High-confidence BED:** `{self.truth_regions_bed}`")
+        lines.extend([
+            "",
+            "| TP | FP | FN | Precision | Recall | F1 |",
+            "|---:|---:|---:|---:|---:|---:|",
+            f"| {self.tp} | {self.fp} | {self.fn} | {self.precision:.4f} | {self.recall:.4f} | {self.f1:.4f} |",
+            "",
+        ])
+        return "\n".join(lines)
+
+
+def benchmark_against_truth(
+    called_vcf: str | Path,
+    truth_vcf: str | Path,
+    *,
+    truth_regions_bed: str | Path | None = None,
+    is_sv: bool = False,
+    slop_bp: int = 500,
+    label: str = "called",
+) -> TruthBenchmarkReport:
+    """Score a called somatic SNV/indel or SV VCF against a reference truth set (e.g. COLO829)."""
+    c_path = Path(called_vcf).expanduser().resolve()
+    t_path = Path(truth_vcf).expanduser().resolve()
+    if not c_path.is_file():
+        raise FileNotFoundError(f"Called VCF not found: {c_path}")
+    if not t_path.is_file():
+        raise FileNotFoundError(f"Truth VCF not found: {t_path}")
+
+    bed_intervals: dict[str, list[tuple[int, int]]] | None = None
+    bed_str: str | None = None
+    if truth_regions_bed is not None:
+        bed_p = Path(truth_regions_bed).expanduser().resolve()
+        if not bed_p.is_file():
+            raise FileNotFoundError(f"Truth regions BED not found: {bed_p}")
+        bed_intervals = _load_bed_intervals(bed_p)
+        bed_str = str(bed_p)
+
+    if not is_sv:
+        called_keys = set(_load_snv_vafs([c_path]))
+        truth_keys = set(_load_snv_vafs([t_path]))
+        if bed_intervals is not None:
+            called_keys = {k for k in called_keys if _in_bed_intervals(k[0], k[1], bed_intervals)}
+            truth_keys = {k for k in truth_keys if _in_bed_intervals(k[0], k[1], bed_intervals)}
+        tp = len(called_keys & truth_keys)
+        fp = len(called_keys - truth_keys)
+        fn = len(truth_keys - called_keys)
+        called_total = len(called_keys)
+        truth_total = len(truth_keys)
+        vclass = "snv_indel"
+    else:
+        called_svs = _load_sv_events([c_path])
+        truth_svs = _load_sv_events([t_path])
+        if bed_intervals is not None:
+            called_svs = [e for e in called_svs if _in_bed_intervals(e[0], e[1], bed_intervals)]
+            truth_svs = [e for e in truth_svs if _in_bed_intervals(e[0], e[1], bed_intervals)]
+        matched_t: set[int] = set()
+        tp = 0
+        for cc, cp, ct, ce, cmc, cmp_pos in called_svs:
+            for idx, (tc, tp_pos, tt, te, tmc, tmp_pos) in enumerate(truth_svs):
+                if idx in matched_t or cc != tc or ct != tt or abs(cp - tp_pos) > slop_bp:
+                    continue
+                if ct == "BND" and cmc and tmc and (
+                    cmc != tmc or (cmp_pos is not None and tmp_pos is not None and abs(cmp_pos - tmp_pos) > slop_bp)
+                ):
+                    continue
+                if ct != "BND" and ce is not None and te is not None and abs(ce - te) > slop_bp:
+                    continue
+                matched_t.add(idx)
+                tp += 1
+                break
+        fp = len(called_svs) - tp
+        fn = len(truth_svs) - tp
+        called_total = len(called_svs)
+        truth_total = len(truth_svs)
+        vclass = "sv"
+
+    prec = round(tp / (tp + fp), 4) if (tp + fp) else 1.0
+    rec = round(tp / (tp + fn), 4) if (tp + fn) else 1.0
+    f1 = round((2.0 * prec * rec) / (prec + rec), 4) if (prec + rec) else 0.0
+    return TruthBenchmarkReport(
+        label=label,
+        variant_class=vclass,
+        called_vcf=str(c_path),
+        truth_vcf=str(t_path),
+        truth_regions_bed=bed_str,
+        tp=tp,
+        fp=fp,
+        fn=fn,
+        precision=prec,
+        recall=rec,
+        f1=f1,
+        called_total=called_total,
+        truth_total=truth_total,
     )

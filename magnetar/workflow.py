@@ -34,7 +34,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .manifest import PatientManifest
+from .manifest import PatientManifest, load_patient_manifest
 from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS
 from .tcrsift_bridge import normalize_tcrsift_context
 
@@ -451,6 +451,92 @@ class Pipeline:
         return render_multicontainer_runplz_script(self.build())
 
 
+@dataclass(frozen=True)
+class PipelineTemplate:
+    """Reusable, patient-agnostic pipeline configuration compiled dynamically over variable manifests.
+
+    Define your cluster/GPU/mirror policy once, then compile against any number of patient
+    manifests with varying numbers of sites, timepoints, and sequencing modalities::
+
+        template = PipelineTemplate(backend="slurm", use_gpu=True, mirror="r2")
+        wf = template.compile("manifests/colo829.json", output="/shared/COLO829")
+    """
+
+    backend: str = "slurm"
+    use_gpu: bool = False
+    gpu_model: str = "L4"
+    use_parabricks_gpu_rna: bool = False
+    mirror: str | None = None
+    include_hifiasm_minisv: bool = False
+    scrna_quantifier: str = "simpleaf"
+    vdj_caller: str = "cellranger-vdj"
+    include_cellsnp_lite: bool = False
+    slurm_partition: str | None = None
+    slurm_gpu_partition: str | None = None
+    slurm_host: str | None = None
+    slurm_runtime: str = "apptainer"
+    gcp_project: str | None = None
+    gcp_zone: str | None = None
+    modal_volume: str | None = None
+    shared_fs_root: str | None = None
+
+    def runtime_config(self) -> BackendRuntimeConfig:
+        return BackendRuntimeConfig(
+            backend=self.backend,
+            slurm_partition=self.slurm_partition,
+            slurm_gpu_partition=self.slurm_gpu_partition,
+            slurm_host=self.slurm_host,
+            slurm_runtime=self.slurm_runtime,
+            gcp_project=self.gcp_project,
+            gcp_zone=self.gcp_zone,
+            modal_volume=self.modal_volume,
+            shared_fs_root=self.shared_fs_root,
+            use_gpu=self.use_gpu,
+            gpu_model=self.gpu_model,
+        )
+
+    def compile(
+        self,
+        manifest_or_path: PatientManifest | str | Path,
+        *,
+        output: str | None = None,
+        mirror: str | None = None,
+    ) -> WorkflowSpec:
+        """Compile this reusable template dynamically against any patient manifest."""
+        manifest = (
+            manifest_or_path
+            if isinstance(manifest_or_path, PatientManifest)
+            else load_patient_manifest(manifest_or_path)
+        )
+        out_uri = output or f"./magnetar_out/{manifest.patient_id}"
+        return compile_manifest_to_workflow(
+            manifest,
+            output=out_uri,
+            runtime=self.runtime_config(),
+            include_hifiasm_minisv=self.include_hifiasm_minisv,
+            scrna_quantifier=self.scrna_quantifier,
+            vdj_caller=self.vdj_caller,
+            include_cellsnp_lite=self.include_cellsnp_lite,
+            mirror=mirror if mirror is not None else self.mirror,
+            use_parabricks_gpu_rna=self.use_parabricks_gpu_rna,
+        )
+
+    def compile_cohort(
+        self,
+        manifests: Sequence[PatientManifest | str | Path],
+        *,
+        output_root: str = "./magnetar_cohort_out",
+        mirror: str | None = None,
+    ) -> list[WorkflowSpec]:
+        """Compile a variable cohort of patient manifests into one WorkflowSpec per patient."""
+        root_clean = output_root.rstrip("/")
+        specs: list[WorkflowSpec] = []
+        for item in manifests:
+            m = item if isinstance(item, PatientManifest) else load_patient_manifest(item)
+            specs.append(self.compile(m, output=f"{root_clean}/{m.patient_id}", mirror=mirror))
+        return specs
+
+
 def compile_manifest_to_workflow(
     manifest: PatientManifest,
     *,
@@ -461,16 +547,23 @@ def compile_manifest_to_workflow(
     scrna_quantifier: str = "simpleaf",
     vdj_caller: str = "cellranger-vdj",
     include_cellsnp_lite: bool = False,
+    mirror: str | None = None,
+    use_parabricks_gpu_rna: bool = False,
 ) -> WorkflowSpec:
     """Compile a multi-modality :class:`PatientManifest` into a multi-container :class:`WorkflowSpec` DAG.
 
-    Each modality gets right-sized containers and realistic RAM ceilings:
-    - GPU nodes only for stages with real 10-60x GPU wins (Parabricks ``fq2bam``, ``deepsomatic``, ``clairs``)
+    Dynamically adapts to variable numbers of sites, timepoints, aliquots, and sequencing
+    modalities without hardcoding patient IDs:
+    - GPU nodes only for stages with real 5-30x GPU wins (Parabricks ``fq2bam`` / ``minimap2`` /
+      opt-in ``rna_fq2bam``, ``deepsomatic``, ``clairs``)
     - Chromosome-scattered ``mutect2`` on CPU so WGS never hits 24-36h single-threaded runtimes
     - Lightweight Rust ``simpleaf`` (~8 GB) or opt-in ``STARsolo`` + ``cellsnp-lite`` for 10x scRNA
     - PacBio Kinnex ``skera`` -> isolated 80 GB ``isoseq`` -> parallel ``pbfusion`` + ``oarfish`` + ``longcallR``
     - Paired 10x V(D)J + GEX TIL / T-cell repertoire pipeline converging into ``tcrsift`` when present
+    - Optional truth-set benchmarking when ``truth_somatic_vcf`` / ``truth_sv_vcf`` are provided
     """
+    if mirror:
+        manifest = manifest.with_mirror(mirror)
     sc_quant = str(scrna_quantifier or "simpleaf").strip().lower()
     if sc_quant not in ("simpleaf", "starsolo"):
         raise ValueError(f"Unknown scrna_quantifier {scrna_quantifier!r}; choose 'simpleaf' or 'starsolo'.")
@@ -495,8 +588,15 @@ def compile_manifest_to_workflow(
         manifest.dna_pairs(),
         key=lambda item: (0 if item[1].assay_type == "wgs" and not item[1].is_long_read else (1 if not item[1].is_long_read else 2)),
     )
+    mod_key_counts: dict[str, int] = defaultdict(int)
+    for mod_key, _, _ in ordered_dna_pairs:
+        mod_key_counts[mod_key] += 1
+
     for mod_key, tum, norm in ordered_dna_pairs:
-        mod_slug = _slug_id(mod_key)
+        # Disambiguate multi-site / multi-timepoint / multi-replicate tumor assays of the same modality
+        mod_slug = _slug_id(f"{mod_key}_{tum.assay_id}") if mod_key_counts[mod_key] > 1 else _slug_id(mod_key)
+        tum_f1_str = ",".join(tum.all_fastq_1)
+        norm_f1_str = ",".join(norm.all_fastq_1) if norm else ""
         need_align = bool((tum.fastq_1 and not tum.bam) or (norm and norm.fastq_1 and not norm.bam))
         aln_stage_id: str | None = None
 
@@ -504,6 +604,7 @@ def compile_manifest_to_workflow(
             # --- Short-read DNA (Illumina WES or WGS) ---
             if need_align:
                 aln_stage_id = f"align_{mod_slug}"
+                lane_note = f" ({len(tum.all_fastq_1)} lanes)" if len(tum.all_fastq_1) > 1 else ""
                 if rt.use_gpu:
                     stages.append(
                         StageSpec(
@@ -512,10 +613,10 @@ def compile_manifest_to_workflow(
                             modality=mod_key,
                             container_image=_container_for("parabricks"),
                             resources=ResourceProfile(min_cpu=16, min_memory_gb=32, gpu=rt.gpu_model, timeout_seconds=7200),
-                            inputs={"tumor_r1": tum.fastq_1 or "", "normal_r1": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
+                            inputs={"tumor_r1": tum_f1_str, "normal_r1": norm_f1_str, "ref": ref_fa},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
                             command_template=("pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", "{tumor_r1}", "--out-bam", "{tumor_bam}"),
-                            notes="GPU-accelerated Illumina alignment + sort + markdup (NVIDIA Clara Parabricks).",
+                            notes=f"GPU-accelerated Illumina alignment + sort + markdup (NVIDIA Clara Parabricks){lane_note}.",
                         )
                     )
                 else:
@@ -526,10 +627,10 @@ def compile_manifest_to_workflow(
                             modality=mod_key,
                             container_image=_container_for("bwa-mem2"),
                             resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=28800),
-                            inputs={"tumor_r1": tum.fastq_1 or "", "normal_r1": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
+                            inputs={"tumor_r1": tum_f1_str, "normal_r1": norm_f1_str, "ref": ref_fa},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
                             command_template=("bwa-mem2", "mem", "-t", "{cpus}", "{ref}", "{tumor_r1}"),
-                            notes="Battle-tested short-read DNA alignment (bwa-mem2).",
+                            notes=f"Battle-tested short-read DNA alignment (bwa-mem2){lane_note}.",
                         )
                     )
 
@@ -814,19 +915,40 @@ def compile_manifest_to_workflow(
             rna_bam_ref = rna.bam or f"{mod_slug}/star.Aligned.sortedByCoord.out.bam"
             if rna.fastq_1 and not rna.bam:
                 star_id = f"star_{mod_slug}"
-                stages.append(
-                    StageSpec(
-                        stage_id=star_id,
-                        tool="star",
-                        modality=rna.modality_key,
-                        container_image=_container_for("star"),
-                        resources=ResourceProfile(min_cpu=16, min_memory_gb=36, timeout_seconds=7200),
-                        inputs={"rna_r1": rna.fastq_1, "rna_r2": rna.fastq_2 or "", "gtf": gtf},
-                        outputs={"rna_bam": rna_bam_ref},
-                        command_template=("STAR", "--twopassMode", "Basic", "--chimSegmentMin", "12"),
-                        notes="2-pass chimeric STAR alignment for Isovar + Arriba.",
+                rna_r1_in = ",".join(rna.all_fastq_1)
+                rna_r2_in = ",".join(rna.all_fastq_2)
+                if rt.use_gpu and use_parabricks_gpu_rna:
+                    stages.append(
+                        StageSpec(
+                            stage_id=star_id,
+                            tool="parabricks",
+                            modality=rna.modality_key,
+                            container_image=_container_for("parabricks"),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=36, gpu=rt.gpu_model, timeout_seconds=3600),
+                            inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "ref": ref_fa, "gtf": gtf},
+                            outputs={"rna_bam": rna_bam_ref},
+                            command_template=(
+                                "pbrun", "rna_fq2bam", "--in-fq", "{rna_r1}", "{rna_r2}",
+                                "--ref", "{ref}", "--out-bam", "{rna_bam}",
+                                "--chimSegmentMin", "12",
+                            ),
+                            notes="GPU-accelerated Parabricks 4.6 rna_fq2bam (STAR + chimeric reads for Arriba).",
+                        )
                     )
-                )
+                else:
+                    stages.append(
+                        StageSpec(
+                            stage_id=star_id,
+                            tool="star",
+                            modality=rna.modality_key,
+                            container_image=_container_for("star"),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=36, timeout_seconds=7200),
+                            inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "gtf": gtf},
+                            outputs={"rna_bam": rna_bam_ref},
+                            command_template=("STAR", "--twopassMode", "Basic", "--chimSegmentMin", "12"),
+                            notes="2-pass chimeric STAR alignment (Pass 1 streams via tee-FIFO when remote) for Isovar + Arriba.",
+                        )
+                    )
             preferred_sv = next((sid for sid in sv_stage_ids if "severus" in sid or "minisv" in sid), sv_stage_ids[0] if sv_stage_ids else None)
             arriba_deps = tuple(d for d in (star_id, preferred_sv) if d)
             arriba_id = f"arriba_{mod_slug}"
@@ -1161,6 +1283,38 @@ def compile_manifest_to_workflow(
         )
     )
 
+    # Optional truth-set benchmark convergence stage (e.g. COLO829 NYGC / Valle-Inclan truth set)
+    if manifest.truth_somatic_vcf or manifest.truth_sv_vcf:
+        bench_inputs: dict[str, str] = {"output_root": output}
+        if manifest.truth_somatic_vcf:
+            bench_inputs["truth_somatic_vcf"] = manifest.truth_somatic_vcf
+        if manifest.truth_sv_vcf:
+            bench_inputs["truth_sv_vcf"] = manifest.truth_sv_vcf
+        if manifest.truth_regions_bed:
+            bench_inputs["truth_regions_bed"] = manifest.truth_regions_bed
+        primary_truth = manifest.truth_somatic_vcf or manifest.truth_sv_vcf or ""
+        bench_cmd: list[str] = [
+            "magnetar", "benchmark", "{output_root}/consensus/" + f"{manifest.patient_id}.consensus.somatic_snv_indel.vcf",
+            primary_truth,
+            "--label", manifest.patient_id,
+        ]
+        if manifest.truth_regions_bed:
+            bench_cmd.extend(["--regions-bed", "{truth_regions_bed}"])
+        stages.append(
+            StageSpec(
+                stage_id="benchmark_truth",
+                tool="assemble",
+                modality="benchmark",
+                container_image=_container_for("assemble"),
+                resources=ResourceProfile(min_cpu=2, min_memory_gb=4, timeout_seconds=1800),
+                depends_on=("assemble_vaxrank",),
+                inputs=bench_inputs,
+                outputs={"benchmark_json": f"{manifest.patient_id}.truth_benchmark.json"},
+                command_template=tuple(bench_cmd),
+                notes="Score somatic SNV/indel & SV calls against patient benchmark truth set (e.g. COLO829).",
+            )
+        )
+
     return WorkflowSpec(
         name=f"magnetar-{_slug_id(manifest.patient_id)}",
         patient_id=manifest.patient_id,
@@ -1168,7 +1322,13 @@ def compile_manifest_to_workflow(
         output_uri=output,
         stages=tuple(stages),
         runtime=rt,
-        metadata={"modalities": list(manifest.modalities()), "cancer_type": manifest.cancer_type},
+        metadata={
+            "modalities": list(manifest.modalities()),
+            "cancer_type": manifest.cancer_type,
+            "specimen_type": manifest.specimen_type,
+            "mirror": mirror,
+            "has_truth_set": bool(manifest.truth_somatic_vcf or manifest.truth_sv_vcf),
+        },
     )
 
 
