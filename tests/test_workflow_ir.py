@@ -331,7 +331,9 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
 
     fake_runplz.App = _FakeApp  # type: ignore[attr-defined]
     fake_runplz.Image = _FakeImage  # type: ignore[attr-defined]
+    fake_runplz.Retries = lambda *args, **kwargs: (args, kwargs)  # type: ignore[attr-defined]
     fake_runplz.SlurmConfig = lambda **kw: kw  # type: ignore[attr-defined]
+    fake_runplz.gather = lambda futs: list(futs)  # type: ignore[attr-defined]
 
     script_file = tmp_path / "pt_dsl_workflow.py"
     script_file.write_text(script, encoding="utf-8")

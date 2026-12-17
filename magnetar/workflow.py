@@ -72,6 +72,7 @@ class ResourceProfile:
     gpu: str | None = None
     min_gpus: int = 1
     min_disk_gb: int | None = None
+    local_nvme_gb: int | None = None
     timeout_seconds: int = 7200
 
     def __post_init__(self) -> None:
@@ -89,6 +90,8 @@ class ResourceProfile:
             raise ValueError(f"timeout_seconds must be >= 60; got {self.timeout_seconds!r}")
         if self.min_disk_gb is not None and (isinstance(self.min_disk_gb, bool) or self.min_disk_gb < 1):
             raise ValueError(f"min_disk_gb must be >= 1; got {self.min_disk_gb!r}")
+        if self.local_nvme_gb is not None and (isinstance(self.local_nvme_gb, bool) or self.local_nvme_gb < 1):
+            raise ValueError(f"local_nvme_gb must be >= 1; got {self.local_nvme_gb!r}")
 
     @property
     def uses_gpu(self) -> bool:
@@ -108,6 +111,7 @@ class ResourceProfile:
             gpu=payload.get("gpu"),
             min_gpus=int(payload.get("min_gpus", 1)),
             min_disk_gb=int(payload["min_disk_gb"]) if payload.get("min_disk_gb") is not None else None,
+            local_nvme_gb=int(payload["local_nvme_gb"]) if payload.get("local_nvme_gb") is not None else None,
             timeout_seconds=int(payload.get("timeout_seconds", 7200)),
         )
 
@@ -474,6 +478,7 @@ class Pipeline:
         gpu: str | None = None,
         min_gpus: int = 1,
         disk_gb: int | None = None,
+        local_nvme_gb: int | None = None,
         timeout: int = 7200,
         scatter_by: str | None = None,
         scatter_items: Sequence[str] = (),
@@ -497,6 +502,7 @@ class Pipeline:
                     gpu=gpu,
                     min_gpus=min_gpus,
                     min_disk_gb=disk_gb,
+                    local_nvme_gb=local_nvme_gb,
                     timeout_seconds=timeout,
                 ),
                 depends_on=tuple(after),
@@ -1648,6 +1654,17 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         cleanup_after_wave[last_consumer_wave].append(st.stage_id)
 
     fn_blocks: list[str] = []
+    uses_retries_obj = any(st.retries > 0 for st in spec.stages)
+    if uses_retries_obj:
+        config_imports.append("Retries")
+    uses_spawn_gather = any(
+        len([s for s in wave if not s.is_scattered]) > 1
+        or (any(not s.is_scattered for s in wave) and any(s.is_scattered for s in wave))
+        for wave in waves
+    )
+    if uses_spawn_gather:
+        config_imports.append("gather")
+
     for st in spec.stages:
         dec_args = [
             f"image=Image.from_registry({st.container_image!r})",
@@ -1655,6 +1672,10 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
             f"min_memory={st.resources.min_memory_gb!r}",
             f"timeout={st.resources.timeout_seconds!r}",
         ]
+        if st.resources.min_disk_gb:
+            dec_args.append(f"min_disk={st.resources.min_disk_gb!r}")
+        if st.resources.local_nvme_gb:
+            dec_args.append(f"local_nvme_gb={st.resources.local_nvme_gb!r}")
         if st.resources.uses_gpu:
             if st.resources.gpu:
                 dec_args.append(f"gpu={st.resources.gpu!r}")
@@ -1665,8 +1686,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         else:
             dec_args.append("gpu=None")
         if st.retries > 0:
-            dec_args.append(f"retries={st.retries!r}")
-            dec_args.append("retry_memory_multiplier=2.0")
+            dec_args.append(f"retries=Retries({st.retries!r}, memory_multiplier=2.0, timeout_multiplier=1.5)")
         if rt.backend == "slurm" and st.resources.uses_gpu and rt.slurm_gpu_partition:
             dec_args.append(f'backend_config={{"slurm": {{"partition": {rt.slurm_gpu_partition!r}}}}}')
         if rt.backend == "modal" and rt.modal_volume:
@@ -1724,12 +1744,25 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     dispatch_lines: list[str] = []
     for wave_idx, wave in enumerate(waves):
         dispatch_lines.append(f"    # --- Wave {wave_idx + 1} ---")
-        for st in wave:
-            if st.is_scattered:
+        non_scattered = [st for st in wave if not st.is_scattered]
+        scattered = [st for st in wave if st.is_scattered]
+        concurrent_spawn = len(non_scattered) > 1 or (bool(non_scattered) and bool(scattered))
+        if concurrent_spawn:
+            fut_var = f"wave_{wave_idx + 1}_futures"
+            dispatch_lines.append(f"    {fut_var} = [")
+            for st in non_scattered:
+                dispatch_lines.append(f"        stage_{st.stage_id}.spawn(),")
+            dispatch_lines.append("    ]")
+            for st in scattered:
                 retry_kw = f", retries={st.retries!r}" if st.retries > 0 else ""
                 dispatch_lines.append(f"    stage_{st.stage_id}.map({list(st.scatter_items)!r}{retry_kw})")
-            else:
+            dispatch_lines.append(f"    gather({fut_var})")
+        else:
+            for st in non_scattered:
                 dispatch_lines.append(f"    stage_{st.stage_id}.remote()")
+            for st in scattered:
+                retry_kw = f", retries={st.retries!r}" if st.retries > 0 else ""
+                dispatch_lines.append(f"    stage_{st.stage_id}.map({list(st.scatter_items)!r}{retry_kw})")
         for done_stage_id in cleanup_after_wave.get(wave_idx, ()):
             dispatch_lines.append(f"    cleanup_temp_outputs({done_stage_id!r})")
 

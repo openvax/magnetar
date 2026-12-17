@@ -125,6 +125,7 @@ _TASK_OVERRIDE_KEYS = frozenset({
     "gpu",
     "min_gpus",
     "disk_gb",
+    "local_nvme_gb",
     "timeout",
     "image",
     "retries",
@@ -689,6 +690,7 @@ class Task:
         gpu: str | bool | None = None,
         min_gpus: int = 1,
         disk_gb: int | None = None,
+        local_nvme_gb: int | None = None,
         timeout: int = 7200,
         image: str | None = None,
         retries: int = 0,
@@ -708,6 +710,7 @@ class Task:
         self.gpu = gpu
         self.min_gpus = min_gpus
         self.disk_gb = disk_gb
+        self.local_nvme_gb = local_nvme_gb
         self.timeout = timeout
         self.image = image
         self.retries = retries
@@ -876,6 +879,7 @@ class Task:
                 gpu=resolved_gpu,
                 min_gpus=int(overrides.get("min_gpus", self.min_gpus)),
                 min_disk_gb=overrides.get("disk_gb", self.disk_gb),
+                local_nvme_gb=overrides.get("local_nvme_gb", self.local_nvme_gb),
                 timeout_seconds=int(overrides.get("timeout", self.timeout)),
             ),
             depends_on=tuple(dict.fromkeys(deps)),
@@ -974,6 +978,7 @@ def task(
     gpu: str | bool | None = None,
     min_gpus: int = 1,
     disk_gb: int | None = None,
+    local_nvme_gb: int | None = None,
     timeout: int = 7200,
     image: str | None = None,
     retries: int = 0,
@@ -994,6 +999,7 @@ def task(
     gpu: str | bool | None = None,
     min_gpus: int = 1,
     disk_gb: int | None = None,
+    local_nvme_gb: int | None = None,
     timeout: int = 7200,
     image: str | None = None,
     retries: int = 0,
@@ -1021,6 +1027,7 @@ def task(
             gpu=gpu,
             min_gpus=min_gpus,
             disk_gb=disk_gb,
+            local_nvme_gb=local_nvme_gb,
             timeout=timeout,
             image=image,
             retries=retries,
