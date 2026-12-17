@@ -1,0 +1,78 @@
+{
+  "schema": "openvax2.purity_evidence.v1",
+  "schema_version": 1,
+  "specimen_id": "SPEC-SYN-002",
+  "estimates": [
+    {
+      "estimate_id": "trufflepig_rna_bulk_01",
+      "specimen": {
+        "specimen_id": "SPEC-SYN-002",
+        "aliquot_id": "ALQ-RNA-002",
+        "fraction": "unsorted_bulk",
+        "collection_timepoint": "baseline",
+        "anatomic_region": "liver_met_seg6",
+        "patient_id": "PT-SYN-002",
+        "preservation": "ffpe"
+      },
+      "assay": "rna_bulk",
+      "modality": "rna",
+      "quantity": "rna_tumor_content_estimate",
+      "units": "fraction_of_rna_reference_calibrated",
+      "point_estimate": 0.44,
+      "uncertainty": {
+        "status": "interval",
+        "lower": 0.31,
+        "upper": 0.58,
+        "interval_type": "random_effects_interval",
+        "confidence_level": 0.95,
+        "is_calibrated_ci": false,
+        "notes": "Trufflepig logit-space DerSimonian-Laird fusion interval across expression components; widened for FFPE degradation."
+      },
+      "method": {
+        "name": "trufflepig",
+        "version": "0.14.0",
+        "calibration_reference": "TCGA:LUAD",
+        "fallback_path": "signature+lineage+estimate",
+        "components": {
+          "signature": {
+            "purity": 0.46,
+            "lower": 0.34,
+            "upper": 0.57,
+            "stability": 0.88
+          },
+          "lineage": {
+            "purity": 0.41,
+            "lower": 0.29,
+            "upper": 0.54,
+            "stability": 0.82
+          },
+          "estimate_purity": 0.45,
+          "integration_source": "random_effects_logit"
+        }
+      },
+      "qc": {
+        "status": "warn",
+        "flags": [
+          "ffpe_degraded"
+        ],
+        "caveats": [
+          "RNA-derived tumor content reflects transcriptional activity and reference calibration, not nuclear DNA cell fraction."
+        ]
+      },
+      "source": {
+        "uri": "s3://synthetic-cohort/SPEC-SYN-002/trufflepig/purity_result.json",
+        "format": "trufflepig.purity.json",
+        "sha256": "2222222222222222222222222222222222222222222222222222222222222222",
+        "generated_at": "2026-12-16T00:00:00Z",
+        "producer": "trufflepig"
+      },
+      "notes": [
+        "DNA CCF consumers must require explicit allow_rna_proxy=True and inspect CCF sensitivity across [0.31, 0.58]."
+      ]
+    }
+  ],
+  "conflicts": [],
+  "notes": [
+    "RNA-only synthetic example with no matched DNA purity caller."
+  ]
+}

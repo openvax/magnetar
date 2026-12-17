@@ -1,0 +1,2720 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Modular CPU-only ``runplz`` and local script renderer/executor for ``magnetar``.
+
+Supports BAM and CRAM inputs across local, HTTP/HTTPS, S3, GCS, and SRA URIs,
+and direct cloud output synchronization (``s3://`` and ``gs://``) from remote workers.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .assemble import (
+    AssembledVaxrankInputs,
+    assemble_vaxrank_inputs,
+    build_vaxrank_command,
+    run_vaxrank,
+)
+from .planner import PipelinePlan
+from .registry import TOOL_RESOURCE_URLS, VALID_BACKENDS
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PipelineRunResult:
+    """Result of rendering (and optionally executing) an ``magnetar`` pipeline."""
+
+    plan: PipelinePlan
+    staging_dir: str
+    output_uri: str
+    script_path: str
+    plan_path: str
+    command: tuple[str, ...]
+    executed: bool
+    returncode: int | None = None
+    assembled: AssembledVaxrankInputs | None = None
+    vaxrank_command: tuple[str, ...] | None = None
+    vaxrank_returncode: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "plan": self.plan.to_dict(),
+            "staging_dir": self.staging_dir,
+            "output_uri": self.output_uri,
+            "script_path": self.script_path,
+            "plan_path": self.plan_path,
+            "command": list(self.command),
+            "executed": self.executed,
+            "returncode": self.returncode,
+            "assembled": self.assembled.to_dict() if self.assembled is not None else None,
+            "vaxrank_command": list(self.vaxrank_command) if self.vaxrank_command is not None else None,
+            "vaxrank_returncode": self.vaxrank_returncode,
+        }
+
+
+def build_command(
+    script_path: str | Path,
+    *,
+    staging_dir: str | Path,
+    backend: str = "colab",
+    runplz_bin: str | None = None,
+    resume: bool = True,
+    fail_fast: bool = False,
+) -> tuple[str, ...]:
+    """Return the argv tuple used to execute a rendered ``magnetar`` script."""
+    script_str = str(Path(script_path))
+    out_str = str(Path(staging_dir))
+    backend_norm = str(backend or "colab").strip().lower()
+    if backend_norm not in VALID_BACKENDS:
+        raise ValueError(f"Unknown backend {backend!r}; choose from: {', '.join(VALID_BACKENDS)}")
+    if backend_norm == "local":
+        cmd = [sys.executable, script_str, "--output-dir", out_str]
+        if not resume:
+            cmd.append("--force")
+        if fail_fast:
+            cmd.append("--fail-fast")
+        return tuple(cmd)
+    exe = runplz_bin or os.environ.get("MAGNETAR_RUNPLZ_BIN") or shutil.which("runplz") or "runplz"
+    return (exe, "--outputs-dir", out_str, backend_norm, script_str)
+
+
+def _needs_cloud_cli(plan: PipelinePlan) -> tuple[bool, bool]:
+    """Return ``(needs_aws_cli, needs_gcloud_cli)`` across inputs and output target."""
+    all_uris = [
+        plan.output.raw,
+        plan.inputs.tumor_dna_fastq_1,
+        plan.inputs.tumor_dna_fastq_2,
+        plan.inputs.normal_dna_fastq_1,
+        plan.inputs.normal_dna_fastq_2,
+        plan.inputs.tumor_dna_bam,
+        plan.inputs.normal_dna_bam,
+        plan.inputs.rna_fastq_1,
+        plan.inputs.rna_fastq_2,
+        plan.inputs.rna_sra_url,
+        plan.inputs.rna_bam,
+        plan.inputs.existing_rna_bam,
+        plan.inputs.existing_vcf,
+        plan.inputs.existing_sv_vcf,
+        plan.inputs.existing_gene_expression,
+        plan.inputs.snp_panel_vcf,
+        plan.inputs.reference_fasta,
+        plan.inputs.transcriptome_fasta,
+        plan.inputs.annotation_gtf,
+    ]
+    needs_s3 = any(bool(u and str(u).lower().startswith("s3://")) for u in all_uris)
+    needs_gs = any(bool(u and str(u).lower().startswith("gs://")) for u in all_uris)
+    return needs_s3, needs_gs
+
+
+def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
+    tools = set(plan.tool_names)
+    apt: list[str] = ["curl", "unzip", "bzip2", "ca-certificates"]
+    pip: list[str] = []
+
+    needs_s3, needs_gs = _needs_cloud_cli(plan)
+    if needs_s3:
+        pip.append("awscli")
+    if needs_gs:
+        pip.append("gsutil")
+
+    if tools & {
+        "minibwa", "bwa-mem2", "minimap2", "mutect2", "strelka2", "bcftools-germline",
+        "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana",
+        "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple",
+        "lilac", "t1k-dna", "mhc-baf", "lohhla", "star", "arriba", "arcashla", "oarfish",
+    } or plan.inputs.rna_bam or plan.inputs.existing_rna_bam:
+        apt.append("samtools")
+    if tools & {
+        "bcftools-germline", "mhc-baf", "delly", "strelka2", "manta", "mutect2",
+        "hiphase", "longphase", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "sequenza",
+    }:
+        apt.extend(["bcftools", "tabix"])
+    if "mhc-baf" in tools:
+        pip.append("pysam")
+    if tools & {"lilac", "purple", "mutect2"}:
+        apt.append("default-jre-headless")
+    if tools & {"minibwa", "hifiasm", "minisv", "t1k-dna", "t1k-rna"}:
+        apt.extend(["git", "build-essential", "zlib1g-dev", "perl"])
+    if tools & {"piscem", "oarfish", "chopper", "cramino"}:
+        apt.extend(["git", "build-essential", "cmake", "pkg-config", "libssl-dev", "zlib1g-dev", "cargo", "rustc"])
+    if tools & {"manta", "strelka2"}:
+        apt.append("python2")
+    if "severus" in tools:
+        pip.append("severus")
+    if "savana" in tools:
+        pip.append("savana")
+    if "nanomonsv" in tools:
+        apt.extend(["mafft", "racon"])
+        pip.append("nanomonsv")
+    if "sniffles2" in tools:
+        pip.append("sniffles")
+    if "sequenza" in tools:
+        apt.append("r-base")
+        pip.append("sequenza-utils")
+    if "trufflepig" in tools:
+        pip.append("trufflepig")
+    if tools & {"arcashla", "lohhla"}:
+        apt.extend(["git", "bedtools", "pigz"])
+    if tools & {"facets", "lohhla"}:
+        apt.append("r-base")
+    if "star" in tools:
+        apt.extend(["build-essential", "zlib1g-dev"])
+
+    return list(dict.fromkeys(apt)), list(dict.fromkeys(pip))
+
+
+def _stage_blocks_for_plan(tools: set[str]) -> str:
+    blocks: list[str] = []
+
+    if "chopper" in tools:
+        blocks.append('''
+    # --- Stage: chopper (Rust NanoPack2) long-read FASTQ quality/length filtering ---
+    if "chopper" in stages and not stage_already_done("chopper"):
+        st_t0 = time.time()
+        try:
+            chop_bin = shutil.which("chopper")
+            if chop_bin is None:
+                run_cmd(["cargo", "install", "--locked", "chopper"])
+                chop_bin = str(Path.home() / ".cargo" / "bin" / "chopper")
+            qc_dir = out_dir / "qc" / "chopper"
+            qc_dir.mkdir(parents=True, exist_ok=True)
+            produced_qc: list[str] = []
+            for role_key in ("normal_dna_fastq_1", "tumor_dna_fastq_1", "rna_fastq_1"):
+                fq_raw = inputs.get(role_key)
+                if not fq_raw:
+                    continue
+                fq_p = fetch_local(fq_raw, work_dir)
+                out_fq = qc_dir / f"{sample}_{role_key}.filtered.fastq.gz"
+                cat_cmd = f"gzip -dc {shlex.quote(str(fq_p))}" if str(fq_p).endswith(".gz") else f"cat {shlex.quote(str(fq_p))}"
+                run_cmd(
+                    f"{cat_cmd} | {shlex.quote(chop_bin)} -q 10 -l 500 --threads {ncpu} "
+                    f"| gzip -c > {shlex.quote(str(out_fq))}"
+                )
+                produced_qc.append(str(out_fq.relative_to(out_dir)))
+            manifest["stages"]["chopper"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_qc}
+        except Exception as exc:
+            record_stage_error("chopper", exc)
+''')
+
+    if "parabricks" in tools:
+        blocks.append('''
+    # --- Stage: NVIDIA Clara Parabricks GPU-accelerated alignment (pbrun fq2bam / pbrun minimap2) ---
+    if "parabricks" in stages:
+        if stage_already_done("parabricks"):
+            norm_full_bam, tum_full_bam = recover_resumed_dna_bams("parabricks", norm_full_bam, tum_full_bam)
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                pbrun_bin = shutil.which("pbrun")
+                if pbrun_bin is None:
+                    raise RuntimeError(
+                        "pbrun not found on PATH; run inside nvcr.io/nvidia/clara/clara-parabricks:4.4.0-1 with a GPU."
+                    )
+                bam_dir = out_dir / "dna_bam"
+                bam_dir.mkdir(exist_ok=True)
+                produced_bams: list[str] = []
+                is_long = bool(inputs.get("long_reads")) or (inputs.get("minimap2_preset") in ("map-ont", "map-hifi", "lr:hq"))
+                for role, fq1_k, fq2_k in [
+                    ("normal", "normal_dna_fastq_1", "normal_dna_fastq_2"),
+                    ("tumor", "tumor_dna_fastq_1", "tumor_dna_fastq_2"),
+                ]:
+                    fq1_raw = inputs.get(fq1_k)
+                    if not fq1_raw or (role == "normal" and norm_full_bam) or (role == "tumor" and tum_full_bam):
+                        continue
+                    fq1 = fetch_local(fq1_raw, work_dir)
+                    fq2_raw = inputs.get(fq2_k)
+                    fq2 = fetch_local(fq2_raw, work_dir) if fq2_raw else None
+                    out_bam = bam_dir / f"{sample}_{role}.parabricks.sorted.bam"
+                    if is_long:
+                        preset_mm = inputs.get("minimap2_preset") or (
+                            "map-hifi" if any(tok in str(fq1).lower() for tok in ("pacbio", "hifi", "revio", "ccs")) else "map-ont"
+                        )
+                        run_cmd([
+                            pbrun_bin, "minimap2", "--ref", str(ref_fa),
+                            "--in-fq", str(fq1), "--preset", str(preset_mm),
+                            "--out-bam", str(out_bam),
+                        ])
+                    else:
+                        dup_metrics = bam_dir / f"{sample}_{role}.parabricks.dup_metrics.txt"
+                        fq_cmd = [
+                            pbrun_bin, "fq2bam", "--ref", str(ref_fa),
+                            "--in-fq", str(fq1),
+                        ]
+                        if fq2 is not None:
+                            fq_cmd.append(str(fq2))
+                        fq_cmd.extend([
+                            "--read-group-sm", f"{sample}_{role}",
+                            "--read-group-id-prefix", f"{sample}_{role}",
+                            "--out-bam", str(out_bam),
+                            "--out-duplicate-metrics", str(dup_metrics),
+                        ])
+                        run_cmd(fq_cmd)
+                    if not Path(str(out_bam) + ".bai").is_file():
+                        run_cmd(["samtools", "index", "-@", str(ncpu), str(out_bam)])
+                    if role == "normal":
+                        norm_full_bam = out_bam
+                    else:
+                        tum_full_bam = out_bam
+                    produced_bams.append(str(out_bam.relative_to(out_dir)))
+                manifest["stages"]["parabricks"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_bams}
+            except Exception as exc:
+                record_stage_error("parabricks", exc)
+''')
+
+    if "minibwa" in tools:
+        blocks.append('''
+    # --- Stage: minibwa (Heng Li, lh3/minibwa) fast short-read DNA alignment ---
+    if "minibwa" in stages:
+        if stage_already_done("minibwa"):
+            norm_full_bam, tum_full_bam = recover_resumed_dna_bams("minibwa", norm_full_bam, tum_full_bam)
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                mb_bin = shutil.which("minibwa")
+                if mb_bin is None:
+                    mb_dir = work_dir / "minibwa"
+                    if not (mb_dir / "minibwa").exists():
+                        run_cmd(["git", "clone", "--depth", "1", RESOURCE_URLS["minibwa_repo"], str(mb_dir)])
+                        run_cmd(["make", f"-j{ncpu}"], cwd=mb_dir)
+                    mb_bin = str(mb_dir / "minibwa")
+                mb_idx_prefix = work_dir / ref_fa.name
+                if not (Path(f"{mb_idx_prefix}.mbw").exists() and Path(f"{mb_idx_prefix}.l2b").exists()):
+                    run_cmd([mb_bin, "index", "-t", str(ncpu), str(ref_fa), str(mb_idx_prefix)])
+                bam_dir = out_dir / "dna_bam"
+                bam_dir.mkdir(exist_ok=True)
+                produced_bams: list[str] = []
+                for role, fq1_k, fq2_k in [
+                    ("normal", "normal_dna_fastq_1", "normal_dna_fastq_2"),
+                    ("tumor", "tumor_dna_fastq_1", "tumor_dna_fastq_2"),
+                ]:
+                    fq1_raw = inputs.get(fq1_k)
+                    if not fq1_raw or (role == "normal" and norm_full_bam) or (role == "tumor" and tum_full_bam):
+                        continue
+                    fq1 = fetch_local(fq1_raw, work_dir)
+                    fq2_raw = inputs.get(fq2_k)
+                    fq2 = fetch_local(fq2_raw, work_dir) if fq2_raw else None
+                    rg = f"@RG\\\\tID:{sample}_{role}\\\\tSM:{sample}_{role}\\\\tPL:ILLUMINA"
+                    out_bam = bam_dir / f"{sample}_{role}.sorted.markdup.bam"
+                    fq_args = f"{shlex.quote(str(fq1))} {shlex.quote(str(fq2))}" if fq2 else shlex.quote(str(fq1))
+                    run_cmd(
+                        f"{shlex.quote(mb_bin)} map -t {ncpu} -R {shlex.quote(rg)} {shlex.quote(str(mb_idx_prefix))} {fq_args} "
+                        f"| samtools fixmate -@ {ncpu} -m - - "
+                        f"| samtools sort -@ {ncpu} - "
+                        f"| samtools markdup -@ {ncpu} - {shlex.quote(str(out_bam))} "
+                        f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
+                    )
+                    if role == "normal":
+                        norm_full_bam = out_bam
+                    else:
+                        tum_full_bam = out_bam
+                    produced_bams.append(str(out_bam.relative_to(out_dir)))
+                manifest["stages"]["minibwa"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_bams}
+            except Exception as exc:
+                record_stage_error("minibwa", exc)
+''')
+
+    if "bwa-mem2" in tools:
+        blocks.append('''
+    # --- Stage: bwa-mem2 short-read DNA alignment ---
+    if "bwa-mem2" in stages:
+        if stage_already_done("bwa-mem2"):
+            norm_full_bam, tum_full_bam = recover_resumed_dna_bams("bwa-mem2", norm_full_bam, tum_full_bam)
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                bwa_bin = shutil.which("bwa-mem2")
+                if bwa_bin is None:
+                    bwa_tar = download_file(RESOURCE_URLS["bwa_mem2_tar"], work_dir / "bwa_mem2.tar.bz2")
+                    run_cmd(["tar", "-xjf", str(bwa_tar), "-C", str(work_dir)])
+                    bwa_bin = str(next(p for p in work_dir.rglob("bwa-mem2") if p.is_file()))
+                if not Path(str(ref_fa) + ".bwt.2bit.64").exists():
+                    run_cmd([bwa_bin, "index", str(ref_fa)])
+                bam_dir = out_dir / "dna_bam"
+                bam_dir.mkdir(exist_ok=True)
+                produced_bams = []
+                for role, fq1_k, fq2_k in [
+                    ("normal", "normal_dna_fastq_1", "normal_dna_fastq_2"),
+                    ("tumor", "tumor_dna_fastq_1", "tumor_dna_fastq_2"),
+                ]:
+                    fq1_raw = inputs.get(fq1_k)
+                    if not fq1_raw or (role == "normal" and norm_full_bam) or (role == "tumor" and tum_full_bam):
+                        continue
+                    fq1 = fetch_local(fq1_raw, work_dir)
+                    fq2_raw = inputs.get(fq2_k)
+                    fq2 = fetch_local(fq2_raw, work_dir) if fq2_raw else None
+                    rg = f"@RG\\\\tID:{sample}_{role}\\\\tSM:{sample}_{role}\\\\tPL:ILLUMINA"
+                    out_bam = bam_dir / f"{sample}_{role}.sorted.markdup.bam"
+                    fq_args = f"{shlex.quote(str(fq1))} {shlex.quote(str(fq2))}" if fq2 else shlex.quote(str(fq1))
+                    run_cmd(
+                        f"{shlex.quote(bwa_bin)} mem -t {ncpu} -R {shlex.quote(rg)} {shlex.quote(str(ref_fa))} {fq_args} "
+                        f"| samtools fixmate -@ {ncpu} -m - - "
+                        f"| samtools sort -@ {ncpu} - "
+                        f"| samtools markdup -@ {ncpu} - {shlex.quote(str(out_bam))} "
+                        f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
+                    )
+                    if role == "normal":
+                        norm_full_bam = out_bam
+                    else:
+                        tum_full_bam = out_bam
+                    produced_bams.append(str(out_bam.relative_to(out_dir)))
+                manifest["stages"]["bwa-mem2"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_bams}
+            except Exception as exc:
+                record_stage_error("bwa-mem2", exc)
+''')
+
+    if "minimap2" in tools:
+        blocks.append('''
+    # --- Stage: minimap2 long-read DNA alignment ---
+    if "minimap2" in stages:
+        if stage_already_done("minimap2"):
+            norm_full_bam, tum_full_bam = recover_resumed_dna_bams("minimap2", norm_full_bam, tum_full_bam)
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                mm_bin = ensure_minimap2(work_dir)
+                bam_dir = out_dir / "dna_bam"
+                bam_dir.mkdir(exist_ok=True)
+                produced_bams = []
+                for role, fq_k in [("normal", "normal_dna_fastq_1"), ("tumor", "tumor_dna_fastq_1")]:
+                    fq_raw = inputs.get(fq_k)
+                    if not fq_raw or (role == "normal" and norm_full_bam) or (role == "tumor" and tum_full_bam):
+                        continue
+                    fq = fetch_local(fq_raw, work_dir)
+                    fq_low = str(fq_raw).lower()
+                    mm_preset = inputs.get("minimap2_preset") or (
+                        "map-hifi" if any(tok in fq_low for tok in ("pacbio", "hifi", "pbmm2", "revio", "ccs")) else "map-ont"
+                    )
+                    rg = f"@RG\\\\tID:{sample}_{role}\\\\tSM:{sample}_{role}"
+                    out_bam = bam_dir / f"{sample}_{role}.longread.sorted.bam"
+                    run_cmd(
+                        f"{shlex.quote(str(mm_bin))} -ax {shlex.quote(str(mm_preset))} -t {ncpu} -R {shlex.quote(rg)} "
+                        f"{shlex.quote(str(ref_fa))} {shlex.quote(str(fq))} "
+                        f"| samtools sort -@ {ncpu} -o {shlex.quote(str(out_bam))} - "
+                        f"&& samtools index -@ {ncpu} {shlex.quote(str(out_bam))}"
+                    )
+                    if role == "normal":
+                        norm_full_bam = out_bam
+                    else:
+                        tum_full_bam = out_bam
+                    produced_bams.append(str(out_bam.relative_to(out_dir)))
+                manifest["stages"]["minimap2"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_bams}
+            except Exception as exc:
+                record_stage_error("minimap2", exc)
+''')
+
+    if "cramino" in tools:
+        blocks.append('''
+    # --- Stage: cramino (Rust NanoPack2) long-read BAM/CRAM QC summary ---
+    if "cramino" in stages and not stage_already_done("cramino"):
+        st_t0 = time.time()
+        try:
+            cram_bin = shutil.which("cramino")
+            if cram_bin is None:
+                run_cmd(["cargo", "install", "--locked", "cramino"])
+                cram_bin = str(Path.home() / ".cargo" / "bin" / "cramino")
+            qc_dir = out_dir / "qc"
+            qc_dir.mkdir(exist_ok=True)
+            produced_qc = []
+            for label, bam_p in (
+                ("normal_dna", norm_full_bam),
+                ("tumor_dna", tum_full_bam),
+                ("rna", rna_bam_path),
+            ):
+                if bam_p is None or not bam_p.is_file():
+                    continue
+                qc_txt = qc_dir / f"{sample}_{label}.cramino.txt"
+                run_cmd(f"{shlex.quote(cram_bin)} --threads {ncpu} {shlex.quote(str(bam_p))} > {shlex.quote(str(qc_txt))}")
+                produced_qc.append(str(qc_txt.relative_to(out_dir)))
+            manifest["stages"]["cramino"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_qc}
+        except Exception as exc:
+            record_stage_error("cramino", exc)
+''')
+
+    if "hifiasm" in tools:
+        blocks.append('''
+    # --- Stage: hifiasm (Heng Li) diploid personal matched-normal assembly (vg-free) ---
+    if "hifiasm" in stages and inputs.get("normal_dna_fastq_1"):
+        if stage_already_done("hifiasm"):
+            personal_normal_fa = stage_resumed_output("hifiasm", (".fa", ".fasta")) or personal_normal_fa
+        else:
+            st_t0 = time.time()
+            try:
+                norm_fq = fetch_local(inputs["normal_dna_fastq_1"], work_dir)
+                hf_bin = shutil.which("hifiasm")
+                if hf_bin is None:
+                    hf_dir = work_dir / "hifiasm"
+                    if not (hf_dir / "hifiasm").exists():
+                        run_cmd(["git", "clone", "--depth", "1", RESOURCE_URLS["hifiasm_repo"], str(hf_dir)])
+                        run_cmd(["make", f"-j{ncpu}"], cwd=hf_dir)
+                    hf_bin = str(hf_dir / "hifiasm")
+                hf_run = work_dir / "hifiasm_run"
+                hf_run.mkdir(exist_ok=True)
+                asm_pref = hf_run / f"{sample}_normal.asm"
+                hf_cmd = [hf_bin, "-o", str(asm_pref), "-t", str(ncpu)]
+                fq_low = str(inputs["normal_dna_fastq_1"]).lower()
+                if inputs.get("minimap2_preset") == "map-ont" or (
+                    any(tok in fq_low for tok in ("ont", "nanopore", "promethion", "dorado"))
+                    and not any(tok in fq_low for tok in ("pacbio", "hifi", "revio"))
+                ):
+                    hf_cmd.append("--ont")
+                hf_cmd.append(str(norm_fq))
+                run_cmd(hf_cmd)
+                hf_out = out_dir / "hifiasm"
+                hf_out.mkdir(exist_ok=True)
+                diploid_fa = hf_out / f"{sample}.normal.diploid.fa"
+                gfas = sorted(hf_run.glob(f"{sample}_normal.asm*.p_ctg.gfa")) or sorted(hf_run.glob("*.gfa"))
+                if not gfas:
+                    raise RuntimeError(f"hifiasm produced no GFA contigs under {hf_run}")
+                n_contigs = 0
+                with open(diploid_fa, "w", encoding="utf-8") as oh:
+                    for gfa in gfas:
+                        hap_tag = gfa.stem.replace(".", "_")
+                        with open(gfa, encoding="utf-8") as fh:
+                            for line in fh:
+                                if line.startswith("S\\t"):
+                                    cols = line.rstrip("\\n").split("\\t")
+                                    if len(cols) >= 3 and cols[2] and cols[2] != "*":
+                                        oh.write(f">{hap_tag}_{cols[1]}\\n{cols[2]}\\n")
+                                        n_contigs += 1
+                if n_contigs == 0:
+                    raise RuntimeError(f"hifiasm GFA files under {hf_run} contained no sequence records")
+                personal_normal_fa = diploid_fa
+                manifest["stages"]["hifiasm"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "n_contigs": n_contigs, "outputs": [str(diploid_fa.relative_to(out_dir))]}
+            except Exception as exc:
+                record_stage_error("hifiasm", exc)
+''')
+
+    if "deepsomatic" in tools:
+        blocks.append('''
+    # --- Stage: Google DeepSomatic cross-platform somatic SNV + indel calling (ILMN / PacBio / ONT) ---
+    if "deepsomatic" in stages and tum_full_bam is not None:
+        if stage_already_done("deepsomatic"):
+            somatic_vcf_path = stage_resumed_output("deepsomatic", (".vcf.gz", ".vcf")) or somatic_vcf_path
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                ds_out = out_dir / "deepsomatic"
+                ds_out.mkdir(exist_ok=True)
+                ds_work = work_dir / "deepsomatic_work"
+                ds_work.mkdir(exist_ok=True)
+                out_vcf = ds_out / f"{sample}.deepsomatic.somatic_snv_indel.vcf.gz"
+                model_type = inputs.get("deepsomatic_model")
+                if not model_type:
+                    tum_low = str(tum_full_bam).lower()
+                    if inputs.get("minimap2_preset") == "map-hifi" or any(tok in tum_low for tok in ("pacbio", "hifi", "pbmm2", "revio")):
+                        base_model = "PACBIO"
+                    elif inputs.get("minimap2_preset") == "map-ont" or inputs.get("long_reads") or any(tok in tum_low for tok in ("ont", "nanopore", "promethion", "dorado")):
+                        base_model = "ONT"
+                    elif any(tok in tum_low for tok in ("wes", "exome", "wxs")):
+                        base_model = "WES"
+                    else:
+                        base_model = "WGS"
+                    model_type = base_model if norm_full_bam is not None else f"{base_model}_TUMOR_ONLY"
+                pbrun_bin = shutil.which("pbrun") if inputs.get("use_gpu") else None
+                ds_bin = shutil.which("run_deepsomatic")
+                if pbrun_bin is not None:
+                    cmd = [
+                        pbrun_bin, "deepsomatic", "--ref", str(ref_fa),
+                        "--in-tumor-bam", str(tum_full_bam),
+                        "--out-variants", str(out_vcf),
+                        "--model-type", str(model_type),
+                    ]
+                    if norm_full_bam is not None:
+                        cmd.extend(["--in-normal-bam", str(norm_full_bam)])
+                    run_cmd(cmd)
+                elif ds_bin is not None:
+                    cmd = [
+                        ds_bin,
+                        f"--model_type={model_type}",
+                        f"--ref={ref_fa}",
+                        f"--reads_tumor={tum_full_bam}",
+                        f"--output_vcf={out_vcf}",
+                        f"--sample_name_tumor={sample}_tumor",
+                        f"--num_shards={ncpu}",
+                        f"--intermediate_results_dir={ds_work}",
+                    ]
+                    if norm_full_bam is not None:
+                        cmd.extend([
+                            f"--reads_normal={norm_full_bam}",
+                            f"--sample_name_normal={sample}_normal",
+                        ])
+                    run_cmd(cmd)
+                else:
+                    raise RuntimeError(
+                        "Neither run_deepsomatic nor pbrun found on PATH; run inside google/deepsomatic:1.8.0 or Parabricks container."
+                    )
+                if out_vcf.is_file() and not Path(str(out_vcf) + ".tbi").is_file() and shutil.which("tabix"):
+                    run_cmd(["tabix", "-p", "vcf", str(out_vcf)])
+                somatic_vcf_path = out_vcf
+                manifest["stages"]["deepsomatic"] = {
+                    "status": "ok",
+                    "elapsed_s": round(time.time() - st_t0, 1),
+                    "model_type": model_type,
+                    "outputs": [str(out_vcf.relative_to(out_dir))],
+                }
+            except Exception as exc:
+                record_stage_error("deepsomatic", exc)
+''')
+
+    if "mutect2" in tools:
+        blocks.append('''
+    # --- Stage: GATK Mutect2 somatic SNV + indel calling (BAM/CRAM, optional chrom scatter-gather or GPU Parabricks) ---
+    if "mutect2" in stages and tum_full_bam is not None:
+        if stage_already_done("mutect2"):
+            somatic_vcf_path = stage_resumed_output("mutect2", (".vcf.gz", ".vcf")) or somatic_vcf_path
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                m2_dir = out_dir / "mutect2"
+                m2_dir.mkdir(exist_ok=True)
+                filt_vcf = m2_dir / f"{sample}.mutect2.somatic_snv_indel.vcf.gz"
+                scatter_chroms = list(inputs.get("mutect2_chromosomes") or [])
+                pbrun_bin = shutil.which("pbrun") if inputs.get("use_gpu") else None
+                norm_sm = read_bam_sample_name(norm_full_bam) if norm_full_bam is not None else None
+                tum_sm = read_bam_sample_name(tum_full_bam) or f"{sample}_tumor"
+
+                if pbrun_bin is not None:
+                    raw_vcf = work_dir / f"{sample}.mutect2.unfiltered.vcf.gz"
+                    pb_cmd = [
+                        pbrun_bin, "mutectcaller", "--ref", str(ref_fa),
+                        "--in-tumor-bam", str(tum_full_bam), "--tumor-name", tum_sm,
+                        "--out-vcf", str(raw_vcf),
+                    ]
+                    if norm_full_bam is not None:
+                        pb_cmd.extend(["--in-normal-bam", str(norm_full_bam)])
+                        if norm_sm:
+                            pb_cmd.extend(["--normal-name", norm_sm])
+                    run_cmd(pb_cmd)
+                    gatk_bin = shutil.which("gatk")
+                    if gatk_bin is not None:
+                        run_cmd([gatk_bin, "FilterMutectCalls", "-R", str(ref_fa), "-V", str(raw_vcf), "-O", str(filt_vcf)])
+                    else:
+                        shutil.copy2(raw_vcf, filt_vcf)
+                    m2_mode = "parabricks_gpu"
+                else:
+                    gatk_bin = shutil.which("gatk")
+                    if gatk_bin is None:
+                        gatk_zip = download_file(RESOURCE_URLS["gatk_zip"], work_dir / "gatk.zip")
+                        run_cmd(["unzip", "-o", str(gatk_zip), "-d", str(work_dir)])
+                        gatk_bin = str(next(p for p in work_dir.rglob("gatk") if p.is_file()))
+                    dict_path = ref_fa.with_suffix(".dict")
+                    if not dict_path.exists():
+                        run_cmd([gatk_bin, "CreateSequenceDictionary", "-R", str(ref_fa), "-O", str(dict_path)])
+                    raw_vcf = work_dir / f"{sample}.mutect2.unfiltered.vcf.gz"
+                    ro_model = work_dir / f"{sample}.mutect2.read_orientation_model.tar.gz"
+                    if scatter_chroms:
+                        scatter_dir = work_dir / "mutect2_scatter"
+                        scatter_dir.mkdir(exist_ok=True)
+                        workers = max(1, min(len(scatter_chroms), ncpu))
+                        threads_per_worker = max(1, ncpu // workers)
+
+                        def _run_chrom(chrom: str) -> tuple[Path, Path, Path]:
+                            c_vcf = scatter_dir / f"{sample}.{chrom}.unfiltered.vcf.gz"
+                            c_f1r2 = scatter_dir / f"{sample}.{chrom}.f1r2.tar.gz"
+                            c_stats = Path(f"{c_vcf}.stats")
+                            c_cmd = [
+                                gatk_bin, "Mutect2", "-R", str(ref_fa), "-I", str(tum_full_bam),
+                                "-L", str(chrom), "-O", str(c_vcf), "--f1r2-tar-gz", str(c_f1r2),
+                                "--native-pair-hmm-threads", str(threads_per_worker),
+                            ]
+                            if norm_full_bam is not None:
+                                c_cmd.extend(["-I", str(norm_full_bam)])
+                                if norm_sm:
+                                    c_cmd.extend(["-normal", norm_sm])
+                            run_cmd(c_cmd)
+                            return c_vcf, c_f1r2, c_stats
+
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                            results = list(pool.map(_run_chrom, scatter_chroms))
+                        merge_cmd = [gatk_bin, "MergeVcfs", "-O", str(raw_vcf)]
+                        for c_vcf, _, _ in results:
+                            merge_cmd.extend(["-I", str(c_vcf)])
+                        run_cmd(merge_cmd)
+                        stat_files = [c_stats for _, _, c_stats in results if c_stats.is_file()]
+                        merged_stats = Path(f"{raw_vcf}.stats")
+                        if stat_files:
+                            ms_cmd = [gatk_bin, "MergeMutectStats", "-O", str(merged_stats)]
+                            for sf in stat_files:
+                                ms_cmd.extend(["-stats", str(sf)])
+                            run_cmd(ms_cmd)
+                        f1r2_files = [c_f1r2 for _, c_f1r2, _ in results if c_f1r2.is_file()]
+                        filter_cmd = [gatk_bin, "FilterMutectCalls", "-R", str(ref_fa), "-V", str(raw_vcf), "-O", str(filt_vcf)]
+                        if merged_stats.is_file():
+                            filter_cmd.extend(["--stats", str(merged_stats)])
+                        if f1r2_files:
+                            ro_cmd = [gatk_bin, "LearnReadOrientationModel", "-O", str(ro_model)]
+                            for f1 in f1r2_files:
+                                ro_cmd.extend(["-I", str(f1)])
+                            run_cmd(ro_cmd)
+                            filter_cmd.extend(["--ob-priors", str(ro_model)])
+                        run_cmd(filter_cmd)
+                        m2_mode = f"scattered_{len(scatter_chroms)}_contigs"
+                    else:
+                        f1r2_tar = work_dir / f"{sample}.mutect2.f1r2.tar.gz"
+                        cmd = [
+                            gatk_bin, "Mutect2", "-R", str(ref_fa), "-I", str(tum_full_bam),
+                            "-O", str(raw_vcf), "--f1r2-tar-gz", str(f1r2_tar),
+                            "--native-pair-hmm-threads", str(ncpu),
+                        ]
+                        if norm_full_bam is not None:
+                            cmd.extend(["-I", str(norm_full_bam)])
+                            if norm_sm:
+                                cmd.extend(["-normal", norm_sm])
+                        run_cmd(cmd)
+                        filter_cmd = [gatk_bin, "FilterMutectCalls", "-R", str(ref_fa), "-V", str(raw_vcf), "-O", str(filt_vcf)]
+                        if f1r2_tar.is_file():
+                            run_cmd([gatk_bin, "LearnReadOrientationModel", "-I", str(f1r2_tar), "-O", str(ro_model)])
+                            filter_cmd.extend(["--ob-priors", str(ro_model)])
+                        run_cmd(filter_cmd)
+                        m2_mode = "single_pass"
+                somatic_vcf_path = filt_vcf
+                manifest["stages"]["mutect2"] = {
+                    "status": "ok",
+                    "elapsed_s": round(time.time() - st_t0, 1),
+                    "mode": m2_mode,
+                    "outputs": [str(filt_vcf.relative_to(out_dir))],
+                }
+            except Exception as exc:
+                record_stage_error("mutect2", exc)
+''')
+
+    if "clairs" in tools:
+        blocks.append('''
+    # --- Stage: ClairS paired somatic SNV + indel calling (ONT / PacBio / Illumina) ---
+    if "clairs" in stages and tum_full_bam is not None and norm_full_bam is not None:
+        if stage_already_done("clairs"):
+            if somatic_vcf_path is None:
+                somatic_vcf_path = stage_resumed_output("clairs", (".vcf.gz", ".vcf"))
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                clairs_bin = shutil.which("run_clairs")
+                if clairs_bin is None:
+                    raise RuntimeError("run_clairs not found on PATH; run inside hkubal/clairs:v0.3.0 container.")
+                cs_work = work_dir / "clairs_run"
+                cs_work.mkdir(exist_ok=True)
+                cs_out = out_dir / "clairs"
+                cs_out.mkdir(exist_ok=True)
+                platform = inputs.get("clairs_platform")
+                if not platform:
+                    tum_low = str(tum_full_bam).lower()
+                    if inputs.get("minimap2_preset") == "map-hifi" or any(tok in tum_low for tok in ("pacbio", "hifi", "pbmm2", "revio")):
+                        platform = "hifi_revio"
+                    elif inputs.get("minimap2_preset") == "map-ont" or inputs.get("long_reads") or any(tok in tum_low for tok in ("ont", "nanopore", "promethion", "dorado")):
+                        platform = "ont_r10_dorado_sup_5khz"
+                    else:
+                        platform = "ilmn"
+                cs_cmd = [
+                    clairs_bin,
+                    "--tumor_bam_fn", str(tum_full_bam),
+                    "--normal_bam_fn", str(norm_full_bam),
+                    "--ref_fn", str(ref_fa),
+                    "--threads", str(ncpu),
+                    "--platform", str(platform),
+                    "--output_dir", str(cs_work),
+                    "--sample_name", sample,
+                    "--enable_indel_calling",
+                ]
+                run_cmd(cs_cmd)
+                out_vcf = cs_out / f"{sample}.clairs.somatic_snv_indel.vcf.gz"
+                combined = cs_work / "output.vcf.gz"
+                snv_v = cs_work / "snv.vcf.gz"
+                indel_v = cs_work / "indel.vcf.gz"
+                if combined.is_file():
+                    shutil.copy2(combined, out_vcf)
+                    if Path(str(combined) + ".tbi").is_file():
+                        shutil.copy2(Path(str(combined) + ".tbi"), Path(str(out_vcf) + ".tbi"))
+                elif snv_v.is_file() and indel_v.is_file():
+                    run_cmd(
+                        f"bcftools concat -a -Oz -o {shlex.quote(str(out_vcf))} {shlex.quote(str(snv_v))} {shlex.quote(str(indel_v))} "
+                        f"&& tabix -p vcf {shlex.quote(str(out_vcf))}"
+                    )
+                elif snv_v.is_file():
+                    shutil.copy2(snv_v, out_vcf)
+                else:
+                    raise RuntimeError(f"ClairS produced no somatic VCF under {cs_work}")
+                if somatic_vcf_path is None:
+                    somatic_vcf_path = out_vcf
+                manifest["stages"]["clairs"] = {
+                    "status": "ok",
+                    "elapsed_s": round(time.time() - st_t0, 1),
+                    "platform": platform,
+                    "outputs": [str(out_vcf.relative_to(out_dir))],
+                }
+            except Exception as exc:
+                record_stage_error("clairs", exc)
+''')
+
+    if "strelka2" in tools:
+        blocks.append('''
+    # --- Stage: Illumina Strelka2 paired somatic SNV + indel calling ---
+    if "strelka2" in stages and tum_full_bam is not None and norm_full_bam is not None:
+        if stage_already_done("strelka2"):
+            if somatic_vcf_path is None:
+                somatic_vcf_path = stage_resumed_output("strelka2", (".vcf.gz", ".vcf"))
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                cfg_bin = shutil.which("configureStrelkaSomaticWorkflow.py")
+                if cfg_bin is not None:
+                    cfg_script = Path(cfg_bin)
+                else:
+                    strelka_tar = download_file(RESOURCE_URLS["strelka2_tar"], work_dir / "strelka2.tar.bz2")
+                    run_cmd(["tar", "-xjf", str(strelka_tar), "-C", str(work_dir)])
+                    cfg_script = next(p for p in work_dir.rglob("configureStrelkaSomaticWorkflow.py") if p.is_file())
+                strelka_run = work_dir / "strelka2_run"
+                cmd = ["python2", str(cfg_script), "--normalBam", str(norm_full_bam), "--tumorBam", str(tum_full_bam), "--referenceFasta", str(ref_fa), "--runDir", str(strelka_run)]
+                manta_indels = work_dir / "manta_run" / "results" / "variants" / "candidateSmallIndels.vcf.gz"
+                if manta_indels.is_file():
+                    cmd.extend(["--indelCandidates", str(manta_indels)])
+                run_cmd(cmd)
+                run_cmd(["python2", str(strelka_run / "runWorkflow.py"), "-m", "local", "-j", str(ncpu)])
+                st_out = out_dir / "strelka2"
+                st_out.mkdir(exist_ok=True)
+                produced = []
+                for vname in ("somatic.snvs.vcf.gz", "somatic.indels.vcf.gz"):
+                    src = strelka_run / "results" / "variants" / vname
+                    if src.is_file():
+                        dst = st_out / f"{sample}.{vname}"
+                        shutil.copy2(src, dst)
+                        if Path(str(src) + ".tbi").is_file():
+                            shutil.copy2(Path(str(src) + ".tbi"), Path(str(dst) + ".tbi"))
+                        produced.append(str(dst.relative_to(out_dir)))
+                        if vname == "somatic.snvs.vcf.gz" and somatic_vcf_path is None:
+                            somatic_vcf_path = dst
+                manifest["stages"]["strelka2"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            except Exception as exc:
+                record_stage_error("strelka2", exc)
+''')
+
+    if "bcftools-germline" in tools:
+        blocks.append('''
+    # --- Stage: Matched normal germline calling (BAM or CRAM) ---
+    if "bcftools-germline" in stages and norm_full_bam is not None:
+        if stage_already_done("bcftools-germline"):
+            germline_vcf_path = stage_resumed_output("bcftools-germline", (".vcf.gz", ".vcf")) or germline_vcf_path
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                germ_dir = out_dir / "germline"
+                germ_dir.mkdir(exist_ok=True)
+                germ_vcf = germ_dir / f"{sample}.germline.vcf.gz"
+                run_cmd(
+                    f"bcftools mpileup --threads {ncpu} -f {shlex.quote(str(ref_fa))} -q 20 -Q 20 -a FORMAT/AD,FORMAT/DP -Ou {shlex.quote(str(norm_full_bam))} "
+                    f"| bcftools call --threads {ncpu} -mv -Oz -o {shlex.quote(str(germ_vcf))} && tabix -p vcf {shlex.quote(str(germ_vcf))}"
+                )
+                germline_vcf_path = germ_vcf
+                manifest["stages"]["bcftools-germline"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(germ_vcf.relative_to(out_dir))]}
+            except Exception as exc:
+                record_stage_error("bcftools-germline", exc)
+''')
+
+    if "hiphase" in tools:
+        blocks.append('''
+    # --- Stage: HiPhase (PacBio Rust) variant phasing & BAM haplotagging -> Severus --phasing-vcf ---
+    if "hiphase" in stages and norm_full_bam is not None and germline_vcf_path is not None:
+        if stage_already_done("hiphase"):
+            phased_germline_vcf_path = stage_resumed_output("hiphase", (".vcf.gz", ".vcf")) or phased_germline_vcf_path
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                hp_bin = shutil.which("hiphase")
+                if hp_bin is None:
+                    raise RuntimeError("hiphase not found on PATH; install PacBio HiPhase or use container ajslee/hiphase:1.6.0.")
+                hp_out = out_dir / "hiphase"
+                hp_out.mkdir(exist_ok=True)
+                phased_vcf = hp_out / f"{sample}.normal.hiphase.phased.vcf.gz"
+                norm_hap_bam = hp_out / f"{sample}_normal.haplotagged.bam"
+                hap_tsv = hp_out / f"{sample}.normal.haplotag.tsv"
+                run_cmd([
+                    hp_bin, "--bam", str(norm_full_bam), "--reference", str(ref_fa),
+                    "--vcf", str(germline_vcf_path), "--output-vcf", str(phased_vcf),
+                    "--output-bam", str(norm_hap_bam), "--haplotag-file", str(hap_tsv),
+                    "--threads", str(ncpu),
+                ])
+                if norm_hap_bam.is_file():
+                    run_cmd(["samtools", "index", "-@", str(ncpu), str(norm_hap_bam)])
+                    norm_full_bam = norm_hap_bam
+                phased_germline_vcf_path = phased_vcf
+                produced = [str(p.relative_to(out_dir)) for p in (phased_vcf, norm_hap_bam, hap_tsv) if p.is_file()]
+                manifest["stages"]["hiphase"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            except Exception as exc:
+                record_stage_error("hiphase", exc)
+''')
+
+    if "longphase" in tools:
+        blocks.append('''
+    # --- Stage: LongPhase (ONT/PacBio) phasing & tumor/normal BAM haplotagging -> Severus --phasing-vcf ---
+    if "longphase" in stages and norm_full_bam is not None and germline_vcf_path is not None:
+        if stage_already_done("longphase"):
+            phased_germline_vcf_path = stage_resumed_output("longphase", (".vcf.gz", ".vcf")) or phased_germline_vcf_path
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                lp_bin = shutil.which("longphase")
+                if lp_bin is None:
+                    raise RuntimeError("longphase not found on PATH; install LongPhase or use container ajslee/longphase:2.0.1.")
+                lp_out = out_dir / "longphase"
+                lp_out.mkdir(exist_ok=True)
+                bam_low = str(norm_full_bam).lower()
+                lp_platform = "--pb" if (
+                    inputs.get("minimap2_preset") == "map-hifi"
+                    or any(tok in bam_low for tok in ("pacbio", "hifi", "pbmm2", "revio"))
+                ) else "--ont"
+                phase_pref = lp_out / f"{sample}.normal.longphase"
+                run_cmd([
+                    lp_bin, "phase", "-s", str(germline_vcf_path), "-b", str(norm_full_bam),
+                    "-r", str(ref_fa), "-t", str(ncpu), "-o", str(phase_pref), lp_platform,
+                ])
+                raw_phased = Path(f"{phase_pref}.vcf")
+                phased_vcf = lp_out / f"{sample}.normal.longphase.phased.vcf.gz"
+                run_cmd(
+                    f"bcftools view -Oz -o {shlex.quote(str(phased_vcf))} {shlex.quote(str(raw_phased))} "
+                    f"&& tabix -p vcf {shlex.quote(str(phased_vcf))}"
+                )
+                phased_germline_vcf_path = phased_vcf
+                produced = [str(phased_vcf.relative_to(out_dir))]
+                for role, cur_bam in (("normal", norm_full_bam), ("tumor", tum_full_bam)):
+                    if cur_bam is None or not cur_bam.is_file():
+                        continue
+                    hap_pref = lp_out / f"{sample}_{role}.haplotagged"
+                    run_cmd([
+                        lp_bin, "haplotag", "-r", str(ref_fa), "-s", str(phased_vcf),
+                        "-b", str(cur_bam), "-t", str(ncpu), "-o", str(hap_pref),
+                    ])
+                    hap_bam = Path(f"{hap_pref}.bam")
+                    if hap_bam.is_file():
+                        run_cmd(["samtools", "index", "-@", str(ncpu), str(hap_bam)])
+                        if role == "normal":
+                            norm_full_bam = hap_bam
+                        else:
+                            tum_full_bam = hap_bam
+                        produced.append(str(hap_bam.relative_to(out_dir)))
+                manifest["stages"]["longphase"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            except Exception as exc:
+                record_stage_error("longphase", exc)
+''')
+
+    if "manta" in tools:
+        blocks.append('''
+    # --- Stage: Illumina Manta somatic structural variants (BAM or CRAM) -> --vcf & Arriba -d ---
+    if "manta" in stages and tum_full_bam is not None:
+        if stage_already_done("manta"):
+            sv_vcf_path = stage_resumed_output("manta", (".vcf.gz", ".vcf")) or sv_vcf_path
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                cfg_bin = shutil.which("configManta.py")
+                if cfg_bin is not None:
+                    cfg_manta = Path(cfg_bin)
+                else:
+                    manta_tar = download_file(RESOURCE_URLS["manta_tar"], work_dir / "manta.tar.bz2")
+                    run_cmd(["tar", "-xjf", str(manta_tar), "-C", str(work_dir)])
+                    cfg_manta = next(p for p in work_dir.rglob("configManta.py") if p.is_file())
+                manta_run = work_dir / "manta_run"
+                cmd = ["python2", str(cfg_manta), "--tumorBam", str(tum_full_bam), "--referenceFasta", str(ref_fa), "--runDir", str(manta_run)]
+                if norm_full_bam is not None:
+                    cmd.extend(["--normalBam", str(norm_full_bam)])
+                run_cmd(cmd)
+                run_cmd(["python2", str(manta_run / "runWorkflow.py"), "-m", "local", "-j", str(ncpu)])
+                sv_out = out_dir / "manta"
+                sv_out.mkdir(exist_ok=True)
+                src_name = "somaticSV.vcf.gz" if norm_full_bam is not None else "tumorSV.vcf.gz"
+                src_sv = manta_run / "results" / "variants" / src_name
+                dst_sv = sv_out / f"{sample}.manta.somaticSV.vcf.gz"
+                shutil.copy2(src_sv, dst_sv)
+                if Path(str(src_sv) + ".tbi").is_file():
+                    shutil.copy2(Path(str(src_sv) + ".tbi"), Path(str(dst_sv) + ".tbi"))
+                sv_vcf_path = dst_sv
+                manifest["stages"]["manta"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(dst_sv.relative_to(out_dir))]}
+            except Exception as exc:
+                record_stage_error("manta", exc)
+''')
+
+    if "delly" in tools:
+        blocks.append('''
+    # --- Stage: DELLY paired somatic structural variants -> --vcf & Arriba -d ---
+    if "delly" in stages and tum_full_bam is not None and norm_full_bam is not None:
+        if stage_already_done("delly"):
+            if sv_vcf_path is None:
+                sv_vcf_path = stage_resumed_output("delly", (".vcf.gz", ".vcf"))
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                delly_bin = shutil.which("delly")
+                if delly_bin is None:
+                    delly_p = download_file(RESOURCE_URLS["delly_bin"], work_dir / "delly")
+                    delly_p.chmod(0o755)
+                    delly_bin = str(delly_p)
+                delly_dir = out_dir / "delly"
+                delly_dir.mkdir(exist_ok=True)
+                raw_bcf = work_dir / f"{sample}.delly.raw.bcf"
+                filt_bcf = work_dir / f"{sample}.delly.somatic.bcf"
+                out_vcf = delly_dir / f"{sample}.delly.somatic_sv.vcf.gz"
+                samples_tsv = work_dir / "delly_samples.tsv"
+                tum_sm = read_bam_sample_name(tum_full_bam) or f"{sample}_tumor"
+                norm_sm = read_bam_sample_name(norm_full_bam) or f"{sample}_normal"
+                samples_tsv.write_text(f"{tum_sm}\\ttumor\\n{norm_sm}\\tcontrol\\n", encoding="utf-8")
+                run_cmd([delly_bin, "call", "-g", str(ref_fa), "-o", str(raw_bcf), str(tum_full_bam), str(norm_full_bam)])
+                run_cmd([delly_bin, "filter", "-f", "somatic", "-s", str(samples_tsv), "-o", str(filt_bcf), str(raw_bcf)])
+                run_cmd(f"bcftools view -Oz -o {shlex.quote(str(out_vcf))} {shlex.quote(str(filt_bcf))} && tabix -p vcf {shlex.quote(str(out_vcf))}")
+                if sv_vcf_path is None:
+                    sv_vcf_path = out_vcf
+                manifest["stages"]["delly"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(out_vcf.relative_to(out_dir))]}
+            except Exception as exc:
+                record_stage_error("delly", exc)
+''')
+
+    if "severus" in tools:
+        blocks.append('''
+    # --- Stage: Severus long-read breakpoint-graph somatic structural variants -> --vcf & Arriba -d ---
+    if "severus" in stages and tum_full_bam is not None:
+        if stage_already_done("severus"):
+            if sv_vcf_path is None:
+                sv_vcf_path = stage_resumed_output("severus", (".vcf.gz", ".vcf"))
+        else:
+            st_t0 = time.time()
+            try:
+                sev_bin = shutil.which("severus")
+                if sev_bin is None:
+                    raise RuntimeError("severus not found on PATH; install via `pip install severus` or conda/bioconda.")
+                sev_run = work_dir / "severus_run"
+                sev_out = out_dir / "severus"
+                sev_out.mkdir(exist_ok=True)
+                vntr_bed: Path | None = None
+                if is_human and genome_build in ("GRCh37", "GRCh38"):
+                    vntr_key = "severus_vntr_grch37" if genome_build == "GRCh37" else "severus_vntr_grch38"
+                    try:
+                        vntr_bed = download_file(RESOURCE_URLS[vntr_key], work_dir / f"{genome_build}.vntr.trf.bed")
+                    except Exception:
+                        vntr_bed = None
+                cmd = [sev_bin, "--target-bam", str(tum_full_bam), "--out-dir", str(sev_run), "-t", str(ncpu)]
+                if norm_full_bam is not None:
+                    cmd.extend(["--control-bam", str(norm_full_bam)])
+                if phased_germline_vcf_path is not None and phased_germline_vcf_path.is_file():
+                    cmd.extend(["--phasing-vcf", str(phased_germline_vcf_path)])
+                if vntr_bed is not None and vntr_bed.is_file():
+                    cmd.extend(["--vntr-bed", str(vntr_bed)])
+                run_cmd(cmd)
+                preferred_vcf = (
+                    sev_run / "somatic_SVs" / "severus_somatic.vcf"
+                    if norm_full_bam is not None
+                    else sev_run / "all_SVs" / "severus_all.vcf"
+                )
+                src_vcf = preferred_vcf if preferred_vcf.is_file() else next(
+                    (p for p in sorted(sev_run.rglob("*.vcf")) if p.is_file()),
+                    None,
+                )
+                if src_vcf is None:
+                    raise RuntimeError(f"Severus produced no VCF under {sev_run}")
+                out_vcf = sev_out / f"{sample}.severus.somatic_sv.vcf.gz"
+                run_cmd(
+                    f"bcftools view -Oz -o {shlex.quote(str(out_vcf))} {shlex.quote(str(src_vcf))} "
+                    f"&& tabix -p vcf {shlex.quote(str(out_vcf))}"
+                )
+                produced = [str(out_vcf.relative_to(out_dir))]
+                clusters_src = src_vcf.parent / "breakpoint_clusters_list.tsv"
+                if clusters_src.is_file():
+                    clusters_dst = sev_out / f"{sample}.severus.breakpoint_clusters.tsv"
+                    shutil.copy2(clusters_src, clusters_dst)
+                    produced.append(str(clusters_dst.relative_to(out_dir)))
+                if sv_vcf_path is None:
+                    sv_vcf_path = out_vcf
+                manifest["stages"]["severus"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            except Exception as exc:
+                record_stage_error("severus", exc)
+''')
+
+    if "minisv" in tools:
+        blocks.append('''
+    # --- Stage: minisv (Heng Li, lh3/minisv) vg-free multi-reference + personal-normal somatic SV caller ---
+    if "minisv" in stages and (inputs.get("tumor_dna_fastq_1") or tum_full_bam is not None) and (inputs.get("normal_dna_fastq_1") or norm_full_bam is not None):
+        if stage_already_done("minisv"):
+            if sv_vcf_path is None:
+                sv_vcf_path = stage_resumed_output("minisv", (".vcf.gz", ".vcf"))
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                mm_bin = ensure_minimap2(work_dir)
+                k8_bin = shutil.which("k8")
+                if k8_bin is None:
+                    k8_tar = download_file(RESOURCE_URLS["k8_tar"], work_dir / "k8.tar.bz2")
+                    run_cmd(["tar", "-xjf", str(k8_tar), "-C", str(work_dir)])
+                    k8_bin = str(next(p for p in work_dir.rglob("k8-*") if p.is_file() and os.access(p, os.X_OK)))
+                minisv_js = shutil.which("minisv.js")
+                if minisv_js is None:
+                    msv_dir = work_dir / "minisv"
+                    if not (msv_dir / "minisv.js").exists():
+                        run_cmd(["git", "clone", "--depth", "1", RESOURCE_URLS["minisv_repo"], str(msv_dir)])
+                    minisv_js = str(msv_dir / "minisv.js")
+                msv_work = work_dir / "minisv_work"
+                msv_work.mkdir(exist_ok=True)
+                tum_fq_raw = inputs.get("tumor_dna_fastq_1")
+                norm_fq_raw = inputs.get("normal_dna_fastq_1")
+                if tum_fq_raw:
+                    tum_fq = fetch_local(tum_fq_raw, work_dir)
+                else:
+                    tum_fq = msv_work / f"{sample}_tumor.fastq.gz"
+                    run_cmd(f"samtools fastq -@ {ncpu} {shlex.quote(str(tum_full_bam))} | gzip -c > {shlex.quote(str(tum_fq))}")
+                if norm_fq_raw:
+                    norm_fq = fetch_local(norm_fq_raw, work_dir)
+                else:
+                    norm_fq = msv_work / f"{sample}_normal.fastq.gz"
+                    run_cmd(f"samtools fastq -@ {ncpu} {shlex.quote(str(norm_full_bam))} | gzip -c > {shlex.quote(str(norm_fq))}")
+                fq_low = str(tum_fq).lower()
+                mm_preset = inputs.get("minimap2_preset") or (
+                    "map-hifi" if any(tok in fq_low for tok in ("pacbio", "hifi", "revio", "ccs")) else "map-ont"
+                )
+                tum_ref_paf = msv_work / f"{sample}_tumor.ref.paf.gz"
+                norm_ref_paf = msv_work / f"{sample}_normal.ref.paf.gz"
+                run_cmd(f"{shlex.quote(str(mm_bin))} -cx {shlex.quote(str(mm_preset))} --ds -t {ncpu} {shlex.quote(str(ref_fa))} {shlex.quote(str(tum_fq))} | gzip -c > {shlex.quote(str(tum_ref_paf))}")
+                run_cmd(f"{shlex.quote(str(mm_bin))} -cx {shlex.quote(str(mm_preset))} --ds -t {ncpu} {shlex.quote(str(ref_fa))} {shlex.quote(str(norm_fq))} | gzip -c > {shlex.quote(str(norm_ref_paf))}")
+                tum_rsv = msv_work / f"{sample}_tumor.rsv"
+                norm_rsv = msv_work / f"{sample}_normal.rsv"
+                if personal_normal_fa is not None and personal_normal_fa.is_file():
+                    tum_self_paf = msv_work / f"{sample}_tumor.personal_normal.paf.gz"
+                    run_cmd(f"{shlex.quote(str(mm_bin))} -cx {shlex.quote(str(mm_preset))} --ds -t {ncpu} {shlex.quote(str(personal_normal_fa))} {shlex.quote(str(tum_fq))} | gzip -c > {shlex.quote(str(tum_self_paf))}")
+                    run_cmd(f"{shlex.quote(k8_bin)} {shlex.quote(minisv_js)} e -c {shlex.quote(f'{k8_bin} {minisv_js}')} -n {shlex.quote(f'{sample}_T')} {shlex.quote(str(tum_ref_paf))} {shlex.quote(str(tum_self_paf))} | bash > {shlex.quote(str(tum_rsv))}")
+                else:
+                    run_cmd(f"{shlex.quote(k8_bin)} {shlex.quote(minisv_js)} extract -n {shlex.quote(f'{sample}_T')} {shlex.quote(str(tum_ref_paf))} > {shlex.quote(str(tum_rsv))}")
+                run_cmd(f"{shlex.quote(k8_bin)} {shlex.quote(minisv_js)} extract -n {shlex.quote(f'{sample}_N')} {shlex.quote(str(norm_ref_paf))} > {shlex.quote(str(norm_rsv))}")
+                paired_msv = msv_work / f"{sample}.paired.msv"
+                raw_vcf = msv_work / f"{sample}.minisv.somatic_sv.vcf"
+                run_cmd(
+                    f"sort -k1,1 -k2,2n -S2G {shlex.quote(str(tum_rsv))} {shlex.quote(str(norm_rsv))} "
+                    f"| {shlex.quote(k8_bin)} {shlex.quote(minisv_js)} merge - "
+                    f"| grep {shlex.quote(f'{sample}_T')} | grep -v {shlex.quote(f'{sample}_N')} > {shlex.quote(str(paired_msv))} || true"
+                )
+                run_cmd(f"{shlex.quote(k8_bin)} {shlex.quote(minisv_js)} genvcf {shlex.quote(str(paired_msv))} > {shlex.quote(str(raw_vcf))}")
+                msv_out = out_dir / "minisv"
+                msv_out.mkdir(exist_ok=True)
+                out_vcf = msv_out / f"{sample}.minisv.somatic_sv.vcf.gz"
+                run_cmd(
+                    f"bcftools view -Oz -o {shlex.quote(str(out_vcf))} {shlex.quote(str(raw_vcf))} "
+                    f"&& tabix -p vcf {shlex.quote(str(out_vcf))}"
+                )
+                if sv_vcf_path is None:
+                    sv_vcf_path = out_vcf
+                manifest["stages"]["minisv"] = {
+                    "status": "ok",
+                    "elapsed_s": round(time.time() - st_t0, 1),
+                    "used_personal_normal_assembly": bool(personal_normal_fa is not None and personal_normal_fa.is_file()),
+                    "outputs": [str(out_vcf.relative_to(out_dir))],
+                }
+            except Exception as exc:
+                record_stage_error("minisv", exc)
+''')
+
+    if "savana" in tools:
+        blocks.append('''
+    # --- Stage: SAVANA paired long-read somatic SV + CNA/purity caller -> --vcf & Arriba -d ---
+    if "savana" in stages and tum_full_bam is not None and norm_full_bam is not None:
+        if stage_already_done("savana"):
+            if sv_vcf_path is None:
+                sv_vcf_path = stage_resumed_output("savana", (".vcf.gz", ".vcf"))
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                sav_bin = shutil.which("savana")
+                if sav_bin is None:
+                    raise RuntimeError("savana not found on PATH; install via `pip install savana` or conda/bioconda.")
+                sav_run = work_dir / "savana_run"
+                sav_run.mkdir(exist_ok=True)
+                sav_out = out_dir / "savana"
+                sav_out.mkdir(exist_ok=True)
+                tum_low = str(tum_full_bam).lower()
+                platform_flag = "--pb" if any(tok in tum_low for tok in ("pbmm2", "pacbio", "hifi")) else "--ont"
+                run_cmd([
+                    sav_bin, "--tumour", str(tum_full_bam), "--normal", str(norm_full_bam),
+                    "--ref", str(ref_fa), "--outdir", str(sav_run), "--sample", sample,
+                    "--threads", str(ncpu), platform_flag,
+                ])
+                src_vcf = next(
+                    (p for p in sorted(sav_run.rglob("*.classified.somatic.vcf*")) if p.is_file() and not p.name.endswith(".tbi")),
+                    None,
+                ) or next(
+                    (p for p in sorted(sav_run.rglob("*.somatic.vcf*")) if p.is_file() and not p.name.endswith(".tbi")),
+                    None,
+                )
+                if src_vcf is None:
+                    raise RuntimeError(f"SAVANA produced no classified somatic VCF under {sav_run}")
+                out_vcf = sav_out / f"{sample}.savana.somatic_sv.vcf.gz"
+                run_cmd(
+                    f"bcftools view -Oz -o {shlex.quote(str(out_vcf))} {shlex.quote(str(src_vcf))} "
+                    f"&& tabix -p vcf {shlex.quote(str(out_vcf))}"
+                )
+                produced = [str(out_vcf.relative_to(out_dir))]
+                for extra in sorted(sav_run.rglob("*")):
+                    if not extra.is_file():
+                        continue
+                    el = extra.name.lower()
+                    if el.endswith(".classified.somatic.bedpe") or (
+                        any(tok in el for tok in ("cna", "purity", "ploidy", "copy_number"))
+                        and el.endswith((".tsv", ".txt", ".csv", ".bed"))
+                    ):
+                        dst = sav_out / extra.name
+                        shutil.copy2(extra, dst)
+                        produced.append(str(dst.relative_to(out_dir)))
+                if sv_vcf_path is None:
+                    sv_vcf_path = out_vcf
+                manifest["stages"]["savana"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            except Exception as exc:
+                record_stage_error("savana", exc)
+''')
+
+    if "nanomonsv" in tools:
+        blocks.append('''
+    # --- Stage: nanomonsv paired long-read somatic SV + MEI/viral integration -> --vcf & Arriba -d ---
+    if "nanomonsv" in stages and tum_full_bam is not None and norm_full_bam is not None:
+        if stage_already_done("nanomonsv"):
+            if sv_vcf_path is None:
+                sv_vcf_path = stage_resumed_output("nanomonsv", (".vcf.gz", ".vcf"))
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                nm_bin = shutil.which("nanomonsv")
+                if nm_bin is None:
+                    raise RuntimeError("nanomonsv not found on PATH; install via `pip install nanomonsv` or conda/bioconda.")
+                if shutil.which("minimap2") is None:
+                    mm_dir = str(ensure_minimap2(work_dir).parent)
+                    os.environ["PATH"] = mm_dir + os.pathsep + os.environ.get("PATH", "")
+                nm_work = work_dir / "nanomonsv_work"
+                nm_work.mkdir(exist_ok=True)
+                tum_pref = nm_work / f"{sample}_tumor"
+                norm_pref = nm_work / f"{sample}_normal"
+                run_cmd([nm_bin, "parse", "--reference_fasta", str(ref_fa), str(tum_full_bam), str(tum_pref)])
+                run_cmd([nm_bin, "parse", "--reference_fasta", str(ref_fa), str(norm_full_bam), str(norm_pref)])
+                get_cmd = [
+                    nm_bin, "get", str(tum_pref), str(tum_full_bam), str(ref_fa),
+                    "--control_prefix", str(norm_pref), "--control_bam", str(norm_full_bam),
+                    "--processes", str(ncpu),
+                ]
+                if shutil.which("racon") is not None:
+                    get_cmd.append("--use_racon")
+                run_cmd(get_cmd)
+                src_vcf = Path(f"{tum_pref}.nanomonsv.result.vcf")
+                if not src_vcf.is_file():
+                    raise RuntimeError(f"nanomonsv produced no result VCF at {src_vcf}")
+                nm_out = out_dir / "nanomonsv"
+                nm_out.mkdir(exist_ok=True)
+                out_vcf = nm_out / f"{sample}.nanomonsv.somatic_sv.vcf.gz"
+                run_cmd(
+                    f"bcftools view -Oz -o {shlex.quote(str(out_vcf))} {shlex.quote(str(src_vcf))} "
+                    f"&& tabix -p vcf {shlex.quote(str(out_vcf))}"
+                )
+                produced = [str(out_vcf.relative_to(out_dir))]
+                res_txt = Path(f"{tum_pref}.nanomonsv.result.txt")
+                if res_txt.is_file():
+                    dst_txt = nm_out / f"{sample}.nanomonsv.result.txt"
+                    shutil.copy2(res_txt, dst_txt)
+                    produced.append(str(dst_txt.relative_to(out_dir)))
+                if sv_vcf_path is None:
+                    sv_vcf_path = out_vcf
+                manifest["stages"]["nanomonsv"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            except Exception as exc:
+                record_stage_error("nanomonsv", exc)
+''')
+
+    if "sniffles2" in tools:
+        blocks.append('''
+    # --- Stage: Sniffles2 long-read somatic structural variants -> --vcf & Arriba -d ---
+    if "sniffles2" in stages and tum_full_bam is not None:
+        if stage_already_done("sniffles2"):
+            if sv_vcf_path is None:
+                sv_vcf_path = stage_resumed_output("sniffles2", (".vcf.gz", ".vcf"))
+        else:
+            st_t0 = time.time()
+            try:
+                ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                snf_dir = out_dir / "sniffles2"
+                snf_dir.mkdir(exist_ok=True)
+                out_vcf = snf_dir / f"{sample}.sniffles2.somatic_sv.vcf.gz"
+                if norm_full_bam is not None:
+                    tum_snf = work_dir / f"{sample}_tumor.snf"
+                    norm_snf = work_dir / f"{sample}_normal.snf"
+                    run_cmd(["sniffles", "--input", str(tum_full_bam), "--reference", str(ref_fa), "--snf", str(tum_snf), "--threads", str(ncpu)])
+                    run_cmd(["sniffles", "--input", str(norm_full_bam), "--reference", str(ref_fa), "--snf", str(norm_snf), "--threads", str(ncpu)])
+                    merged_vcf = work_dir / f"{sample}.sniffles2.merged.vcf"
+                    run_cmd(["sniffles", "--input", str(tum_snf), str(norm_snf), "--vcf", str(merged_vcf), "--threads", str(ncpu)])
+                    somatic_expr = 'GT[0]!="0/0" && GT[0]!="./." && (GT[1]=="0/0" || GT[1]=="./.")'
+                    run_cmd(
+                        f"bcftools view -i {shlex.quote(somatic_expr)} -Oz -o {shlex.quote(str(out_vcf))} {shlex.quote(str(merged_vcf))} "
+                        f"&& tabix -p vcf {shlex.quote(str(out_vcf))}"
+                    )
+                else:
+                    run_cmd(["sniffles", "--input", str(tum_full_bam), "--reference", str(ref_fa), "--vcf", str(out_vcf), "--threads", str(ncpu)])
+                if sv_vcf_path is None:
+                    sv_vcf_path = out_vcf
+                manifest["stages"]["sniffles2"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(out_vcf.relative_to(out_dir))]}
+            except Exception as exc:
+                record_stage_error("sniffles2", exc)
+''')
+
+    if "facets" in tools:
+        blocks.append('''
+    # --- Stage: FACETS allele-specific CN & purity (when --snp-panel-vcf is supplied) ---
+    if "facets" in stages and tum_full_bam is not None and norm_full_bam is not None and not stage_already_done("facets"):
+        st_t0 = time.time()
+        snp_vcf_raw = inputs.get("snp_panel_vcf")
+        if not snp_vcf_raw:
+            manifest["stages"]["facets"] = {"status": "needs_snp_pileup_panel", "note": "Pass --snp-panel-vcf to run snp-pileup + FACETS automatically, or place FACETS TSV in output_dir."}
+        else:
+            try:
+                snp_vcf = fetch_local(snp_vcf_raw, work_dir)
+                facets_out = out_dir / "facets"
+                facets_out.mkdir(exist_ok=True)
+                pileup_csv = work_dir / f"{sample}.snp_pileup.csv.gz"
+                run_cmd(["snp-pileup", "-g", "-q15", "-Q20", "-P100", "-r25,0", str(snp_vcf), str(pileup_csv), str(norm_full_bam), str(tum_full_bam)])
+                facets_tsv = facets_out / f"{sample}.facets.tsv"
+                r_code = (
+                    "library(facets); "
+                    f"rcmat <- readSnpMatrix({json.dumps(str(pileup_csv))}); "
+                    f"xx <- preProcSample(rcmat, gbuild={json.dumps('hg19' if genome_build == 'GRCh37' else 'hg38')}); "
+                    "oo <- procSample(xx, cval=150); "
+                    "fit <- emcncf(oo); "
+                    "df <- fit$cncf; df$purity <- fit$purity; df$ploidy <- fit$ploidy; "
+                    f"write.table(df, file={json.dumps(str(facets_tsv))}, sep='\\t', quote=FALSE, row.names=FALSE)"
+                )
+                run_cmd(["Rscript", "-e", r_code])
+                manifest["stages"]["facets"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(facets_tsv.relative_to(out_dir))]}
+            except Exception as exc:
+                record_stage_error("facets", exc)
+''')
+
+    if "sequenza" in tools:
+        blocks.append('''
+    # --- Stage: Sequenza cross-species allele-specific CN segments -> --cn-segments ---
+    if "sequenza" in stages and tum_full_bam is not None and norm_full_bam is not None and not stage_already_done("sequenza"):
+        st_t0 = time.time()
+        try:
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            seqz_bin = shutil.which("sequenza-utils")
+            if seqz_bin is None:
+                raise RuntimeError("sequenza-utils not found on PATH; install `sequenza-utils` and R package `sequenza`.")
+            seqz_out = out_dir / "sequenza"
+            seqz_out.mkdir(exist_ok=True)
+            gc_wig = work_dir / f"{ref_fa.name}.gc50.wig.gz"
+            if not gc_wig.is_file():
+                run_cmd([seqz_bin, "gc_wiggle", "-w", "50", "--fasta", str(ref_fa), "-o", str(gc_wig)])
+            raw_seqz = work_dir / f"{sample}.seqz.gz"
+            small_seqz = work_dir / f"{sample}.small.seqz.gz"
+            run_cmd([seqz_bin, "bam2seqz", "-n", str(norm_full_bam), "-t", str(tum_full_bam), "--fasta", str(ref_fa), "-gc", str(gc_wig), "-o", str(raw_seqz)])
+            run_cmd([seqz_bin, "seqz_binning", "--seqz", str(raw_seqz), "-w", "50", "-o", str(small_seqz)])
+            r_code = (
+                "library(sequenza); "
+                f"ext <- sequenza.extract({json.dumps(str(small_seqz))}); "
+                "cp <- sequenza.fit(ext); "
+                f"sequenza.results(sequenza.extract=ext, cp.table=cp, sample.id={json.dumps(sample)}, out.dir={json.dumps(str(seqz_out))})"
+            )
+            run_cmd(["Rscript", "-e", r_code])
+            produced = [str(p.relative_to(out_dir)) for p in sorted(seqz_out.glob("*")) if p.is_file()]
+            manifest["stages"]["sequenza"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("sequenza", exc)
+''')
+
+    if "purple" in tools:
+        blocks.append('''
+    # --- Stage: Hartwig AMBER + COBALT + PURPLE purity/ploidy/copy-number (feeds LILAC & purity_evidence.json) ---
+    if "purple" in stages and tum_full_bam is not None and norm_full_bam is not None and not stage_already_done("purple"):
+        st_t0 = time.time()
+        try:
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            amber_jar = download_file(RESOURCE_URLS["amber_jar"], work_dir / "amber.jar")
+            cobalt_jar = download_file(RESOURCE_URLS["cobalt_jar"], work_dir / "cobalt.jar")
+            purple_jar = download_file(RESOURCE_URLS["purple_jar"], work_dir / "purple.jar")
+            hmf_res = ensure_hmf_resources(work_dir, genome_build, ("amber", "cobalt", "purple", "ensembl"))
+            ref_ver = "37" if genome_build == "GRCh37" else "38"
+            amber_loci = next((p for p in hmf_res.rglob("*GermlineHetPon*.vcf.gz") if p.is_file()), None)
+            gc_profile = next((p for p in hmf_res.rglob("*GC_profile*.cnp*") if p.is_file()), None)
+            ensembl_dir = next((p.parent for p in hmf_res.rglob("ensembl_gene_data.csv") if p.is_file()), None)
+            driver_panel = next((p for p in hmf_res.rglob("*DriverGenePanel*.tsv") if p.is_file()), None)
+            somatic_hotspots = next((p for p in hmf_res.rglob("*KnownHotspots.somatic*.vcf*") if p.is_file()), None)
+            if amber_loci is None or gc_profile is None or ensembl_dir is None:
+                raise RuntimeError(f"Required HMF AMBER/COBALT/PURPLE resources missing under {hmf_res}")
+            tum_label = read_bam_sample_name(tum_full_bam) or f"{sample}_tumor"
+            norm_label = read_bam_sample_name(norm_full_bam) or f"{sample}_normal"
+            amber_out = work_dir / "amber_out"
+            cobalt_out = work_dir / "cobalt_out"
+            purple_out = out_dir / "purple"
+            amber_out.mkdir(exist_ok=True)
+            cobalt_out.mkdir(exist_ok=True)
+            purple_out.mkdir(exist_ok=True)
+            run_cmd([
+                "java", "-Xmx8G", "-jar", str(amber_jar),
+                "-reference", norm_label, "-reference_bam", str(norm_full_bam),
+                "-tumor", tum_label, "-tumor_bam", str(tum_full_bam),
+                "-ref_genome", str(ref_fa),
+                "-loci", str(amber_loci), "-ref_genome_version", ref_ver,
+                "-output_dir", str(amber_out), "-threads", str(ncpu),
+            ])
+            run_cmd([
+                "java", "-Xmx8G", "-jar", str(cobalt_jar),
+                "-reference", norm_label, "-reference_bam", str(norm_full_bam),
+                "-tumor", tum_label, "-tumor_bam", str(tum_full_bam),
+                "-ref_genome", str(ref_fa),
+                "-gc_profile", str(gc_profile), "-ref_genome_version", ref_ver,
+                "-output_dir", str(cobalt_out), "-threads", str(ncpu),
+            ])
+            purple_cmd = [
+                "java", "-Xmx8G", "-jar", str(purple_jar),
+                "-reference", norm_label, "-tumor", tum_label,
+                "-amber", str(amber_out), "-cobalt", str(cobalt_out),
+                "-gc_profile", str(gc_profile), "-ref_genome", str(ref_fa),
+                "-ref_genome_version", ref_ver, "-ensembl_data_dir", str(ensembl_dir),
+                "-no_charts",
+                "-output_dir", str(purple_out), "-threads", str(ncpu),
+            ]
+            if driver_panel is not None:
+                purple_cmd.extend(["-driver_gene_panel", str(driver_panel)])
+            if somatic_hotspots is not None:
+                purple_cmd.extend(["-somatic_hotspots", str(somatic_hotspots)])
+            if somatic_vcf_path is not None and somatic_vcf_path.is_file():
+                purple_cmd.extend(["-somatic_vcf", str(somatic_vcf_path)])
+            if sv_vcf_path is not None and sv_vcf_path.is_file():
+                purple_cmd.extend(["-somatic_sv_vcf", str(sv_vcf_path)])
+            run_cmd(purple_cmd)
+            produced = [str(p.relative_to(out_dir)) for p in sorted(purple_out.glob("*")) if p.is_file()]
+            manifest["stages"]["purple"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("purple", exc)
+''')
+
+    if tools & {"lilac", "t1k-dna", "mhc-baf", "lohhla"}:
+        blocks.append('''
+    # --- Prepare MHC + APM BAM slices (handles local/remote BAM AND CRAM!) ---
+    norm_src = str(norm_full_bam) if norm_full_bam is not None else inputs.get("normal_dna_bam")
+    tum_src = str(tum_full_bam) if tum_full_bam is not None else inputs.get("tumor_dna_bam")
+    slice_ref: Path | None = None
+    if any(str(s or "").lower().split("?", 1)[0].endswith(".cram") for s in (norm_src, tum_src)):
+        slice_ref = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+    if norm_src:
+        norm_slice = slice_dna_alignment(norm_src, f"{sample}_normal", genome_build, work_dir, ncpu, ref_fa=slice_ref)
+    if tum_src:
+        tum_slice = slice_dna_alignment(tum_src, f"{sample}_tumor", genome_build, work_dir, ncpu, ref_fa=slice_ref)
+''')
+
+    if "lilac" in tools:
+        blocks.append('''
+    # --- Stage: Hartwig LILAC Class I + II HLA typing, somatic mutations & CN ---
+    if "lilac" in stages and (norm_slice is not None or tum_slice is not None) and not stage_already_done("lilac"):
+        st_t0 = time.time()
+        try:
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            lilac_jar = download_file(RESOURCE_URLS["lilac_jar"], work_dir / "lilac_v2.0.1.jar")
+            hmf_dir = ensure_hmf_resources(work_dir, genome_build, ("lilac",))
+            flat_res = work_dir / "lilac_resource_dir"
+            flat_res.mkdir(exist_ok=True)
+            csvs = [p for p in sorted(hmf_dir.rglob("*.csv")) if p.is_file()]
+            want_ver = "37" if genome_build == "GRCh37" else "38"
+            other_ver = "38" if want_ver == "37" else "37"
+            for p in csvs:
+                if other_ver in p.parts and any(want_ver in q.parts and q.name == p.name for q in csvs):
+                    continue
+                shutil.copy2(p, flat_res / p.name)
+            lilac_out = out_dir / "lilac"
+            lilac_out.mkdir(exist_ok=True)
+            cmd = [
+                "java", "-Xmx6G", "-jar", str(lilac_jar),
+                "-sample", sample, "-ref_genome", str(ref_fa),
+                "-ref_genome_version", "V37" if genome_build == "GRCh37" else "V38",
+                "-resource_dir", str(flat_res), "-output_dir", str(lilac_out),
+                "-write_types", "SUMMARY", "-threads", str(ncpu),
+            ]
+            if norm_slice is not None:
+                cmd.extend(["-reference_bam", str(norm_slice)])
+            if tum_slice is not None:
+                cmd.extend(["-tumor_bam", str(tum_slice)])
+            if norm_slice is None and tum_slice is not None:
+                cmd.extend(["-reference_bam", str(tum_slice)])
+            purple_cn = next(iter(out_dir.rglob("*.purple.cnv.gene.tsv")), None)
+            if purple_cn is not None:
+                cmd.extend(["-gene_copy_number", str(purple_cn)])
+            run_cmd(cmd)
+            for a in parse_lilac_alleles(lilac_out / f"{sample}.lilac.tsv"):
+                if a not in discovered_alleles:
+                    discovered_alleles.append(a)
+            manifest["stages"]["lilac"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in sorted(lilac_out.glob("*.tsv"))]}
+        except Exception as exc:
+            record_stage_error("lilac", exc)
+''')
+
+    if "t1k-dna" in tools:
+        blocks.append('''
+    # --- Stage: T1K DNA cross-species MHC genotyping ---
+    if "t1k-dna" in stages and (norm_slice is not None or tum_slice is not None) and not stage_already_done("t1k-dna"):
+        st_t0 = time.time()
+        try:
+            t1k_dir, hlaidx = ensure_t1k(work_dir, ncpu)
+            t1k_dna_out = out_dir / "t1k_dna"
+            t1k_dna_out.mkdir(exist_ok=True)
+            produced = []
+            for label, bam_p in [(f"{sample}_normal_dna", norm_slice), (f"{sample}_tumor_dna", tum_slice)]:
+                if bam_p is None:
+                    continue
+                nsort = work_dir / f"{label}.nsort.bam"
+                r1 = work_dir / f"{label}_1.fq.gz"
+                r2 = work_dir / f"{label}_2.fq.gz"
+                run_cmd(["samtools", "sort", "-n", "-@", str(ncpu), "-o", str(nsort), str(bam_p)])
+                run_cmd(["samtools", "fastq", "-@", str(ncpu), "-1", str(r1), "-2", str(r2), "-0", "/dev/null", "-s", "/dev/null", "-n", str(nsort)])
+                run_cmd([str(t1k_dir / "run-t1k"), "-1", str(r1), "-2", str(r2), "--preset", "hla-wgs", "-f", str(hlaidx / "hlaidx_dna_seq.fa"), "-t", str(ncpu), "-o", label, "--od", str(t1k_dna_out)])
+                gt = t1k_dna_out / f"{label}_genotype.tsv"
+                if gt.exists():
+                    produced.append(str(gt.relative_to(out_dir)))
+                    for a in parse_t1k_alleles(gt):
+                        if a not in discovered_alleles:
+                            discovered_alleles.append(a)
+            manifest["stages"]["t1k-dna"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("t1k-dna", exc)
+''')
+
+    if "mhc-baf" in tools:
+        blocks.append('''
+    # --- Stage: Orthogonal chr6p MHC & chr15q21 B2M germline BAF audit ---
+    if "mhc-baf" in stages and norm_slice is not None and tum_slice is not None and not stage_already_done("mhc-baf"):
+        st_t0 = time.time()
+        try:
+            import pysam
+
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            joint_vcf = work_dir / "mhc_apm_joint.vcf.gz"
+            run_cmd(
+                f"bcftools mpileup -f {shlex.quote(str(ref_fa))} -q 20 -Q 20 -a FORMAT/AD,FORMAT/DP -Ou "
+                f"{shlex.quote(str(norm_slice))} {shlex.quote(str(tum_slice))} "
+                f"| bcftools call -mv -Oz -o {shlex.quote(str(joint_vcf))} && tabix -p vcf {shlex.quote(str(joint_vcf))}"
+            )
+            prefix = detect_bam_chr_prefix(str(norm_slice))
+            baf_windows = (
+                {"chr6p_MHC": (f"{prefix}6", 28_000_000, 34_000_000), "chr6p_HLA_ClassI": (f"{prefix}6", 29_800_000, 31_500_000), "chr6p_control": (f"{prefix}6", 45_000_000, 46_000_000), "chr6q_control": (f"{prefix}6", 100_000_000, 101_000_000), "chr15q_B2M": (f"{prefix}15", 44_950_000, 45_050_000)}
+                if genome_build == "GRCh37"
+                else {"chr6p_MHC": (f"{prefix}6", 28_500_000, 33_600_000), "chr6p_HLA_ClassI": (f"{prefix}6", 29_900_000, 31_400_000), "chr6p_control": (f"{prefix}6", 45_000_000, 46_000_000), "chr6q_control": (f"{prefix}6", 100_000_000, 101_000_000), "chr15q_B2M": (f"{prefix}15", 44_650_000, 44_800_000)}
+            )
+            baf_summary: dict = {}
+            vf = pysam.VariantFile(str(joint_vcf))
+            for label, (chrom, start, end) in baf_windows.items():
+                minor_bafs: list[float] = []
+                for rec in vf.fetch(chrom, start, end):
+                    if len(rec.ref) != 1 or not rec.alts or any(len(a) != 1 for a in rec.alts):
+                        continue
+                    ad_n, ad_t = rec.samples[0].get("AD"), rec.samples[1].get("AD")
+                    if not ad_n or not ad_t or len(ad_n) < 2 or len(ad_t) < 2:
+                        continue
+                    dp_n, dp_t = ad_n[0] + ad_n[1], ad_t[0] + ad_t[1]
+                    if dp_n >= 15 and dp_t >= 15 and 0.30 <= (ad_n[1] / dp_n) <= 0.70:
+                        vaf_t = ad_t[1] / dp_t
+                        minor_bafs.append(min(vaf_t, 1.0 - vaf_t))
+                baf_summary[label] = {
+                    "n_germline_het_snps": len(minor_bafs),
+                    "median_minor_baf": round(statistics.median(minor_bafs), 4) if minor_bafs else None,
+                    "frac_near_loh_le_0.10": round(sum(1 for b in minor_bafs if b <= 0.10) / len(minor_bafs), 4) if minor_bafs else None,
+                }
+            baf_path = out_dir / "mhc_baf_audit.json"
+            baf_path.write_text(json.dumps(baf_summary, indent=2), encoding="utf-8")
+            manifest["stages"]["mhc-baf"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(baf_path.relative_to(out_dir))]}
+        except Exception as exc:
+            record_stage_error("mhc-baf", exc)
+''')
+
+    if "lohhla" in tools:
+        blocks.append('''
+    if "lohhla" in stages:
+        manifest["stages"]["lohhla"] = {"status": "needs_container", "note": "Run LOHHLA container and place *.HLAlossPrediction_CI.tsv in output_dir."}
+''')
+
+    if "modkit" in tools:
+        blocks.append('''
+    # --- Stage: modkit (ONT Rust) 5mC/5hmC methylation pileup ---
+    if "modkit" in stages and (tum_full_bam is not None or norm_full_bam is not None) and not stage_already_done("modkit"):
+        st_t0 = time.time()
+        try:
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            mk_bin = shutil.which("modkit")
+            if mk_bin is None:
+                raise RuntimeError("modkit not found on PATH; install ONT modkit (Rust).")
+            mk_out = out_dir / "modkit"
+            mk_out.mkdir(exist_ok=True)
+            produced_mk: list[str] = []
+            for label, bam_p in (("normal", norm_full_bam), ("tumor", tum_full_bam)):
+                if bam_p is None or not bam_p.is_file():
+                    continue
+                bed_p = mk_out / f"{sample}_{label}.bedMethyl"
+                run_cmd([mk_bin, "pileup", str(bam_p), str(bed_p), "--ref", str(ref_fa), "--threads", str(ncpu), "--cpg"])
+                produced_mk.append(str(bed_p.relative_to(out_dir)))
+            manifest["stages"]["modkit"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_mk}
+        except Exception as exc:
+            record_stage_error("modkit", exc)
+''')
+
+    if "trgt" in tools:
+        blocks.append('''
+    # --- Stage: TRGT (PacBio Rust) tandem repeat / MSI genotyping ---
+    if "trgt" in stages and tum_full_bam is not None and not stage_already_done("trgt"):
+        st_t0 = time.time()
+        try:
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            trgt_bin = shutil.which("trgt")
+            if trgt_bin is None:
+                raise RuntimeError("trgt not found on PATH; install PacBio TRGT or use container ajslee/trgt:4.0.0.")
+            trgt_out = out_dir / "trgt"
+            trgt_out.mkdir(exist_ok=True)
+            out_pref = trgt_out / f"{sample}.trgt"
+            run_cmd([trgt_bin, "genotype", "--genome", str(ref_fa), "--reads", str(tum_full_bam), "--output-prefix", str(out_pref), "--threads", str(ncpu)])
+            produced_tr = [str(p.relative_to(out_dir)) for p in sorted(trgt_out.glob("*")) if p.is_file()]
+            manifest["stages"]["trgt"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced_tr}
+        except Exception as exc:
+            record_stage_error("trgt", exc)
+''')
+
+    if "star" in tools:
+        blocks.append('''
+    # --- Stage: STAR 2-pass chimeric RNA alignment -> --bam (Isovar + SV-RNA + Arriba) ---
+    if "star" in stages and rna_r1 is not None:
+        if stage_already_done("star"):
+            rna_bam_path = stage_resumed_output("star", (".bam", ".cram")) or rna_bam_path
+        else:
+            st_t0 = time.time()
+            try:
+                star_bin = shutil.which("STAR")
+                if star_bin is None:
+                    star_tar = download_file(RESOURCE_URLS["star_tar"], work_dir / "star.tar.gz")
+                    run_cmd(["tar", "-xzf", str(star_tar), "-C", str(work_dir)])
+                    star_bin = str(
+                        next(
+                            (p for p in work_dir.rglob("Linux_x86_64_static/STAR") if p.is_file()),
+                            next(p for p in work_dir.rglob("STAR") if p.is_file() and os.access(p, os.X_OK)),
+                        )
+                    )
+                star_idx = inputs.get("star_index")
+                if not star_idx:
+                    ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                    idx_dir = work_dir / "star_index"
+                    idx_dir.mkdir(exist_ok=True)
+                    idx_cmd = [star_bin, "--runMode", "genomeGenerate", "--runThreadN", str(ncpu), "--genomeDir", str(idx_dir), "--genomeFastaFiles", str(ref_fa)]
+                    gtf_path = ensure_annotation_gtf(genome_build, inputs.get("annotation_gtf"), work_dir, is_human=is_human)
+                    if gtf_path is not None:
+                        idx_cmd.extend(["--sjdbGTFfile", str(gtf_path)])
+                    run_cmd(idx_cmd)
+                    star_idx = str(idx_dir)
+                star_out = out_dir / "star"
+                star_out.mkdir(exist_ok=True)
+                read_files = [str(rna_r1)] + ([str(rna_r2)] if rna_r2 is not None else [])
+                cmd = [
+                    star_bin, "--runThreadN", str(ncpu), "--genomeDir", str(star_idx),
+                    "--readFilesIn", *read_files, "--outFileNamePrefix", str(star_out / f"{sample}."),
+                    "--outSAMtype", "BAM", "SortedByCoordinate", "--twopassMode", "Basic",
+                    "--chimSegmentMin", "12", "--chimJunctionOverhangMin", "12",
+                    "--chimOutType", "WithinBAM", "SoftClip", "--chimOutJunctionFormat", "1",
+                    "--peOverlapNbasesMin", "10", "--peOverlapMMp", "0.1",
+                ]
+                if str(rna_r1).endswith(".gz"):
+                    cmd.extend(["--readFilesCommand", "zcat"])
+                run_cmd(cmd)
+                rna_bam_path = star_out / f"{sample}.Aligned.sortedByCoord.out.bam"
+                run_cmd(["samtools", "index", "-@", str(ncpu), str(rna_bam_path)])
+                manifest["stages"]["star"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(rna_bam_path.relative_to(out_dir))]}
+            except Exception as exc:
+                record_stage_error("star", exc)
+''')
+
+    if "arriba" in tools:
+        blocks.append('''
+    # --- Stage: Arriba RNA gene-fusion calling on STAR chimeric BAM (decodes CRAM if needed) ---
+    if "arriba" in stages and rna_bam_path is not None and not stage_already_done("arriba"):
+        st_t0 = time.time()
+        try:
+            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            arriba_bam = rna_bam_path
+            if str(arriba_bam).lower().endswith(".cram"):
+                converted_bam = work_dir / f"{sample}.rna_for_arriba.bam"
+                run_cmd(["samtools", "view", "-@", str(ncpu), "-T", str(ref_fa), "-b", "-o", str(converted_bam), str(arriba_bam)])
+                run_cmd(["samtools", "index", "-@", str(ncpu), str(converted_bam)])
+                arriba_bam = converted_bam
+            arriba_bin = shutil.which("arriba")
+            if arriba_bin is None:
+                arriba_tar = download_file(RESOURCE_URLS["arriba_tar"], work_dir / "arriba.tar.gz")
+                run_cmd(["tar", "-xzf", str(arriba_tar), "-C", str(work_dir)])
+                arriba_bin = str(next(p for p in work_dir.rglob("arriba") if p.is_file() and p.parent.name.startswith("arriba")))
+            arriba_out = out_dir / "arriba"
+            arriba_out.mkdir(exist_ok=True)
+            gtf_path = ensure_annotation_gtf(genome_build, inputs.get("annotation_gtf"), work_dir, is_human=is_human)
+            if gtf_path is None:
+                raise RuntimeError("Arriba requires --annotation-gtf matching reference_fasta.")
+            fusions_tsv = arriba_out / "fusions.tsv"
+            arriba_cmd = [arriba_bin, "-x", str(arriba_bam), "-a", str(ref_fa), "-g", str(gtf_path), "-o", str(fusions_tsv), "-O", str(arriba_out / "fusions.discarded.tsv")]
+            arriba_db_dir = Path(arriba_bin).resolve().parent / "database"
+            if arriba_db_dir.is_dir():
+                gb_low = genome_build.lower()
+                if is_human:
+                    build_tok = "GRCh37" if genome_build == "GRCh37" else "GRCh38"
+                elif "mm10" in gb_low or "grcm38" in gb_low:
+                    build_tok = "GRCm38"
+                elif "mm39" in gb_low or "grcm39" in gb_low:
+                    build_tok = "GRCm39"
+                else:
+                    build_tok = ""
+                if build_tok:
+                    bl = next((p for p in sorted(arriba_db_dir.glob(f"blacklist_*{build_tok}*")) if p.is_file()), None)
+                    kf = next((p for p in sorted(arriba_db_dir.glob(f"known_fusions_*{build_tok}*")) if p.is_file()), None)
+                    pd_gff = next((p for p in sorted(arriba_db_dir.glob(f"protein_domains_*{build_tok}*")) if p.is_file()), None)
+                    if bl is not None:
+                        arriba_cmd.extend(["-b", str(bl)])
+                    if kf is not None:
+                        arriba_cmd.extend(["-k", str(kf), "-t", str(kf)])
+                    if pd_gff is not None:
+                        arriba_cmd.extend(["-p", str(pd_gff)])
+            sv_wired: str | None = None
+            if sv_vcf_path is not None and sv_vcf_path.is_file():
+                arriba_cmd.extend(["-d", str(sv_vcf_path)])
+                sv_wired = str(sv_vcf_path)
+            run_cmd(arriba_cmd)
+            arriba_meta: dict = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(fusions_tsv.relative_to(out_dir))]}
+            if sv_wired is not None:
+                arriba_meta["sv_vcf_used"] = sv_wired
+            manifest["stages"]["arriba"] = arriba_meta
+        except Exception as exc:
+            record_stage_error("arriba", exc)
+''')
+
+    if "star-fusion" in tools:
+        blocks.append('''
+    if "star-fusion" in stages:
+        manifest["stages"]["star-fusion"] = {"status": "needs_ctat_resource_lib", "note": "Run STAR-Fusion with a CTAT genome resource lib and place star-fusion.fusion_predictions.tsv in output_dir."}
+''')
+
+    if "t1k-rna" in tools:
+        blocks.append('''
+    # --- Stage: T1K RNA allele-specific MHC + TAP1/TAP2 expression ---
+    if "t1k-rna" in stages and rna_r1 is not None and not stage_already_done("t1k-rna"):
+        st_t0 = time.time()
+        try:
+            t1k_dir, hlaidx = ensure_t1k(work_dir, ncpu)
+            ref_rna_fa = hlaidx / "hlaidx_rna_seq.fa"
+            if discovered_alleles:
+                personal_fa = work_dir / f"{sample}_personal_hla_rna.fa"
+                if filter_hla_fasta_by_prefixes(ref_rna_fa, personal_fa, discovered_alleles) > 0:
+                    ref_rna_fa = personal_fa
+            t1k_rna_out = out_dir / "t1k_rna"
+            t1k_rna_out.mkdir(exist_ok=True)
+            cmd = [str(t1k_dir / "run-t1k"), "-1", str(rna_r1)]
+            if rna_r2 is not None:
+                cmd.extend(["-2", str(rna_r2)])
+            cmd.extend(["--preset", "hla", "-f", str(ref_rna_fa), "-t", str(ncpu), "-o", f"{sample}_rna", "--od", str(t1k_rna_out)])
+            run_cmd(cmd)
+            gt = t1k_rna_out / f"{sample}_rna_genotype.tsv"
+            manifest["stages"]["t1k-rna"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(gt.relative_to(out_dir))] if gt.exists() else []}
+        except Exception as exc:
+            record_stage_error("t1k-rna", exc)
+''')
+
+    if "arcashla" in tools:
+        blocks.append('''
+    # --- Stage: arcasHLA RNA HLA genotyping & quantification ---
+    if "arcashla" in stages and rna_bam_path is not None and not stage_already_done("arcashla"):
+        st_t0 = time.time()
+        try:
+            arcas_dir = work_dir / "arcasHLA"
+            if not arcas_dir.exists():
+                run_cmd(["git", "clone", "--depth", "1", "https://github.com/RabadanLab/arcasHLA.git", str(arcas_dir)])
+            arcas_out = out_dir / "arcashla"
+            arcas_out.mkdir(exist_ok=True)
+            run_cmd([str(arcas_dir / "arcasHLA"), "extract", str(rna_bam_path), "-o", str(work_dir), "-t", str(ncpu)])
+            fqs = sorted(work_dir.glob("*.extracted.*.fq.gz"))
+            run_cmd([str(arcas_dir / "arcasHLA"), "genotype", *[str(f) for f in fqs], "-o", str(arcas_out), "-t", str(ncpu)])
+            run_cmd([str(arcas_dir / "arcasHLA"), "quant", "--ref", str(arcas_out), *[str(f) for f in fqs], "-o", str(arcas_out), "-t", str(ncpu)])
+            manifest["stages"]["arcashla"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in sorted(arcas_out.glob("*.tsv"))]}
+        except Exception as exc:
+            record_stage_error("arcashla", exc)
+''')
+
+    if "piscem" in tools:
+        blocks.append('''
+    # --- Stage: COMBINE-lab piscem + piscem-infer (fast tiny-RAM Rust bulk RNA TPM) ---
+    if "piscem" in stages and rna_r1 is not None and cdna_fa is not None and not stage_already_done("piscem"):
+        st_t0 = time.time()
+        try:
+            piscem_bin = shutil.which("piscem")
+            if piscem_bin is None:
+                run_cmd(["cargo", "install", "--locked", "piscem"])
+                piscem_bin = str(Path.home() / ".cargo" / "bin" / "piscem")
+            infer_bin = shutil.which("piscem-infer")
+            if infer_bin is None:
+                run_cmd(["cargo", "install", "--locked", "--git", RESOURCE_URLS["piscem_infer_repo"]])
+                infer_bin = str(Path.home() / ".cargo" / "bin" / "piscem-infer")
+            idx_prefix = work_dir / "piscem_idx" / "tx_idx"
+            idx_prefix.parent.mkdir(exist_ok=True)
+            build_work = work_dir / "piscem_build_work"
+            build_work.mkdir(exist_ok=True)
+            run_cmd([piscem_bin, "build", "-s", str(cdna_fa), "-k", "31", "-m", "19", "-t", str(ncpu), "--work-dir", str(build_work), "-o", str(idx_prefix)])
+            piscem_out = out_dir / "piscem"
+            piscem_out.mkdir(exist_ok=True)
+            map_dir = work_dir / "piscem_map"
+            map_dir.mkdir(exist_ok=True)
+            map_stem = map_dir / sample
+            map_cmd = [piscem_bin, "map-bulk", "-i", str(idx_prefix), "-t", str(ncpu), "-o", str(map_stem)]
+            if rna_r2 is not None:
+                map_cmd.extend(["-1", str(rna_r1), "-2", str(rna_r2)])
+            else:
+                map_cmd.extend(["-r", str(rna_r1)])
+            run_cmd(map_cmd)
+            quant_prefix = piscem_out / sample
+            infer_cmd = [infer_bin, "quant", "-i", str(map_stem), "-l", "auto", "-t", str(ncpu), "-o", str(quant_prefix)]
+            if rna_r2 is None:
+                infer_cmd.extend(["--fld-mean", "200", "--fld-sd", "30"])
+            run_cmd(infer_cmd)
+            quant_file = Path(f"{quant_prefix}.quant")
+            gene_tsv = out_dir / "gene_expression.tsv"
+            if tx_to_gene and quant_file.is_file():
+                rollup_quant_to_gene_tsv(quant_file, tx_to_gene, gene_tsv, id_col="target_name", tpm_col="tpm")
+            manifest["stages"]["piscem"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (quant_file, gene_tsv) if p.is_file()]}
+        except Exception as exc:
+            record_stage_error("piscem", exc)
+''')
+
+    if "oarfish" in tools:
+        blocks.append('''
+    # --- Stage: COMBINE-lab oarfish (Rust coverage-aware long-read RNA-seq TPM) ---
+    if "oarfish" in stages and rna_r1 is not None and cdna_fa is not None and not stage_already_done("oarfish"):
+        st_t0 = time.time()
+        try:
+            oarfish_bin = shutil.which("oarfish")
+            if oarfish_bin is None:
+                run_cmd(["cargo", "install", "--locked", "oarfish"])
+                oarfish_bin = str(Path.home() / ".cargo" / "bin" / "oarfish")
+            mm_bin = ensure_minimap2(work_dir)
+            tx_bam = work_dir / f"{sample}.longread_tx.bam"
+            run_cmd(
+                f"{shlex.quote(str(mm_bin))} -ax map-ont -N 100 -t {ncpu} {shlex.quote(str(cdna_fa))} {shlex.quote(str(rna_r1))} "
+                f"| samtools view -@ {ncpu} -b -o {shlex.quote(str(tx_bam))} -"
+            )
+            oar_out = out_dir / "oarfish"
+            oar_out.mkdir(exist_ok=True)
+            out_pref = oar_out / sample
+            run_cmd([oarfish_bin, "--alignments", str(tx_bam), "--threads", str(ncpu), "--output", str(out_pref), "--model-coverage"])
+            quant_file = Path(f"{out_pref}.quant")
+            gene_tsv = out_dir / "gene_expression.tsv"
+            if tx_to_gene and quant_file.is_file() and not gene_tsv.is_file():
+                rollup_oarfish_to_gene_tpm(quant_file, tx_to_gene, gene_tsv)
+            manifest["stages"]["oarfish"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (quant_file, gene_tsv) if p.is_file()]}
+        except Exception as exc:
+            record_stage_error("oarfish", exc)
+''')
+
+    if "kallisto" in tools:
+        blocks.append('''
+    # --- Stage: Kallisto bulk transcriptome TPM -> gene_expression.tsv ---
+    if "kallisto" in stages and rna_r1 is not None and cdna_fa is not None and not stage_already_done("kallisto"):
+        st_t0 = time.time()
+        try:
+            kal_bin = shutil.which("kallisto")
+            if kal_bin is None:
+                kal_tar = download_file(RESOURCE_URLS["kallisto_tar"], work_dir / "kallisto.tar.gz")
+                run_cmd(["tar", "-xzf", str(kal_tar), "-C", str(work_dir)])
+                kal_bin = str(next(p for p in work_dir.rglob("kallisto") if p.is_file()))
+            kal_idx = work_dir / "transcriptome.kallisto.idx"
+            run_cmd([kal_bin, "index", "-i", str(kal_idx), str(cdna_fa)])
+            kal_out = out_dir / "kallisto"
+            kal_out.mkdir(exist_ok=True)
+            if rna_r2 is not None:
+                run_cmd([kal_bin, "quant", "-i", str(kal_idx), "-o", str(kal_out), "-t", str(ncpu), str(rna_r1), str(rna_r2)])
+            else:
+                run_cmd([kal_bin, "quant", "--single", "-l", "200", "-s", "30", "-i", str(kal_idx), "-o", str(kal_out), "-t", str(ncpu), str(rna_r1)])
+            abund = kal_out / "abundance.tsv"
+            gene_tsv = out_dir / "gene_expression.tsv"
+            if tx_to_gene and abund.is_file() and not gene_tsv.is_file():
+                rollup_quant_to_gene_tsv(abund, tx_to_gene, gene_tsv, id_col="target_id", tpm_col="tpm")
+            manifest["stages"]["kallisto"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (abund, gene_tsv) if p.is_file()]}
+        except Exception as exc:
+            record_stage_error("kallisto", exc)
+''')
+
+    if "salmon" in tools:
+        blocks.append('''
+    # --- Stage: Salmon bulk transcriptome TPM -> gene_expression.tsv ---
+    if "salmon" in stages and rna_r1 is not None and cdna_fa is not None and not stage_already_done("salmon"):
+        st_t0 = time.time()
+        try:
+            sal_bin = shutil.which("salmon")
+            if sal_bin is None:
+                sal_tar = download_file(RESOURCE_URLS["salmon_tar"], work_dir / "salmon.tar.gz")
+                run_cmd(["tar", "-xzf", str(sal_tar), "-C", str(work_dir)])
+                sal_bin = str(next(p for p in work_dir.rglob("bin/salmon") if p.is_file()))
+            sal_idx = work_dir / "transcriptome.salmon.idx"
+            run_cmd([sal_bin, "index", "-t", str(cdna_fa), "-i", str(sal_idx), "-p", str(ncpu)])
+            sal_out = out_dir / "salmon"
+            sal_out.mkdir(exist_ok=True)
+            if rna_r2 is not None:
+                run_cmd([sal_bin, "quant", "-i", str(sal_idx), "-l", "A", "-1", str(rna_r1), "-2", str(rna_r2), "-p", str(ncpu), "-o", str(sal_out)])
+            else:
+                run_cmd([sal_bin, "quant", "-i", str(sal_idx), "-l", "A", "-r", str(rna_r1), "-p", str(ncpu), "-o", str(sal_out)])
+            quant_sf = sal_out / "quant.sf"
+            gene_tsv = out_dir / "gene_expression.tsv"
+            if tx_to_gene and quant_sf.is_file() and not gene_tsv.is_file():
+                rollup_quant_to_gene_tsv(quant_sf, tx_to_gene, gene_tsv, id_col="Name", tpm_col="TPM")
+            manifest["stages"]["salmon"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (quant_sf, gene_tsv) if p.is_file()]}
+        except Exception as exc:
+            record_stage_error("salmon", exc)
+''')
+
+    if "trufflepig" in tools:
+        blocks.append('''
+    # --- Stage: Trufflepig bulk RNA tumor context & RNA purity evidence (*-purity-evidence.json) ---
+    if "trufflepig" in stages and not stage_already_done("trufflepig"):
+        st_t0 = time.time()
+        try:
+            gene_expr_src: Path | None = None
+            candidate_expr = out_dir / "gene_expression.tsv"
+            if candidate_expr.is_file():
+                gene_expr_src = candidate_expr
+            elif inputs.get("existing_gene_expression"):
+                gene_expr_src = fetch_local(inputs["existing_gene_expression"], work_dir)
+            if gene_expr_src is None or not gene_expr_src.is_file():
+                raise RuntimeError("Trufflepig requires gene_expression.tsv (from piscem/oarfish/kallisto/salmon or --existing-gene-expression).")
+            tp_bin = shutil.which("trufflepig")
+            tp_out = out_dir / "trufflepig"
+            tp_out.mkdir(exist_ok=True)
+            tp_cmd = [tp_bin] if tp_bin else [sys.executable, "-m", "trufflepig"]
+            tp_cmd.extend(["run", str(gene_expr_src), "--output-dir", str(tp_out), "--sample-id", sample, "--no-figures"])
+            if inputs.get("cancer_type"):
+                tp_cmd.extend(["--cancer-type", str(inputs["cancer_type"])])
+            run_cmd(tp_cmd)
+            produced = [str(p.relative_to(out_dir)) for p in sorted(tp_out.glob("*")) if p.is_file()]
+            manifest["stages"]["trufflepig"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+        except Exception as exc:
+            record_stage_error("trufflepig", exc)
+''')
+
+    return "\n".join(blocks)
+
+
+def render_runplz_script(plan: PipelinePlan) -> str:
+    """Render a standalone Python script runnable via ``runplz`` (CPU or GPU) or local Python."""
+    tools = set(plan.tool_names)
+    apt_pkgs, pip_pkgs = _required_image_packages(plan)
+    plan_json = json.dumps(plan.to_dict(), indent=2, sort_keys=True)
+    urls_json = json.dumps(TOOL_RESOURCE_URLS, indent=2, sort_keys=True)
+    app_slug = re.sub(r"[^a-z0-9-]+", "-", f"magnetar-{plan.inputs.sample.lower()}").strip("-") or "magnetar"
+    pip_chain = f"\n        .pip_install({', '.join(repr(p) for p in pip_pkgs)})" if pip_pkgs else ""
+    stage_code = _stage_blocks_for_plan(tools)
+    gpu_val = plan.gpu_type if plan.runtime_profile == "gpu" else None
+    profile_banner = f"GPU ({gpu_val})" if gpu_val else "CPU-only"
+    gpu_note = f"gpu={gpu_val!r}" if gpu_val else "CPU-only, gpu=None"
+
+    return f'''#!/usr/bin/env python3
+"""Auto-generated magnetar input pipeline ({profile_banner}).
+
+Sample:  {plan.inputs.sample}
+Preset:  {plan.preset}
+Stages:  {", ".join(plan.tool_names)}
+Backend: {plan.backend}
+Output:  {plan.output.raw}
+
+Run remotely via runplz ({gpu_note}):
+    runplz --outputs-dir <staging_dir> {plan.backend} magnetar_pipeline.py
+
+Or execute locally:
+    python3 magnetar_pipeline.py --output-dir <out_dir>
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import defaultdict
+import concurrent.futures
+import csv
+import gzip
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import statistics
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import traceback
+
+try:
+    from runplz import App, ColabConfig, Image
+    HAS_RUNPLZ = True
+except ImportError:
+    HAS_RUNPLZ = False
+
+PLAN = json.loads({plan_json!r})
+RESOURCE_URLS = json.loads({urls_json!r})
+ENSEMBL_NUM_VER_RE = re.compile(r"^(ENS[A-Z0-9]*?)\\.\\d+(?=$|_)", re.IGNORECASE)
+
+if HAS_RUNPLZ:
+    app = App(
+        {app_slug!r},
+        colab_config=ColabConfig(
+            high_mem={plan.high_mem!r},
+            fallback_to_standard_mem=True,
+            max_runtime_seconds={plan.max_runtime_seconds!r},
+        ),
+    )
+    app.repo_root = Path(__file__).resolve().parent
+    image = (
+        Image.from_registry("ubuntu:22.04")
+        .apt_install({", ".join(repr(p) for p in apt_pkgs)}){pip_chain}
+    )
+
+
+def run_cmd(cmd: list[str] | str, *, cwd: Path | None = None, check: bool = True) -> subprocess.CompletedProcess:
+    print(f"[magnetar] $ {{cmd}}", flush=True)
+    res = subprocess.run(cmd, cwd=str(cwd) if cwd else None, shell=isinstance(cmd, str))
+    if check and res.returncode != 0:
+        raise RuntimeError(f"Command failed (rc={{res.returncode}}): {{cmd}}")
+    return res
+
+
+def normalize_ensembl_id(identifier: str) -> str:
+    cleaned = str(identifier or "").strip().upper()
+    if cleaned.startswith("ENS"):
+        cleaned = ENSEMBL_NUM_VER_RE.sub(r"\\1", cleaned)
+    return cleaned
+
+
+def is_remote_uri(value: str | None) -> bool:
+    return bool(value and str(value).lower().startswith(("http://", "https://", "ftp://", "s3://", "gs://")))
+
+
+def download_file(url: str, dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and dest.stat().st_size > 0:
+        return dest
+    low = url.lower()
+    if low.startswith("s3://"):
+        run_cmd(["aws", "s3", "cp", url, str(dest)])
+    elif low.startswith("gs://"):
+        if shutil.which("gcloud"):
+            run_cmd(["gcloud", "storage", "cp", url, str(dest)])
+        else:
+            run_cmd(["gsutil", "cp", url, str(dest)])
+    else:
+        run_cmd(["curl", "-4", "-fL", "--retry", "4", "--retry-delay", "3", "-o", str(dest), url])
+    return dest
+
+
+def fetch_local(src: str, work: Path) -> Path:
+    if not is_remote_uri(src):
+        return Path(src)
+    fname = Path(src.split("?", 1)[0]).name or "remote_input"
+    local_p = download_file(src, work / fname)
+    # Also try fetching companion .bai/.crai/.tbi if alignment/VCF
+    low = fname.lower()
+    for ext, idx in ((".bam", ".bai"), (".cram", ".crai"), (".vcf.gz", ".tbi")):
+        if low.endswith(ext):
+            try:
+                download_file(src + idx, work / (fname + idx))
+            except Exception:
+                pass
+            break
+    return local_p
+
+
+def sync_outputs_to_cloud(out_dir: Path, output_meta: dict) -> dict:
+    scheme = output_meta.get("scheme")
+    target_uri = output_meta.get("raw")
+    if scheme == "s3" and target_uri:
+        run_cmd(["aws", "s3", "sync", str(out_dir), target_uri])
+        return {{"synced": True, "destination": target_uri}}
+    if scheme == "gs" and target_uri:
+        if shutil.which("gcloud"):
+            run_cmd(["gcloud", "storage", "rsync", "--recursive", str(out_dir), target_uri])
+        else:
+            run_cmd(["gsutil", "-m", "rsync", "-r", str(out_dir), target_uri])
+        return {{"synced": True, "destination": target_uri}}
+    return {{"synced": False, "destination": str(out_dir)}}
+
+
+def read_bam_sample_name(bam_path: Path) -> str:
+    proc = subprocess.run(["samtools", "view", "-H", str(bam_path)], capture_output=True, text=True, check=False)
+    for line in proc.stdout.splitlines():
+        if line.startswith("@RG"):
+            for tok in line.split("\\t"):
+                if tok.startswith("SM:"):
+                    return tok[3:].strip()
+    return ""
+
+
+def detect_bam_chr_prefix(bam_source: str, ref_fa: Path | None = None) -> str:
+    cmd = ["samtools", "view", "-H"]
+    if ref_fa is not None:
+        cmd.extend(["-T", str(ref_fa)])
+    cmd.append(bam_source)
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    for line in proc.stdout.splitlines():
+        if line.startswith("@SQ") and "SN:chr6" in line:
+            return "chr"
+    return ""
+
+
+def slice_dna_alignment(
+    aln_source: str,
+    label: str,
+    genome_build: str,
+    work: Path,
+    ncpu: int,
+    *,
+    ref_fa: Path | None = None,
+) -> Path:
+    """Slice MHC + APM regions from a local or remote BAM or CRAM into an indexed BAM."""
+    out_bam = work / f"{{label}}.mhc_apm.slice.bam"
+    if out_bam.exists() and out_bam.stat().st_size > 1000:
+        return out_bam
+
+    is_cram = aln_source.lower().split("?", 1)[0].endswith(".cram")
+    idx_local: Path | None = None
+    if is_remote_uri(aln_source) and aln_source.lower().startswith(("http://", "https://", "ftp://")):
+        idx_ext = ".crai" if is_cram else ".bai"
+        idx_local = work / f"{{label}}{{idx_ext}}"
+        try:
+            download_file(aln_source + idx_ext, idx_local)
+        except Exception:
+            idx_local = None
+
+    prefix = "chr" if genome_build == "GRCh38" else ""
+    try:
+        detected = detect_bam_chr_prefix(aln_source, ref_fa=ref_fa)
+        if detected or genome_build == "GRCh37":
+            prefix = detected
+    except Exception:
+        pass
+    regions = (
+        [f"{{prefix}}6:20000000-21000000", f"{{prefix}}6:28000000-34000000", f"{{prefix}}6:45000000-46000000", f"{{prefix}}6:100000000-101000000", f"{{prefix}}15:44950000-45050000"]
+        if genome_build == "GRCh37"
+        else [f"{{prefix}}6:20000000-21000000", f"{{prefix}}6:28500000-33600000", f"{{prefix}}6:45000000-46000000", f"{{prefix}}6:100000000-101000000", f"{{prefix}}15:44650000-44800000"]
+    )
+
+    base_cmd = ["samtools", "view", "-@", str(ncpu), "-b", "-o", str(out_bam)]
+    if is_cram and ref_fa is not None:
+        base_cmd.extend(["-T", str(ref_fa)])
+
+    if idx_local is not None and idx_local.exists():
+        res = run_cmd([*base_cmd, "-X", aln_source, str(idx_local), *regions], check=False)
+        if res.returncode != 0:
+            run_cmd([*base_cmd, aln_source, *regions])
+    else:
+        run_cmd([*base_cmd, aln_source, *regions])
+    run_cmd(["samtools", "index", "-@", str(ncpu), str(out_bam)])
+    return out_bam
+
+
+def ensure_reference_fasta(genome_build: str, custom_fasta: str | None, work: Path) -> Path:
+    if custom_fasta:
+        fa = fetch_local(custom_fasta, work)
+        if not Path(str(fa) + ".fai").exists():
+            run_cmd(["samtools", "faidx", str(fa)])
+        return fa
+    url = RESOURCE_URLS["grch37_fasta"] if genome_build == "GRCh37" else RESOURCE_URLS["grch38_fasta"]
+    fa = download_file(url, work / Path(url).name)
+    try:
+        download_file(url + ".fai", work / (Path(url).name + ".fai"))
+    except Exception:
+        run_cmd(["samtools", "faidx", str(fa)])
+    return fa
+
+
+def ensure_annotation_gtf(
+    genome_build: str,
+    custom_gtf: str | None,
+    work: Path,
+    *,
+    is_human: bool = True,
+) -> Path | None:
+    if custom_gtf:
+        gtf_path = fetch_local(custom_gtf, work)
+    elif is_human:
+        url = (
+            RESOURCE_URLS["ensembl_human_gtf_grch37"]
+            if genome_build == "GRCh37"
+            else RESOURCE_URLS["gencode_human_gtf_grch38"]
+        )
+        gtf_path = download_file(url, work / Path(url).name)
+    else:
+        return None
+    if str(gtf_path).lower().endswith(".gz"):
+        work.mkdir(parents=True, exist_ok=True)
+        plain = work / gtf_path.name[:-3]
+        if not plain.exists() or plain.stat().st_size == 0:
+            with gzip.open(gtf_path, "rb") as src_fh, open(plain, "wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+        return plain
+    return gtf_path
+
+
+def ensure_hmf_resources(work: Path, genome_build: str, sections: tuple[str, ...]) -> Path:
+    hmf_tar = download_file(RESOURCE_URLS["hmf_resources_tar"], work / "hmf_resources.tar.gz")
+    hmf_dir = work / "hmf_resources"
+    hmf_dir.mkdir(exist_ok=True)
+    want_ver = "37" if genome_build == "GRCh37" else "38"
+    other_ver = "38" if want_ver == "37" else "37"
+    sec_low = tuple(s.lower() for s in sections)
+    with tarfile.open(hmf_tar, "r:gz") as tf:
+        for member in tf.getmembers():
+            if not member.isfile():
+                continue
+            low = member.name.lower()
+            if not any(s in low for s in sec_low):
+                continue
+            parts = [part for part in Path(member.name).parts if part not in ("", ".", "..", "/")]
+            if other_ver in parts and want_ver not in parts:
+                continue
+            dest_p = hmf_dir.joinpath(*parts)
+            if dest_p.exists() and dest_p.stat().st_size > 0:
+                continue
+            dest_p.parent.mkdir(parents=True, exist_ok=True)
+            extracted = tf.extractfile(member)
+            if extracted is not None:
+                with extracted, open(dest_p, "wb") as out_fh:
+                    shutil.copyfileobj(extracted, out_fh)
+    return hmf_dir
+
+
+def ensure_minimap2(work: Path) -> Path:
+    existing = shutil.which("minimap2")
+    if existing:
+        return Path(existing)
+    mm_tar = download_file(RESOURCE_URLS["minimap2_tar"], work / "minimap2.tar.bz2")
+    run_cmd(["tar", "-xjf", str(mm_tar), "-C", str(work)])
+    return next(p for p in work.rglob("minimap2") if p.is_file())
+
+
+def ensure_t1k(work: Path, ncpu: int) -> tuple[Path, Path]:
+    t1k_dir = work / "T1K"
+    if not (t1k_dir / "run-t1k").exists():
+        run_cmd(["git", "clone", "--depth", "1", "--branch", RESOURCE_URLS["t1k_tag"], RESOURCE_URLS["t1k_repo"], str(t1k_dir)])
+        run_cmd(["make", f"-j{{ncpu}}"], cwd=t1k_dir)
+    hlaidx = work / "hlaidx"
+    if not (hlaidx / "hlaidx_dna_seq.fa").exists() or not (hlaidx / "hlaidx_rna_seq.fa").exists():
+        hlaidx.mkdir(parents=True, exist_ok=True)
+        dat_zip = download_file(RESOURCE_URLS["imgt_hla_dat_zip"], work / "hla.dat.zip")
+        run_cmd(["unzip", "-o", str(dat_zip), "-d", str(work)])
+        run_cmd(["perl", str(t1k_dir / "t1k-build.pl"), "-o", str(hlaidx), "--prefix", "hlaidx", "-d", str(work / "hla.dat")], cwd=work)
+    return t1k_dir, hlaidx
+
+
+def materialize_rna_fastqs(
+    inputs: dict,
+    work: Path,
+    ncpu: int,
+    *,
+    ref_fa: Path | None = None,
+) -> tuple[Path, Path | None]:
+    if inputs.get("rna_fastq_1"):
+        r1 = fetch_local(inputs["rna_fastq_1"], work)
+        r2 = fetch_local(inputs["rna_fastq_2"], work) if inputs.get("rna_fastq_2") else None
+        return r1, r2
+    if inputs.get("rna_sra_url"):
+        sra_file = fetch_local(inputs["rna_sra_url"], work)
+        sratk_tar = download_file(RESOURCE_URLS["sratoolkit_tar"], work / "sratoolkit.tar.gz")
+        run_cmd(["tar", "-xzf", str(sratk_tar), "-C", str(work)])
+        fasterq = next(p for p in work.rglob("fasterq-dump") if p.is_file())
+        tmp_fq = work / "tmp_fasterq"
+        tmp_fq.mkdir(exist_ok=True)
+        run_cmd([str(fasterq), "--split-files", "-e", str(ncpu), "-O", str(work), "-t", str(tmp_fq), str(sra_file)])
+        shutil.rmtree(tmp_fq, ignore_errors=True)
+        candidates = sorted(work.glob("*.fastq"))
+        if len(candidates) >= 2:
+            return candidates[0], candidates[1]
+        if len(candidates) == 1:
+            return candidates[0], None
+        raise RuntimeError(f"fasterq-dump produced no FASTQ files from {{sra_file}}")
+    rna_aln_src = inputs.get("rna_bam") or inputs.get("existing_rna_bam")
+    if rna_aln_src:
+        aln_local = fetch_local(rna_aln_src, work)
+        nsort = work / "rna.nsort.bam"
+        r1 = work / "rna_1.fastq.gz"
+        r2 = work / "rna_2.fastq.gz"
+        r_unpaired = work / "rna_unpaired.fastq.gz"
+        r_single = work / "rna_singleton.fastq.gz"
+        ref_args = ["--reference", str(ref_fa)] if ref_fa is not None else []
+        run_cmd(["samtools", "sort", "-n", "-@", str(ncpu), *ref_args, "-o", str(nsort), str(aln_local)])
+        run_cmd(["samtools", "fastq", "-@", str(ncpu), *ref_args, "-1", str(r1), "-2", str(r2), "-0", str(r_unpaired), "-s", str(r_single), "-n", str(nsort)])
+        # Handle single-end RNA BAM/CRAM cleanly: if paired outputs are empty, fall back to -0/-s reads.
+        def _fastq_has_reads(p: Path) -> bool:
+            if not p.is_file() or p.stat().st_size == 0:
+                return False
+            try:
+                with gzip.open(p, "rt", encoding="utf-8", errors="ignore") as fh:
+                    return bool(fh.readline().strip())
+            except OSError:
+                return p.stat().st_size > 40
+
+        if _fastq_has_reads(r1):
+            return r1, r2 if _fastq_has_reads(r2) else None
+        if _fastq_has_reads(r_unpaired):
+            return r_unpaired, None
+        if _fastq_has_reads(r_single):
+            return r_single, None
+        return r1, None
+    raise RuntimeError("No RNA input source available to materialize FASTQs")
+
+
+def parse_lilac_alleles(lilac_tsv: Path) -> list[str]:
+    alleles: list[str] = []
+    if not lilac_tsv.is_file():
+        return alleles
+    with open(lilac_tsv, encoding="utf-8") as fh:
+        for row in csv.DictReader(fh, delimiter="\\t"):
+            raw = (row.get("Allele") or "").strip()
+            if not raw:
+                continue
+            pref = raw if raw.startswith("HLA-") else f"HLA-{{raw}}"
+            if pref not in alleles:
+                alleles.append(pref)
+    return alleles
+
+
+def parse_t1k_alleles(genotype_tsv: Path) -> list[str]:
+    alleles: list[str] = []
+    if not genotype_tsv.is_file():
+        return alleles
+    with open(genotype_tsv, encoding="utf-8") as fh:
+        for line in fh:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            cols = stripped.split("\\t")
+            if len(cols) < 3:
+                continue
+            for idx in (2, 5):
+                if len(cols) <= idx:
+                    continue
+                tok = cols[idx].strip()
+                if not tok or tok == "." or "*" not in tok:
+                    continue
+                gene, fields = tok.split("*", 1)
+                field_parts = fields.split(":")
+                pref = f"{{gene}}*{{':'.join(field_parts[:2])}}" if len(field_parts) >= 2 else tok
+                if pref not in alleles:
+                    alleles.append(pref)
+    return alleles
+
+
+def filter_hla_fasta_by_prefixes(src_fa: Path, dst_fa: Path, prefixes: list[str]) -> int:
+    all_prefixes = list(dict.fromkeys([*prefixes, "TAP1*01:01", "TAP2*01:01"]))
+    kept: dict[str, tuple[str, str, str]] = {{}}
+    cur_hdr: str | None = None
+    cur_seq: list[str] = []
+
+    def _flush() -> None:
+        if not cur_hdr:
+            return
+        name = cur_hdr[1:].split()[0]
+        for pref in all_prefixes:
+            if name == pref or name.startswith(pref + ":"):
+                if pref not in kept or len(name) < len(kept[pref][0]):
+                    kept[pref] = (name, cur_hdr, "".join(cur_seq))
+                break
+
+    with open(src_fa, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                _flush()
+                cur_hdr = line.strip()
+                cur_seq = []
+            else:
+                cur_seq.append(line.strip())
+    _flush()
+    if not kept:
+        shutil.copy2(src_fa, dst_fa)
+        return 0
+    with open(dst_fa, "w", encoding="utf-8") as oh:
+        for pref in all_prefixes:
+            if pref in kept:
+                _, hdr, seq = kept[pref]
+                oh.write(f"{{hdr}}\\n{{seq}}\\n")
+    return len(kept)
+
+
+def parse_cdna_tx_to_gene(cdna_fa: Path) -> dict[str, tuple[str, str]]:
+    mapping: dict[str, tuple[str, str]] = {{}}
+    opener = gzip.open if str(cdna_fa).endswith(".gz") else open
+    with opener(cdna_fa, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.startswith(">"):
+                continue
+            parts = line[1:].strip().split()
+            tx_id = parts[0]
+            gene_id, gene_sym = "", ""
+            if "|" in tx_id:
+                gparts = tx_id.split("|")
+                if len(gparts) >= 2:
+                    gene_id = normalize_ensembl_id(gparts[1])
+                if len(gparts) >= 6 and gparts[5] != "-":
+                    gene_sym = gparts[5].strip().upper()
+            for tok in parts[1:]:
+                if tok.startswith("gene:"):
+                    gene_id = normalize_ensembl_id(tok.split(":", 1)[1])
+                elif tok.startswith("gene_symbol:"):
+                    gene_sym = tok.split(":", 1)[1].strip().upper()
+            if gene_id or gene_sym:
+                mapping[tx_id] = (gene_id, gene_sym)
+                mapping[normalize_ensembl_id(tx_id)] = (gene_id, gene_sym)
+    return mapping
+
+
+def rollup_quant_to_gene_tsv(quant_path: Path, tx_to_gene: dict[str, tuple[str, str]], out_tsv: Path, *, id_col: str, tpm_col: str) -> Path:
+    gene_tpm: dict[tuple[str, str], float] = defaultdict(float)
+    with open(quant_path, encoding="utf-8") as fh:
+        for row in csv.DictReader(fh, delimiter="\\t"):
+            tx = (row.get(id_col) or "").strip()
+            raw_v = row.get(tpm_col)
+            if not tx or raw_v is None:
+                continue
+            try:
+                tpm = float(raw_v)
+            except ValueError:
+                continue
+            info = tx_to_gene.get(tx) or tx_to_gene.get(normalize_ensembl_id(tx))
+            if info:
+                gene_tpm[info] += tpm
+    out_tsv.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_tsv, "w", encoding="utf-8", newline="") as oh:
+        writer = csv.writer(oh, delimiter="\\t")
+        writer.writerow(["gene_id", "gene_symbol", "tpm"])
+        for (gid, sym), val in sorted(gene_tpm.items()):
+            writer.writerow([gid, sym, f"{{val:.6f}}"])
+    return out_tsv
+
+
+def rollup_oarfish_to_gene_tpm(quant_path: Path, tx_to_gene: dict[str, tuple[str, str]], out_tsv: Path) -> Path:
+    """Convert oarfish long-read transcript counts (tname, len, num_reads) to linear gene TPM
+    (for full-length long-read RNA, TPM is proportional to read counts per million)."""
+    gene_reads: dict[tuple[str, str], float] = defaultdict(float)
+    total_reads = 0.0
+    with open(quant_path, encoding="utf-8") as fh:
+        for row in csv.DictReader(fh, delimiter="\\t"):
+            tx = (row.get("tname") or "").strip()
+            raw_r = row.get("num_reads")
+            if not tx or raw_r is None:
+                continue
+            try:
+                reads = float(raw_r)
+            except ValueError:
+                continue
+            if reads < 0:
+                continue
+            total_reads += reads
+            info = tx_to_gene.get(tx) or tx_to_gene.get(normalize_ensembl_id(tx))
+            if info:
+                gene_reads[info] += reads
+    scale = (1_000_000.0 / total_reads) if total_reads > 0 else 0.0
+    out_tsv.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_tsv, "w", encoding="utf-8", newline="") as oh:
+        writer = csv.writer(oh, delimiter="\\t")
+        writer.writerow(["gene_id", "gene_symbol", "tpm"])
+        for (gid, sym), r_val in sorted(gene_reads.items()):
+            writer.writerow([gid, sym, f"{{r_val * scale:.6f}}"])
+    return out_tsv
+
+
+def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail_fast: bool = False) -> dict:
+    t0 = time.time()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    ncpu = max(1, os.cpu_count() or 2)
+
+    inputs = PLAN["inputs"]
+    sample = inputs["sample"]
+    genome_build = inputs["genome_build"]
+    is_human = str(inputs.get("species") or "human").strip().lower() in (
+        "human", "homo_sapiens", "homo sapiens", "hsapiens", "9606"
+    )
+    stages = [s["tool"] for s in PLAN["stages"]]
+
+    manifest_path = out_dir / "magnetar_manifest.json"
+    prior_stages: dict = {{}}
+    if resume and manifest_path.is_file():
+        try:
+            prior_payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(prior_payload, dict) and isinstance(prior_payload.get("stages"), dict):
+                prior_stages = prior_payload["stages"]
+        except (OSError, json.JSONDecodeError):
+            prior_stages = {{}}
+
+    manifest: dict = {{
+        "schema": "magnetar.pipeline_manifest.v1",
+        "sample": sample,
+        "preset": PLAN["preset"],
+        "genome_build": genome_build,
+        "ncpu": ncpu,
+        "stages": {{}},
+    }}
+
+    def stage_already_done(stage_name: str) -> bool:
+        if not resume:
+            return False
+        prev = prior_stages.get(stage_name)
+        if not isinstance(prev, dict) or prev.get("status") != "ok":
+            return False
+        outs = prev.get("outputs") or []
+        if not outs:
+            return False
+        if all((out_dir / rel).is_file() and (out_dir / rel).stat().st_size > 0 for rel in outs):
+            manifest["stages"][stage_name] = {{**prev, "resumed": True}}
+            print(f"[magnetar] resuming: skipping completed stage {{stage_name}}", flush=True)
+            return True
+        return False
+
+    def stage_resumed_output(stage_name: str, suffixes: tuple[str, ...] = ()) -> Path | None:
+        st = manifest["stages"].get(stage_name)
+        if not isinstance(st, dict) or st.get("status") != "ok":
+            return None
+        for rel in st.get("outputs") or []:
+            cand = out_dir / rel
+            if cand.is_file() and (not suffixes or str(cand).lower().endswith(suffixes)):
+                return cand
+        return None
+
+    def recover_resumed_dna_bams(stage_name: str, cur_norm: Path | None, cur_tum: Path | None) -> tuple[Path | None, Path | None]:
+        st = manifest["stages"].get(stage_name)
+        if not isinstance(st, dict) or st.get("status") != "ok":
+            return cur_norm, cur_tum
+        for rel in st.get("outputs") or []:
+            cand = out_dir / rel
+            if not cand.is_file():
+                continue
+            low = cand.name.lower()
+            if "_normal." in low and cur_norm is None:
+                cur_norm = cand
+            elif "_tumor." in low and cur_tum is None:
+                cur_tum = cand
+        return cur_norm, cur_tum
+
+    def record_stage_error(stage_name: str, exc: Exception) -> None:
+        manifest["stages"][stage_name] = {{"status": "error", "error": f"{{exc}}\\n{{traceback.format_exc()}}"}}
+        if fail_fast:
+            manifest["elapsed_s"] = round(time.time() - t0, 1)
+            manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            raise exc
+
+    need_full_dna = any(t in stages for t in ("cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
+    norm_full_bam: Path | None = fetch_local(inputs["normal_dna_bam"], work_dir) if (need_full_dna and inputs.get("normal_dna_bam")) else None
+    tum_full_bam: Path | None = fetch_local(inputs["tumor_dna_bam"], work_dir) if (need_full_dna and inputs.get("tumor_dna_bam")) else None
+    somatic_vcf_path: Path | None = fetch_local(inputs["existing_vcf"], work_dir) if inputs.get("existing_vcf") else None
+    sv_vcf_path: Path | None = fetch_local(inputs["existing_sv_vcf"], work_dir) if inputs.get("existing_sv_vcf") else None
+    germline_vcf_path: Path | None = fetch_local(inputs["existing_germline_vcf"], work_dir) if inputs.get("existing_germline_vcf") else None
+    phased_germline_vcf_path: Path | None = None
+    personal_normal_fa: Path | None = None
+    rna_aln_src = inputs.get("rna_bam") or inputs.get("existing_rna_bam")
+    rna_bam_path: Path | None = fetch_local(rna_aln_src, work_dir) if rna_aln_src else None
+    discovered_alleles: list[str] = list(inputs.get("existing_mhc_alleles") or [])
+    norm_slice: Path | None = None
+    tum_slice: Path | None = None
+
+    rna_r1: Path | None = None
+    rna_r2: Path | None = None
+    if any(t in stages for t in ("star", "star-fusion", "t1k-rna", "piscem", "oarfish", "kallisto", "salmon")):
+        rna_ref_fa: Path | None = None
+        if (
+            not inputs.get("rna_fastq_1")
+            and not inputs.get("rna_sra_url")
+            and rna_aln_src
+            and str(rna_aln_src).lower().split("?", 1)[0].endswith(".cram")
+        ):
+            rna_ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+        rna_r1, rna_r2 = materialize_rna_fastqs(inputs, work_dir, ncpu, ref_fa=rna_ref_fa)
+
+    cdna_fa: Path | None = None
+    tx_to_gene: dict[str, tuple[str, str]] = {{}}
+    if any(t in stages for t in ("piscem", "oarfish", "kallisto", "salmon")) and rna_r1 is not None:
+        custom_cdna = inputs.get("transcriptome_fasta")
+        if custom_cdna:
+            cdna_fa = fetch_local(custom_cdna, work_dir)
+        elif is_human:
+            cdna_fa = download_file(
+                RESOURCE_URLS["ensembl_human_cdna_grch37"] if genome_build == "GRCh37" else RESOURCE_URLS["ensembl_human_cdna_grch38"],
+                work_dir / f"human_{{genome_build}}_cdna.fa.gz",
+            )
+        else:
+            raise RuntimeError(f"Non-human species {{inputs.get('species')!r}} requires --transcriptome-fasta for RNA quantification.")
+        tx_to_gene = parse_cdna_tx_to_gene(cdna_fa)
+{stage_code}
+    manifest["elapsed_s"] = round(time.time() - t0, 1)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    manifest["cloud_sync"] = sync_outputs_to_cloud(out_dir, PLAN["output"])
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def _resolve_remote_work_dir() -> Path:
+    override = os.environ.get("MAGNETAR_WORK_DIR")
+    if override:
+        return Path(override)
+    colab_root = Path("/content")
+    if colab_root.is_dir() and os.access(colab_root, os.W_OK):
+        return colab_root / "magnetar_work"
+    return Path(tempfile.gettempdir()) / "magnetar_work"
+
+
+if HAS_RUNPLZ:
+    @app.function(image=image, gpu={gpu_val!r}, min_memory={plan.recommended_ram_gb!r}, timeout={plan.max_runtime_seconds!r})
+    def run_pipeline_remote() -> dict:
+        out_dir = Path(os.environ.get("RUNPLZ_OUT", str(Path(tempfile.gettempdir()) / "magnetar_out")))
+        work_dir = _resolve_remote_work_dir()
+        return execute_pipeline(out_dir, work_dir)
+
+    @app.local_entrypoint()
+    def main() -> None:
+        run_pipeline_remote.remote()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run magnetar pipeline locally.")
+    parser.add_argument("--output-dir", required=True, help="Directory for pipeline outputs.")
+    parser.add_argument("--work-dir", default=None, help="Scratch working directory.")
+    parser.add_argument("--force", action="store_true", help="Re-run stages even if completed outputs already exist.")
+    parser.add_argument("--fail-fast", action="store_true", help="Abort immediately if any stage fails.")
+    ns = parser.parse_args()
+    out_p = Path(ns.output_dir).expanduser().resolve()
+    work_p = Path(ns.work_dir).expanduser().resolve() if ns.work_dir else (out_p / "_work")
+    print(json.dumps(execute_pipeline(out_p, work_p, resume=not ns.force, fail_fast=ns.fail_fast), indent=2))
+'''
+
+
+def run_pipeline(
+    plan: PipelinePlan,
+    *,
+    execute: bool = True,
+    runplz_bin: str | None = None,
+    resume: bool = True,
+    fail_fast: bool = False,
+    execute_vaxrank: bool = False,
+    vaxrank_bin: str | None = None,
+    vaxrank_output_dir: str | Path | None = None,
+    vaxrank_extra_args: Sequence[str] = (),
+    genome=None,
+) -> PipelineRunResult:
+    """Write ``magnetar_plan.json`` and ``magnetar_pipeline.py`` and optionally run it."""
+    staging = Path(plan.output.local_staging_dir).expanduser().resolve()
+    staging.mkdir(parents=True, exist_ok=True)
+    plan_path = staging / "magnetar_plan.json"
+    script_path = staging / "magnetar_pipeline.py"
+
+    plan_path.write_text(json.dumps(plan.to_dict(), indent=2), encoding="utf-8")
+    script_path.write_text(render_runplz_script(plan), encoding="utf-8")
+    script_path.chmod(0o755)
+
+    cmd = build_command(
+        script_path,
+        staging_dir=staging,
+        backend=plan.backend,
+        runplz_bin=runplz_bin,
+        resume=resume,
+        fail_fast=fail_fast,
+    )
+
+    if not execute:
+        logger.info("Dry-run script written to %s. Run with: %s", script_path, shlex.join(cmd))
+        return PipelineRunResult(
+            plan=plan,
+            staging_dir=str(staging),
+            output_uri=plan.output.raw,
+            script_path=str(script_path),
+            plan_path=str(plan_path),
+            command=cmd,
+            executed=False,
+        )
+
+    if plan.backend != "local":
+        resolved_exe = shutil.which(cmd[0]) if not Path(cmd[0]).is_file() else cmd[0]
+        if resolved_exe is None:
+            raise FileNotFoundError(
+                f"Remote backend {plan.backend!r} requires `runplz` on PATH "
+                f"(or --runplz-bin / MAGNETAR_RUNPLZ_BIN). Script saved to {script_path}; "
+                f"run `{shlex.join(cmd)}` from an environment with runplz."
+            )
+
+    proc = subprocess.run(list(cmd), check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"Pipeline exited with code {proc.returncode}: {shlex.join(cmd)}")
+
+    assembled = assemble_vaxrank_inputs(
+        staging,
+        sample=plan.inputs.sample,
+        cloud_output_uri=plan.output.cloud_uri,
+        tumor_purity=plan.inputs.tumor_purity,
+        purity_aliquot_id=plan.inputs.purity_aliquot_id,
+        allow_rna_purity_proxy=plan.inputs.allow_rna_purity_proxy,
+        cancer_type=plan.inputs.cancer_type,
+        existing_inputs=plan.inputs,
+        genome=genome,
+    )
+
+    vaxrank_cmd: tuple[str, ...] | None = None
+    vaxrank_rc: int | None = None
+    if execute_vaxrank:
+        vr_out = vaxrank_output_dir or (staging / "vaxrank_out")
+        vaxrank_cmd = build_vaxrank_command(
+            assembled,
+            vaxrank_bin=vaxrank_bin,
+            output_dir=vr_out,
+            extra_args=vaxrank_extra_args,
+        )
+        vr_proc = run_vaxrank(
+            assembled,
+            vaxrank_bin=vaxrank_bin,
+            output_dir=vr_out,
+            extra_args=vaxrank_extra_args,
+            check=True,
+        )
+        vaxrank_rc = vr_proc.returncode
+
+    return PipelineRunResult(
+        plan=plan,
+        staging_dir=str(staging),
+        output_uri=plan.output.raw,
+        script_path=str(script_path),
+        plan_path=str(plan_path),
+        command=cmd,
+        executed=True,
+        returncode=proc.returncode,
+        assembled=assembled,
+        vaxrank_command=vaxrank_cmd,
+        vaxrank_returncode=vaxrank_rc,
+    )

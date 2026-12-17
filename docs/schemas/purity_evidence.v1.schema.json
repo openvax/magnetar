@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/openvax/openvax/blob/main/docs/schemas/purity_evidence.v1.schema.json",
+  "title": "OpenVax Shared Tumor Purity Evidence Record (v1)",
+  "description": "Specimen- and aliquot-scoped interchange record for DNA, RNA, and pathology tumor purity estimates with explicit quantity/units, interval semantics, QC, and provenance receipts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "specimen_id", "estimates"],
+  "properties": {
+    "schema": {
+      "const": "openvax2.purity_evidence.v1"
+    },
+    "schema_version": {
+      "const": 1
+    },
+    "specimen_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "estimates": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PurityEstimate"
+      }
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PurityConflict"
+      }
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "$defs": {
+    "SpecimenIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["specimen_id"],
+      "properties": {
+        "specimen_id": { "type": "string", "minLength": 1 },
+        "aliquot_id": { "type": ["string", "null"] },
+        "fraction": { "type": ["string", "null"] },
+        "collection_timepoint": { "type": ["string", "null"] },
+        "anatomic_region": { "type": ["string", "null"] },
+        "patient_id": { "type": ["string", "null"] },
+        "preservation": { "type": ["string", "null"] }
+      }
+    },
+    "PurityUncertainty": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "is_calibrated_ci"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["interval", "point_only_unquantified", "unavailable", "not_applicable"]
+        },
+        "lower": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "upper": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "interval_type": {
+          "type": ["string", "null"],
+          "enum": [
+            "calibrated_confidence_interval",
+            "credible_interval",
+            "bootstrap_interval",
+            "random_effects_interval",
+            "model_range",
+            "method_spread",
+            "expert_range",
+            "uncalibrated_heuristic",
+            null
+          ]
+        },
+        "confidence_level": { "type": ["number", "null"], "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0 },
+        "is_calibrated_ci": { "type": "boolean" },
+        "notes": { "type": "string" }
+      }
+    },
+    "PurityMethod": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "version": { "type": ["string", "null"] },
+        "calibration_reference": { "type": ["string", "null"] },
+        "fallback_path": { "type": ["string", "null"] },
+        "components": { "type": "object" }
+      }
+    },
+    "PurityQC": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["pass", "warn", "fail", "unavailable", "unknown"]
+        },
+        "flags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "caveats": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "SourceReceipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["uri"],
+      "properties": {
+        "uri": { "type": "string", "minLength": 1 },
+        "format": { "type": "string" },
+        "sha256": { "type": ["string", "null"] },
+        "generated_at": { "type": ["string", "null"] },
+        "producer": { "type": ["string", "null"] }
+      }
+    },
+    "PurityEstimate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "estimate_id",
+        "specimen",
+        "assay",
+        "modality",
+        "quantity",
+        "units",
+        "point_estimate",
+        "uncertainty",
+        "method"
+      ],
+      "properties": {
+        "estimate_id": { "type": "string", "minLength": 1 },
+        "specimen": { "$ref": "#/$defs/SpecimenIdentity" },
+        "assay": {
+          "type": "string",
+          "enum": ["dna_wgs", "dna_wes", "dna_targeted_panel", "dna_long_read", "rna_bulk", "rna_scrna", "pathology", "other"]
+        },
+        "modality": {
+          "type": "string",
+          "enum": ["dna", "rna", "pathology", "other"]
+        },
+        "quantity": {
+          "type": "string",
+          "enum": [
+            "dna_tumor_cell_fraction",
+            "rna_tumor_content_estimate",
+            "rna_malignant_cell_fraction",
+            "pathology_tumor_cellularity",
+            "other"
+          ]
+        },
+        "units": {
+          "type": "string",
+          "enum": [
+            "fraction_of_cells",
+            "fraction_of_nuclei",
+            "fraction_of_rna_reference_calibrated",
+            "fraction_of_transcriptome",
+            "fraction_of_barcoded_cells",
+            "other"
+          ]
+        },
+        "point_estimate": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "uncertainty": { "$ref": "#/$defs/PurityUncertainty" },
+        "method": { "$ref": "#/$defs/PurityMethod" },
+        "qc": { "$ref": "#/$defs/PurityQC" },
+        "source": {
+          "oneOf": [
+            { "$ref": "#/$defs/SourceReceipt" },
+            { "type": "null" }
+          ]
+        },
+        "notes": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "PurityConflict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "estimate_ids", "summary"],
+      "properties": {
+        "kind": { "type": "string", "minLength": 1 },
+        "estimate_ids": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "max_difference": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+        "summary": { "type": "string" }
+      }
+    }
+  }
+}

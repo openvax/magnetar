@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "magnetar"
+dynamic = ["version"]
+description = "Heavyweight multi-modality cancer NGS pipeline (Illumina WES/WGS, ONT, PacBio HiFi, bulk & scRNA) with a simple Python DSL running on runplz."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+authors = [
+    { name = "OpenVax" },
+]
+keywords = [
+    "bioinformatics",
+    "ngs",
+    "cancer-genomics",
+    "wgs",
+    "long-read",
+    "structural-variants",
+    "hla-loh",
+    "runplz",
+    "openvax",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+dependencies = []
+
+[project.optional-dependencies]
+pdf = ["pypdf>=4.0"]
+cloud = ["boto3>=1.34", "google-cloud-storage>=2.14"]
+runplz = ["runplz"]
+vaxrank = ["vaxrank>=3.131.0"]
+dev = ["packaging>=24.0", "pytest>=8.0", "ruff>=0.8", "ty>=0.0.1a1"]
+
+[project.scripts]
+magnetar = "magnetar.cli:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "magnetar.version.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["magnetar*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

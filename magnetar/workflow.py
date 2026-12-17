@@ -1,0 +1,1247 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Readable Python NGS workflow DSL compiling to a single backend: ``runplz``.
+
+Provides two ergonomic entrypoints that produce the same validated :class:`WorkflowSpec`:
+1. :class:`Pipeline` — a tiny, tailored Python DSL for declaring multi-container NGS stages,
+   scatter dimensions, ``temp_outputs`` cleanup, retries, and CPU/RAM/GPU budgets.
+2. :func:`compile_manifest_to_workflow` — compiles a 7-modality :class:`PatientManifest`
+   directly into a right-sized multi-container DAG.
+
+Compiles strictly to multi-``@app.function`` **``runplz``** scripts targeting **UNC Slurm HPC**
+(Apptainer/Singularity), **Modal**, **GCP**, **Colab**, **Brev**, **AWS**, **SSH**, and **local**
+with content-hash stage receipts, atomic output staging, and automatic ``temp_outputs`` cleanup.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import re
+from collections import defaultdict, deque
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .manifest import PatientManifest
+from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS
+
+WORKFLOW_SPEC_SCHEMA = "magnetar.workflow_spec.v1"
+WORKFLOW_SPEC_SCHEMA_VERSION = 1
+
+DEFAULT_HUMAN_CHROMOSOMES: tuple[str, ...] = (
+    *(f"chr{i}" for i in range(1, 23)),
+    "chrX",
+    "chrY",
+)
+
+_SLURM_RUNTIMES = ("apptainer", "singularity", "docker")
+
+
+def _slug_id(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9_]+", "_", str(raw or "").strip()).strip("_").lower()
+    if not cleaned:
+        raise ValueError(f"Invalid empty identifier from {raw!r}")
+    if cleaned[0].isdigit():
+        cleaned = f"s_{cleaned}"
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ResourceProfile:
+    """Explicit compute budget for one workflow stage (keeps RAM/time realistic)."""
+
+    min_cpu: int = 8
+    min_memory_gb: int = 16
+    gpu: str | None = None
+    min_gpus: int = 1
+    min_disk_gb: int | None = None
+    timeout_seconds: int = 7200
+
+    def __post_init__(self) -> None:
+        if isinstance(self.min_cpu, bool) or self.min_cpu < 1:
+            raise ValueError(f"min_cpu must be >= 1; got {self.min_cpu!r}")
+        if isinstance(self.min_memory_gb, bool) or self.min_memory_gb < 1:
+            raise ValueError(f"min_memory_gb must be >= 1; got {self.min_memory_gb!r}")
+        if isinstance(self.min_gpus, bool) or self.min_gpus < 1:
+            raise ValueError(f"min_gpus must be >= 1; got {self.min_gpus!r}")
+        if isinstance(self.timeout_seconds, bool) or self.timeout_seconds < 60:
+            raise ValueError(f"timeout_seconds must be >= 60; got {self.timeout_seconds!r}")
+        if self.min_disk_gb is not None and (isinstance(self.min_disk_gb, bool) or self.min_disk_gb < 1):
+            raise ValueError(f"min_disk_gb must be >= 1; got {self.min_disk_gb!r}")
+
+    @property
+    def uses_gpu(self) -> bool:
+        return bool(self.gpu)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> ResourceProfile:
+        return cls(
+            min_cpu=int(payload.get("min_cpu", 8)),
+            min_memory_gb=int(payload.get("min_memory_gb", 16)),
+            gpu=payload.get("gpu"),
+            min_gpus=int(payload.get("min_gpus", 1)),
+            min_disk_gb=int(payload["min_disk_gb"]) if payload.get("min_disk_gb") is not None else None,
+            timeout_seconds=int(payload.get("timeout_seconds", 7200)),
+        )
+
+
+@dataclass(frozen=True)
+class StageSpec:
+    """One self-contained containerized stage node in a :class:`WorkflowSpec` DAG."""
+
+    stage_id: str
+    tool: str
+    container_image: str
+    resources: ResourceProfile = field(default_factory=ResourceProfile)
+    modality: str | None = None
+    depends_on: tuple[str, ...] = field(default_factory=tuple)
+    inputs: dict[str, str] = field(default_factory=dict)
+    outputs: dict[str, str] = field(default_factory=dict)
+    temp_outputs: tuple[str, ...] = field(default_factory=tuple)
+    scatter_by: str | None = None
+    scatter_items: tuple[str, ...] = field(default_factory=tuple)
+    command_template: tuple[str, ...] = field(default_factory=tuple)
+    retries: int = 0
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "stage_id", _slug_id(self.stage_id))
+        if not str(self.tool or "").strip():
+            raise ValueError("StageSpec.tool must be non-empty")
+        if not str(self.container_image or "").strip():
+            raise ValueError(f"Stage {self.stage_id!r} requires a non-empty container_image.")
+        if isinstance(self.retries, bool) or self.retries < 0:
+            raise ValueError(f"Stage {self.stage_id!r} retries must be >= 0; got {self.retries!r}")
+        object.__setattr__(self, "depends_on", tuple(_slug_id(d) for d in self.depends_on))
+        object.__setattr__(self, "temp_outputs", tuple(str(x) for x in self.temp_outputs if str(x).strip()))
+        object.__setattr__(self, "scatter_items", tuple(str(x) for x in self.scatter_items))
+        object.__setattr__(self, "command_template", tuple(str(x) for x in self.command_template))
+
+    @property
+    def is_scattered(self) -> bool:
+        return bool(self.scatter_by and self.scatter_items)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "stage_id": self.stage_id,
+            "tool": self.tool,
+            "modality": self.modality,
+            "container_image": self.container_image,
+            "resources": self.resources.to_dict(),
+            "depends_on": list(self.depends_on),
+            "inputs": dict(self.inputs),
+            "outputs": dict(self.outputs),
+            "temp_outputs": list(self.temp_outputs),
+            "scatter_by": self.scatter_by,
+            "scatter_items": list(self.scatter_items),
+            "command_template": list(self.command_template),
+            "retries": self.retries,
+            "notes": self.notes,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> StageSpec:
+        res_raw = payload.get("resources")
+        resources = ResourceProfile.from_dict(res_raw) if isinstance(res_raw, Mapping) else ResourceProfile()
+        return cls(
+            stage_id=str(payload["stage_id"]),
+            tool=str(payload["tool"]),
+            modality=payload.get("modality"),
+            container_image=str(payload["container_image"]),
+            resources=resources,
+            depends_on=tuple(payload.get("depends_on") or ()),
+            inputs=dict(payload.get("inputs") or {}),
+            outputs=dict(payload.get("outputs") or {}),
+            temp_outputs=tuple(payload.get("temp_outputs") or ()),
+            scatter_by=payload.get("scatter_by"),
+            scatter_items=tuple(payload.get("scatter_items") or ()),
+            command_template=tuple(payload.get("command_template") or ()),
+            retries=int(payload.get("retries", 0)),
+            notes=str(payload.get("notes") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class BackendRuntimeConfig:
+    """Target execution backend configuration for ``runplz`` (Slurm, Modal, GCP, Colab, local)."""
+
+    backend: str = "slurm"
+    slurm_partition: str | None = None
+    slurm_gpu_partition: str | None = None
+    slurm_host: str | None = None
+    slurm_runtime: str = "apptainer"
+    gcp_project: str | None = None
+    gcp_zone: str | None = None
+    modal_volume: str | None = None
+    shared_fs_root: str | None = None
+    use_gpu: bool = False
+    gpu_model: str = "L4"
+
+    def __post_init__(self) -> None:
+        b = str(self.backend or "slurm").strip().lower()
+        if b not in VALID_BACKENDS:
+            raise ValueError(f"Unknown backend {self.backend!r}; choose from: {', '.join(VALID_BACKENDS)}")
+        object.__setattr__(self, "backend", b)
+        rt = str(self.slurm_runtime or "apptainer").strip().lower()
+        if rt not in _SLURM_RUNTIMES:
+            raise ValueError(f"Unknown slurm_runtime {self.slurm_runtime!r}; choose from: {', '.join(_SLURM_RUNTIMES)}")
+        object.__setattr__(self, "slurm_runtime", rt)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> BackendRuntimeConfig:
+        return cls(
+            backend=str(payload.get("backend", "slurm")),
+            slurm_partition=payload.get("slurm_partition"),
+            slurm_gpu_partition=payload.get("slurm_gpu_partition"),
+            slurm_host=payload.get("slurm_host"),
+            slurm_runtime=str(payload.get("slurm_runtime", "apptainer")),
+            gcp_project=payload.get("gcp_project"),
+            gcp_zone=payload.get("gcp_zone"),
+            modal_volume=payload.get("modal_volume"),
+            shared_fs_root=payload.get("shared_fs_root"),
+            use_gpu=bool(payload.get("use_gpu", False)),
+            gpu_model=str(payload.get("gpu_model", "L4")),
+        )
+
+
+@dataclass(frozen=True)
+class WorkflowSpec:
+    """Validated multi-stage, multi-container workflow DAG."""
+
+    name: str
+    patient_id: str
+    genome_build: str = "GRCh38"
+    output_uri: str = "./magnetar_out"
+    stages: tuple[StageSpec, ...] = field(default_factory=tuple)
+    runtime: BackendRuntimeConfig = field(default_factory=BackendRuntimeConfig)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        stages_tuple = tuple(self.stages)
+        if not stages_tuple:
+            raise ValueError("WorkflowSpec requires at least one StageSpec.")
+        object.__setattr__(self, "stages", stages_tuple)
+
+        by_id: dict[str, StageSpec] = {}
+        for st in stages_tuple:
+            if st.stage_id in by_id:
+                raise ValueError(f"Duplicate stage_id {st.stage_id!r} in WorkflowSpec.")
+            by_id[st.stage_id] = st
+        for st in stages_tuple:
+            for dep in st.depends_on:
+                if dep not in by_id:
+                    raise ValueError(f"Stage {st.stage_id!r} depends on unknown stage {dep!r}.")
+        # Validate acyclicity immediately
+        _ = self.execution_waves()
+
+    def stage_map(self) -> dict[str, StageSpec]:
+        return {st.stage_id: st for st in self.stages}
+
+    def execution_waves(self) -> list[tuple[StageSpec, ...]]:
+        """Group DAG stages into parallel topological waves (raises on cycle)."""
+        by_id = {st.stage_id: st for st in self.stages}
+        in_degree: dict[str, int] = {st.stage_id: len(st.depends_on) for st in self.stages}
+        children: dict[str, list[str]] = defaultdict(list)
+        for st in self.stages:
+            for dep in st.depends_on:
+                children[dep].append(st.stage_id)
+
+        ready: deque[str] = deque(st.stage_id for st in self.stages if in_degree[st.stage_id] == 0)
+        waves: list[tuple[StageSpec, ...]] = []
+        visited = 0
+        while ready:
+            wave_ids = list(ready)
+            ready.clear()
+            waves.append(tuple(by_id[sid] for sid in wave_ids))
+            visited += len(wave_ids)
+            next_wave: list[str] = []
+            for sid in wave_ids:
+                for child in children[sid]:
+                    in_degree[child] -= 1
+                    if in_degree[child] == 0:
+                        next_wave.append(child)
+            ready.extend(next_wave)
+
+        if visited != len(self.stages):
+            raise ValueError("WorkflowSpec contains a dependency cycle.")
+        return waves
+
+    def render_summary(self) -> str:
+        """Render a concise, readable ASCII overview of all waves, containers, and resources."""
+        lines = [
+            (
+                f"Workflow {self.name} (patient={self.patient_id}, build={self.genome_build}, "
+                f"backend={self.runtime.backend}, gpu={'on' if self.runtime.use_gpu else 'off'}) -> {self.output_uri}"
+            ),
+        ]
+        for idx, wave in enumerate(self.execution_waves(), start=1):
+            lines.append(f"  Wave {idx} ({len(wave)} parallel stage{'s' if len(wave) != 1 else ''}):")
+            for st in wave:
+                gpu_s = f", gpu={st.resources.gpu}x{st.resources.min_gpus}" if st.resources.gpu else ""
+                scat_s = f" [scatter={st.scatter_by}:{len(st.scatter_items)}]" if st.is_scattered else ""
+                dep_s = f" <- {', '.join(st.depends_on)}" if st.depends_on else ""
+                lines.append(
+                    f"    - {st.stage_id:<28s} {st.container_image:<36s} "
+                    f"({st.resources.min_cpu}c/{st.resources.min_memory_gb}G{gpu_s}){scat_s}{dep_s}"
+                )
+        return "\n".join(lines)
+
+    def render_runplz(self) -> str:
+        """Compile this workflow DAG into a multi-container ``runplz`` Python script."""
+        return render_multicontainer_runplz_script(self)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": WORKFLOW_SPEC_SCHEMA,
+            "schema_version": WORKFLOW_SPEC_SCHEMA_VERSION,
+            "name": self.name,
+            "patient_id": self.patient_id,
+            "genome_build": self.genome_build,
+            "output_uri": self.output_uri,
+            "runtime": self.runtime.to_dict(),
+            "stages": [st.to_dict() for st in self.stages],
+            "metadata": dict(self.metadata),
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> WorkflowSpec:
+        raw_stages = payload.get("stages")
+        if not isinstance(raw_stages, Sequence) or isinstance(raw_stages, (str, bytes)):
+            raise TypeError("WorkflowSpec 'stages' must be a list of stage mappings.")
+        rt_raw = payload.get("runtime")
+        runtime = BackendRuntimeConfig.from_dict(rt_raw) if isinstance(rt_raw, Mapping) else BackendRuntimeConfig()
+        return cls(
+            name=str(payload.get("name") or "magnetar-workflow"),
+            patient_id=str(payload.get("patient_id") or "patient"),
+            genome_build=str(payload.get("genome_build") or "GRCh38"),
+            output_uri=str(payload.get("output_uri") or "./magnetar_out"),
+            stages=tuple(StageSpec.from_dict(s) for s in raw_stages),
+            runtime=runtime,
+            metadata=dict(payload.get("metadata") or {}),
+        )
+
+
+def _container_for(tool: str) -> str:
+    return TOOL_CONTAINER_IMAGES.get(tool, "ubuntu:22.04")
+
+
+class Pipeline:
+    """Simple, tailored Python DSL for composing multi-container NGS pipelines on ``runplz``.
+
+    Example::
+
+        wf = (
+            Pipeline("PT01", output_uri="gs://igi/PT01", backend="slurm", gpu=True)
+            .stage("align", tool="parabricks", gpu="L4", ram_gb=32, outputs={"bam": "t.bam"})
+            .stage("snv", tool="deepsomatic", after=["align"], gpu="L4", ram_gb=32, outputs={"vcf": "t.vcf.gz"})
+            .stage("sv", tool="severus", after=["align"], ram_gb=24, outputs={"sv_vcf": "t.sv.vcf.gz"})
+            .build()
+        )
+    """
+
+    def __init__(
+        self,
+        patient_id: str,
+        *,
+        name: str | None = None,
+        genome_build: str = "GRCh38",
+        output_uri: str = "./magnetar_out",
+        backend: str = "slurm",
+        gpu: bool = False,
+        gpu_model: str = "L4",
+        runtime: BackendRuntimeConfig | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        self.patient_id = str(patient_id or "patient").strip()
+        self.name = name or f"magnetar-{_slug_id(self.patient_id)}"
+        self.genome_build = genome_build
+        self.output_uri = output_uri
+        self.runtime = runtime or BackendRuntimeConfig(
+            backend=backend,
+            use_gpu=bool(gpu),
+            gpu_model=gpu_model,
+        )
+        self.metadata = dict(metadata or {})
+        self._stages: list[StageSpec] = []
+
+    def stage(
+        self,
+        stage_id: str,
+        *,
+        tool: str,
+        command: Sequence[str] = (),
+        image: str | None = None,
+        after: Sequence[str] = (),
+        inputs: Mapping[str, str] | None = None,
+        outputs: Mapping[str, str] | None = None,
+        temp_outputs: Sequence[str] = (),
+        cpu: int = 8,
+        ram_gb: int = 16,
+        gpu: str | None = None,
+        min_gpus: int = 1,
+        disk_gb: int | None = None,
+        timeout: int = 7200,
+        scatter_by: str | None = None,
+        scatter_items: Sequence[str] = (),
+        retries: int = 0,
+        modality: str | None = None,
+        notes: str = "",
+    ) -> Pipeline:
+        """Append one containerized stage to the pipeline DAG (fluent builder)."""
+        self._stages.append(
+            StageSpec(
+                stage_id=stage_id,
+                tool=tool,
+                modality=modality,
+                container_image=image or _container_for(tool),
+                resources=ResourceProfile(
+                    min_cpu=cpu,
+                    min_memory_gb=ram_gb,
+                    gpu=gpu,
+                    min_gpus=min_gpus,
+                    min_disk_gb=disk_gb,
+                    timeout_seconds=timeout,
+                ),
+                depends_on=tuple(after),
+                inputs=dict(inputs or {}),
+                outputs=dict(outputs or {}),
+                temp_outputs=tuple(temp_outputs),
+                scatter_by=scatter_by,
+                scatter_items=tuple(scatter_items),
+                command_template=tuple(command),
+                retries=retries,
+                notes=notes,
+            )
+        )
+        return self
+
+    def build(self) -> WorkflowSpec:
+        """Validate acyclicity/dependencies and return the immutable :class:`WorkflowSpec`."""
+        return WorkflowSpec(
+            name=self.name,
+            patient_id=self.patient_id,
+            genome_build=self.genome_build,
+            output_uri=self.output_uri,
+            stages=tuple(self._stages),
+            runtime=self.runtime,
+            metadata=self.metadata,
+        )
+
+    def render_runplz(self) -> str:
+        """Build and render directly to a multi-container ``runplz`` Python script."""
+        return render_multicontainer_runplz_script(self.build())
+
+
+def compile_manifest_to_workflow(
+    manifest: PatientManifest,
+    *,
+    output: str = "./magnetar_out",
+    runtime: BackendRuntimeConfig | None = None,
+    scatter_chromosomes: Sequence[str] = DEFAULT_HUMAN_CHROMOSOMES,
+    include_hifiasm_minisv: bool = False,
+) -> WorkflowSpec:
+    """Compile a multi-modality :class:`PatientManifest` into a multi-container :class:`WorkflowSpec` DAG.
+
+    Each modality gets right-sized containers and realistic RAM ceilings:
+    - GPU nodes only for stages with real 10-60x GPU wins (Parabricks ``fq2bam``, ``deepsomatic``, ``clairs``)
+    - Chromosome-scattered ``mutect2`` on CPU so WGS never hits 24-36h single-threaded runtimes
+    - Isolated high-RAM step ONLY for PacBio Kinnex ``isoseq`` (64-96 GB), never inflating small stages
+    """
+    rt = runtime or BackendRuntimeConfig()
+    stages: list[StageSpec] = []
+    leaf_stage_ids: list[str] = []
+    sv_stage_ids: list[str] = []
+    chroms = tuple(str(c) for c in scatter_chromosomes if str(c).strip())
+    ref_fa = manifest.reference_fasta or f"reference/{manifest.genome_build}.fa"
+    gtf = manifest.annotation_gtf or f"reference/{manifest.genome_build}.gtf"
+    mhc_added = False
+    purple_added = False
+
+    # Process WGS before WES so PURPLE/germline/LILAC attach to the broadest DNA modality first
+    ordered_dna_pairs = sorted(
+        manifest.dna_pairs(),
+        key=lambda item: (0 if item[1].assay_type == "wgs" and not item[1].is_long_read else (1 if not item[1].is_long_read else 2)),
+    )
+    for mod_key, tum, norm in ordered_dna_pairs:
+        mod_slug = _slug_id(mod_key)
+        need_align = bool((tum.fastq_1 and not tum.bam) or (norm and norm.fastq_1 and not norm.bam))
+        aln_stage_id: str | None = None
+
+        if not tum.is_long_read:
+            # --- Short-read DNA (Illumina WES or WGS) ---
+            if need_align:
+                aln_stage_id = f"align_{mod_slug}"
+                if rt.use_gpu:
+                    stages.append(
+                        StageSpec(
+                            stage_id=aln_stage_id,
+                            tool="parabricks",
+                            modality=mod_key,
+                            container_image=_container_for("parabricks"),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, gpu=rt.gpu_model, timeout_seconds=7200),
+                            inputs={"tumor_r1": tum.fastq_1 or "", "normal_r1": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
+                            outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
+                            command_template=("pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", "{tumor_r1}", "--out-bam", "{tumor_bam}"),
+                            notes="GPU-accelerated Illumina alignment + sort + markdup (NVIDIA Clara Parabricks).",
+                        )
+                    )
+                else:
+                    stages.append(
+                        StageSpec(
+                            stage_id=aln_stage_id,
+                            tool="bwa-mem2",
+                            modality=mod_key,
+                            container_image=_container_for("bwa-mem2"),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=28800),
+                            inputs={"tumor_r1": tum.fastq_1 or "", "normal_r1": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
+                            outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
+                            command_template=("bwa-mem2", "mem", "-t", "{cpus}", "{ref}", "{tumor_r1}"),
+                            notes="Battle-tested short-read DNA alignment (bwa-mem2).",
+                        )
+                    )
+
+            aln_deps = (aln_stage_id,) if aln_stage_id else ()
+            tum_bam_ref = f"{mod_slug}/tumor.markdup.bam" if aln_stage_id else (tum.bam or "")
+            norm_bam_ref = (f"{mod_slug}/normal.markdup.bam" if (aln_stage_id and norm) else (norm.bam if norm else "")) or ""
+
+            # Somatic SNVs/indels: GPU DeepSomatic if GPU enabled, else chrom-scattered Mutect2
+            snv_id = f"snv_{mod_slug}"
+            if rt.use_gpu:
+                ds_model = "WES" if tum.assay_type == "wes" else "WGS"
+                stages.append(
+                    StageSpec(
+                        stage_id=snv_id,
+                        tool="deepsomatic",
+                        modality=mod_key,
+                        container_image=_container_for("deepsomatic"),
+                        resources=ResourceProfile(min_cpu=12, min_memory_gb=32, gpu=rt.gpu_model, timeout_seconds=7200),
+                        depends_on=aln_deps,
+                        inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                        outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
+                        command_template=(
+                            "run_deepsomatic", f"--model_type={ds_model}", "--ref={ref}",
+                            "--reads_tumor={tumor_bam}", "--reads_normal={normal_bam}", "--output_vcf={somatic_vcf}",
+                        ),
+                        notes=f"GPU DeepSomatic ({ds_model}) somatic SNV/indel calling.",
+                    )
+                )
+            else:
+                stages.append(
+                    StageSpec(
+                        stage_id=snv_id,
+                        tool="mutect2",
+                        modality=mod_key,
+                        container_image=_container_for("mutect2"),
+                        resources=ResourceProfile(min_cpu=4, min_memory_gb=16, timeout_seconds=14400),
+                        depends_on=aln_deps,
+                        inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                        outputs={"somatic_vcf": f"{mod_slug}/mutect2.{{chromosome}}.vcf.gz"},
+                        scatter_by="chromosome",
+                        scatter_items=chroms,
+                        command_template=(
+                            "gatk", "Mutect2", "-R", "{ref}", "-I", "{tumor_bam}", "-L", "{chromosome}",
+                            "-O", "{somatic_vcf}",
+                        ),
+                        notes="Chromosome-scattered GATK Mutect2 avoiding single-threaded WGS CPU bottlenecks.",
+                    )
+                )
+            leaf_stage_ids.append(snv_id)
+
+            # Somatic SVs (Manta)
+            sv_id = f"sv_manta_{mod_slug}"
+            stages.append(
+                StageSpec(
+                    stage_id=sv_id,
+                    tool="manta",
+                    modality=mod_key,
+                    container_image=_container_for("manta"),
+                    resources=ResourceProfile(min_cpu=16, min_memory_gb=16, timeout_seconds=10800),
+                    depends_on=aln_deps,
+                    inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                    outputs={"sv_vcf": f"{mod_slug}/manta.somaticSV.vcf.gz"},
+                    command_template=("configManta.py", "--tumorBam", "{tumor_bam}", "--referenceFasta", "{ref}"),
+                    notes="Short-read Manta somatic SV calling (feeds Arriba -d and cross-modality SV merge).",
+                )
+            )
+            sv_stage_ids.append(sv_id)
+            leaf_stage_ids.append(sv_id)
+
+            # Matched germline + PURPLE + LILAC (once per patient on highest-priority short-read DNA)
+            if not mhc_added:
+                mhc_added = True
+                if norm:
+                    germ_id = f"germline_{mod_slug}"
+                    stages.append(
+                        StageSpec(
+                            stage_id=germ_id,
+                            tool="bcftools-germline",
+                            modality=mod_key,
+                            container_image=_container_for("bcftools-germline"),
+                            resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=10800),
+                            depends_on=aln_deps,
+                            inputs={"normal_bam": norm_bam_ref, "ref": ref_fa},
+                            outputs={"germline_vcf": f"{mod_slug}/germline.vcf.gz"},
+                            command_template=("bcftools", "mpileup", "-f", "{ref}", "{normal_bam}"),
+                            notes="Matched-normal germline calling for Isovar cis-phasing.",
+                        )
+                    )
+                    leaf_stage_ids.append(germ_id)
+
+                purple_deps = aln_deps
+                if not purple_added and norm and tum.assay_type == "wgs" and manifest.species == "human":
+                    purple_added = True
+                    purple_id = f"purple_{mod_slug}"
+                    stages.append(
+                        StageSpec(
+                            stage_id=purple_id,
+                            tool="purple",
+                            modality=mod_key,
+                            container_image=_container_for("purple"),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=10800),
+                            depends_on=(*aln_deps, snv_id, sv_id),
+                            inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                            outputs={"purity_tsv": f"{mod_slug}/purple.purity.tsv", "gene_cn": f"{mod_slug}/purple.cnv.gene.tsv"},
+                            command_template=("java", "-Xmx16G", "-jar", "purple.jar", "-no_charts"),
+                            notes="Hartwig AMBER+COBALT+PURPLE purity/CN feeding LILAC and purity_evidence.json.",
+                        )
+                    )
+                    purple_deps = (*aln_deps, purple_id)
+                    leaf_stage_ids.append(purple_id)
+
+                if manifest.species == "human":
+                    lilac_id = f"lilac_{mod_slug}"
+                    stages.append(
+                        StageSpec(
+                            stage_id=lilac_id,
+                            tool="lilac",
+                            modality=mod_key,
+                            container_image=_container_for("lilac"),
+                            resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=3600),
+                            depends_on=purple_deps,
+                            inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                            outputs={"lilac_tsv": f"{mod_slug}/lilac.tsv"},
+                            command_template=("java", "-Xmx8G", "-jar", "lilac.jar", "-write_types", "SUMMARY"),
+                            notes="Hartwig LILAC Class I+II HLA typing & LOH on sliced MHC BAMs.",
+                        )
+                    )
+                    leaf_stage_ids.append(lilac_id)
+        else:
+            # --- Long-read DNA (ONT WGS or PacBio HiFi WGS) ---
+            mm_preset = tum.minimap2_preset
+            if need_align:
+                aln_stage_id = f"align_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=aln_stage_id,
+                        tool="parabricks" if rt.use_gpu else "minimap2",
+                        modality=mod_key,
+                        container_image=_container_for("parabricks" if rt.use_gpu else "minimap2"),
+                        resources=ResourceProfile(
+                            min_cpu=16,
+                            min_memory_gb=24,
+                            gpu=rt.gpu_model if rt.use_gpu else None,
+                            timeout_seconds=14400,
+                        ),
+                        inputs={"tumor_fq": tum.fastq_1 or "", "normal_fq": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
+                        outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
+                        command_template=("minimap2", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}"),
+                        notes=f"Long-read alignment using platform preset -ax {mm_preset}.",
+                    )
+                )
+            aln_deps = (aln_stage_id,) if aln_stage_id else ()
+            tum_bam_ref = f"{mod_slug}/tumor.longread.bam" if aln_stage_id else (tum.bam or "")
+            norm_bam_ref = (f"{mod_slug}/normal.longread.bam" if (aln_stage_id and norm) else (norm.bam if norm else "")) or ""
+
+            # Instant Rust BAM/CRAM QC (cramino)
+            qc_id = f"qc_cramino_{mod_slug}"
+            stages.append(
+                StageSpec(
+                    stage_id=qc_id,
+                    tool="cramino",
+                    modality=mod_key,
+                    container_image=_container_for("cramino"),
+                    resources=ResourceProfile(min_cpu=4, min_memory_gb=4, timeout_seconds=1800),
+                    depends_on=aln_deps,
+                    inputs={"tumor_bam": tum_bam_ref},
+                    outputs={"qc_txt": f"{mod_slug}/cramino.txt"},
+                    command_template=("cramino", "--threads", "{cpus}", "{tumor_bam}"),
+                    notes="Instant Rust NanoPack2 long-read alignment QC.",
+                )
+            )
+            leaf_stage_ids.append(qc_id)
+
+            # Long-read somatic SNVs: ClairS for ONT, DeepSomatic (PACBIO) for PacBio HiFi
+            snv_id = f"snv_{mod_slug}"
+            if tum.platform == "ont":
+                stages.append(
+                    StageSpec(
+                        stage_id=snv_id,
+                        tool="clairs",
+                        modality=mod_key,
+                        container_image=_container_for("clairs"),
+                        resources=ResourceProfile(
+                            min_cpu=16,
+                            min_memory_gb=32,
+                            gpu=rt.gpu_model if rt.use_gpu else None,
+                            timeout_seconds=14400 if rt.use_gpu else 43200,
+                        ),
+                        depends_on=aln_deps,
+                        inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                        outputs={"somatic_vcf": f"{mod_slug}/clairs.somatic.vcf.gz"},
+                        command_template=("run_clairs", "-T", "{tumor_bam}", "-N", "{normal_bam}", "-R", "{ref}"),
+                        notes="ONT somatic SNV/indel calling (EPI2ME production standard).",
+                    )
+                )
+            else:
+                stages.append(
+                    StageSpec(
+                        stage_id=snv_id,
+                        tool="deepsomatic",
+                        modality=mod_key,
+                        container_image=_container_for("deepsomatic"),
+                        resources=ResourceProfile(
+                            min_cpu=16,
+                            min_memory_gb=32,
+                            gpu=rt.gpu_model if rt.use_gpu else None,
+                            timeout_seconds=7200 if rt.use_gpu else 43200,
+                        ),
+                        depends_on=aln_deps,
+                        inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                        outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
+                        command_template=(
+                            "run_deepsomatic", "--model_type=PACBIO", "--ref={ref}",
+                            "--reads_tumor={tumor_bam}", "--reads_normal={normal_bam}", "--output_vcf={somatic_vcf}",
+                        ),
+                        notes="PacBio HiFi DeepSomatic somatic SNV/indel calling.",
+                    )
+                )
+            leaf_stage_ids.append(snv_id)
+
+            # Long-read somatic SVs: Severus (~20-36 min, ~23 GB RAM on COLO829)
+            sv_id = f"sv_severus_{mod_slug}"
+            stages.append(
+                StageSpec(
+                    stage_id=sv_id,
+                    tool="severus",
+                    modality=mod_key,
+                    container_image=_container_for("severus"),
+                    resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=7200),
+                    depends_on=aln_deps,
+                    inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref},
+                    outputs={"sv_vcf": f"{mod_slug}/severus.somatic_sv.vcf.gz"},
+                    command_template=("severus", "--target-bam", "{tumor_bam}", "--control-bam", "{normal_bam}"),
+                    notes="Severus breakpoint-graph long-read somatic SV calling (ONT & PacBio production standard).",
+                )
+            )
+            sv_stage_ids.append(sv_id)
+            leaf_stage_ids.append(sv_id)
+
+            # Optional Heng Li personal normal hifiasm + minisv filter (vg-free!)
+            if include_hifiasm_minisv and norm and norm.fastq_1:
+                asm_id = f"hifiasm_normal_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=asm_id,
+                        tool="hifiasm",
+                        modality=mod_key,
+                        container_image=_container_for("hifiasm"),
+                        resources=ResourceProfile(min_cpu=24, min_memory_gb=64, timeout_seconds=28800),
+                        inputs={"normal_fq": norm.fastq_1},
+                        outputs={"hap1_fa": f"{mod_slug}/normal.hap1.fa", "hap2_fa": f"{mod_slug}/normal.hap2.fa"},
+                        command_template=("hifiasm", "-t", "{cpus}", "-o", "normal.asm", "{normal_fq}"),
+                        notes="Heng Li hifiasm diploid personal matched-normal assembly (vg-free).",
+                    )
+                )
+                msv_id = f"minisv_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=msv_id,
+                        tool="minisv",
+                        modality=mod_key,
+                        container_image=_container_for("minisv"),
+                        resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=7200),
+                        depends_on=(*aln_deps, asm_id),
+                        inputs={"tumor_fq": tum.fastq_1 or "", "normal_hap1": f"{mod_slug}/normal.hap1.fa"},
+                        outputs={"sv_vcf": f"{mod_slug}/minisv.somatic_sv.vcf.gz"},
+                        command_template=("k8", "minisv.js", "merge"),
+                        notes="Heng Li lh3/minisv multi-reference + personal normal somatic SV filter.",
+                    )
+                )
+                sv_stage_ids.append(msv_id)
+                leaf_stage_ids.append(msv_id)
+
+    # --- RNA Modalities (Illumina bulk, Illumina 10x scRNA, PacBio Kinnex scRNA / bulk) ---
+    for rna in manifest.rna_assays():
+        mod_slug = _slug_id(rna.assay_id)
+        if not rna.is_long_read and not rna.is_single_cell:
+            # Illumina bulk RNA: STAR -> Arriba (-d wired to upstream SVs!) + piscem -> trufflepig + t1k-rna
+            star_id: str | None = None
+            rna_bam_ref = rna.bam or f"{mod_slug}/star.Aligned.sortedByCoord.out.bam"
+            if rna.fastq_1 and not rna.bam:
+                star_id = f"star_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=star_id,
+                        tool="star",
+                        modality=rna.modality_key,
+                        container_image=_container_for("star"),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=36, timeout_seconds=7200),
+                        inputs={"rna_r1": rna.fastq_1, "rna_r2": rna.fastq_2 or "", "gtf": gtf},
+                        outputs={"rna_bam": rna_bam_ref},
+                        command_template=("STAR", "--twopassMode", "Basic", "--chimSegmentMin", "12"),
+                        notes="2-pass chimeric STAR alignment for Isovar + Arriba.",
+                    )
+                )
+            preferred_sv = next((sid for sid in sv_stage_ids if "severus" in sid or "minisv" in sid), sv_stage_ids[0] if sv_stage_ids else None)
+            arriba_deps = tuple(d for d in (star_id, preferred_sv) if d)
+            arriba_id = f"arriba_{mod_slug}"
+            stages.append(
+                StageSpec(
+                    stage_id=arriba_id,
+                    tool="arriba",
+                    modality=rna.modality_key,
+                    container_image=_container_for("arriba"),
+                    resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=3600),
+                    depends_on=arriba_deps,
+                    inputs={"rna_bam": rna_bam_ref, "ref": ref_fa, "gtf": gtf},
+                    outputs={"fusions_tsv": f"{mod_slug}/arriba.fusions.tsv"},
+                    command_template=("arriba", "-x", "{rna_bam}", "-a", "{ref}", "-g", "{gtf}", "-o", "{fusions_tsv}"),
+                    notes="Arriba fusion calling wired to DNA SV VCF (-d) when upstream SVs exist.",
+                )
+            )
+            leaf_stage_ids.append(arriba_id)
+
+            piscem_id = f"piscem_{mod_slug}"
+            stages.append(
+                StageSpec(
+                    stage_id=piscem_id,
+                    tool="piscem",
+                    modality=rna.modality_key,
+                    container_image=_container_for("piscem"),
+                    resources=ResourceProfile(min_cpu=8, min_memory_gb=6, timeout_seconds=3600),
+                    inputs={"rna_r1": rna.fastq_1 or rna_bam_ref},
+                    outputs={"gene_expression": f"{mod_slug}/gene_expression.tsv"},
+                    command_template=("piscem", "map-bulk"),
+                    notes="Fast tiny-RAM Rust bulk gene TPM quantification.",
+                )
+            )
+            if manifest.species == "human":
+                tp_id = f"trufflepig_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=tp_id,
+                        tool="trufflepig",
+                        modality=rna.modality_key,
+                        container_image=_container_for("trufflepig"),
+                        resources=ResourceProfile(min_cpu=4, min_memory_gb=8, timeout_seconds=1800),
+                        depends_on=(piscem_id,),
+                        inputs={"gene_expression": f"{mod_slug}/gene_expression.tsv"},
+                        outputs={"purity_evidence": f"{mod_slug}/trufflepig-purity-evidence.json"},
+                        command_template=("trufflepig", "run", "{gene_expression}", "--no-figures"),
+                        notes="Bulk RNA tumor context & purity_evidence.v1 export.",
+                    )
+                )
+                leaf_stage_ids.append(tp_id)
+            else:
+                leaf_stage_ids.append(piscem_id)
+
+        elif not rna.is_long_read and rna.is_single_cell:
+            # Illumina 10x scRNA: lightweight Rust simpleaf (~6-8 GB RAM!)
+            sc_id = f"simpleaf_{mod_slug}"
+            stages.append(
+                StageSpec(
+                    stage_id=sc_id,
+                    tool="simpleaf",
+                    modality=rna.modality_key,
+                    container_image=_container_for("simpleaf"),
+                    resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=3600),
+                    inputs={"rna_r1": rna.fastq_1 or "", "rna_r2": rna.fastq_2 or ""},
+                    outputs={"counts_dir": f"{mod_slug}/simpleaf_quant"},
+                    command_template=("simpleaf", "quant", "-c", rna.chemistry or "10xv3"),
+                    notes="Rust piscem + alevin-fry 10x scRNA quantification (~4-8 GB RAM).",
+                )
+            )
+            leaf_stage_ids.append(sc_id)
+
+        else:
+            # Long-read RNA (PacBio Kinnex scRNA or ONT/PacBio bulk RNA)
+            lr_deps: tuple[str, ...] = ()
+            if rna.is_single_cell and rna.platform == "pacbio_hifi":
+                iso_id = f"isoseq_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=iso_id,
+                        tool="isoseq",
+                        modality=rna.modality_key,
+                        container_image=_container_for("isoseq"),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=80, timeout_seconds=28800),
+                        inputs={"input_reads": rna.bam or rna.fastq_1 or ""},
+                        outputs={"dedup_bam": f"{mod_slug}/isoseq.dedup.bam"},
+                        command_template=("isoseq", "correct", "--barcodes", rna.barcode_whitelist or "whitelist.txt"),
+                        notes="Isolated high-RAM PacBio Kinnex scRNA demux/barcode-correction step.",
+                    )
+                )
+                lr_deps = (iso_id,)
+
+            oar_id = f"oarfish_{mod_slug}"
+            stages.append(
+                StageSpec(
+                    stage_id=oar_id,
+                    tool="oarfish",
+                    modality=rna.modality_key,
+                    container_image=_container_for("oarfish"),
+                    resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=7200),
+                    depends_on=lr_deps,
+                    inputs={"reads": f"{mod_slug}/isoseq.dedup.bam" if lr_deps else (rna.fastq_1 or rna.bam or "")},
+                    outputs={"quant": f"{mod_slug}/oarfish.quant"},
+                    command_template=("oarfish", "--model-coverage"),
+                    notes="Rust coverage-aware long-read RNA transcript quantification.",
+                )
+            )
+            leaf_stage_ids.append(oar_id)
+
+            if rna.platform == "pacbio_hifi":
+                pbf_id = f"pbfusion_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=pbf_id,
+                        tool="pbfusion",
+                        modality=rna.modality_key,
+                        container_image=_container_for("pbfusion"),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=16, timeout_seconds=3600),
+                        depends_on=lr_deps,
+                        inputs={"reads": f"{mod_slug}/isoseq.dedup.bam" if lr_deps else (rna.bam or rna.fastq_1 or ""), "gtf": gtf},
+                        outputs={"fusions": f"{mod_slug}/pbfusion.breakpoints.groups.bed"},
+                        command_template=("pbfusion", "discover", "--gtf", "{gtf}"),
+                        notes="Rust PacBio long-read full-length gene fusion discovery.",
+                    )
+                )
+                leaf_stage_ids.append(pbf_id)
+
+    # Final convergence stage: assemble multi-modality outputs for Vaxrank
+    stages.append(
+        StageSpec(
+            stage_id="assemble_vaxrank",
+            tool="assemble",
+            modality="consensus",
+            container_image=_container_for("assemble"),
+            resources=ResourceProfile(min_cpu=2, min_memory_gb=8, timeout_seconds=1800),
+            depends_on=tuple(dict.fromkeys(leaf_stage_ids)),
+            inputs={"output_root": output},
+            outputs={"manifest": "vaxrank_inputs.json", "purity_evidence": "purity_evidence.json"},
+            command_template=("magnetar", "assemble", "{output_root}", "--sample", manifest.patient_id),
+            notes="Converge multi-modality VCFs, SVs, RNA expression, HLA, and purity into Vaxrank flags.",
+        )
+    )
+
+    return WorkflowSpec(
+        name=f"magnetar-{_slug_id(manifest.patient_id)}",
+        patient_id=manifest.patient_id,
+        genome_build=manifest.genome_build,
+        output_uri=output,
+        stages=tuple(stages),
+        runtime=rt,
+        metadata={"modalities": list(manifest.modalities()), "cancer_type": manifest.cancer_type},
+    )
+
+
+def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
+    """Render a multi-``@app.function`` ``runplz`` script with per-stage containers,
+    content-hash stage caching, atomic output staging, ``temp_outputs`` cleanup,
+    peak RSS telemetry, and ``.map()`` scatter."""
+    rt = spec.runtime
+    app_slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-") or "magnetar-workflow"
+    spec_json = json.dumps(spec.to_dict(), indent=2, sort_keys=True)
+
+    config_imports = ["App", "Image"]
+    config_kwargs: list[str] = []
+    if rt.backend == "slurm":
+        config_imports.append("SlurmConfig")
+        sl_args = [f"runtime={rt.slurm_runtime!r}"]
+        if rt.slurm_partition:
+            sl_args.append(f"partition={rt.slurm_partition!r}")
+        if rt.slurm_host:
+            sl_args.append(f"host={rt.slurm_host!r}")
+        config_kwargs.append(f"slurm_config=SlurmConfig({', '.join(sl_args)})")
+    elif rt.backend == "gcp":
+        config_imports.append("GcpConfig")
+        gcp_args: list[str] = []
+        if rt.gcp_project:
+            gcp_args.append(f"project={rt.gcp_project!r}")
+        if rt.gcp_zone:
+            gcp_args.append(f"zone={rt.gcp_zone!r}")
+        config_kwargs.append(f"gcp_config=GcpConfig({', '.join(gcp_args)})")
+    elif rt.backend == "modal":
+        config_imports.append("ModalConfig")
+        config_kwargs.append("modal_config=ModalConfig()")
+    elif rt.backend == "colab":
+        config_imports.append("ColabConfig")
+        peak_mem = max(st.resources.min_memory_gb for st in spec.stages)
+        config_kwargs.append(f"colab_config=ColabConfig(high_mem={peak_mem > 12!r}, fallback_to_standard_mem=True)")
+
+    app_cfg_str = (", " + ", ".join(config_kwargs)) if config_kwargs else ""
+
+    # Determine which wave is the last consumer of each stage (for safe temp_outputs cleanup)
+    waves = spec.execution_waves()
+    stage_wave_idx = {st.stage_id: idx for idx, wave in enumerate(waves) for st in wave}
+    cleanup_after_wave: dict[int, list[str]] = defaultdict(list)
+    consumers_of: dict[str, list[str]] = defaultdict(list)
+    for st in spec.stages:
+        for dep in st.depends_on:
+            consumers_of[dep].append(st.stage_id)
+    for st in spec.stages:
+        if not st.temp_outputs:
+            continue
+        if consumers_of[st.stage_id]:
+            last_consumer_wave = max(stage_wave_idx[c] for c in consumers_of[st.stage_id])
+        else:
+            last_consumer_wave = stage_wave_idx[st.stage_id]
+        cleanup_after_wave[last_consumer_wave].append(st.stage_id)
+
+    fn_blocks: list[str] = []
+    for st in spec.stages:
+        dec_args = [
+            f"image=Image.from_registry({st.container_image!r})",
+            f"min_cpu={st.resources.min_cpu!r}",
+            f"min_memory={st.resources.min_memory_gb!r}",
+            f"timeout={st.resources.timeout_seconds!r}",
+        ]
+        if st.resources.gpu:
+            dec_args.append(f"gpu={st.resources.gpu!r}")
+            if st.resources.min_gpus > 1:
+                dec_args.append(f"min_gpus={st.resources.min_gpus!r}")
+        else:
+            dec_args.append("gpu=None")
+        if rt.backend == "modal" and rt.modal_volume:
+            dec_args.append(f'volumes={{"/out": {rt.modal_volume!r}}}')
+        elif rt.backend == "slurm" and rt.shared_fs_root:
+            dec_args.append(f'volumes={{"/shared": {rt.shared_fs_root!r}}}')
+
+        if st.is_scattered:
+            sig = f"def stage_{st.stage_id}(shard: str) -> dict:"
+            shard_line = f'    ctx["{st.scatter_by}"] = shard'
+        else:
+            sig = f"def stage_{st.stage_id}() -> dict:"
+            shard_line = '    shard = "all"'
+
+        dec_block = ",\n    ".join(dec_args)
+        fn_blocks.append(f'''
+@app.function(
+    {dec_block},
+)
+{sig}
+    """Stage {st.stage_id} ({st.tool}) — {st.notes or st.container_image}."""
+    stage_meta = STAGE_BY_ID[{st.stage_id!r}]
+    out_dir = Path(os.environ.get("RUNPLZ_OUT", "./magnetar_out"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ctx = {{"cpus": str(os.cpu_count() or {st.resources.min_cpu}), **stage_meta["inputs"], **stage_meta["outputs"]}}
+{shard_line}
+    cmd = [tok.format(**ctx) for tok in stage_meta["command_template"]]
+    expected_outputs = [val.format(**ctx) for val in stage_meta["outputs"].values()]
+    return execute_stage_command(
+        {st.stage_id!r},
+        cmd,
+        out_dir=out_dir,
+        shard=shard,
+        expected_outputs=expected_outputs,
+    )
+''')
+
+    dispatch_lines: list[str] = []
+    for wave_idx, wave in enumerate(waves):
+        dispatch_lines.append(f"    # --- Wave {wave_idx + 1} ---")
+        for st in wave:
+            if st.is_scattered:
+                retry_kw = f", retries={st.retries!r}" if st.retries > 0 else ""
+                dispatch_lines.append(f"    stage_{st.stage_id}.map({list(st.scatter_items)!r}{retry_kw})")
+            else:
+                dispatch_lines.append(f"    stage_{st.stage_id}.remote()")
+        for done_stage_id in cleanup_after_wave.get(wave_idx, ()):
+            dispatch_lines.append(f"    cleanup_temp_outputs({done_stage_id!r})")
+
+    return f'''#!/usr/bin/env python3
+"""Auto-generated multi-container magnetar runplz workflow.
+
+Workflow: {spec.name}
+Patient:  {spec.patient_id}
+Backend:  {rt.backend} (gpu={'on' if rt.use_gpu else 'off'})
+Output:   {spec.output_uri}
+
+Launch with runplz:
+    runplz {rt.backend} {spec.name}.py
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import resource
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+from runplz import {", ".join(sorted(set(config_imports)))}
+
+WORKFLOW_SPEC = json.loads({spec_json!r})
+STAGE_BY_ID = {{st["stage_id"]: st for st in WORKFLOW_SPEC["stages"]}}
+
+app = App({app_slug!r}{app_cfg_str})
+
+
+def compute_stage_fingerprint(stage_id: str, cmd: list[str], shard: str) -> str:
+    """Deterministic SHA-256 fingerprint over container image, command, inputs, and shard."""
+    meta = STAGE_BY_ID[stage_id]
+    payload = {{
+        "stage_id": stage_id,
+        "container_image": meta["container_image"],
+        "inputs": meta["inputs"],
+        "outputs": meta["outputs"],
+        "shard": shard,
+        "command": cmd,
+    }}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+
+
+def _peak_rss_mb() -> float:
+    raw = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    # macOS reports ru_maxrss in bytes; Linux reports KiB
+    divisor = (1024.0 * 1024.0) if sys.platform == "darwin" else 1024.0
+    return round(raw / divisor, 2)
+
+
+def cleanup_temp_outputs(stage_id: str, *, out_dir: Path | None = None) -> list[str]:
+    """Delete declared temp_outputs for a completed stage after downstream consumers finish."""
+    base = out_dir or Path(os.environ.get("RUNPLZ_OUT", "./magnetar_out"))
+    removed: list[str] = []
+    for rel in STAGE_BY_ID[stage_id].get("temp_outputs") or ():
+        target = base / rel
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            removed.append(rel)
+        elif target.is_file():
+            target.unlink(missing_ok=True)
+            removed.append(rel)
+    if removed:
+        print(f"[magnetar:{{stage_id}}] cleaned temp_outputs: {{', '.join(removed)}}", flush=True)
+    return removed
+
+
+def execute_stage_command(
+    stage_id: str,
+    cmd: list[str],
+    *,
+    out_dir: Path,
+    shard: str = "all",
+    expected_outputs: list[str] | None = None,
+) -> dict:
+    """Run one stage with content-hash caching, atomic staging, and peak RSS telemetry."""
+    t0 = time.time()
+    receipt_dir = out_dir / "_receipts"
+    receipt_dir.mkdir(parents=True, exist_ok=True)
+    receipt_path = receipt_dir / f"{{stage_id}}__{{shard}}.json"
+    fingerprint = compute_stage_fingerprint(stage_id, cmd, shard)
+    force = os.environ.get("MAGNETAR_FORCE", "").strip().lower() in ("1", "true", "yes")
+    dry_run = os.environ.get("MAGNETAR_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
+    exp = expected_outputs or []
+
+    # Content-hash cache check: skip only when fingerprint matches AND declared outputs exist
+    if not force and not dry_run and receipt_path.is_file():
+        try:
+            prev = json.loads(receipt_path.read_text(encoding="utf-8"))
+            outputs_ok = all((out_dir / rel).exists() for rel in exp) if exp else True
+            if prev.get("returncode") == 0 and prev.get("fingerprint") == fingerprint and outputs_ok:
+                print(f"[magnetar:{{stage_id}}:{{shard}}] cached (fingerprint={{fingerprint}})", flush=True)
+                return {{**prev, "cached": True}}
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    stage_tmp = out_dir / "_staging" / f"{{stage_id}}__{{shard}}.{{os.getpid()}}"
+    stage_tmp.mkdir(parents=True, exist_ok=True)
+    print(f"[magnetar:{{stage_id}}:{{shard}}] $ {{shlex.join(cmd)}}", flush=True)
+    rc = 0
+    try:
+        if not dry_run and cmd:
+            env = {{**os.environ, "MAGNETAR_STAGE_TMP": str(stage_tmp), "MAGNETAR_OUT_DIR": str(out_dir)}}
+            proc = subprocess.run(cmd, env=env, check=False)
+            rc = proc.returncode
+            if rc != 0:
+                raise RuntimeError(f"Stage {{stage_id}} (shard={{shard}}) exited with code {{rc}}")
+            # Atomically commit any files staged under MAGNETAR_STAGE_TMP into out_dir
+            for staged in sorted(stage_tmp.rglob("*")):
+                if not staged.is_file():
+                    continue
+                rel_p = staged.relative_to(stage_tmp)
+                dest_p = out_dir / rel_p
+                dest_p.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(staged, dest_p)
+    finally:
+        shutil.rmtree(stage_tmp, ignore_errors=True)
+
+    receipt = {{
+        "stage_id": stage_id,
+        "shard": shard,
+        "fingerprint": fingerprint,
+        "command": cmd,
+        "dry_run": dry_run,
+        "cached": False,
+        "returncode": rc,
+        "elapsed_s": round(time.time() - t0, 2),
+        "peak_rss_mb": _peak_rss_mb(),
+    }}
+    tmp_receipt = receipt_path.with_suffix(".json.tmp")
+    tmp_receipt.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    os.replace(tmp_receipt, receipt_path)
+    return receipt
+{"".join(fn_blocks)}
+
+@app.local_entrypoint()
+def main() -> None:
+{chr(10).join(dispatch_lines)}
+'''
+
+
+def save_workflow_spec(spec: WorkflowSpec, path: str | Path) -> Path:
+    out = Path(path).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(spec.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def load_workflow_spec(path: str | Path) -> WorkflowSpec:
+    p = Path(path).expanduser().resolve()
+    text = p.read_text(encoding="utf-8")
+    if p.suffix.lower() in (".yaml", ".yml"):
+        try:
+            yaml_mod = importlib.import_module("yaml")
+        except ImportError as exc:
+            raise ImportError(
+                f"Loading YAML workflow {p.name} requires PyYAML (`pip install pyyaml`), or use JSON."
+            ) from exc
+        payload = yaml_mod.safe_load(text)
+    else:
+        payload = json.loads(text)
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"Expected JSON/YAML object in workflow spec {p}")
+    return WorkflowSpec.from_dict(payload)

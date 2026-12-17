@@ -1,0 +1,611 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Multi-modality patient assay manifest for ``magnetar``.
+
+Supports up to all 7 concurrent sequencing modalities for a single patient:
+- Illumina WES (tumor + normal)
+- Illumina WGS (tumor + normal)
+- ONT WGS (tumor + normal)
+- PacBio HiFi WGS (tumor + normal)
+- Illumina bulk RNA (tumor)
+- Illumina 10x single-cell RNA (tumor)
+- PacBio Kinnex / MAS-Iso-Seq single-cell RNA (tumor)
+
+while preserving a clean bridge to single-assay :class:`PipelineInputs`.
+"""
+
+from __future__ import annotations
+
+import importlib
+import json
+import re
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .intake import IntakeReport, classify_clinical_uris
+from .io import DataURI, expand_sra_accession
+from .planner import PipelineInputs
+
+PATIENT_MANIFEST_SCHEMA = "magnetar.patient_manifest.v1"
+PATIENT_MANIFEST_SCHEMA_VERSION = 1
+
+VALID_PLATFORMS = ("illumina", "ont", "pacbio_hifi")
+VALID_ASSAY_TYPES = ("wes", "wgs", "bulk_rna", "scrna")
+VALID_ROLES = ("tumor", "normal")
+VALID_MINIMAP2_PRESETS = ("map-ont", "map-hifi", "lr:hq", "sr", "splice", "splice:hq")
+
+_PLATFORM_ALIASES: dict[str, str] = {
+    "ilmn": "illumina",
+    "illumina": "illumina",
+    "short_read": "illumina",
+    "short-read": "illumina",
+    "ont": "ont",
+    "nanopore": "ont",
+    "promethion": "ont",
+    "pacbio": "pacbio_hifi",
+    "hifi": "pacbio_hifi",
+    "pacbio_hifi": "pacbio_hifi",
+    "pacbio-hifi": "pacbio_hifi",
+    "revio": "pacbio_hifi",
+}
+
+_ASSAY_ALIASES: dict[str, str] = {
+    "wes": "wes",
+    "exome": "wes",
+    "wgs": "wgs",
+    "genome": "wgs",
+    "dna": "wgs",
+    "rna": "bulk_rna",
+    "bulk_rna": "bulk_rna",
+    "bulk-rna": "bulk_rna",
+    "rnaseq": "bulk_rna",
+    "scrna": "scrna",
+    "sc_rna": "scrna",
+    "sc-rna": "scrna",
+    "single_cell_rna": "scrna",
+    "single-cell-rna": "scrna",
+    "10x": "scrna",
+    "kinnex": "scrna",
+}
+
+_PACBIO_TOKENS = ("pacbio", "hifi", "pbmm2", "revio", "kinnex", "mas-seq", "masseq", "isoseq", "ccs")
+_ONT_TOKENS = ("ont", "nanopore", "promethion", "minion", "gridion", "dorado", "guppy")
+_SCRNA_TOKENS = ("scrna", "sc_rna", "sc-rna", "10x", "chromium", "kinnex", "mas-seq", "masseq", "single_cell", "singlecell", "cellranger")
+_WES_TOKENS = ("wes", "exome", "wxs", "capture", "twist", "agilent", "idt_xgen")
+
+
+def normalize_platform(raw: str) -> str:
+    key = str(raw or "").strip().lower()
+    if key in _PLATFORM_ALIASES:
+        return _PLATFORM_ALIASES[key]
+    raise ValueError(f"Unknown platform {raw!r}; choose from: {', '.join(VALID_PLATFORMS)}")
+
+
+def normalize_assay_type(raw: str) -> str:
+    key = str(raw or "").strip().lower()
+    if key in _ASSAY_ALIASES:
+        return _ASSAY_ALIASES[key]
+    raise ValueError(f"Unknown assay_type {raw!r}; choose from: {', '.join(VALID_ASSAY_TYPES)}")
+
+
+def infer_minimap2_preset(platform: str, assay_type: str = "wgs") -> str:
+    """Return the appropriate ``minimap2 -x`` preset for a platform + assay combination."""
+    plat = normalize_platform(platform)
+    atype = normalize_assay_type(assay_type)
+    if atype in ("bulk_rna", "scrna"):
+        return "splice:hq" if plat == "pacbio_hifi" else "splice"
+    if plat == "pacbio_hifi":
+        return "map-hifi"
+    if plat == "ont":
+        return "map-ont"
+    return "sr"
+
+
+def infer_minimap2_preset_from_uri(uri: str | None, *, is_rna: bool = False) -> str:
+    """Infer ``minimap2 -x`` preset from a filename/URI when no manifest platform is set."""
+    low = str(uri or "").lower()
+    if any(tok in low for tok in _PACBIO_TOKENS):
+        return "splice:hq" if is_rna else "map-hifi"
+    return "splice" if is_rna else "map-ont"
+
+
+def _clean_slug(raw: str, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "").strip())
+    if not cleaned:
+        raise ValueError(f"{fallback} must be non-empty")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class AssayInput:
+    """One sequencing assay/library belonging to a patient (e.g. PacBio HiFi tumor WGS)."""
+
+    assay_id: str
+    platform: str
+    assay_type: str
+    role: str = "tumor"
+    aliquot_id: str | None = None
+    fastq_1: str | None = None
+    fastq_2: str | None = None
+    bam: str | None = None
+    sra_url: str | None = None
+    chemistry: str | None = None
+    target_bed: str | None = None
+    barcode_whitelist: str | None = None
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "assay_id", _clean_slug(self.assay_id, "assay_id"))
+        object.__setattr__(self, "platform", normalize_platform(self.platform))
+        object.__setattr__(self, "assay_type", normalize_assay_type(self.assay_type))
+
+        role_norm = str(self.role or "tumor").strip().lower()
+        if role_norm in ("tumour", "somatic"):
+            role_norm = "tumor"
+        elif role_norm in ("control", "germline", "blood"):
+            role_norm = "normal"
+        if role_norm not in VALID_ROLES:
+            raise ValueError(f"Unknown role {self.role!r}; choose from: {', '.join(VALID_ROLES)}")
+        object.__setattr__(self, "role", role_norm)
+
+        if self.sra_url:
+            object.__setattr__(self, "sra_url", expand_sra_accession(self.sra_url))
+
+        if not any((self.fastq_1, self.bam, self.sra_url)):
+            raise ValueError(
+                f"Assay {self.assay_id!r} must provide at least one of fastq_1, bam, or sra_url."
+            )
+
+    @property
+    def is_long_read(self) -> bool:
+        return self.platform in ("ont", "pacbio_hifi")
+
+    @property
+    def is_dna(self) -> bool:
+        return self.assay_type in ("wes", "wgs")
+
+    @property
+    def is_rna(self) -> bool:
+        return self.assay_type in ("bulk_rna", "scrna")
+
+    @property
+    def is_single_cell(self) -> bool:
+        return self.assay_type == "scrna"
+
+    @property
+    def modality_key(self) -> str:
+        return f"{self.platform}_{self.assay_type}"
+
+    @property
+    def minimap2_preset(self) -> str:
+        return infer_minimap2_preset(self.platform, self.assay_type)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> AssayInput:
+        return cls(
+            assay_id=str(payload["assay_id"]),
+            platform=str(payload["platform"]),
+            assay_type=str(payload["assay_type"]),
+            role=str(payload.get("role", "tumor")),
+            aliquot_id=payload.get("aliquot_id"),
+            fastq_1=payload.get("fastq_1"),
+            fastq_2=payload.get("fastq_2"),
+            bam=payload.get("bam"),
+            sra_url=payload.get("sra_url"),
+            chemistry=payload.get("chemistry"),
+            target_bed=payload.get("target_bed"),
+            barcode_whitelist=payload.get("barcode_whitelist"),
+            notes=str(payload.get("notes") or ""),
+        )
+
+
+@dataclass(frozen=True)
+class PatientManifest:
+    """Multi-modality sequencing & clinical manifest for a single patient."""
+
+    patient_id: str = "patient"
+    species: str = "human"
+    genome_build: str = "GRCh38"
+    cancer_type: str | None = None
+    assays: tuple[AssayInput, ...] = field(default_factory=tuple)
+    reference_fasta: str | None = None
+    transcriptome_fasta: str | None = None
+    annotation_gtf: str | None = None
+    star_index: str | None = None
+    snp_panel_vcf: str | None = None
+    existing_vcf: str | None = None
+    existing_sv_vcf: str | None = None
+    existing_germline_vcf: str | None = None
+    existing_fusions: str | None = None
+    existing_mhc_alleles: tuple[str, ...] = field(default_factory=tuple)
+    existing_mhc_status: str | None = None
+    existing_gene_expression: str | None = None
+    existing_clonality_input: str | None = None
+    existing_cn_segments: str | None = None
+    existing_purity_evidence: str | None = None
+    tumor_purity: float | None = None
+    allow_rna_purity_proxy: bool = False
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "patient_id", _clean_slug(self.patient_id, "patient_id"))
+        sp = str(self.species or "human").strip().lower()
+        if not sp:
+            raise ValueError("species must be non-empty")
+        object.__setattr__(self, "species", sp)
+
+        build_raw = str(self.genome_build or "GRCh38").strip()
+        build_map = {"grch37": "GRCh37", "hg19": "GRCh37", "b37": "GRCh37", "grch38": "GRCh38", "hg38": "GRCh38"}
+        object.__setattr__(self, "genome_build", build_map.get(build_raw.lower(), build_raw))
+
+        assays_tuple = tuple(self.assays)
+        seen_ids: set[str] = set()
+        for assay in assays_tuple:
+            if assay.assay_id in seen_ids:
+                raise ValueError(f"Duplicate assay_id {assay.assay_id!r} in PatientManifest.")
+            seen_ids.add(assay.assay_id)
+        object.__setattr__(self, "assays", assays_tuple)
+        object.__setattr__(self, "existing_mhc_alleles", tuple(self.existing_mhc_alleles))
+
+        if self.tumor_purity is not None and not (0.0 <= float(self.tumor_purity) <= 1.0):
+            raise ValueError(f"tumor_purity must be in [0.0, 1.0]; got {self.tumor_purity!r}")
+
+    def modalities(self) -> tuple[str, ...]:
+        """Return deduplicated modality keys present (e.g. ``('illumina_wgs', 'pacbio_hifi_scrna')``)."""
+        return tuple(dict.fromkeys(a.modality_key for a in self.assays))
+
+    def assays_by(
+        self,
+        *,
+        platform: str | None = None,
+        assay_type: str | None = None,
+        role: str | None = None,
+    ) -> tuple[AssayInput, ...]:
+        plat_norm = normalize_platform(platform) if platform is not None else None
+        atype_norm = normalize_assay_type(assay_type) if assay_type is not None else None
+        role_norm = role.strip().lower() if role is not None else None
+        return tuple(
+            a
+            for a in self.assays
+            if (plat_norm is None or a.platform == plat_norm)
+            and (atype_norm is None or a.assay_type == atype_norm)
+            and (role_norm is None or a.role == role_norm)
+        )
+
+    def dna_pairs(self) -> tuple[tuple[str, AssayInput, AssayInput | None], ...]:
+        """Group tumor DNA assays with their platform/assay-matched normal when available."""
+        by_mod: dict[str, dict[str, list[AssayInput]]] = defaultdict(lambda: {"tumor": [], "normal": []})
+        for assay in self.assays:
+            if assay.is_dna:
+                by_mod[assay.modality_key][assay.role].append(assay)
+
+        pairs: list[tuple[str, AssayInput, AssayInput | None]] = []
+        for mod_key, bucket in by_mod.items():
+            normals = bucket["normal"]
+            for idx, tum in enumerate(bucket["tumor"]):
+                matched_norm = normals[idx] if idx < len(normals) else (normals[0] if normals else None)
+                pairs.append((mod_key, tum, matched_norm))
+        return tuple(pairs)
+
+    def rna_assays(self) -> tuple[AssayInput, ...]:
+        return tuple(a for a in self.assays if a.is_rna)
+
+    def has_long_read_dna(self) -> bool:
+        return any(a.is_dna and a.is_long_read for a in self.assays)
+
+    def has_short_read_dna(self) -> bool:
+        return any(a.is_dna and not a.is_long_read for a in self.assays)
+
+    def has_single_cell_rna(self) -> bool:
+        return any(a.is_single_cell for a in self.assays)
+
+    def to_pipeline_inputs(
+        self,
+        *,
+        dna_modality: str | None = None,
+        rna_modality: str | None = None,
+    ) -> PipelineInputs:
+        """Project one DNA modality + one RNA modality into single-assay :class:`PipelineInputs`.
+
+        Defaults to preferring Illumina WGS -> Illumina WES -> PacBio HiFi WGS -> ONT WGS
+        for DNA, and Illumina bulk RNA -> long-read bulk RNA -> scRNA for RNA.
+        """
+        dna_priority = ("illumina_wgs", "illumina_wes", "pacbio_hifi_wgs", "ont_wgs", "pacbio_hifi_wes", "ont_wes")
+        rna_priority = ("illumina_bulk_rna", "pacbio_hifi_bulk_rna", "ont_bulk_rna", "illumina_scrna", "pacbio_hifi_scrna", "ont_scrna")
+
+        chosen_tum_dna: AssayInput | None = None
+        chosen_norm_dna: AssayInput | None = None
+        pairs = self.dna_pairs()
+        if dna_modality is not None:
+            for mod_key, tum, norm in pairs:
+                if mod_key == dna_modality:
+                    chosen_tum_dna, chosen_norm_dna = tum, norm
+                    break
+            if chosen_tum_dna is None:
+                raise ValueError(f"DNA modality {dna_modality!r} not found in manifest for {self.patient_id!r}")
+        elif pairs:
+            ranked = sorted(
+                pairs,
+                key=lambda item: dna_priority.index(item[0]) if item[0] in dna_priority else len(dna_priority),
+            )
+            _, chosen_tum_dna, chosen_norm_dna = ranked[0]
+        else:
+            # Normal-only DNA assay fallback
+            norm_only = self.assays_by(role="normal")
+            dna_norms = [a for a in norm_only if a.is_dna]
+            if dna_norms:
+                chosen_norm_dna = dna_norms[0]
+
+        chosen_rna: AssayInput | None = None
+        rnas = self.rna_assays()
+        if rna_modality is not None:
+            for r in rnas:
+                if r.modality_key == rna_modality:
+                    chosen_rna = r
+                    break
+            if chosen_rna is None:
+                raise ValueError(f"RNA modality {rna_modality!r} not found in manifest for {self.patient_id!r}")
+        elif rnas:
+            ranked_rna = sorted(
+                rnas,
+                key=lambda a: rna_priority.index(a.modality_key) if a.modality_key in rna_priority else len(rna_priority),
+            )
+            chosen_rna = ranked_rna[0]
+
+        long_reads = bool(
+            (chosen_tum_dna and chosen_tum_dna.is_long_read)
+            or (chosen_norm_dna and chosen_norm_dna.is_long_read)
+            or (chosen_tum_dna is None and chosen_norm_dna is None and chosen_rna and chosen_rna.is_long_read)
+        )
+        mm_preset: str | None = None
+        if chosen_tum_dna and chosen_tum_dna.is_long_read:
+            mm_preset = chosen_tum_dna.minimap2_preset
+        elif chosen_norm_dna and chosen_norm_dna.is_long_read:
+            mm_preset = chosen_norm_dna.minimap2_preset
+
+        return PipelineInputs(
+            sample=self.patient_id,
+            species=self.species,
+            genome_build=self.genome_build,
+            tumor_dna_fastq_1=chosen_tum_dna.fastq_1 if chosen_tum_dna else None,
+            tumor_dna_fastq_2=chosen_tum_dna.fastq_2 if chosen_tum_dna else None,
+            normal_dna_fastq_1=chosen_norm_dna.fastq_1 if chosen_norm_dna else None,
+            normal_dna_fastq_2=chosen_norm_dna.fastq_2 if chosen_norm_dna else None,
+            tumor_dna_bam=chosen_tum_dna.bam if chosen_tum_dna else None,
+            normal_dna_bam=chosen_norm_dna.bam if chosen_norm_dna else None,
+            rna_fastq_1=chosen_rna.fastq_1 if chosen_rna else None,
+            rna_fastq_2=chosen_rna.fastq_2 if chosen_rna else None,
+            rna_sra_url=chosen_rna.sra_url if chosen_rna else None,
+            rna_bam=chosen_rna.bam if chosen_rna else None,
+            reference_fasta=self.reference_fasta,
+            transcriptome_fasta=self.transcriptome_fasta,
+            annotation_gtf=self.annotation_gtf,
+            star_index=self.star_index,
+            snp_panel_vcf=self.snp_panel_vcf,
+            long_reads=long_reads,
+            minimap2_preset=mm_preset,
+            existing_vcf=self.existing_vcf,
+            existing_sv_vcf=self.existing_sv_vcf,
+            existing_germline_vcf=self.existing_germline_vcf,
+            existing_fusions=self.existing_fusions,
+            existing_mhc_alleles=self.existing_mhc_alleles,
+            existing_mhc_status=self.existing_mhc_status,
+            existing_gene_expression=self.existing_gene_expression,
+            existing_clonality_input=self.existing_clonality_input,
+            existing_cn_segments=self.existing_cn_segments,
+            existing_purity_evidence=self.existing_purity_evidence,
+            tumor_purity=self.tumor_purity,
+            purity_aliquot_id=chosen_tum_dna.aliquot_id if chosen_tum_dna else None,
+            allow_rna_purity_proxy=self.allow_rna_purity_proxy,
+            cancer_type=self.cancer_type,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": PATIENT_MANIFEST_SCHEMA,
+            "schema_version": PATIENT_MANIFEST_SCHEMA_VERSION,
+            "patient_id": self.patient_id,
+            "species": self.species,
+            "genome_build": self.genome_build,
+            "cancer_type": self.cancer_type,
+            "modalities": list(self.modalities()),
+            "assays": [a.to_dict() for a in self.assays],
+            "reference_fasta": self.reference_fasta,
+            "transcriptome_fasta": self.transcriptome_fasta,
+            "annotation_gtf": self.annotation_gtf,
+            "star_index": self.star_index,
+            "snp_panel_vcf": self.snp_panel_vcf,
+            "existing_vcf": self.existing_vcf,
+            "existing_sv_vcf": self.existing_sv_vcf,
+            "existing_germline_vcf": self.existing_germline_vcf,
+            "existing_fusions": self.existing_fusions,
+            "existing_mhc_alleles": list(self.existing_mhc_alleles),
+            "existing_mhc_status": self.existing_mhc_status,
+            "existing_gene_expression": self.existing_gene_expression,
+            "existing_clonality_input": self.existing_clonality_input,
+            "existing_cn_segments": self.existing_cn_segments,
+            "existing_purity_evidence": self.existing_purity_evidence,
+            "tumor_purity": self.tumor_purity,
+            "allow_rna_purity_proxy": self.allow_rna_purity_proxy,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> PatientManifest:
+        raw_assays = payload.get("assays") or ()
+        if not isinstance(raw_assays, Sequence) or isinstance(raw_assays, (str, bytes)):
+            raise TypeError("PatientManifest 'assays' must be a list of assay mappings.")
+        assays = tuple(AssayInput.from_dict(entry) for entry in raw_assays)
+        return cls(
+            patient_id=str(payload.get("patient_id") or payload.get("sample") or "patient"),
+            species=str(payload.get("species") or "human"),
+            genome_build=str(payload.get("genome_build") or "GRCh38"),
+            cancer_type=payload.get("cancer_type"),
+            assays=assays,
+            reference_fasta=payload.get("reference_fasta"),
+            transcriptome_fasta=payload.get("transcriptome_fasta"),
+            annotation_gtf=payload.get("annotation_gtf"),
+            star_index=payload.get("star_index"),
+            snp_panel_vcf=payload.get("snp_panel_vcf"),
+            existing_vcf=payload.get("existing_vcf"),
+            existing_sv_vcf=payload.get("existing_sv_vcf"),
+            existing_germline_vcf=payload.get("existing_germline_vcf"),
+            existing_fusions=payload.get("existing_fusions"),
+            existing_mhc_alleles=tuple(payload.get("existing_mhc_alleles") or ()),
+            existing_mhc_status=payload.get("existing_mhc_status"),
+            existing_gene_expression=payload.get("existing_gene_expression"),
+            existing_clonality_input=payload.get("existing_clonality_input"),
+            existing_cn_segments=payload.get("existing_cn_segments"),
+            existing_purity_evidence=payload.get("existing_purity_evidence"),
+            tumor_purity=payload.get("tumor_purity"),
+            allow_rna_purity_proxy=bool(payload.get("allow_rna_purity_proxy", False)),
+        )
+
+
+def _infer_platform_and_assay(uri: str, role_slot: str) -> tuple[str, str, str]:
+    """Infer ``(platform, assay_type, biological_role)`` from a URI and intake role."""
+    low = uri.lower()
+    if any(tok in low for tok in _PACBIO_TOKENS):
+        platform = "pacbio_hifi"
+    elif any(tok in low for tok in _ONT_TOKENS):
+        platform = "ont"
+    else:
+        platform = "illumina"
+
+    if role_slot.startswith("rna_"):
+        assay_type = "scrna" if any(tok in low for tok in _SCRNA_TOKENS) else "bulk_rna"
+        bio_role = "normal" if ("normal" in low and "tumor" not in low) else "tumor"
+    else:
+        assay_type = "wes" if any(tok in low for tok in _WES_TOKENS) else "wgs"
+        bio_role = "normal" if role_slot.startswith("normal_") else "tumor"
+    return platform, assay_type, bio_role
+
+
+def manifest_from_intake(
+    source: IntakeReport | Sequence[str],
+    *,
+    patient_id: str | None = None,
+    genome_build: str = "GRCh38",
+    species: str = "human",
+    cancer_type: str | None = None,
+) -> PatientManifest:
+    """Build a multi-modality :class:`PatientManifest` from an :class:`IntakeReport` or URI list."""
+    report = source if isinstance(source, IntakeReport) else classify_clinical_uris(source, sample=patient_id)
+    grouped: dict[tuple[str, str, str], dict[str, str | None]] = {}
+    extras: dict[str, str] = {}
+
+    for item in report.items:
+        role = item.role
+        if role in (
+            "tumor_dna_fastq_1", "tumor_dna_fastq_2",
+            "normal_dna_fastq_1", "normal_dna_fastq_2",
+            "tumor_dna_bam", "normal_dna_bam",
+            "rna_fastq_1", "rna_fastq_2", "rna_bam", "rna_sra_url",
+        ):
+            plat, atype, bio_role = _infer_platform_and_assay(item.uri, role)
+            key = (plat, atype, bio_role)
+            bucket = grouped.setdefault(key, {"fastq_1": None, "fastq_2": None, "bam": None, "sra_url": None})
+            if role.endswith("_fastq_1"):
+                bucket["fastq_1"] = bucket["fastq_1"] or item.uri
+            elif role.endswith("_fastq_2"):
+                bucket["fastq_2"] = bucket["fastq_2"] or item.uri
+            elif role.endswith("_bam"):
+                bucket["bam"] = bucket["bam"] or item.uri
+            elif role == "rna_sra_url":
+                bucket["sra_url"] = bucket["sra_url"] or item.uri
+        elif role not in extras:
+            extras[role] = item.uri
+
+    assays: list[AssayInput] = []
+    for (plat, atype, bio_role), files in grouped.items():
+        if not any(files.values()):
+            continue
+        assays.append(
+            AssayInput(
+                assay_id=f"{plat}_{atype}_{bio_role}",
+                platform=plat,
+                assay_type=atype,
+                role=bio_role,
+                fastq_1=files["fastq_1"],
+                fastq_2=files["fastq_2"],
+                bam=files["bam"],
+                sra_url=files["sra_url"],
+            )
+        )
+
+    return PatientManifest(
+        patient_id=patient_id or report.sample,
+        species=species,
+        genome_build=genome_build,
+        cancer_type=cancer_type,
+        assays=tuple(assays),
+        reference_fasta=extras.get("reference_fasta"),
+        annotation_gtf=extras.get("annotation_gtf"),
+        existing_vcf=extras.get("existing_vcf"),
+        existing_sv_vcf=extras.get("existing_sv_vcf"),
+        existing_germline_vcf=extras.get("existing_germline_vcf"),
+        existing_fusions=extras.get("existing_fusions"),
+        existing_gene_expression=extras.get("existing_gene_expression"),
+        existing_mhc_status=extras.get("existing_mhc_status"),
+        existing_clonality_input=extras.get("existing_clonality_input"),
+        existing_cn_segments=extras.get("existing_cn_segments"),
+        existing_purity_evidence=extras.get("existing_purity_evidence"),
+    )
+
+
+def load_patient_manifest(path: str | Path) -> PatientManifest:
+    """Load a :class:`PatientManifest` from JSON (or YAML when PyYAML is installed)."""
+    p = Path(path).expanduser().resolve()
+    text = p.read_text(encoding="utf-8")
+    if p.suffix.lower() in (".yaml", ".yml"):
+        try:
+            yaml_mod = importlib.import_module("yaml")
+        except ImportError as exc:
+            raise ImportError(
+                f"Loading YAML manifest {p.name} requires PyYAML (`pip install pyyaml`), or use JSON."
+            ) from exc
+        payload = yaml_mod.safe_load(text)
+    else:
+        payload = json.loads(text)
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"Expected JSON/YAML object in patient manifest {p}")
+    return PatientManifest.from_dict(payload)
+
+
+def save_patient_manifest(manifest: PatientManifest, path: str | Path) -> Path:
+    """Write a :class:`PatientManifest` as formatted JSON."""
+    out = Path(path).expanduser().resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(manifest.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return out
+
+
+def validate_manifest_uris(manifest: PatientManifest) -> tuple[str, ...]:
+    """Validate URI syntax for every file referenced in ``manifest``, returning warnings."""
+    warnings: list[str] = []
+    has_cram = False
+    for assay in manifest.assays:
+        for field_name in ("fastq_1", "fastq_2", "bam", "sra_url", "target_bed", "barcode_whitelist"):
+            val = getattr(assay, field_name)
+            if not val:
+                continue
+            parsed = DataURI.parse(val)
+            if parsed.is_cram:
+                has_cram = True
+    if has_cram and not manifest.reference_fasta:
+        warnings.append("Manifest contains CRAM input(s) without reference_fasta; specify reference_fasta or human genome_build.")
+    return tuple(warnings)

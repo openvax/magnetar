@@ -1,0 +1,109 @@
+{
+  "schema": "openvax2.purity_evidence.v1",
+  "schema_version": 1,
+  "specimen_id": "SPEC-SYN-005",
+  "estimates": [
+    {
+      "estimate_id": "purple_unsorted_05",
+      "specimen": {
+        "specimen_id": "SPEC-SYN-005",
+        "aliquot_id": "ALQ-UNSORTED-05",
+        "fraction": "unsorted_bulk",
+        "collection_timepoint": "baseline",
+        "anatomic_region": "primary_pancreas",
+        "patient_id": "PT-SYN-005",
+        "preservation": "fresh_frozen"
+      },
+      "assay": "dna_wgs",
+      "modality": "dna",
+      "quantity": "dna_tumor_cell_fraction",
+      "units": "fraction_of_cells",
+      "point_estimate": 0.34,
+      "uncertainty": {
+        "status": "interval",
+        "lower": 0.29,
+        "upper": 0.39,
+        "interval_type": "model_range",
+        "confidence_level": null,
+        "is_calibrated_ci": false,
+        "notes": "Unsorted bulk pancreatic resection aliquot with dense desmoplastic stroma."
+      },
+      "method": {
+        "name": "purple",
+        "version": "4.0.2",
+        "calibration_reference": "GRCh38_HMF_3.1.0",
+        "fallback_path": null,
+        "components": {
+          "ploidy": 2.15,
+          "whole_genome_duplication": false
+        }
+      },
+      "qc": {
+        "status": "pass",
+        "flags": [],
+        "caveats": []
+      },
+      "source": {
+        "uri": "s3://synthetic-cohort/SPEC-SYN-005/unsorted/ALQ-UNSORTED-05.purple.purity.tsv",
+        "format": "purple.purity.tsv",
+        "sha256": null,
+        "generated_at": "2026-12-16T00:00:00Z",
+        "producer": "purple"
+      },
+      "notes": []
+    },
+    {
+      "estimate_id": "purple_enriched_05",
+      "specimen": {
+        "specimen_id": "SPEC-SYN-005",
+        "aliquot_id": "ALQ-EPCAM-SORTED-05",
+        "fraction": "epcam_flow_sorted_tumor",
+        "collection_timepoint": "baseline",
+        "anatomic_region": "primary_pancreas",
+        "patient_id": "PT-SYN-005",
+        "preservation": "fresh_frozen"
+      },
+      "assay": "dna_wgs",
+      "modality": "dna",
+      "quantity": "dna_tumor_cell_fraction",
+      "units": "fraction_of_cells",
+      "point_estimate": 0.86,
+      "uncertainty": {
+        "status": "interval",
+        "lower": 0.82,
+        "upper": 0.90,
+        "interval_type": "model_range",
+        "confidence_level": null,
+        "is_calibrated_ci": false,
+        "notes": "EpCAM+ flow-sorted tumor-enriched aliquot from the same surgical specimen."
+      },
+      "method": {
+        "name": "purple",
+        "version": "4.0.2",
+        "calibration_reference": "GRCh38_HMF_3.1.0",
+        "fallback_path": null,
+        "components": {
+          "ploidy": 2.15,
+          "whole_genome_duplication": false
+        }
+      },
+      "qc": {
+        "status": "pass",
+        "flags": [],
+        "caveats": []
+      },
+      "source": {
+        "uri": "s3://synthetic-cohort/SPEC-SYN-005/enriched/ALQ-EPCAM-SORTED-05.purple.purity.tsv",
+        "format": "purple.purity.tsv",
+        "sha256": null,
+        "generated_at": "2026-12-16T00:00:00Z",
+        "producer": "purple"
+      },
+      "notes": []
+    }
+  ],
+  "conflicts": [],
+  "notes": [
+    "Single specimen with differently enriched aliquots; consumers must match target_aliquot_id or target_fraction and refuse ambiguous selection when unspecified."
+  ]
+}

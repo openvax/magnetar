@@ -1,0 +1,708 @@
+# PYTHON_ARGCOMPLETE_OK
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Command-line interface for ``magnetar``."""
+
+from __future__ import annotations
+
+import argparse
+import importlib
+import json
+import shlex
+import sys
+from collections.abc import Sequence
+
+from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, run_vaxrank
+from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
+from .doctor import run_doctor
+from .intake import intake_from_sources
+from .manifest import (
+    VALID_MINIMAP2_PRESETS,
+    load_patient_manifest,
+    manifest_from_intake,
+    save_patient_manifest,
+)
+from .planner import VALID_DEEPSOMATIC_MODELS, PipelineInputs, build_plan
+from .purity import (
+    VALID_CONFLICT_POLICIES,
+    detect_purity_conflicts,
+    load_purity_evidence_record,
+    select_purity_for_dna_ccf,
+)
+from .registry import PRESETS, VALID_BACKENDS, list_presets, list_tools
+from .runner import run_pipeline
+from .version import __version__
+from .workflow import (
+    BackendRuntimeConfig,
+    compile_manifest_to_workflow,
+    render_multicontainer_runplz_script,
+    save_workflow_spec,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="magnetar",
+        description=(
+            "Modern OpenVax end-to-end input pipeline (minibwa, Mutect2, Manta/DELLY/Severus/SAVANA/nanomonsv SVs, "
+            "matched germline, STAR chimeric RNA, Arriba fusions with DNA SV -d wiring, LILAC + MHC-BAF, T1K, "
+            "piscem/oarfish Rust RNA quant) with local & cloud I/O and runplz execution."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"magnetar {__version__}")
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    # tools
+    p_tools = sub.add_parser("tools", help="List curated optional bioinformatics tools.")
+    p_tools.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON.")
+
+    # presets
+    p_presets = sub.add_parser("presets", help="List named workflow presets.")
+    p_presets.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON.")
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Check local/cloud environment readiness for magnetar tools and Vaxrank.")
+    p_doc.add_argument("--preset", default="openvax", choices=list(PRESETS))
+    p_doc.add_argument("--tools", default=None, help="Comma-separated tool override to check.")
+    p_doc.add_argument("--backend", default="local", choices=list(VALID_BACKENDS))
+    p_doc.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON.")
+
+    # intake
+    p_intake = sub.add_parser(
+        "intake",
+        help="Extract & classify genomic URIs from vendor PDFs (BostonGene/Tempus), manifests, dirs, or cloud URIs.",
+    )
+    p_intake.add_argument("sources", nargs="+", help="PDFs, CSV/TSV/TXT/JSON manifests, directories, or URIs.")
+    p_intake.add_argument("--sample", default=None, help="Optional sample name override.")
+    p_intake.add_argument("--pdf-password", default=None, help="Password for encrypted clinical PDFs.")
+    p_intake.add_argument("--output", "-o", default=None, help="Write JSON intake report to this path.")
+    p_intake.add_argument(
+        "--manifest-out",
+        default=None,
+        help="Write a multi-modality PatientManifest JSON (magnetar.patient_manifest.v1) to this path.",
+    )
+    p_intake.add_argument("--json", dest="output_json", action="store_true", help="Print JSON report.")
+
+    # run
+    p_run = sub.add_parser(
+        "run",
+        help="Plan, render, and optionally execute an magnetar pipeline via runplz or locally.",
+    )
+    p_run.add_argument("--manifest", default=None, help="Multi-modality PatientManifest JSON/YAML file.")
+    p_run.add_argument("--dna-modality", default=None, help="Select DNA modality from --manifest (e.g. illumina_wgs, pacbio_hifi_wgs, ont_wgs).")
+    p_run.add_argument("--rna-modality", default=None, help="Select RNA modality from --manifest (e.g. illumina_bulk_rna, pacbio_hifi_scrna).")
+    p_run.add_argument("--intake", nargs="+", default=None, metavar="SRC", help="Vendor PDF(s), manifest(s), dirs, or URIs to auto-classify.")
+    p_run.add_argument("--pdf-password", default=None, help="Password for encrypted clinical PDFs passed to --intake.")
+    p_run.add_argument("--sample", default=None, help="Sample identifier.")
+    p_run.add_argument("--species", default="human", help="Host species (default: %(default)s).")
+    p_run.add_argument("--genome-build", default="GRCh38", help="Reference build: GRCh37 or GRCh38 (default: %(default)s).")
+    p_run.add_argument("--long-reads", action="store_true", help="Use long-read aligner/SV/RNA quant (minimap2 + severus + oarfish).")
+    p_run.add_argument(
+        "--minimap2-preset",
+        default=None,
+        choices=list(VALID_MINIMAP2_PRESETS),
+        help="Explicit minimap2 -x preset (default: auto-detects map-hifi vs map-ont).",
+    )
+    p_run.add_argument("--gpu", dest="use_gpu", action="store_true", help="Enable GPU acceleration for Parabricks, DeepSomatic, ClairS, or Mutect2.")
+    p_run.add_argument("--gpu-type", default=None, help="GPU model requested when --gpu is enabled (e.g. L4, A100, T4; default: L4).")
+    p_run.add_argument(
+        "--deepsomatic-model",
+        default=None,
+        choices=list(VALID_DEEPSOMATIC_MODELS),
+        help="Explicit DeepSomatic --model_type (default: auto-detects WGS/WES/PACBIO/ONT + tumor-only).",
+    )
+    p_run.add_argument("--clairs-platform", default=None, help="Explicit ClairS --platform (e.g. ont_r10_dorado_sup_5khz, hifi_revio, ilmn).")
+    p_run.add_argument(
+        "--mutect2-chromosomes",
+        default=None,
+        help="Comma-separated chromosome intervals for parallel chromosome-scattered Mutect2 (e.g. chr1,chr2,...,chrX).",
+    )
+    p_run.add_argument("--tumor-purity", type=float, default=None, help="Tumor purity in [0, 1].")
+    p_run.add_argument("--tumor-dna-fastq-1", default=None)
+    p_run.add_argument("--tumor-dna-fastq-2", default=None)
+    p_run.add_argument("--normal-dna-fastq-1", default=None)
+    p_run.add_argument("--normal-dna-fastq-2", default=None)
+    p_run.add_argument("--tumor-dna-bam", default=None, help="Tumor DNA BAM or CRAM (local, s3://, gs://, https://).")
+    p_run.add_argument("--normal-dna-bam", default=None, help="Matched normal DNA BAM or CRAM (local, s3://, gs://, https://).")
+    p_run.add_argument("--rna-fastq-1", default=None)
+    p_run.add_argument("--rna-fastq-2", default=None)
+    p_run.add_argument("--rna-sra-url", default=None, help="RNA SRA URL or bare SRR accession.")
+    p_run.add_argument("--rna-bam", default=None, help="Aligned RNA BAM or CRAM.")
+    p_run.add_argument("--reference-fasta", default=None)
+    p_run.add_argument("--transcriptome-fasta", default=None)
+    p_run.add_argument("--annotation-gtf", default=None)
+    p_run.add_argument("--star-index", default=None)
+    p_run.add_argument("--snp-panel-vcf", default=None, help="Common-SNP VCF for FACETS snp-pileup.")
+    p_run.add_argument("--cancer-type", default=None, help="Optional cancer type (e.g. SKCM, LUAD) for Trufflepig and Vaxrank.")
+    p_run.add_argument("--existing-vcf", default=None)
+    p_run.add_argument("--existing-sv-vcf", default=None)
+    p_run.add_argument("--existing-germline-vcf", default=None)
+    p_run.add_argument("--existing-rna-bam", default=None)
+    p_run.add_argument("--existing-fusions", default=None)
+    p_run.add_argument("--existing-mhc-alleles", default=None)
+    p_run.add_argument("--existing-mhc-status", default=None)
+    p_run.add_argument("--existing-gene-expression", default=None)
+    p_run.add_argument("--existing-clonality-input", default=None)
+    p_run.add_argument("--existing-cn-segments", default=None)
+    p_run.add_argument("--existing-purity-evidence", default=None)
+    p_run.add_argument("--purity-aliquot-id", default=None, help="Target aliquot ID when resolving purity_evidence.json.")
+    p_run.add_argument(
+        "--allow-rna-purity-proxy",
+        action="store_true",
+        help="Explicitly authorize RNA-derived purity proxy fallback for Vaxrank direct DNA CCF.",
+    )
+    p_run.add_argument("--preset", default="auto", choices=list(PRESETS))
+    p_run.add_argument("--tools", default=None, help="Comma-separated tool override (e.g. minibwa,manta,lilac,piscem).")
+    p_run.add_argument("--skip-tools", default=None, help="Comma-separated tools to skip.")
+    p_run.add_argument("--backend", default="colab", choices=list(VALID_BACKENDS))
+    p_run.add_argument("--output", "-o", required=True, help="Output destination: local directory, s3://bucket/prefix, or gs://bucket/prefix.")
+    p_run.add_argument("--staging-dir", default=None, help="Local staging directory when --output is s3:// or gs://.")
+    p_run.add_argument("--runplz-bin", default=None)
+    p_run.add_argument("--max-runtime-seconds", type=int, default=5400)
+    p_run.add_argument("--no-high-mem", action="store_true")
+    p_run.add_argument("--force", action="store_true", help="Re-run stages instead of resuming completed outputs.")
+    p_run.add_argument("--fail-fast", action="store_true", help="Stop immediately on the first stage failure.")
+    p_run.add_argument("--run-vaxrank", action="store_true", help="Execute Vaxrank automatically on assembled outputs after pipeline completion.")
+    p_run.add_argument("--vaxrank-bin", default=None, help="Optional explicit path to the vaxrank executable.")
+    p_run.add_argument("--vaxrank-output-dir", default=None, help="Output directory for Vaxrank when --run-vaxrank is set.")
+    p_run.add_argument("--vaxrank-arg", action="append", default=None, metavar="ARG", help="Extra flag/value forwarded to Vaxrank (repeatable).")
+    p_run.add_argument("--dry-run", action="store_true", help="Write plan and runplz script without executing.")
+    p_run.add_argument("--json", dest="output_json", action="store_true", help="Print JSON output.")
+
+    # assemble
+    p_asm = sub.add_parser("assemble", help="Assemble completed pipeline outputs into Vaxrank-ready inputs & flags.")
+    p_asm.add_argument("output_dir", help="Local directory containing completed tool outputs.")
+    p_asm.add_argument("--sample", default="patient")
+    p_asm.add_argument("--tumor-purity", type=float, default=None)
+    p_asm.add_argument("--purity-aliquot-id", default=None, help="Target aliquot ID when selecting from purity_evidence.json.")
+    p_asm.add_argument(
+        "--allow-rna-purity-proxy",
+        action="store_true",
+        help="Explicitly allow falling back to an RNA-derived purity proxy when no matched DNA purity exists.",
+    )
+    p_asm.add_argument(
+        "--reference-fallback",
+        default=None,
+        choices=("never", "rna_alt", "always"),
+        help="Explicit --reference-fallback policy emitted for Vaxrank (default: 'always' when pairing --bam with --gene-expression).",
+    )
+    p_asm.add_argument("--cancer-type", default=None, help="Optional cancer type forwarded to Vaxrank (--cancer-type).")
+    p_asm.add_argument(
+        "--reconcile-vcfs",
+        action="store_true",
+        help="Reconcile multiple somatic SNV/indel and SV VCFs into provenance-annotated consensus VCFs before Vaxrank handoff.",
+    )
+    p_asm.add_argument("--run-vaxrank", action="store_true", help="Invoke Vaxrank directly on the assembled inputs.")
+    p_asm.add_argument("--vaxrank-bin", default=None, help="Optional explicit path to the vaxrank executable.")
+    p_asm.add_argument("--vaxrank-output-dir", default=None, help="Output directory for Vaxrank when --run-vaxrank is set.")
+    p_asm.add_argument("--vaxrank-arg", action="append", default=None, metavar="ARG", help="Extra flag/value forwarded to Vaxrank (repeatable).")
+    p_asm.add_argument("--json", dest="output_json", action="store_true")
+
+    # purity
+    p_pur = sub.add_parser("purity", help="Inspect or resolve shared specimen/aliquot tumor purity evidence records.")
+    pur_sub = p_pur.add_subparsers(dest="purity_command", metavar="ACTION")
+
+    p_pur_ins = pur_sub.add_parser("inspect", help="Validate and summarize a purity_evidence.v1 JSON record.")
+    p_pur_ins.add_argument("record_path", help="Path to a purity_evidence.v1 JSON file.")
+    p_pur_ins.add_argument("--json", dest="output_json", action="store_true")
+
+    p_pur_sel = pur_sub.add_parser("select", help="Select a purity input for DNA CCF estimation from a purity evidence record.")
+    p_pur_sel.add_argument("record_path", help="Path to a purity_evidence.v1 JSON file.")
+    p_pur_sel.add_argument("--aliquot-id", default=None, help="Target DNA aliquot identifier.")
+    p_pur_sel.add_argument("--fraction", default=None, help="Target aliquot enrichment/fraction label.")
+    p_pur_sel.add_argument("--timepoint", default=None, help="Target collection timepoint.")
+    p_pur_sel.add_argument("--region", default=None, help="Target anatomic region.")
+    p_pur_sel.add_argument("--allow-rna-proxy", action="store_true", help="Explicitly opt into RNA-derived purity proxy fallback.")
+    p_pur_sel.add_argument("--rna-proxy-reason", default=None, help="Audit reason recorded when opting into RNA proxy fallback.")
+    p_pur_sel.add_argument("--allow-unmatched-dna-aliquot", action="store_true")
+    p_pur_sel.add_argument("--conflict-policy", default="fail_ambiguous", choices=list(VALID_CONFLICT_POLICIES))
+    p_pur_sel.add_argument("--include-ccf-sensitivity", action="store_true")
+    p_pur_sel.add_argument("--vaf", type=float, action="append", default=None, help="Variant VAF(s) for CCF sensitivity evaluation.")
+    p_pur_sel.add_argument("--json", dest="output_json", action="store_true")
+
+    # workflow (simple Python NGS workflow DSL -> single backend: runplz)
+    p_wf = sub.add_parser(
+        "workflow",
+        help="Compile a multi-modality PatientManifest into a readable workflow DAG + multi-container runplz script (Slurm/Modal/GCP/Colab).",
+    )
+    wf_sub = p_wf.add_subparsers(dest="workflow_command", metavar="ACTION")
+    p_wf_build = wf_sub.add_parser("build", help="Compile a PatientManifest into workflow_spec.json and a multi-container runplz script.")
+    p_wf_build.add_argument("--manifest", required=True, help="Path to a PatientManifest JSON/YAML file.")
+    p_wf_build.add_argument("--output", "-o", required=True, help="Directory to write rendered workflow artifacts.")
+    p_wf_build.add_argument("--backend", default="slurm", choices=list(VALID_BACKENDS))
+    p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
+    p_wf_build.add_argument("--gpu-model", default="L4", help="GPU model label when --gpu is enabled (default: L4).")
+    p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
+    p_wf_build.add_argument("--slurm-partition", default=None, help="Slurm CPU partition name.")
+    p_wf_build.add_argument("--slurm-gpu-partition", default=None, help="Slurm GPU partition name.")
+    p_wf_build.add_argument("--slurm-host", default=None, help="Optional remote Slurm login host over SSH.")
+    p_wf_build.add_argument("--slurm-runtime", default="apptainer", choices=("apptainer", "singularity", "docker"))
+    p_wf_build.add_argument("--gcp-project", default=None, help="GCP project ID when --backend gcp.")
+    p_wf_build.add_argument("--gcp-zone", default=None, help="GCP zone when --backend gcp.")
+    p_wf_build.add_argument("--modal-volume", default=None, help="Modal Volume name mounted at /out when --backend modal.")
+    p_wf_build.add_argument("--shared-fs-root", default=None, help="Cluster shared filesystem path (e.g. UNC GPFS/Lustre root).")
+    p_wf_build.add_argument("--json", dest="output_json", action="store_true")
+
+    # consensus (pure-Python cross-modality somatic SNV/indel + SV reconciler)
+    p_cons = sub.add_parser(
+        "consensus",
+        help="Reconcile per-modality somatic SNV/indel and SV VCFs (ILMN WES/WGS + PacBio + ONT) into provenance-annotated consensus VCFs.",
+    )
+    p_cons.add_argument(
+        "--somatic",
+        action="append",
+        default=None,
+        metavar="LABEL=PATH",
+        help="Somatic SNV/indel VCF entry as LABEL=PATH (e.g. ILMN_WES=/path/wes.vcf.gz; repeatable).",
+    )
+    p_cons.add_argument(
+        "--sv",
+        action="append",
+        default=None,
+        metavar="LABEL=PATH",
+        help="Somatic SV VCF entry as LABEL=PATH (e.g. PB_SEVERUS=/path/sv.vcf.gz; repeatable).",
+    )
+    p_cons.add_argument("--output-dir", "-o", required=True, help="Directory to write consensus VCFs and summary JSON.")
+    p_cons.add_argument("--sample", default="TUMOR", help="Sample identifier for consensus VCF header (default: TUMOR).")
+    p_cons.add_argument("--min-assays", type=int, default=1, help="Minimum supporting assays required per variant (default: 1).")
+    p_cons.add_argument("--slop-bp", type=int, default=500, help="Breakpoint clustering tolerance in bp for SVs (default: 500).")
+    p_cons.add_argument("--include-filtered", action="store_true", help="Include non-PASS VCF records during reconciliation.")
+    p_cons.add_argument("--json", dest="output_json", action="store_true")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    try:
+        argcomplete_mod = importlib.import_module("argcomplete")
+        argcomplete_mod.autocomplete(parser)
+    except ImportError:
+        pass
+
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 0
+
+    if args.command == "tools":
+        if args.output_json:
+            print(json.dumps([t.to_dict() for t in list_tools()], indent=2))
+        else:
+            print("Curated optional magnetar tools (CPU-only by default):\n")
+            for spec in list_tools():
+                tag = "auto" if spec.default_in_auto else "opt-in"
+                print(f"  {spec.name:<18s} [{tag:<6s} | {spec.species_support:<13s} | ~{spec.recommended_ram_gb:>2d}G] -> {', '.join(spec.produces)}")
+                print(f"                     {spec.display_name}: {spec.summary}")
+        return 0
+
+    if args.command == "presets":
+        if args.output_json:
+            print(json.dumps([p.to_dict() for p in list_presets()], indent=2))
+        else:
+            print("Curated magnetar presets (CPU-only):\n")
+            for p in list_presets():
+                tools_s = ", ".join(p.tools) if p.tools else "(inferred from inputs)"
+                print(f"  {p.name:<18s} (~{p.recommended_ram_gb:>2d}G)  {p.summary}")
+                print(f"                     tools: {tools_s}")
+        return 0
+
+    if args.command == "doctor":
+        try:
+            report = run_doctor(preset=args.preset, tools=args.tools, backend=args.backend)
+        except ValueError as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        if args.output_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            status_tag = "READY" if report.ready else "NEEDS SETUP"
+            print(f"magnetar doctor [{status_tag}] (Python {report.python_version}, backend={report.backend}):")
+            print(f"  Tools checked: {', '.join(report.tools_checked)}")
+            for item in report.checks:
+                loc = f" ({item.resolved_path})" if item.resolved_path else ""
+                print(f"  [{item.status:<10s}] {item.name:<28s} {item.detail}{loc}")
+            print("  Optional Python integrations:")
+            for item in report.optional_packages:
+                print(f"  [{item.status:<10s}] {item.name:<28s} {item.detail}")
+            for w in report.warnings:
+                print(f"  Warning: {w}", file=sys.stderr)
+        return 0
+
+    if args.command == "intake":
+        report = intake_from_sources(args.sources, sample=args.sample, pdf_password=args.pdf_password)
+        if args.manifest_out:
+            manifest = manifest_from_intake(report, patient_id=args.sample)
+            save_patient_manifest(manifest, args.manifest_out)
+        if args.output:
+            from pathlib import Path
+
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+        if args.output_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(f"Intake report for sample={report.sample} (vendors: {', '.join(report.vendor_hints) or 'generic'}):")
+            for item in report.items:
+                print(f"  [{item.confidence:<6s}] {item.role:<24s} <- {item.uri}")
+            if report.unclassified:
+                print(f"  Unclassified ({len(report.unclassified)}): {', '.join(report.unclassified[:5])}")
+            for w in report.warnings:
+                print(f"  Warning: {w}", file=sys.stderr)
+        return 0
+
+    if args.command == "assemble":
+        assembled = assemble_vaxrank_inputs(
+            args.output_dir,
+            sample=args.sample,
+            tumor_purity=args.tumor_purity,
+            purity_aliquot_id=args.purity_aliquot_id,
+            allow_rna_purity_proxy=args.allow_rna_purity_proxy,
+            reference_fallback=args.reference_fallback,
+            cancer_type=args.cancer_type,
+            reconcile_multi_assay=args.reconcile_vcfs,
+        )
+        vaxrank_cmd: tuple[str, ...] | None = None
+        vaxrank_rc: int | None = None
+        if args.run_vaxrank:
+            try:
+                vaxrank_cmd = build_vaxrank_command(
+                    assembled,
+                    vaxrank_bin=args.vaxrank_bin,
+                    output_dir=args.vaxrank_output_dir,
+                    extra_args=args.vaxrank_arg or (),
+                )
+                proc = run_vaxrank(
+                    assembled,
+                    vaxrank_bin=args.vaxrank_bin,
+                    output_dir=args.vaxrank_output_dir,
+                    extra_args=args.vaxrank_arg or (),
+                    check=True,
+                )
+                vaxrank_rc = proc.returncode
+            except (ValueError, FileNotFoundError, RuntimeError) as exc:
+                print(f"magnetar: error: {exc}", file=sys.stderr)
+                raise SystemExit(2) from exc
+        if args.output_json:
+            payload = assembled.to_dict()
+            if vaxrank_cmd is not None:
+                payload["vaxrank_command"] = list(vaxrank_cmd)
+                payload["vaxrank_returncode"] = vaxrank_rc
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Assembled Vaxrank inputs in {assembled.output_dir}:")
+            if assembled.recommended_vaxrank_flags:
+                print(f"  vaxrank {shlex.join(assembled.recommended_vaxrank_flags)}")
+            if vaxrank_cmd is not None:
+                print(f"  Executed Vaxrank (rc={vaxrank_rc}): {shlex.join(vaxrank_cmd)}")
+            for w in assembled.warnings:
+                print(f"  Warning: {w}", file=sys.stderr)
+        return 0
+
+    if args.command == "purity":
+        if not args.purity_command:
+            parser.parse_args(["purity", "--help"])
+            return 0
+        try:
+            record = load_purity_evidence_record(args.record_path)
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+
+        if args.purity_command == "inspect":
+            conflicts = detect_purity_conflicts(record.estimates)
+            if args.output_json:
+                payload = record.to_dict()
+                payload["detected_conflicts"] = [c.to_dict() for c in conflicts]
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"Purity evidence record ({record.schema}) for specimen={record.specimen_id}:")
+                for est in record.estimates:
+                    pt_s = f"{est.point_estimate:.3f}" if est.point_estimate is not None else "missing"
+                    iv_s = (
+                        f"[{est.uncertainty.lower:.3f}, {est.uncertainty.upper:.3f}] ({est.uncertainty.interval_type})"
+                        if est.uncertainty.status == "interval"
+                        and est.uncertainty.lower is not None
+                        and est.uncertainty.upper is not None
+                        else est.uncertainty.status
+                    )
+                    print(
+                        f"  - {est.estimate_id}: assay={est.assay} aliquot={est.specimen.aliquot_id or '-'} "
+                        f"fraction={est.specimen.fraction or '-'} quantity={est.quantity} "
+                        f"value={pt_s} uncertainty={iv_s} qc={est.qc.status}"
+                    )
+                for c in conflicts:
+                    print(f"  Conflict [{c.kind}]: {c.summary}")
+            return 0
+
+        if args.purity_command == "select":
+            vafs = tuple(args.vaf) if args.vaf else (0.10, 0.25, 0.40)
+            selection = select_purity_for_dna_ccf(
+                record,
+                target_aliquot_id=args.aliquot_id,
+                target_fraction=args.fraction,
+                target_timepoint=args.timepoint,
+                target_region=args.region,
+                allow_rna_proxy=args.allow_rna_proxy,
+                rna_proxy_requested_reason=args.rna_proxy_reason,
+                allow_unmatched_dna_aliquot=args.allow_unmatched_dna_aliquot,
+                conflict_policy=args.conflict_policy,
+                include_ccf_sensitivity=args.include_ccf_sensitivity,
+                vafs=vafs,
+            )
+            if args.output_json:
+                print(json.dumps(selection.to_dict(), indent=2))
+            else:
+                print(f"Purity selection for specimen={selection.specimen_id}: status={selection.status}")
+                if selection.selected is not None and selection.selected_purity is not None:
+                    print(
+                        f"  Selected: {selection.selected.estimate_id} "
+                        f"({selection.selected.quantity}={selection.selected_purity:.3f}, "
+                        f"units={selection.selected.units}, modality={selection.vaxrank_purity_modality})"
+                    )
+                if selection.ccf_sensitivity is not None:
+                    sens = selection.ccf_sensitivity
+                    print(
+                        f"  CCF sensitivity over purity [{sens.lower_purity:.3f}, {sens.upper_purity:.3f}] "
+                        f"({sens.interval_type or sens.interval_source}, calibrated_ci={sens.is_calibrated_ci}):"
+                    )
+                    for prof in sens.profiles:
+                        print(
+                            f"    VAF={prof.vaf:.2f} -> CCF={prof.ccf_at_point:.3f} "
+                            f"(range {prof.ccf_min:.3f}..{prof.ccf_max:.3f}, span={prof.ccf_span:.3f}, "
+                            f"label_changes={prof.clonality_label_changes})"
+                        )
+                for w in selection.warnings:
+                    print(f"  Warning: {w}", file=sys.stderr)
+            return 0
+
+    if args.command == "workflow":
+        if not args.workflow_command:
+            parser.parse_args(["workflow", "--help"])
+            return 0
+        if args.workflow_command == "build":
+            from pathlib import Path
+
+            try:
+                manifest = load_patient_manifest(args.manifest)
+                rt = BackendRuntimeConfig(
+                    backend=args.backend,
+                    slurm_partition=args.slurm_partition,
+                    slurm_gpu_partition=args.slurm_gpu_partition,
+                    slurm_host=args.slurm_host,
+                    slurm_runtime=args.slurm_runtime,
+                    gcp_project=args.gcp_project,
+                    gcp_zone=args.gcp_zone,
+                    modal_volume=args.modal_volume,
+                    shared_fs_root=args.shared_fs_root,
+                    use_gpu=bool(args.gpu),
+                    gpu_model=args.gpu_model,
+                )
+                out_dir = Path(args.output).expanduser().resolve()
+                out_dir.mkdir(parents=True, exist_ok=True)
+                wf_spec = compile_manifest_to_workflow(
+                    manifest,
+                    output=str(out_dir),
+                    runtime=rt,
+                    include_hifiasm_minisv=bool(args.hifiasm_minisv),
+                )
+                spec_path = save_workflow_spec(wf_spec, out_dir / "workflow_spec.json")
+                script_path = out_dir / f"{wf_spec.name}.py"
+                script_path.write_text(render_multicontainer_runplz_script(wf_spec), encoding="utf-8")
+                script_path.chmod(0o755)
+            except (OSError, ValueError, TypeError, ImportError) as exc:
+                print(f"magnetar: error: {exc}", file=sys.stderr)
+                raise SystemExit(2) from exc
+
+            if args.output_json:
+                print(
+                    json.dumps(
+                        {
+                            "workflow_spec_path": str(spec_path),
+                            "runplz_script_path": str(script_path),
+                            "workflow": wf_spec.to_dict(),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(wf_spec.render_summary())
+                print(f"  Spec:   {spec_path}")
+                print(f"  Script: {script_path}")
+            return 0
+
+    if args.command == "consensus":
+        from pathlib import Path
+
+        def _parse_kv_entries(entries: Sequence[str] | None, flag_name: str) -> dict[str, Path]:
+            out: dict[str, Path] = {}
+            for raw in entries or ():
+                if "=" not in raw:
+                    raise ValueError(f"{flag_name} expects LABEL=PATH; got {raw!r}")
+                label, path_s = raw.split("=", 1)
+                out[label.strip()] = Path(path_s.strip())
+            return out
+
+        try:
+            som_map = _parse_kv_entries(args.somatic, "--somatic")
+            sv_map = _parse_kv_entries(args.sv, "--sv")
+            if not som_map and not sv_map:
+                raise ValueError("Pass at least one --somatic LABEL=PATH or --sv LABEL=PATH entry.")
+            out_dir = Path(args.output_dir).expanduser().resolve()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            payload: dict = {"sample": args.sample}
+            if som_map:
+                som_sum = reconcile_somatic_vcfs(
+                    som_map,
+                    out_dir / f"{args.sample}.consensus.somatic_snv_indel.vcf",
+                    sample=args.sample,
+                    pass_only=not args.include_filtered,
+                    min_assays=args.min_assays,
+                )
+                payload["somatic"] = som_sum.to_dict()
+            if sv_map:
+                sv_sum = reconcile_sv_vcfs(
+                    sv_map,
+                    out_dir / f"{args.sample}.consensus.somatic_sv.vcf",
+                    breakpoint_slop_bp=args.slop_bp,
+                    pass_only=not args.include_filtered,
+                    min_assays=args.min_assays,
+                )
+                payload["sv"] = sv_sum.to_dict()
+            summary_path = out_dir / f"{args.sample}.consensus_summary.json"
+            summary_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            payload["summary_path"] = str(summary_path)
+        except (OSError, ValueError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+
+        if args.output_json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Cross-modality consensus outputs for {args.sample} in {out_dir}:")
+            if "somatic" in payload:
+                s = payload["somatic"]
+                print(
+                    f"  SNV/indel: {s['total_variants']} variants "
+                    f"({s['multi_platform_variants']} multi-platform, {s['single_lr_variants']} LR-only) -> {s['out_vcf']}"
+                )
+            if "sv" in payload:
+                v = payload["sv"]
+                print(
+                    f"  SV:        {v['total_events']} events "
+                    f"({v['multi_platform_events']} multi-platform, {v['longread_anchored_events']} LR-anchored) -> {v['out_vcf']}"
+                )
+        return 0
+
+    if args.command == "run":
+        merged_kwargs: dict = {}
+        if args.manifest:
+            try:
+                patient_manifest = load_patient_manifest(args.manifest)
+                projected = patient_manifest.to_pipeline_inputs(
+                    dna_modality=args.dna_modality,
+                    rna_modality=args.rna_modality,
+                )
+            except (OSError, ValueError, TypeError, ImportError) as exc:
+                print(f"magnetar: error: {exc}", file=sys.stderr)
+                raise SystemExit(2) from exc
+            merged_kwargs.update(projected.to_dict())
+            merged_kwargs["existing_mhc_alleles"] = tuple(merged_kwargs.get("existing_mhc_alleles") or ())
+        if args.intake:
+            intake_report = intake_from_sources(args.intake, sample=args.sample, pdf_password=args.pdf_password)
+            merged_kwargs.update(intake_report.slots_dict())
+
+        explicit_fields = (
+            "sample", "tumor_dna_fastq_1", "tumor_dna_fastq_2",
+            "normal_dna_fastq_1", "normal_dna_fastq_2", "tumor_dna_bam", "normal_dna_bam",
+            "rna_fastq_1", "rna_fastq_2", "rna_sra_url", "rna_bam", "reference_fasta",
+            "transcriptome_fasta", "annotation_gtf", "star_index", "snp_panel_vcf",
+            "minimap2_preset", "gpu_type", "deepsomatic_model", "clairs_platform", "cancer_type", "existing_vcf", "existing_sv_vcf", "existing_germline_vcf",
+            "existing_rna_bam", "existing_fusions", "existing_mhc_status",
+            "existing_gene_expression", "existing_clonality_input",
+            "existing_cn_segments", "existing_purity_evidence",
+            "tumor_purity", "purity_aliquot_id",
+        )
+        for field_name in explicit_fields:
+            val = getattr(args, field_name)
+            if val is not None:
+                merged_kwargs[field_name] = val
+        if not args.manifest:
+            merged_kwargs["species"] = args.species
+            merged_kwargs["genome_build"] = args.genome_build
+        elif args.species != "human":
+            merged_kwargs["species"] = args.species
+        if args.manifest and args.genome_build != "GRCh38":
+            merged_kwargs["genome_build"] = args.genome_build
+        if args.long_reads:
+            merged_kwargs["long_reads"] = True
+        if args.use_gpu:
+            merged_kwargs["use_gpu"] = True
+        if args.mutect2_chromosomes:
+            merged_kwargs["mutect2_chromosomes"] = tuple(
+                tok.strip() for tok in args.mutect2_chromosomes.split(",") if tok.strip()
+            )
+        if args.allow_rna_purity_proxy:
+            merged_kwargs["allow_rna_purity_proxy"] = True
+        if args.existing_mhc_alleles:
+            merged_kwargs["existing_mhc_alleles"] = tuple(
+                tok.strip() for tok in args.existing_mhc_alleles.split(",") if tok.strip()
+            )
+        merged_kwargs.setdefault("sample", "patient")
+
+        skip_tools = tuple(tok.strip() for tok in (args.skip_tools or "").split(",") if tok.strip())
+        try:
+            inputs = PipelineInputs(**merged_kwargs)
+            plan = build_plan(
+                inputs,
+                output=args.output,
+                preset=args.preset,
+                tools=args.tools,
+                skip_tools=skip_tools,
+                backend=args.backend,
+                high_mem=not args.no_high_mem,
+                max_runtime_seconds=args.max_runtime_seconds,
+                local_staging_dir=args.staging_dir,
+            )
+            result = run_pipeline(
+                plan,
+                execute=not args.dry_run,
+                runplz_bin=args.runplz_bin,
+                resume=not args.force,
+                fail_fast=args.fail_fast,
+                execute_vaxrank=args.run_vaxrank,
+                vaxrank_bin=args.vaxrank_bin,
+                vaxrank_output_dir=args.vaxrank_output_dir,
+                vaxrank_extra_args=args.vaxrank_arg or (),
+            )
+        except (ValueError, FileNotFoundError, RuntimeError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+
+        if args.output_json:
+            print(json.dumps(result.to_dict(), indent=2))
+        else:
+            rt_label = f"GPU={plan.gpu_type}" if plan.runtime_profile == "gpu" else "CPU-only"
+            print(f"magnetar ({plan.preset}) for {plan.inputs.sample} -> {plan.output.raw} [{plan.backend}, {rt_label}, ~{plan.recommended_ram_gb}G]:")
+            for st in plan.stages:
+                print(f"  - {st.tool:<18s} ({st.display_name}): {st.reason}")
+            print(f"  Plan:    {result.plan_path}")
+            print(f"  Script:  {result.script_path}")
+            print(f"  Command: {shlex.join(result.command)}")
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

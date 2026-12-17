@@ -1,0 +1,113 @@
+{
+  "schema": "openvax2.purity_evidence.v1",
+  "schema_version": 1,
+  "specimen_id": "SPEC-SYN-004",
+  "estimates": [
+    {
+      "estimate_id": "purple_dna_wgs_04",
+      "specimen": {
+        "specimen_id": "SPEC-SYN-004",
+        "aliquot_id": "ALQ-DNA-004",
+        "fraction": "unsorted_bulk",
+        "collection_timepoint": "baseline",
+        "anatomic_region": "bone_biopsy",
+        "patient_id": "PT-SYN-004",
+        "preservation": "ffpe"
+      },
+      "assay": "dna_wgs",
+      "modality": "dna",
+      "quantity": "dna_tumor_cell_fraction",
+      "units": "fraction_of_cells",
+      "point_estimate": null,
+      "uncertainty": {
+        "status": "unavailable",
+        "lower": null,
+        "upper": null,
+        "interval_type": null,
+        "confidence_level": null,
+        "is_calibrated_ci": false,
+        "notes": "PURPLE failed to converge due to insufficient somatic SNV/BAF signal (NO_TUMOR)."
+      },
+      "method": {
+        "name": "purple",
+        "version": "4.0.2",
+        "calibration_reference": "GRCh38_HMF_3.1.0",
+        "fallback_path": "NO_TUMOR",
+        "components": {}
+      },
+      "qc": {
+        "status": "unavailable",
+        "flags": [
+          "fail_no_tumor",
+          "low_coverage"
+        ],
+        "caveats": [
+          "Missing purity must remain null/unavailable and must never be coerced to 0.0."
+        ]
+      },
+      "source": {
+        "uri": "s3://synthetic-cohort/SPEC-SYN-004/purple/SPEC-SYN-004.purple.purity.tsv",
+        "format": "purple.purity.tsv",
+        "sha256": null,
+        "generated_at": "2026-12-16T00:00:00Z",
+        "producer": "purple"
+      },
+      "notes": []
+    },
+    {
+      "estimate_id": "trufflepig_rna_bulk_04",
+      "specimen": {
+        "specimen_id": "SPEC-SYN-004",
+        "aliquot_id": "ALQ-RNA-004",
+        "fraction": "unsorted_bulk",
+        "collection_timepoint": "baseline",
+        "anatomic_region": "bone_biopsy",
+        "patient_id": "PT-SYN-004",
+        "preservation": "ffpe"
+      },
+      "assay": "rna_bulk",
+      "modality": "rna",
+      "quantity": "rna_tumor_content_estimate",
+      "units": "fraction_of_rna_reference_calibrated",
+      "point_estimate": null,
+      "uncertainty": {
+        "status": "unavailable",
+        "lower": null,
+        "upper": null,
+        "interval_type": null,
+        "confidence_level": null,
+        "is_calibrated_ci": false,
+        "notes": "Too few expressed lineage/signature marker genes survived FFPE decalcification."
+      },
+      "method": {
+        "name": "trufflepig",
+        "version": "0.14.0",
+        "calibration_reference": "TCGA:SARC",
+        "fallback_path": null,
+        "components": {}
+      },
+      "qc": {
+        "status": "unavailable",
+        "flags": [
+          "estimate_gated_for_lineage",
+          "insufficient_markers"
+        ],
+        "caveats": [
+          "No reliable RNA purity proxy could be produced."
+        ]
+      },
+      "source": {
+        "uri": "s3://synthetic-cohort/SPEC-SYN-004/trufflepig/purity_result.json",
+        "format": "trufflepig.purity.json",
+        "sha256": null,
+        "generated_at": "2026-12-16T00:00:00Z",
+        "producer": "trufflepig"
+      },
+      "notes": []
+    }
+  ],
+  "conflicts": [],
+  "notes": [
+    "Missing-estimates example: both assays failed cleanly with null point_estimate and status='unavailable'."
+  ]
+}

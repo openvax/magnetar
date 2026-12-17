@@ -1,0 +1,172 @@
+{
+  "schema": "openvax2.purity_evidence.v1",
+  "schema_version": 1,
+  "specimen_id": "SPEC-SYN-003",
+  "estimates": [
+    {
+      "estimate_id": "purple_dna_wgs_03",
+      "specimen": {
+        "specimen_id": "SPEC-SYN-003",
+        "aliquot_id": "ALQ-DNA-003",
+        "fraction": "unsorted_bulk",
+        "collection_timepoint": "relapse",
+        "anatomic_region": "pleural_nodule",
+        "patient_id": "PT-SYN-003",
+        "preservation": "fresh_frozen"
+      },
+      "assay": "dna_wgs",
+      "modality": "dna",
+      "quantity": "dna_tumor_cell_fraction",
+      "units": "fraction_of_cells",
+      "point_estimate": 0.72,
+      "uncertainty": {
+        "status": "interval",
+        "lower": 0.67,
+        "upper": 0.77,
+        "interval_type": "model_range",
+        "confidence_level": null,
+        "is_calibrated_ci": false,
+        "notes": "PURPLE likelihood fit range."
+      },
+      "method": {
+        "name": "purple",
+        "version": "4.0.2",
+        "calibration_reference": "GRCh38_HMF_3.1.0",
+        "fallback_path": null,
+        "components": {
+          "ploidy": 3.1,
+          "whole_genome_duplication": true
+        }
+      },
+      "qc": {
+        "status": "pass",
+        "flags": [],
+        "caveats": []
+      },
+      "source": {
+        "uri": "s3://synthetic-cohort/SPEC-SYN-003/purple/SPEC-SYN-003.purple.purity.tsv",
+        "format": "purple.purity.tsv",
+        "sha256": null,
+        "generated_at": "2026-12-16T00:00:00Z",
+        "producer": "purple"
+      },
+      "notes": []
+    },
+    {
+      "estimate_id": "trufflepig_rna_bulk_03",
+      "specimen": {
+        "specimen_id": "SPEC-SYN-003",
+        "aliquot_id": "ALQ-RNA-003",
+        "fraction": "unsorted_bulk",
+        "collection_timepoint": "relapse",
+        "anatomic_region": "pleural_nodule",
+        "patient_id": "PT-SYN-003",
+        "preservation": "fresh_frozen"
+      },
+      "assay": "rna_bulk",
+      "modality": "rna",
+      "quantity": "rna_tumor_content_estimate",
+      "units": "fraction_of_rna_reference_calibrated",
+      "point_estimate": 0.41,
+      "uncertainty": {
+        "status": "interval",
+        "lower": 0.30,
+        "upper": 0.52,
+        "interval_type": "method_spread",
+        "confidence_level": null,
+        "is_calibrated_ci": false,
+        "notes": "Cross-component RNA spread; immune infiltrate contributes disproportionately to bulk mRNA."
+      },
+      "method": {
+        "name": "trufflepig",
+        "version": "0.14.0",
+        "calibration_reference": "TCGA:SKCM",
+        "fallback_path": "estimate+decomposition",
+        "components": {
+          "estimate_purity": 0.38,
+          "integration_source": "estimate+decomposition"
+        }
+      },
+      "qc": {
+        "status": "warn",
+        "flags": [
+          "high_immune_infiltrate"
+        ],
+        "caveats": [
+          "High immune transcriptional output lowers bulk RNA tumor fraction relative to DNA cell fraction."
+        ]
+      },
+      "source": {
+        "uri": "s3://synthetic-cohort/SPEC-SYN-003/trufflepig/purity_result.json",
+        "format": "trufflepig.purity.json",
+        "sha256": null,
+        "generated_at": "2026-12-16T00:00:00Z",
+        "producer": "trufflepig"
+      },
+      "notes": []
+    },
+    {
+      "estimate_id": "pathology_he_03",
+      "specimen": {
+        "specimen_id": "SPEC-SYN-003",
+        "aliquot_id": "ALQ-SLIDE-003",
+        "fraction": "unsorted_bulk",
+        "collection_timepoint": "relapse",
+        "anatomic_region": "pleural_nodule",
+        "patient_id": "PT-SYN-003",
+        "preservation": "ffpe"
+      },
+      "assay": "pathology",
+      "modality": "pathology",
+      "quantity": "pathology_tumor_cellularity",
+      "units": "fraction_of_nuclei",
+      "point_estimate": 0.55,
+      "uncertainty": {
+        "status": "interval",
+        "lower": 0.45,
+        "upper": 0.65,
+        "interval_type": "expert_range",
+        "confidence_level": null,
+        "is_calibrated_ci": false,
+        "notes": "Board-certified pathologist visual H&E nuclei estimate (+/- 10 pp)."
+      },
+      "method": {
+        "name": "pathology_review",
+        "version": null,
+        "calibration_reference": "H&E_slide_review",
+        "fallback_path": null,
+        "components": {}
+      },
+      "qc": {
+        "status": "pass",
+        "flags": [],
+        "caveats": [
+          "Adjacent FFPE slide may differ in tumor cellularity from frozen sequencing core."
+        ]
+      },
+      "source": {
+        "uri": "clinical://pathology/SPEC-SYN-003/slide-1",
+        "format": "pathology_report",
+        "sha256": null,
+        "generated_at": "2026-12-16T00:00:00Z",
+        "producer": "pathology"
+      },
+      "notes": []
+    }
+  ],
+  "conflicts": [
+    {
+      "kind": "cross_assay_discordance",
+      "estimate_ids": [
+        "purple_dna_wgs_03",
+        "trufflepig_rna_bulk_03",
+        "pathology_he_03"
+      ],
+      "max_difference": 0.31,
+      "summary": "DNA WGS (0.72), pathology H&E (0.55), and bulk RNA (0.41) measure distinct biological quantities; select matched DNA aliquot for DNA CCF and never average across assays."
+    }
+  ],
+  "notes": [
+    "Conflicting-assays example: DNA CCF selects ALQ-DNA-003 (0.72) while retaining cross-assay conflict warning."
+  ]
+}
