@@ -34,6 +34,7 @@ from .manifest import (
     save_patient_manifest,
 )
 from .planner import VALID_DEEPSOMATIC_MODELS, PipelineInputs, build_plan
+from .preflight import run_preflight_checks
 from .purity import (
     VALID_CONFLICT_POLICIES,
     detect_purity_conflicts,
@@ -261,6 +262,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--gpu-rna", action="store_true", help="Use Parabricks 4.6 GPU rna_fq2bam (STAR) when --gpu is enabled.")
     p_wf_build.add_argument("--gpu-model", default=None, help="Optional explicit GPU SKU pin (default: unset, let runplz pick cheapest GPU meeting min_gpu_memory).")
     p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
+    p_wf_build.add_argument("--allow-realign", action="store_true", help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true`.")
+    p_wf_build.add_argument("--preflight", action="store_true", help="Run preflight file/header/reference sanity checks before compiling workflow.")
     p_wf_build.add_argument("--scrna-quantifier", default="simpleaf", choices=("simpleaf", "starsolo"), help="Illumina 10x scRNA quantifier (default: simpleaf; starsolo adds cellsnp-lite).")
     p_wf_build.add_argument("--vdj-caller", default="cellranger-vdj", choices=("cellranger-vdj", "trust4"), help="10x 5' V(D)J TCR repertoire assembler feeding tcrsift.")
     p_wf_build.add_argument("--slurm-partition", default=None, help="Slurm CPU partition name.")
@@ -272,6 +275,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--modal-volume", default=None, help="Modal Volume name mounted at /out when --backend modal.")
     p_wf_build.add_argument("--shared-fs-root", default=None, help="Cluster shared filesystem path (e.g. UNC GPFS/Lustre root).")
     p_wf_build.add_argument("--json", dest="output_json", action="store_true")
+
+    # preflight (expand patterns, check file presence/BGZF completeness, BAM/CRAM headers, build compatibility)
+    p_pre = sub.add_parser(
+        "preflight",
+        help="Run preflight sanity checks (pattern expansion, R1/R2 lockstep, file completeness, BAM/CRAM headers, reference build compatibility).",
+    )
+    p_pre.add_argument("--manifest", required=True, help="Path to a patient YAML/JSON manifest.")
+    p_pre.add_argument("--mirror", default=None, help="Optional named storage mirror (e.g. 'r2' or 'gcp') before checking.")
+    p_pre.add_argument("--allow-realign", action="store_true", help="Authorize realigning aligned BAM/CRAM files marked `realign: true`.")
+    p_pre.add_argument("--resolve-out", default=None, help="Write frozen manifest with expanded file lists to this YAML/JSON path.")
+    p_pre.add_argument("--json", dest="output_json", action="store_true")
 
     # consensus (pure-Python cross-modality somatic SNV/indel + SV reconciler)
     p_cons = sub.add_parser(
@@ -574,6 +588,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
                 out_dir = Path(args.output).expanduser().resolve()
                 out_dir.mkdir(parents=True, exist_ok=True)
+                if args.preflight:
+                    pre_manifest = manifest.with_mirror(rt.mirror) if rt.mirror else manifest
+                    pre_rep = run_preflight_checks(pre_manifest, allow_realign=bool(args.allow_realign))
+                    if not pre_rep.ok:
+                        for err in pre_rep.errors:
+                            print(f"magnetar preflight ERROR [{err.code}]: {err.message}", file=sys.stderr)
+                        return 2
                 wf_spec = compile_manifest_to_workflow(
                     manifest,
                     output=str(out_dir),
@@ -583,6 +604,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     vdj_caller=args.vdj_caller,
                     mirror=args.mirror,
                     use_parabricks_gpu_rna=bool(args.gpu_rna),
+                    allow_realign=bool(args.allow_realign),
                 )
                 spec_path = save_workflow_spec(wf_spec, out_dir / "workflow_spec.json")
                 script_path = out_dir / f"{wf_spec.name}.py"
@@ -608,6 +630,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  Spec:   {spec_path}")
                 print(f"  Script: {script_path}")
             return 0
+
+    if args.command == "preflight":
+        try:
+            manifest = load_patient_manifest(args.manifest)
+            if args.mirror:
+                manifest = manifest.with_mirror(args.mirror)
+            report = run_preflight_checks(manifest, allow_realign=bool(args.allow_realign))
+            if args.resolve_out:
+                save_patient_manifest(report.resolved_manifest, args.resolve_out)
+        except (OSError, ValueError, TypeError, ImportError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+
+        if args.output_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(report.render_markdown())
+        return 0 if report.ok else 2
 
     if args.command == "consensus":
         from pathlib import Path

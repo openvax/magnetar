@@ -43,6 +43,7 @@ TOOL_CONTAINER_IMAGES: dict[str, str] = {
     "deepsomatic": "google/deepsomatic:1.9.0",
     "clairs": "hkubal/clairs:v0.3.0",
     "parabricks": "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1",
+    "samtools": "ajslee/samtools:1.18",
     "bcftools-germline": "ajslee/samtools:1.18",
     "manta": "ajslee/manta:1.6.0",
     "delly": "ajslee/delly2:1.2.6",
@@ -85,6 +86,40 @@ TOOL_CONTAINER_IMAGES: dict[str, str] = {
     "trufflepig": "python:3.12-slim",
     "assemble": "python:3.12-slim",
 }
+
+# Verified CRAM compatibility across the multi-modality tool chain:
+# - All 60x WGS DNA alignment/calling/SV/CN/HLA stages work natively on CRAM when given the reference FASTA.
+# - Only a handful of specialized long-read RNA / PacBio / scRNA tools require BAM input.
+CRAM_NATIVE_TOOLS: frozenset[str] = frozenset({
+    "bwa-mem2",
+    "minibwa",
+    "minimap2",
+    "parabricks",
+    "samtools",
+    "cramino",
+    "mutect2",
+    "strelka2",
+    "deepsomatic",
+    "clairs",
+    "bcftools-germline",
+    "manta",
+    "delly",
+    "severus",
+    "purple",
+    "lilac",
+    "t1k-dna",
+    "t1k-rna",
+    "arriba",
+    "modkit",
+})
+
+BAM_ONLY_TOOLS: frozenset[str] = frozenset({
+    "skera",
+    "isoseq",
+    "pbfusion",
+    "longcallr",
+    "cellsnp-lite",
+})
 
 VAXRANK_INPUT_TARGETS = (
     "vcf",

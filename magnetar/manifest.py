@@ -45,8 +45,62 @@ PATIENT_MANIFEST_SCHEMA_VERSION = 1
 VALID_PLATFORMS = ("illumina", "ont", "pacbio_hifi")
 VALID_ASSAY_TYPES = ("wes", "wgs", "bulk_rna", "scrna", "scrna_vdj")
 VALID_ROLES = ("tumor", "normal", "til", "tcell", "pbmc")
-VALID_SPECIMEN_TYPES = ("tissue", "cell_line", "pdx", "organoid", "liquid_biopsy")
+VALID_SPECIMEN_TYPES = (
+    "tissue",
+    "fresh_frozen",
+    "ffpe",
+    "cell_line",
+    "lcl",
+    "whole_blood",
+    "pbmc",
+    "saliva",
+    "organoid",
+    "pdx",
+    "liquid_biopsy",
+    "sorted_til",
+    "mpe",
+    "bone_marrow",
+)
 VALID_MINIMAP2_PRESETS = ("map-ont", "map-hifi", "lr:hq", "sr", "splice", "splice:hq")
+
+_SPECIMEN_TYPE_ALIASES: dict[str, str] = {
+    "tissue": "tissue",
+    "biopsy": "tissue",
+    "resection": "tissue",
+    "fresh_frozen": "fresh_frozen",
+    "frozen": "fresh_frozen",
+    "ff": "fresh_frozen",
+    "ffpe": "ffpe",
+    "formalin_fixed": "ffpe",
+    "cell_line": "cell_line",
+    "cellline": "cell_line",
+    "lcl": "lcl",
+    "lymphoblastoid": "lcl",
+    "ebv_lcl": "lcl",
+    "ebv_b_cell": "lcl",
+    "whole_blood": "whole_blood",
+    "blood": "whole_blood",
+    "peripheral_blood": "whole_blood",
+    "buffy_coat": "whole_blood",
+    "pbmc": "pbmc",
+    "pbmcs": "pbmc",
+    "saliva": "saliva",
+    "buccal": "saliva",
+    "organoid": "organoid",
+    "pdx": "pdx",
+    "xenograft": "pdx",
+    "liquid_biopsy": "liquid_biopsy",
+    "ctdna": "liquid_biopsy",
+    "plasma": "liquid_biopsy",
+    "cfdna": "liquid_biopsy",
+    "sorted_til": "sorted_til",
+    "til": "sorted_til",
+    "sorted_tcell": "sorted_til",
+    "mpe": "mpe",
+    "pleural_effusion": "mpe",
+    "bone_marrow": "bone_marrow",
+    "marrow": "bone_marrow",
+}
 
 _PLATFORM_ALIASES: dict[str, str] = {
     "ilmn": "illumina",
@@ -133,6 +187,14 @@ def infer_minimap2_preset_from_uri(uri: str | None, *, is_rna: bool = False) -> 
     return "splice" if is_rna else "map-ont"
 
 
+def normalize_specimen_type(raw: str) -> str:
+    key = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    norm = _SPECIMEN_TYPE_ALIASES.get(key, key)
+    if norm not in VALID_SPECIMEN_TYPES:
+        raise ValueError(f"Unknown specimen_type {raw!r}; choose from: {', '.join(VALID_SPECIMEN_TYPES)}")
+    return norm
+
+
 def _normalize_role(raw: str | None) -> str:
     role_norm = str(raw or "tumor").strip().lower().replace("-", "_")
     if role_norm in ("tumour", "somatic"):
@@ -194,14 +256,21 @@ class AssayInput:
     assay_type: str
     role: str = "tumor"
     aliquot_id: str | None = None
+    specimen_type: str | None = None
     site: str | None = None
     timepoint: str | None = None
+    cancer_type: str | None = None
+    tumor_purity: float | None = None
     fastq_1: str | None = None
     fastq_2: str | None = None
     bam: str | None = None
+    ubam: str | None = None
     additional_fastq_1: tuple[str, ...] = field(default_factory=tuple)
     additional_fastq_2: tuple[str, ...] = field(default_factory=tuple)
     additional_bams: tuple[str, ...] = field(default_factory=tuple)
+    additional_ubams: tuple[str, ...] = field(default_factory=tuple)
+    realign: bool = False
+    reference_build: str | None = None
     sra_url: str | None = None
     vdj_dir: str | None = None
     gex_dir: str | None = None
@@ -216,14 +285,24 @@ class AssayInput:
         object.__setattr__(self, "assay_id", _clean_slug(self.assay_id, "assay_id"))
         object.__setattr__(self, "platform", normalize_platform(self.platform))
         object.__setattr__(self, "assay_type", normalize_assay_type(self.assay_type))
+        if self.specimen_type is not None:
+            object.__setattr__(self, "specimen_type", normalize_specimen_type(self.specimen_type))
+        if self.tumor_purity is not None and not (0.0 <= float(self.tumor_purity) <= 1.0):
+            raise ValueError(f"Assay {self.assay_id!r} tumor_purity must be in [0.0, 1.0]; got {self.tumor_purity!r}")
+        if self.reference_build:
+            b_map = {"grch37": "GRCh37", "hg19": "GRCh37", "b37": "GRCh37", "grch38": "GRCh38", "hg38": "GRCh38"}
+            raw_b = str(self.reference_build).strip()
+            object.__setattr__(self, "reference_build", b_map.get(raw_b.lower(), raw_b))
 
         # Allow callers to pass a list/tuple of multi-lane / multi-SMRT-cell URIs directly
         f1_prim, f1_extra = _split_uri_field(self.fastq_1)
         f2_prim, f2_extra = _split_uri_field(self.fastq_2)
         bm_prim, bm_extra = _split_uri_field(self.bam)
+        ub_prim, ub_extra = _split_uri_field(self.ubam)
         object.__setattr__(self, "fastq_1", f1_prim)
         object.__setattr__(self, "fastq_2", f2_prim)
         object.__setattr__(self, "bam", bm_prim)
+        object.__setattr__(self, "ubam", ub_prim)
         object.__setattr__(
             self,
             "additional_fastq_1",
@@ -239,6 +318,12 @@ class AssayInput:
             "additional_bams",
             tuple(dict.fromkeys([*bm_extra, *(str(x).strip() for x in self.additional_bams if str(x).strip())])),
         )
+        object.__setattr__(
+            self,
+            "additional_ubams",
+            tuple(dict.fromkeys([*ub_extra, *(str(x).strip() for x in self.additional_ubams if str(x).strip())])),
+        )
+        object.__setattr__(self, "realign", bool(self.realign))
         object.__setattr__(self, "mirrors", {str(k).strip(): str(v).strip() for k, v in (self.mirrors or {}).items() if str(k).strip() and str(v).strip()})
 
         object.__setattr__(self, "role", _normalize_role(self.role))
@@ -246,9 +331,9 @@ class AssayInput:
         if self.sra_url:
             object.__setattr__(self, "sra_url", expand_sra_accession(self.sra_url))
 
-        if not any((self.fastq_1, self.bam, self.sra_url, self.vdj_dir, self.gex_dir)):
+        if not any((self.fastq_1, self.bam, self.ubam, self.sra_url, self.vdj_dir, self.gex_dir)):
             raise ValueError(
-                f"Assay {self.assay_id!r} must provide at least one of fastq_1, bam, sra_url, vdj_dir, or gex_dir."
+                f"Assay {self.assay_id!r} must provide at least one of fastq_1, bam, ubam, sra_url, vdj_dir, or gex_dir."
             )
 
     @property
@@ -264,8 +349,25 @@ class AssayInput:
         return ((self.bam,) if self.bam else ()) + self.additional_bams
 
     @property
+    def all_ubams(self) -> tuple[str, ...]:
+        return ((self.ubam,) if self.ubam else ()) + self.additional_ubams
+
+    @property
+    def has_ubam(self) -> bool:
+        return bool(self.ubam)
+
+    @property
+    def has_cram(self) -> bool:
+        return any(DataURI.parse(u).is_cram for u in self.all_bams)
+
+    @property
     def is_multi_file(self) -> bool:
-        return len(self.all_fastq_1) > 1 or len(self.all_fastq_2) > 1 or len(self.all_bams) > 1
+        return (
+            len(self.all_fastq_1) > 1
+            or len(self.all_fastq_2) > 1
+            or len(self.all_bams) > 1
+            or len(self.all_ubams) > 1
+        )
 
     @property
     def is_long_read(self) -> bool:
@@ -303,30 +405,41 @@ class AssayInput:
             out["fastq_2"] = list(self.all_fastq_2)
         if self.additional_bams:
             out["bam"] = list(self.all_bams)
+        if self.additional_ubams:
+            out["ubam"] = list(self.all_ubams)
         out.pop("additional_fastq_1", None)
         out.pop("additional_fastq_2", None)
         out.pop("additional_bams", None)
+        out.pop("additional_ubams", None)
         return out
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> AssayInput:
         f1, f1_extra = _split_uri_field(payload.get("fastq_1"))
         f2, f2_extra = _split_uri_field(payload.get("fastq_2"))
-        bm, bm_extra = _split_uri_field(payload.get("bam"))
+        bm, bm_extra = _split_uri_field(payload.get("bam") if payload.get("bam") is not None else payload.get("cram"))
+        ub, ub_extra = _split_uri_field(payload.get("ubam"))
         return cls(
             assay_id=str(payload["assay_id"]),
             platform=str(payload["platform"]),
             assay_type=str(payload["assay_type"]),
             role=str(payload.get("role", "tumor")),
             aliquot_id=payload.get("aliquot_id"),
+            specimen_type=payload.get("specimen_type"),
             site=payload.get("site"),
             timepoint=payload.get("timepoint"),
+            cancer_type=payload.get("cancer_type"),
+            tumor_purity=payload.get("tumor_purity"),
             fastq_1=f1,
             fastq_2=f2,
             bam=bm,
+            ubam=ub,
             additional_fastq_1=(*f1_extra, *(payload.get("additional_fastq_1") or ())),
             additional_fastq_2=(*f2_extra, *(payload.get("additional_fastq_2") or ())),
             additional_bams=(*bm_extra, *(payload.get("additional_bams") or ())),
+            additional_ubams=(*ub_extra, *(payload.get("additional_ubams") or ())),
+            realign=bool(payload.get("realign", False)),
+            reference_build=payload.get("reference_build"),
             sra_url=payload.get("sra_url"),
             vdj_dir=payload.get("vdj_dir"),
             gex_dir=payload.get("gex_dir"),
@@ -347,6 +460,7 @@ class PatientManifest:
     species: str = "human"
     genome_build: str = "GRCh38"
     cancer_type: str | None = None
+    sex: str | None = None
     specimen_type: str = "tissue"
     assays: tuple[AssayInput, ...] = field(default_factory=tuple)
     storage_mirrors: dict[str, dict[str, str]] = field(default_factory=dict)
@@ -382,22 +496,7 @@ class PatientManifest:
         build_map = {"grch37": "GRCh37", "hg19": "GRCh37", "b37": "GRCh37", "grch38": "GRCh38", "hg38": "GRCh38"}
         object.__setattr__(self, "genome_build", build_map.get(build_raw.lower(), build_raw))
 
-        spec_raw = str(self.specimen_type or "tissue").strip().lower().replace("-", "_").replace(" ", "_")
-        spec_aliases = {
-            "tissue": "tissue",
-            "biopsy": "tissue",
-            "resection": "tissue",
-            "cell_line": "cell_line",
-            "cellline": "cell_line",
-            "pdx": "pdx",
-            "organoid": "organoid",
-            "liquid_biopsy": "liquid_biopsy",
-            "ctdna": "liquid_biopsy",
-        }
-        spec_norm = spec_aliases.get(spec_raw, spec_raw)
-        if spec_norm not in VALID_SPECIMEN_TYPES:
-            raise ValueError(f"Unknown specimen_type {self.specimen_type!r}; choose from: {', '.join(VALID_SPECIMEN_TYPES)}")
-        object.__setattr__(self, "specimen_type", spec_norm)
+        object.__setattr__(self, "specimen_type", normalize_specimen_type(self.specimen_type or "tissue"))
 
         cleaned_mirrors: dict[str, dict[str, str]] = {}
         for m_name, pmap in (self.storage_mirrors or {}).items():
@@ -538,8 +637,12 @@ class PatientManifest:
             f2_extra = tuple(_rw(u) or u for u in a.additional_fastq_2)
             bm = _rw(a.bam)
             bm_extra = tuple(_rw(u) or u for u in a.additional_bams)
+            ub = _rw(a.ubam)
+            ub_extra = tuple(_rw(u) or u for u in a.additional_ubams)
             if ov:
-                if a.bam and not a.fastq_1:
+                if a.ubam and not a.fastq_1 and not a.bam:
+                    ub = ov
+                elif a.bam and not a.fastq_1:
                     bm = ov
                 else:
                     f1 = ov
@@ -550,14 +653,21 @@ class PatientManifest:
                     assay_type=a.assay_type,
                     role=a.role,
                     aliquot_id=a.aliquot_id,
+                    specimen_type=a.specimen_type,
                     site=a.site,
                     timepoint=a.timepoint,
+                    cancer_type=a.cancer_type,
+                    tumor_purity=a.tumor_purity,
                     fastq_1=f1,
                     fastq_2=f2,
                     bam=bm,
+                    ubam=ub,
                     additional_fastq_1=f1_extra,
                     additional_fastq_2=f2_extra,
                     additional_bams=bm_extra,
+                    additional_ubams=ub_extra,
+                    realign=a.realign,
+                    reference_build=a.reference_build,
                     sra_url=a.sra_url,
                     vdj_dir=_rw(a.vdj_dir),
                     gex_dir=_rw(a.gex_dir),
@@ -574,6 +684,7 @@ class PatientManifest:
             species=self.species,
             genome_build=self.genome_build,
             cancer_type=self.cancer_type,
+            sex=self.sex,
             specimen_type=self.specimen_type,
             assays=tuple(rewritten_assays),
             storage_mirrors=dict(self.storage_mirrors),
@@ -727,6 +838,7 @@ class PatientManifest:
             "species": self.species,
             "genome_build": self.genome_build,
             "cancer_type": self.cancer_type,
+            "sex": self.sex,
             "specimen_type": self.specimen_type,
             "modalities": list(self.modalities()),
             "storage_mirrors": dict(self.storage_mirrors),
@@ -753,10 +865,29 @@ class PatientManifest:
             "allow_rna_purity_proxy": self.allow_rna_purity_proxy,
         }
 
+    @property
+    def effective_tumor_specimen_type(self) -> str:
+        """Return the specimen_type of tumor assays if declared per-sample, else patient fallback."""
+        for a in self.assays:
+            if a.role == "tumor" and a.specimen_type:
+                return a.specimen_type
+        return self.specimen_type
+
+    @property
+    def normal_specimen_types(self) -> tuple[str, ...]:
+        """Return deduplicated per-sample specimen types declared on normal assays (e.g. ``('lcl',)``)."""
+        return tuple(dict.fromkeys(a.specimen_type for a in self.assays if a.role == "normal" and a.specimen_type))
+
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> PatientManifest:
-        """Load a :class:`PatientManifest` from either OpenVax-style YAML (``input:``,
-        ``reference:``, ``mirrors:``, ``truth:``) or flat ``assays:`` JSON/YAML."""
+        """Load a :class:`PatientManifest` from ``patient:`` + ``samples:`` YAML, classic
+        OpenVax ``input:`` YAML, or flat ``assays:`` JSON/YAML."""
+        has_patient_samples = (
+            ("patient" in payload and isinstance(payload["patient"], Mapping))
+            or ("samples" in payload and isinstance(payload["samples"], Mapping))
+        )
+        if has_patient_samples and "assays" not in payload:
+            return cls._from_openvax_config(payload)
         if "input" in payload and isinstance(payload["input"], Mapping) and "assays" not in payload:
             return cls._from_openvax_config(payload)
         raw_assays = payload.get("assays") or ()
@@ -768,6 +899,7 @@ class PatientManifest:
             species=str(payload.get("species") or "human"),
             genome_build=str(payload.get("genome_build") or "GRCh38"),
             cancer_type=payload.get("cancer_type"),
+            sex=payload.get("sex"),
             specimen_type=str(payload.get("specimen_type") or "tissue"),
             assays=assays,
             storage_mirrors=dict(payload.get("storage_mirrors") or payload.get("mirrors") or {}),
@@ -795,17 +927,23 @@ class PatientManifest:
 
     @classmethod
     def _from_openvax_config(cls, payload: Mapping[str, Any]) -> PatientManifest:
-        """Parse an OpenVax-familiar YAML config (``input: {id, normal, tumor, rna, til, mhc_alleles}``,
-        ``reference: {build, genome, transcripts}``, ``mirrors:``, ``truth:``).
+        """Parse either the split ``patient:`` + ``samples:`` YAML schema OR classic
+        OpenVax ``input:`` YAML (including unmodified ``idh1_config.yaml``).
 
-        Also accepts classic OpenVax v1 ``idh1_config.yaml`` files unmodified (``fragment_id``,
-        ``type: single-end|paired-end``, ``r`` / ``r1`` / ``r2``). Multiple lane entries sharing
-        the same ``(platform, assay_type, role, site, timepoint, aliquot_id)`` merge cleanly into
-        a single multi-lane :class:`AssayInput`.
+        - ``patient:`` holds patient-wide facts (``id``, ``species``, ``cancer_type``, ``sex``, ``mhc_alleles``).
+        - ``samples:`` (or ``input:``) holds per-sample sections (``normal``, ``tumor``, ``rna``, ``til``),
+          each carrying its own ``specimen_type`` (e.g. ``lcl``, ``cell_line``, ``ffpe``, ``fresh_frozen``,
+          ``whole_blood``, ``pbmc``, ``sorted_til``), ``site``, ``timepoint``, ``tumor_purity``, ``ubam``,
+          ``bam``/``cram``, ``realign``, and ``r1``/``r2``/``r``.
         """
-        inp = payload.get("input")
-        if not isinstance(inp, Mapping):
-            raise TypeError("OpenVax config requires a mapping under 'input:'.")
+        pat_raw = payload.get("patient")
+        inp_raw = payload.get("input")
+        smp_raw = payload.get("samples")
+        pat: Mapping[str, Any] = pat_raw if isinstance(pat_raw, Mapping) else (inp_raw if isinstance(inp_raw, Mapping) else {})
+        smp: Mapping[str, Any] = smp_raw if isinstance(smp_raw, Mapping) else (inp_raw if isinstance(inp_raw, Mapping) else {})
+        if not pat and not smp:
+            raise TypeError("OpenVax config requires a mapping under 'patient:'/'samples:' or 'input:'.")
+
         ref_raw = payload.get("reference")
         ref: Mapping[str, Any] = ref_raw if isinstance(ref_raw, Mapping) else {}
         truth_raw = payload.get("truth")
@@ -813,14 +951,15 @@ class PatientManifest:
         existing_raw = payload.get("existing")
         existing: Mapping[str, Any] = existing_raw if isinstance(existing_raw, Mapping) else {}
 
-        patient_id = str(inp.get("id") or inp.get("patient_id") or inp.get("sample") or "patient")
-        species = str(inp.get("species") or payload.get("species") or "human")
+        patient_id = str(pat.get("id") or pat.get("patient_id") or pat.get("sample") or "patient")
+        species = str(pat.get("species") or payload.get("species") or "human")
         genome_build = str(ref.get("build") or ref.get("genome_build") or payload.get("genome_build") or "GRCh38")
-        cancer_type = inp.get("cancer_type") or payload.get("cancer_type")
-        specimen_type = str(inp.get("specimen_type") or payload.get("specimen_type") or "tissue")
+        cancer_type = pat.get("cancer_type") or payload.get("cancer_type")
+        sex = str(pat["sex"]).strip() if pat.get("sex") else None
+        patient_specimen_fallback = pat.get("specimen_type") or payload.get("specimen_type")
 
         # Group fragments/lanes by logical library key so multi-lane L001+L002 merge automatically
-        grouped: dict[tuple[str, str, str, str | None, str | None, str | None], dict[str, Any]] = {}
+        grouped: dict[tuple[str, str, str, str | None, str | None, str | None, str | None], dict[str, Any]] = {}
         section_defaults = (
             ("normal", "normal", "wes"),
             ("tumor", "tumor", "wes"),
@@ -830,7 +969,7 @@ class PatientManifest:
             ("pbmc", "pbmc", "scrna"),
         )
         for section, default_role, default_assay in section_defaults:
-            entries = inp.get(section)
+            entries = smp.get(section)
             if not entries:
                 continue
             if isinstance(entries, Mapping):
@@ -844,13 +983,14 @@ class PatientManifest:
                 plat = normalize_platform(str(plat_raw))
                 atype = normalize_assay_type(str(assay_raw))
                 role_norm = _normalize_role(str(role_raw))
+                spec_type = normalize_specimen_type(str(item["specimen_type"])) if item.get("specimen_type") else None
                 site = str(item["site"]).strip() if item.get("site") else None
                 timepoint = str(item["timepoint"]).strip() if item.get("timepoint") else None
                 aliquot = str(item["aliquot_id"]).strip() if item.get("aliquot_id") else None
                 frag_id = str(
                     item.get("assay_id")
-                    or item.get("fragment_id")
                     or item.get("id")
+                    or item.get("fragment_id")
                     or f"{section}_{plat}_{atype}_{idx}"
                 )
 
@@ -859,12 +999,14 @@ class PatientManifest:
                 )
                 f2_raw = item.get("r2") if item.get("r2") is not None else item.get("fastq_2")
                 bam_raw = item.get("bam") if item.get("bam") is not None else item.get("cram")
+                ubam_raw = item.get("ubam")
                 f1_p, f1_ex = _split_uri_field(f1_raw)
                 f2_p, f2_ex = _split_uri_field(f2_raw)
                 bm_p, bm_ex = _split_uri_field(bam_raw)
+                ub_p, ub_ex = _split_uri_field(ubam_raw)
 
                 # Merge multi-lane fragments sharing the same library identity (unless distinct vdj_dir/gex_dir)
-                merge_key = (plat, atype, role_norm, site, timepoint, aliquot)
+                merge_key = (plat, atype, role_norm, site, timepoint, aliquot, spec_type)
                 can_merge = not item.get("vdj_dir") and not item.get("gex_dir") and not item.get("sra_url")
                 if can_merge and merge_key in grouped and not grouped[merge_key].get("no_merge"):
                     bucket = grouped[merge_key]
@@ -877,19 +1019,30 @@ class PatientManifest:
                     if bm_p:
                         bucket["bam"].append(bm_p)
                     bucket["bam"].extend(bm_ex)
+                    if ub_p:
+                        bucket["ubam"].append(ub_p)
+                    bucket["ubam"].extend(ub_ex)
                 else:
-                    uniq_key = merge_key if can_merge else (*merge_key[:5], f"{aliquot or ''}:{frag_id}:{idx}")
+                    uniq_key = merge_key if can_merge else (*merge_key[:6], f"{spec_type or ''}:{frag_id}:{idx}")
                     grouped[uniq_key] = {
                         "assay_id": frag_id,
                         "platform": plat,
                         "assay_type": atype,
                         "role": role_norm,
+                        "specimen_type": spec_type,
                         "site": site,
                         "timepoint": timepoint,
                         "aliquot_id": aliquot,
+                        "cancer_type": str(item["cancer_type"]).strip() if item.get("cancer_type") else (
+                            str(item["histology"]).strip() if item.get("histology") else None
+                        ),
+                        "tumor_purity": item.get("tumor_purity"),
                         "f1": ([f1_p] if f1_p else []) + list(f1_ex),
                         "f2": ([f2_p] if f2_p else []) + list(f2_ex),
                         "bam": ([bm_p] if bm_p else []) + list(bm_ex),
+                        "ubam": ([ub_p] if ub_p else []) + list(ub_ex),
+                        "realign": bool(item.get("realign", False)),
+                        "reference_build": item.get("reference_build") or item.get("build"),
                         "sra_url": item.get("sra_url"),
                         "vdj_dir": item.get("vdj_dir"),
                         "gex_dir": item.get("gex_dir"),
@@ -912,6 +1065,7 @@ class PatientManifest:
             f1_list = bucket["f1"]
             f2_list = bucket["f2"]
             bm_list = bucket["bam"]
+            ub_list = bucket["ubam"]
             assays_out.append(
                 AssayInput(
                     assay_id=aid,
@@ -919,14 +1073,21 @@ class PatientManifest:
                     assay_type=bucket["assay_type"],
                     role=bucket["role"],
                     aliquot_id=bucket["aliquot_id"],
+                    specimen_type=bucket["specimen_type"],
                     site=bucket["site"],
                     timepoint=bucket["timepoint"],
+                    cancer_type=bucket["cancer_type"],
+                    tumor_purity=bucket["tumor_purity"],
                     fastq_1=f1_list[0] if f1_list else None,
                     fastq_2=f2_list[0] if f2_list else None,
                     bam=bm_list[0] if bm_list else None,
+                    ubam=ub_list[0] if ub_list else None,
                     additional_fastq_1=tuple(f1_list[1:]),
                     additional_fastq_2=tuple(f2_list[1:]),
                     additional_bams=tuple(bm_list[1:]),
+                    additional_ubams=tuple(ub_list[1:]),
+                    realign=bucket["realign"],
+                    reference_build=bucket["reference_build"],
                     sra_url=bucket["sra_url"],
                     vdj_dir=bucket["vdj_dir"],
                     gex_dir=bucket["gex_dir"],
@@ -939,12 +1100,19 @@ class PatientManifest:
                 )
             )
 
+        inferred_tumor_spec = next(
+            (a.specimen_type for a in assays_out if a.role == "tumor" and a.specimen_type),
+            None,
+        )
+        effective_spec = str(patient_specimen_fallback or inferred_tumor_spec or "tissue")
+
         return cls(
             patient_id=patient_id,
             species=species,
             genome_build=genome_build,
             cancer_type=str(cancer_type) if cancer_type else None,
-            specimen_type=specimen_type,
+            sex=sex,
+            specimen_type=effective_spec,
             assays=tuple(assays_out),
             storage_mirrors=dict(payload.get("mirrors") or payload.get("storage_mirrors") or {}),
             reference_fasta=ref.get("genome") or ref.get("fasta") or ref.get("reference_fasta"),
@@ -955,33 +1123,38 @@ class PatientManifest:
             truth_somatic_vcf=truth.get("somatic_vcf") or truth.get("somatic"),
             truth_sv_vcf=truth.get("sv_vcf") or truth.get("sv"),
             truth_regions_bed=truth.get("regions_bed") or truth.get("highconf_bed"),
-            existing_vcf=existing.get("vcf") or inp.get("existing_vcf"),
-            existing_sv_vcf=existing.get("sv_vcf") or inp.get("existing_sv_vcf"),
-            existing_germline_vcf=existing.get("germline_vcf") or inp.get("existing_germline_vcf"),
-            existing_fusions=existing.get("fusions") or inp.get("existing_fusions"),
-            existing_mhc_alleles=tuple(inp.get("mhc_alleles") or existing.get("mhc_alleles") or ()),
-            existing_mhc_status=existing.get("mhc_status") or inp.get("mhc_allele_status"),
-            existing_gene_expression=existing.get("gene_expression") or inp.get("gene_expression"),
+            existing_vcf=existing.get("vcf") or pat.get("existing_vcf"),
+            existing_sv_vcf=existing.get("sv_vcf") or pat.get("existing_sv_vcf"),
+            existing_germline_vcf=existing.get("germline_vcf") or pat.get("existing_germline_vcf"),
+            existing_fusions=existing.get("fusions") or pat.get("existing_fusions"),
+            existing_mhc_alleles=tuple(pat.get("mhc_alleles") or existing.get("mhc_alleles") or ()),
+            existing_mhc_status=existing.get("mhc_status") or pat.get("mhc_allele_status"),
+            existing_gene_expression=existing.get("gene_expression") or pat.get("gene_expression"),
             existing_clonality_input=existing.get("clonality_input"),
             existing_cn_segments=existing.get("cn_segments"),
             existing_purity_evidence=existing.get("purity_evidence"),
-            tumor_purity=inp.get("tumor_purity") if inp.get("tumor_purity") is not None else payload.get("tumor_purity"),
-            allow_rna_purity_proxy=bool(inp.get("allow_rna_purity_proxy", payload.get("allow_rna_purity_proxy", False))),
+            tumor_purity=pat.get("tumor_purity") if pat.get("tumor_purity") is not None else payload.get("tumor_purity"),
+            allow_rna_purity_proxy=bool(pat.get("allow_rna_purity_proxy", payload.get("allow_rna_purity_proxy", False))),
         )
 
     def to_openvax_yaml_dict(self) -> dict[str, Any]:
-        """Export this manifest in clean OpenVax-style YAML structure (``input:``, ``reference:``, ``mirrors:``, ``truth:``)."""
-        inp_sec: dict[str, Any] = {"id": self.patient_id}
+        """Export this manifest in clean split ``patient:`` + ``samples:`` YAML structure
+        (with ``reference:``, ``mirrors:``, ``truth:``, ``existing:``)."""
+        pat_sec: dict[str, Any] = {"id": self.patient_id}
         if self.species != "human":
-            inp_sec["species"] = self.species
+            pat_sec["species"] = self.species
         if self.cancer_type:
-            inp_sec["cancer_type"] = self.cancer_type
-        if self.specimen_type != "tissue":
-            inp_sec["specimen_type"] = self.specimen_type
+            pat_sec["cancer_type"] = self.cancer_type
+        if self.sex:
+            pat_sec["sex"] = self.sex
         if self.tumor_purity is not None:
-            inp_sec["tumor_purity"] = self.tumor_purity
+            pat_sec["tumor_purity"] = self.tumor_purity
         if self.existing_mhc_alleles:
-            inp_sec["mhc_alleles"] = list(self.existing_mhc_alleles)
+            pat_sec["mhc_alleles"] = list(self.existing_mhc_alleles)
+        # Only emit patient-level specimen_type fallback when no tumor assay specifies its own
+        has_per_sample_spec = any(a.specimen_type for a in self.assays)
+        if not has_per_sample_spec and self.specimen_type != "tissue":
+            pat_sec["specimen_type"] = self.specimen_type
 
         sections: dict[str, list[dict[str, Any]]] = {
             "normal": [],
@@ -990,17 +1163,21 @@ class PatientManifest:
             "til": [],
         }
         for a in self.assays:
-            row: dict[str, Any] = {
-                "fragment_id": a.assay_id,
-                "platform": a.platform,
-                "assay": a.assay_type,
-            }
+            row: dict[str, Any] = {"id": a.assay_id}
+            if a.aliquot_id:
+                row["aliquot_id"] = a.aliquot_id
+            if a.specimen_type:
+                row["specimen_type"] = a.specimen_type
             if a.site:
                 row["site"] = a.site
             if a.timepoint:
                 row["timepoint"] = a.timepoint
-            if a.aliquot_id:
-                row["aliquot_id"] = a.aliquot_id
+            if a.cancer_type:
+                row["cancer_type"] = a.cancer_type
+            if a.tumor_purity is not None:
+                row["tumor_purity"] = a.tumor_purity
+            row["platform"] = a.platform
+            row["assay"] = a.assay_type
             if a.all_fastq_1:
                 if a.all_fastq_2:
                     row["r1"] = list(a.all_fastq_1) if len(a.all_fastq_1) > 1 else a.all_fastq_1[0]
@@ -1008,7 +1185,14 @@ class PatientManifest:
                 else:
                     row["r"] = list(a.all_fastq_1) if len(a.all_fastq_1) > 1 else a.all_fastq_1[0]
             if a.all_bams:
-                row["bam"] = list(a.all_bams) if len(a.all_bams) > 1 else a.all_bams[0]
+                key_name = "cram" if all(DataURI.parse(u).is_cram for u in a.all_bams) else "bam"
+                row[key_name] = list(a.all_bams) if len(a.all_bams) > 1 else a.all_bams[0]
+            if a.all_ubams:
+                row["ubam"] = list(a.all_ubams) if len(a.all_ubams) > 1 else a.all_ubams[0]
+            if a.realign:
+                row["realign"] = True
+            if a.reference_build:
+                row["reference_build"] = a.reference_build
             if a.sra_url:
                 row["sra_url"] = a.sra_url
             if a.vdj_dir:
@@ -1041,11 +1225,8 @@ class PatientManifest:
             else:
                 sections["tumor"].append(row)
 
-        for sec_name, rows in sections.items():
-            if rows:
-                inp_sec[sec_name] = rows
-
-        out: dict[str, Any] = {"input": inp_sec}
+        samples_sec: dict[str, Any] = {k: v for k, v in sections.items() if v}
+        out: dict[str, Any] = {"patient": pat_sec, "samples": samples_sec}
         ref_sec: dict[str, Any] = {"build": self.genome_build}
         if self.reference_fasta:
             ref_sec["genome"] = self.reference_fasta
@@ -1229,6 +1410,7 @@ def validate_manifest_uris(manifest: PatientManifest) -> tuple[str, ...]:
             *assay.all_fastq_1,
             *assay.all_fastq_2,
             *assay.all_bams,
+            *assay.all_ubams,
         ]
         for field_name in ("sra_url", "vdj_dir", "gex_dir", "target_bed", "barcode_whitelist"):
             val = getattr(assay, field_name)

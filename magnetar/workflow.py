@@ -34,7 +34,9 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .io import DataURI
 from .manifest import PatientManifest, load_patient_manifest
+from .preflight import resolve_manifest_patterns
 from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS
 from .tcrsift_bridge import normalize_tcrsift_context
 from .yaml_io import dumps_yaml, loads_yaml
@@ -584,6 +586,7 @@ class PipelineTemplate:
         output: str | None = None,
         mirror: str | None = None,
         runtime: BackendRuntimeConfig | str | Path | None = None,
+        allow_realign: bool = False,
     ) -> WorkflowSpec:
         """Compile this reusable pipeline dynamically against any patient YAML/JSON manifest."""
         manifest = (
@@ -603,6 +606,7 @@ class PipelineTemplate:
             include_cellsnp_lite=self.include_cellsnp_lite,
             mirror=mirror if mirror is not None else rt.mirror,
             use_parabricks_gpu_rna=self.use_parabricks_gpu_rna,
+            allow_realign=allow_realign,
         )
 
     def compile_cohort(
@@ -612,13 +616,22 @@ class PipelineTemplate:
         output_root: str = "./magnetar_cohort_out",
         mirror: str | None = None,
         runtime: BackendRuntimeConfig | str | Path | None = None,
+        allow_realign: bool = False,
     ) -> list[WorkflowSpec]:
         """Compile a variable cohort of patient manifests into one WorkflowSpec per patient."""
         root_clean = output_root.rstrip("/")
         specs: list[WorkflowSpec] = []
         for item in manifests:
             m = item if isinstance(item, PatientManifest) else load_patient_manifest(item)
-            specs.append(self.compile(m, output=f"{root_clean}/{m.patient_id}", mirror=mirror, runtime=runtime))
+            specs.append(
+                self.compile(
+                    m,
+                    output=f"{root_clean}/{m.patient_id}",
+                    mirror=mirror,
+                    runtime=runtime,
+                    allow_realign=allow_realign,
+                )
+            )
         return specs
 
 
@@ -634,11 +647,17 @@ def compile_manifest_to_workflow(
     include_cellsnp_lite: bool = False,
     mirror: str | None = None,
     use_parabricks_gpu_rna: bool = False,
+    allow_realign: bool = False,
+    resolve_patterns: bool = True,
+    lister: Any = None,
 ) -> WorkflowSpec:
     """Compile a multi-modality :class:`PatientManifest` into a multi-container :class:`WorkflowSpec` DAG.
 
     Dynamically adapts to variable numbers of sites, timepoints, aliquots, and sequencing
     modalities without hardcoding patient IDs or GPU SKUs:
+    - Expands deterministic brace ranges (``L{001..024}``) & globs with R1<->R2 lockstep validation
+    - Supports CRAM natively end-to-end across all WGS DNA tools, first-class ``ubam`` with
+      ``MM``/``ML`` + ``@RG`` tag preservation, and gated ``realign: true`` (requires ``allow_realign=True``)
     - GPU stages declare minimum VRAM (``min_gpu_memory_gb``) so ``runplz`` selects the
       cheapest eligible GPU unless ``runtime.gpu_model`` explicitly pins a card SKU
     - Chromosome-scattered ``mutect2`` on CPU so WGS never hits 24-36h single-threaded runtimes
@@ -653,6 +672,24 @@ def compile_manifest_to_workflow(
     eff_mirror = mirror if mirror is not None else rt.mirror
     if eff_mirror:
         manifest = manifest.with_mirror(eff_mirror)
+    expanded_counts: dict[str, int] = {}
+    if resolve_patterns:
+        resolved = resolve_manifest_patterns(manifest, lister=lister)
+        manifest = resolved.manifest
+        expanded_counts = dict(resolved.expanded_fields)
+    for assay in manifest.assays:
+        if assay.realign and not allow_realign:
+            raise ValueError(
+                f"Assay {assay.assay_id!r} requests realignment of existing aligned BAM/CRAM (`realign: true`). "
+                "Pass `allow_realign=True` (or `--allow-realign` on the CLI) to explicitly authorize realignment."
+            )
+        if assay.bam and assay.reference_build and assay.reference_build != manifest.genome_build and not (
+            assay.realign and allow_realign
+        ):
+            raise ValueError(
+                f"Assay {assay.assay_id!r} is aligned to {assay.reference_build}, incompatible with manifest build "
+                f"{manifest.genome_build}. Set `realign: true` and pass `--allow-realign` to realign."
+            )
     sc_quant = str(scrna_quantifier or "simpleaf").strip().lower()
     if sc_quant not in ("simpleaf", "starsolo"):
         raise ValueError(f"Unknown scrna_quantifier {scrna_quantifier!r}; choose 'simpleaf' or 'starsolo'.")
@@ -685,15 +722,73 @@ def compile_manifest_to_workflow(
         mod_slug = _slug_id(f"{mod_key}_{tum.assay_id}") if mod_key_counts[mod_key] > 1 else _slug_id(mod_key)
         tum_f1_str = ",".join(tum.all_fastq_1)
         norm_f1_str = ",".join(norm.all_fastq_1) if norm else ""
-        need_align = bool((tum.fastq_1 and not tum.bam) or (norm and norm.fastq_1 and not norm.bam))
+        tum_needs_aln = bool(((tum.fastq_1 or tum.ubam) and not tum.bam) or (tum.bam and tum.realign))
+        norm_needs_aln = bool(norm and (((norm.fastq_1 or norm.ubam) and not norm.bam) or (norm.bam and norm.realign)))
+        need_align = tum_needs_aln or norm_needs_aln
         aln_stage_id: str | None = None
 
         if not tum.is_long_read:
             # --- Short-read DNA (Illumina WES or WGS) ---
             if need_align:
                 aln_stage_id = f"align_{mod_slug}"
-                lane_note = f" ({len(tum.all_fastq_1)} lanes)" if len(tum.all_fastq_1) > 1 else ""
-                if rt.use_gpu:
+                use_ubam_or_realign = bool(tum.ubam or tum.realign or (norm and (norm.ubam or norm.realign)))
+                lane_count = max(len(tum.all_fastq_1), len(tum.all_ubams), len(tum.all_bams))
+                lane_note = f" ({lane_count} files)" if lane_count > 1 else ""
+                if use_ubam_or_realign:
+                    tum_src_list = tum.all_ubams if tum.ubam else tum.all_bams
+                    norm_src_list = (norm.all_ubams if norm.ubam else norm.all_bams) if norm else ()
+                    realign_pipe = (
+                        "samtools collate -u -O {tumor_in} | samtools fastq -T RG -n -"
+                        if (tum.bam and tum.realign)
+                        else (
+                            "samtools cat {tumor_in} | samtools fastq -T RG -n -"
+                            if len(tum_src_list) > 1
+                            else "samtools fastq -T RG -n {tumor_in}"
+                        )
+                    )
+                    if rt.use_gpu:
+                        stages.append(
+                            StageSpec(
+                                stage_id=aln_stage_id,
+                                tool="parabricks",
+                                modality=mod_key,
+                                container_image=_container_for("parabricks"),
+                                resources=ResourceProfile(
+                                    min_cpu=16,
+                                    min_memory_gb=32,
+                                    min_gpu_memory_gb=16,
+                                    gpu=rt.gpu_model,
+                                    timeout_seconds=7200,
+                                ),
+                                inputs={"tumor_in": " ".join(tum_src_list), "normal_in": " ".join(norm_src_list), "ref": ref_fa},
+                                file_lists={"tumor_in": tum_src_list, **({"normal_in": norm_src_list} if norm_src_list else {})},
+                                outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
+                                shell=(
+                                    f"{realign_pipe} -1 \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" -2 \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\"\n"
+                                    "pbrun fq2bam --ref {ref} --in-fq \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\" --out-bam {tumor_bam}"
+                                ),
+                                notes=f"GPU Parabricks alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG{lane_note}.",
+                            )
+                        )
+                    else:
+                        stages.append(
+                            StageSpec(
+                                stage_id=aln_stage_id,
+                                tool="bwa-mem2",
+                                modality=mod_key,
+                                container_image=_container_for("bwa-mem2"),
+                                resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=28800),
+                                inputs={"tumor_in": " ".join(tum_src_list), "normal_in": " ".join(norm_src_list), "ref": ref_fa},
+                                file_lists={"tumor_in": tum_src_list, **({"normal_in": norm_src_list} if norm_src_list else {})},
+                                outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
+                                shell=(
+                                    f"{realign_pipe} | bwa-mem2 mem -p -C -t {{cpus}} {{ref}} - "
+                                    "| samtools sort -@ 4 --write-index -o {tumor_bam} -"
+                                ),
+                                notes=f"Streaming bwa-mem2 alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG (-T RG | -p -C){lane_note}.",
+                            )
+                        )
+                elif rt.use_gpu:
                     stages.append(
                         StageSpec(
                             stage_id=aln_stage_id,
@@ -836,8 +931,8 @@ def compile_manifest_to_workflow(
                             depends_on=(*aln_deps, snv_id, sv_id),
                             inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
                             outputs={"purity_tsv": f"{mod_slug}/purple.purity.tsv", "gene_cn": f"{mod_slug}/purple.cnv.gene.tsv"},
-                            command_template=("java", "-Xmx16G", "-jar", "purple.jar", "-no_charts"),
-                            notes="Hartwig AMBER+COBALT+PURPLE purity/CN feeding LILAC and purity_evidence.json.",
+                            command_template=("java", "-Xmx16G", "-jar", "purple.jar", "-ref_genome", "{ref}", "-no_charts"),
+                            notes="Hartwig AMBER+COBALT+PURPLE purity/CN (CRAM-native via -ref_genome) feeding LILAC and purity_evidence.json.",
                         )
                     )
                     purple_deps = (*aln_deps, purple_id)
@@ -855,8 +950,8 @@ def compile_manifest_to_workflow(
                             depends_on=purple_deps,
                             inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
                             outputs={"lilac_tsv": f"{mod_slug}/lilac.tsv"},
-                            command_template=("java", "-Xmx8G", "-jar", "lilac.jar", "-write_types", "SUMMARY"),
-                            notes="Hartwig LILAC Class I+II HLA typing & LOH on sliced MHC BAMs.",
+                            command_template=("java", "-Xmx8G", "-jar", "lilac.jar", "-ref_genome", "{ref}", "-write_types", "SUMMARY"),
+                            notes="Hartwig LILAC Class I+II HLA typing & LOH (CRAM-native via -ref_genome).",
                         )
                     )
                     leaf_stage_ids.append(lilac_id)
@@ -865,25 +960,59 @@ def compile_manifest_to_workflow(
             mm_preset = tum.minimap2_preset
             if need_align:
                 aln_stage_id = f"align_{mod_slug}"
-                stages.append(
-                    StageSpec(
-                        stage_id=aln_stage_id,
-                        tool="parabricks" if rt.use_gpu else "minimap2",
-                        modality=mod_key,
-                        container_image=_container_for("parabricks" if rt.use_gpu else "minimap2"),
-                        resources=ResourceProfile(
-                            min_cpu=16,
-                            min_memory_gb=24,
-                            min_gpu_memory_gb=16 if rt.use_gpu else None,
-                            gpu=rt.gpu_model if rt.use_gpu else None,
-                            timeout_seconds=14400,
-                        ),
-                        inputs={"tumor_fq": tum.fastq_1 or "", "normal_fq": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
-                        outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
-                        command_template=("minimap2", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}"),
-                        notes=f"Long-read alignment using platform preset -ax {mm_preset}.",
+                use_lr_ubam = bool(tum.ubam or tum.realign or (norm and (norm.ubam or norm.realign)))
+                if use_lr_ubam:
+                    tum_src = tum.all_ubams if tum.ubam else tum.all_bams
+                    norm_src = (norm.all_ubams if norm.ubam else norm.all_bams) if norm else ()
+                    extract_cmd = (
+                        "samtools cat {tumor_ubam} | samtools fastq -T MM,ML,Mm,Ml,RG -"
+                        if len(tum_src) > 1
+                        else "samtools fastq -T MM,ML,Mm,Ml,RG {tumor_ubam}"
                     )
-                )
+                    stages.append(
+                        StageSpec(
+                            stage_id=aln_stage_id,
+                            tool="minimap2",
+                            modality=mod_key,
+                            container_image=_container_for("minimap2"),
+                            resources=ResourceProfile(
+                                min_cpu=16,
+                                min_memory_gb=24,
+                                timeout_seconds=14400,
+                            ),
+                            inputs={"tumor_ubam": " ".join(tum_src), "normal_ubam": " ".join(norm_src), "ref": ref_fa},
+                            file_lists={"tumor_ubam": tum_src, **({"normal_ubam": norm_src} if norm_src else {})},
+                            outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
+                            shell=(
+                                f"{extract_cmd} | minimap2 -y -ax {mm_preset} -t {{cpus}} {{ref}} - "
+                                "| samtools sort -@ 4 --write-index -o {tumor_bam} -"
+                            ),
+                            notes=(
+                                f"Streaming long-read {'realignment' if tum.realign else 'uBAM alignment'} "
+                                f"(-ax {mm_preset}) preserving 5mC/5hmC MM/ML tags & @RG (samtools fastq -T MM,ML,Mm,Ml,RG | minimap2 -y)."
+                            ),
+                        )
+                    )
+                else:
+                    stages.append(
+                        StageSpec(
+                            stage_id=aln_stage_id,
+                            tool="parabricks" if rt.use_gpu else "minimap2",
+                            modality=mod_key,
+                            container_image=_container_for("parabricks" if rt.use_gpu else "minimap2"),
+                            resources=ResourceProfile(
+                                min_cpu=16,
+                                min_memory_gb=24,
+                                min_gpu_memory_gb=16 if rt.use_gpu else None,
+                                gpu=rt.gpu_model if rt.use_gpu else None,
+                                timeout_seconds=14400,
+                            ),
+                            inputs={"tumor_fq": tum.fastq_1 or "", "normal_fq": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
+                            outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
+                            command_template=("minimap2", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}"),
+                            notes=f"Long-read alignment using platform preset -ax {mm_preset}.",
+                        )
+                    )
             aln_deps = (aln_stage_id,) if aln_stage_id else ()
             tum_bam_ref = f"{mod_slug}/tumor.longread.bam" if aln_stage_id else (tum.bam or "")
             norm_bam_ref = (f"{mod_slug}/normal.longread.bam" if (aln_stage_id and norm) else (norm.bam if norm else "")) or ""
@@ -1194,6 +1323,7 @@ def compile_manifest_to_workflow(
             # Long-read RNA (PacBio Kinnex scRNA or ONT/PacBio bulk RNA)
             lr_deps: tuple[str, ...] = ()
             lr_aligned_bam = rna.bam or f"{mod_slug}/isoseq.aligned.bam"
+            lr_quant_reads = rna.fastq_1 or rna.ubam or rna.bam or ""
             if rna.is_single_cell and rna.platform == "pacbio_hifi":
                 skera_id = f"skera_{mod_slug}"
                 skera_bam = f"{mod_slug}/skera.segmented.bam"
@@ -1204,7 +1334,7 @@ def compile_manifest_to_workflow(
                         modality=rna.modality_key,
                         container_image=_container_for("skera"),
                         resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=7200),
-                        inputs={"input_reads": rna.bam or rna.fastq_1 or ""},
+                        inputs={"input_reads": rna.ubam or rna.bam or rna.fastq_1 or ""},
                         outputs={"segmented_bam": skera_bam},
                         temp_outputs=(skera_bam,),
                         command_template=("skera", "split", "{input_reads}", "mas_adapters.fasta", "{segmented_bam}"),
@@ -1227,6 +1357,27 @@ def compile_manifest_to_workflow(
                     )
                 )
                 lr_deps = (iso_id,)
+                lr_quant_reads = f"{mod_slug}/isoseq.dedup.bam"
+            elif rna.bam and DataURI.parse(rna.bam).is_cram:
+                # pbfusion and longcallR are BAM-only; insert a lightweight temp CRAM->BAM shim only when needed
+                c2b_id = f"cram_to_bam_{mod_slug}"
+                lr_aligned_bam = f"{mod_slug}/rna.from_cram.bam"
+                stages.append(
+                    StageSpec(
+                        stage_id=c2b_id,
+                        tool="samtools",
+                        modality=rna.modality_key,
+                        container_image=_container_for("samtools"),
+                        resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=3600),
+                        inputs={"in_cram": rna.bam, "ref": ref_fa},
+                        outputs={"out_bam": lr_aligned_bam},
+                        temp_outputs=(lr_aligned_bam,),
+                        shell="samtools view -@ {cpus} -b -T {ref} -o {out_bam} {in_cram}\nsamtools index {out_bam}",
+                        notes="Auto-inserted temporary CRAM->BAM conversion for BAM-only long-read RNA callers (pbfusion/longcallR).",
+                    )
+                )
+                lr_deps = (c2b_id,)
+                lr_quant_reads = lr_aligned_bam
 
             oar_id = f"oarfish_{mod_slug}"
             oar_cmd: tuple[str, ...] = (
@@ -1242,7 +1393,7 @@ def compile_manifest_to_workflow(
                     container_image=_container_for("oarfish"),
                     resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=7200),
                     depends_on=lr_deps,
-                    inputs={"reads": f"{mod_slug}/isoseq.dedup.bam" if lr_deps else (rna.fastq_1 or rna.bam or "")},
+                    inputs={"reads": lr_quant_reads},
                     outputs={"quant": f"{mod_slug}/oarfish.quant"},
                     command_template=oar_cmd,
                     notes="Rust coverage-aware long-read RNA transcript quantification.",
@@ -1434,8 +1585,10 @@ def compile_manifest_to_workflow(
         metadata={
             "modalities": list(manifest.modalities()),
             "cancer_type": manifest.cancer_type,
-            "specimen_type": manifest.specimen_type,
+            "specimen_type": manifest.effective_tumor_specimen_type,
+            "normal_specimen_types": list(manifest.normal_specimen_types),
             "mirror": eff_mirror,
+            "expanded_patterns": expanded_counts,
             "has_truth_set": bool(manifest.truth_somatic_vcf or manifest.truth_sv_vcf),
         },
     )

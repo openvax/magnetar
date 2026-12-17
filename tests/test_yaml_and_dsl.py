@@ -267,10 +267,11 @@ truth:
         "r2://colo829-mirror/ilmn/COLO829_L002_R1.fq.gz",
     )
 
-    # Save & reload OpenVax YAML cleanly
+    # Save & reload OpenVax YAML cleanly (exports split patient: + samples: layout)
     saved_path = save_patient_manifest(manifest, tmp_path / "exported_colo829.yaml")
     yaml_text = saved_path.read_text(encoding="utf-8")
-    assert "input:" in yaml_text
+    assert "patient:" in yaml_text
+    assert "samples:" in yaml_text
     assert "reference:" in yaml_text
     assert "mirrors:" in yaml_text
     assert "truth:" in yaml_text
