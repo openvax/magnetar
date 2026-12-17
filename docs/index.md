@@ -1,0 +1,51 @@
+# Magnetar Documentation
+
+`magnetar` is the heavy multi-modality cancer NGS pipeline for the [OpenVax](https://github.com/openvax) ecosystem. It turns raw or partially processed sequencing inputs across up to seven modalities (plus TIL scRNA VDJ/GEX) into reconciled, quality-checked inputs for [`vaxrank`](https://github.com/openvax/vaxrank), [`isovar`](https://github.com/openvax/isovar), and [`topiary`](https://github.com/openvax/topiary).
+
+## Architecture
+
+```
+Patient YAML (patient: + samples:, brace ranges, mirrors, CRAM/uBAM)
+   │
+   ▼
+magnetar preflight  (expand patterns, R1<->R2 lockstep, BGZF EOF, BAM/CRAM headers, build check)
+   │
+   ▼
+WorkflowSpec DAG    (@task / @workflow DSL or compile_manifest_to_workflow + RuntimeProfile YAML)
+   │
+   ▼
+runplz >= 5.0.0     (per-stage containers, .spawn()/gather(), Retries, local_nvme_gb/$RUNPLZ_SCRATCH, R2/GCS outputs)
+   ├─ Short-read DNA (ILMN WES / WGS)  ─▶ align -> DeepSomatic / Mutect2 + Manta/DELLY + PURPLE + LILAC
+   ├─ Long-read DNA (ONT / PacBio)     ─▶ align (uBAM MM/ML preserved) -> ClairS/DeepSomatic + Severus + hifiasm/minisv + modkit
+   ├─ Bulk RNA (ILMN)                  ─▶ STAR (Pass-1 streaming) -> Arriba (-d SVs) + piscem -> Trufflepig + T1K
+   ├─ Single-cell RNA (10x / Kinnex)   ─▶ simpleaf / STARsolo+cellsnp-lite / skera->isoseq+pbfusion+oarfish+longcallR
+   └─ TIL VDJ/GEX (optional)           ─▶ TRUST4 / Cell Ranger VDJ -> tcrsift
+   │
+   ▼
+magnetar consensus  (cross-platform SNV/indel + SV reconciliation without pooling raw BAMs)
+   │
+   ▼
+magnetar sleuth     (sample swaps, replicate agreement, clonal sharing, pirlygenes panels, Trufflepig context, truth benchmark)
+   │
+   ▼
+magnetar assemble   (canonical vaxrank_inputs.json -> openvax / vaxrank)
+```
+
+## Ecosystem Split
+
+- **[`openvax/openvax`](https://github.com/openvax/openvax)**: Lightweight, zero-dependency CLI front door. Routes directly to `vaxrank` when VCFs + RNA BAM + HLA alleles already exist, and delegates heavy NGS work to `magnetar` when starting from FASTQs, BAM/CRAM/uBAMs, vendor PDFs, or multi-modality manifests.
+- **[`openvax/magnetar`](https://github.com/openvax/magnetar)** (this repo): Heavyweight NGS orchestration, multi-modality consensus, holistic QC sleuthing, and `runplz 5.0` code generation. Core stays pure Python stdlib (zero mandatory third-party deps).
+- **[`pirl-unc/runplz`](https://github.com/pirl-unc/runplz)**: Single execution backend across UNC Slurm HPC (Apptainer/Singularity), GCP, Modal, Brev, AWS, Google Colab, SSH, and local execution.
+- **[`pirl-unc/pirlygenes`](https://github.com/pirl-unc/pirlygenes)** & **[`pirl-unc/trufflepig`](https://github.com/pirl-unc/trufflepig)**: Curated cancer/TME/immune-escape/parenchyma gene panels and bulk RNA deconvolution / cancer-type matching used by `magnetar sleuth`.
+
+## Legacy Parity Mode (`openvax-v1`)
+
+To sanity-check modern defaults against historical OpenVax runs, select the `openvax-v1` preset (`magnetar doctor --preset openvax-v1` or `magnetar run --preset openvax-v1 ...`), which runs classic `bwa-mem2` + `Mutect2` + `Strelka2` + `STAR` + `kallisto` / `salmon` + `LOHHLA` / `arcasHLA` and compares calls via `magnetar compare`.
+
+## Guides
+
+- [Curated Tool Reference (Repos, Papers, Containers, GPU)](tools.md)
+- [Patient YAML Manifests, Mirrors & Preflight](manifests.md)
+- [Workflow DSL, Runtime Profiles & `runplz 5.0`](dsl.md)
+- [CRAM-Native Chain & Methylation-Preserving uBAM Streaming](cram-and-ubam.md)
+- [Holistic QC (`magnetar sleuth`) & Truth-Set Benchmarking](sleuth.md)
