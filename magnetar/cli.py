@@ -47,6 +47,7 @@ from .version import __version__
 from .workflow import (
     BackendRuntimeConfig,
     compile_manifest_to_workflow,
+    load_runtime_profile,
     render_multicontainer_runplz_script,
     save_workflow_spec,
 )
@@ -91,7 +92,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_intake.add_argument(
         "--manifest-out",
         default=None,
-        help="Write a multi-modality PatientManifest JSON (magnetar.patient_manifest.v1) to this path.",
+        help="Write a multi-modality OpenVax YAML (.yaml/.yml) or JSON PatientManifest to this path.",
     )
     p_intake.add_argument("--json", dest="output_json", action="store_true", help="Print JSON report.")
 
@@ -251,13 +252,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     wf_sub = p_wf.add_subparsers(dest="workflow_command", metavar="ACTION")
     p_wf_build = wf_sub.add_parser("build", help="Compile a PatientManifest into workflow_spec.json and a multi-container runplz script.")
-    p_wf_build.add_argument("--manifest", required=True, help="Path to a PatientManifest JSON/YAML file.")
+    p_wf_build.add_argument("--manifest", required=True, help="Path to a PatientManifest YAML/JSON file.")
+    p_wf_build.add_argument("--profile", default=None, help="Path to a reusable cluster/cloud RuntimeProfile YAML/JSON file (e.g. unc-slurm.yaml).")
     p_wf_build.add_argument("--mirror", default=None, help="Named storage mirror defined in manifest (e.g. 'r2' for Cloudflare R2 or 'gcp' for GCS).")
     p_wf_build.add_argument("--output", "-o", required=True, help="Directory to write rendered workflow artifacts.")
-    p_wf_build.add_argument("--backend", default="slurm", choices=list(VALID_BACKENDS))
-    p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
+    p_wf_build.add_argument("--backend", default=None, choices=list(VALID_BACKENDS), help="Execution backend override (default: from --profile or 'slurm').")
+    p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages (lets runplz pick cheapest eligible GPU by VRAM).")
     p_wf_build.add_argument("--gpu-rna", action="store_true", help="Use Parabricks 4.6 GPU rna_fq2bam (STAR) when --gpu is enabled.")
-    p_wf_build.add_argument("--gpu-model", default="L4", help="GPU model label when --gpu is enabled (default: L4).")
+    p_wf_build.add_argument("--gpu-model", default=None, help="Optional explicit GPU SKU pin (default: unset, let runplz pick cheapest GPU meeting min_gpu_memory).")
     p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
     p_wf_build.add_argument("--scrna-quantifier", default="simpleaf", choices=("simpleaf", "starsolo"), help="Illumina 10x scRNA quantifier (default: simpleaf; starsolo adds cellsnp-lite).")
     p_wf_build.add_argument("--vdj-caller", default="cellranger-vdj", choices=("cellranger-vdj", "trust4"), help="10x 5' V(D)J TCR repertoire assembler feeding tcrsift.")
@@ -555,18 +557,20 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             try:
                 manifest = load_patient_manifest(args.manifest)
+                base_rt = load_runtime_profile(args.profile) if args.profile else BackendRuntimeConfig()
                 rt = BackendRuntimeConfig(
-                    backend=args.backend,
-                    slurm_partition=args.slurm_partition,
-                    slurm_gpu_partition=args.slurm_gpu_partition,
-                    slurm_host=args.slurm_host,
-                    slurm_runtime=args.slurm_runtime,
-                    gcp_project=args.gcp_project,
-                    gcp_zone=args.gcp_zone,
-                    modal_volume=args.modal_volume,
-                    shared_fs_root=args.shared_fs_root,
-                    use_gpu=bool(args.gpu),
-                    gpu_model=args.gpu_model,
+                    backend=args.backend or base_rt.backend,
+                    mirror=args.mirror if args.mirror is not None else base_rt.mirror,
+                    slurm_partition=args.slurm_partition or base_rt.slurm_partition,
+                    slurm_gpu_partition=args.slurm_gpu_partition or base_rt.slurm_gpu_partition,
+                    slurm_host=args.slurm_host or base_rt.slurm_host,
+                    slurm_runtime=args.slurm_runtime if args.slurm_runtime != "apptainer" else base_rt.slurm_runtime,
+                    gcp_project=args.gcp_project or base_rt.gcp_project,
+                    gcp_zone=args.gcp_zone or base_rt.gcp_zone,
+                    modal_volume=args.modal_volume or base_rt.modal_volume,
+                    shared_fs_root=args.shared_fs_root or base_rt.shared_fs_root,
+                    use_gpu=bool(args.gpu) or base_rt.use_gpu,
+                    gpu_model=args.gpu_model if args.gpu_model is not None else base_rt.gpu_model,
                 )
                 out_dir = Path(args.output).expanduser().resolve()
                 out_dir.mkdir(parents=True, exist_ok=True)

@@ -25,9 +25,9 @@ with content-hash stage receipts, atomic output staging, and automatic ``temp_ou
 
 from __future__ import annotations
 
-import importlib
 import json
 import re
+import textwrap
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -37,6 +37,7 @@ from typing import Any
 from .manifest import PatientManifest, load_patient_manifest
 from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS
 from .tcrsift_bridge import normalize_tcrsift_context
+from .yaml_io import dumps_yaml, loads_yaml
 
 WORKFLOW_SPEC_SCHEMA = "magnetar.workflow_spec.v1"
 WORKFLOW_SPEC_SCHEMA_VERSION = 1
@@ -61,10 +62,11 @@ def _slug_id(raw: str) -> str:
 
 @dataclass(frozen=True)
 class ResourceProfile:
-    """Explicit compute budget for one workflow stage (keeps RAM/time realistic)."""
+    """Capability-based compute budget for one workflow stage (CPU, RAM, VRAM — no GPU SKU pinning required)."""
 
     min_cpu: int = 8
     min_memory_gb: int = 16
+    min_gpu_memory_gb: int | None = None
     gpu: str | None = None
     min_gpus: int = 1
     min_disk_gb: int | None = None
@@ -75,6 +77,10 @@ class ResourceProfile:
             raise ValueError(f"min_cpu must be >= 1; got {self.min_cpu!r}")
         if isinstance(self.min_memory_gb, bool) or self.min_memory_gb < 1:
             raise ValueError(f"min_memory_gb must be >= 1; got {self.min_memory_gb!r}")
+        if self.min_gpu_memory_gb is not None and (
+            isinstance(self.min_gpu_memory_gb, bool) or self.min_gpu_memory_gb < 1
+        ):
+            raise ValueError(f"min_gpu_memory_gb must be >= 1; got {self.min_gpu_memory_gb!r}")
         if isinstance(self.min_gpus, bool) or self.min_gpus < 1:
             raise ValueError(f"min_gpus must be >= 1; got {self.min_gpus!r}")
         if isinstance(self.timeout_seconds, bool) or self.timeout_seconds < 60:
@@ -84,7 +90,7 @@ class ResourceProfile:
 
     @property
     def uses_gpu(self) -> bool:
-        return bool(self.gpu)
+        return bool(self.gpu or self.min_gpu_memory_gb)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -94,6 +100,9 @@ class ResourceProfile:
         return cls(
             min_cpu=int(payload.get("min_cpu", 8)),
             min_memory_gb=int(payload.get("min_memory_gb", 16)),
+            min_gpu_memory_gb=(
+                int(payload["min_gpu_memory_gb"]) if payload.get("min_gpu_memory_gb") is not None else None
+            ),
             gpu=payload.get("gpu"),
             min_gpus=int(payload.get("min_gpus", 1)),
             min_disk_gb=int(payload["min_disk_gb"]) if payload.get("min_disk_gb") is not None else None,
@@ -117,6 +126,9 @@ class StageSpec:
     scatter_by: str | None = None
     scatter_items: tuple[str, ...] = field(default_factory=tuple)
     command_template: tuple[str, ...] = field(default_factory=tuple)
+    shell: str | None = None
+    params: dict[str, str] = field(default_factory=dict)
+    file_lists: dict[str, tuple[str, ...]] = field(default_factory=dict)
     retries: int = 0
     notes: str = ""
 
@@ -132,13 +144,22 @@ class StageSpec:
         object.__setattr__(self, "temp_outputs", tuple(str(x) for x in self.temp_outputs if str(x).strip()))
         object.__setattr__(self, "scatter_items", tuple(str(x) for x in self.scatter_items))
         object.__setattr__(self, "command_template", tuple(str(x) for x in self.command_template))
+        if self.shell is not None:
+            cleaned_shell = textwrap.dedent(str(self.shell)).strip()
+            object.__setattr__(self, "shell", cleaned_shell or None)
+        object.__setattr__(self, "params", {str(k): str(v) for k, v in (self.params or {}).items()})
+        object.__setattr__(
+            self,
+            "file_lists",
+            {str(k): tuple(str(x) for x in vals) for k, vals in (self.file_lists or {}).items()},
+        )
 
     @property
     def is_scattered(self) -> bool:
         return bool(self.scatter_by and self.scatter_items)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "stage_id": self.stage_id,
             "tool": self.tool,
             "modality": self.modality,
@@ -151,14 +172,20 @@ class StageSpec:
             "scatter_by": self.scatter_by,
             "scatter_items": list(self.scatter_items),
             "command_template": list(self.command_template),
+            "shell": self.shell,
+            "params": dict(self.params),
+            "file_lists": {k: list(v) for k, v in self.file_lists.items()},
             "retries": self.retries,
             "notes": self.notes,
         }
+        return out
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> StageSpec:
         res_raw = payload.get("resources")
         resources = ResourceProfile.from_dict(res_raw) if isinstance(res_raw, Mapping) else ResourceProfile()
+        raw_fl = payload.get("file_lists")
+        fl_map = {str(k): tuple(v) for k, v in raw_fl.items()} if isinstance(raw_fl, Mapping) else {}
         return cls(
             stage_id=str(payload["stage_id"]),
             tool=str(payload["tool"]),
@@ -172,6 +199,9 @@ class StageSpec:
             scatter_by=payload.get("scatter_by"),
             scatter_items=tuple(payload.get("scatter_items") or ()),
             command_template=tuple(payload.get("command_template") or ()),
+            shell=payload.get("shell"),
+            params=dict(payload.get("params") or {}),
+            file_lists=fl_map,
             retries=int(payload.get("retries", 0)),
             notes=str(payload.get("notes") or ""),
         )
@@ -179,9 +209,16 @@ class StageSpec:
 
 @dataclass(frozen=True)
 class BackendRuntimeConfig:
-    """Target execution backend configuration for ``runplz`` (Slurm, Modal, GCP, Colab, local)."""
+    """Cluster / cloud execution target profile kept separate from scientific pipeline definitions.
+
+    By default ``gpu_model`` is ``None`` so GPU stages declare only minimum VRAM
+    (``min_gpu_memory``) and let ``runplz``'s cost-aware machine selector pick the
+    cheapest / most-available eligible GPU (e.g. T4, L4, L40S, A100) rather than
+    hardcoding a specific card SKU.
+    """
 
     backend: str = "slurm"
+    mirror: str | None = None
     slurm_partition: str | None = None
     slurm_gpu_partition: str | None = None
     slurm_host: str | None = None
@@ -191,7 +228,7 @@ class BackendRuntimeConfig:
     modal_volume: str | None = None
     shared_fs_root: str | None = None
     use_gpu: bool = False
-    gpu_model: str = "L4"
+    gpu_model: str | None = None
 
     def __post_init__(self) -> None:
         b = str(self.backend or "slurm").strip().lower()
@@ -202,14 +239,20 @@ class BackendRuntimeConfig:
         if rt not in _SLURM_RUNTIMES:
             raise ValueError(f"Unknown slurm_runtime {self.slurm_runtime!r}; choose from: {', '.join(_SLURM_RUNTIMES)}")
         object.__setattr__(self, "slurm_runtime", rt)
+        gm = str(self.gpu_model).strip() if self.gpu_model else None
+        object.__setattr__(self, "gpu_model", gm or None)
+        mr = str(self.mirror).strip() if self.mirror else None
+        object.__setattr__(self, "mirror", mr or None)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> BackendRuntimeConfig:
+        raw_gm = payload.get("gpu_model")
         return cls(
             backend=str(payload.get("backend", "slurm")),
+            mirror=payload.get("mirror"),
             slurm_partition=payload.get("slurm_partition"),
             slurm_gpu_partition=payload.get("slurm_gpu_partition"),
             slurm_host=payload.get("slurm_host"),
@@ -219,8 +262,29 @@ class BackendRuntimeConfig:
             modal_volume=payload.get("modal_volume"),
             shared_fs_root=payload.get("shared_fs_root"),
             use_gpu=bool(payload.get("use_gpu", False)),
-            gpu_model=str(payload.get("gpu_model", "L4")),
+            gpu_model=str(raw_gm).strip() if raw_gm else None,
         )
+
+
+RuntimeProfile = BackendRuntimeConfig
+
+
+def load_runtime_profile(path: str | Path) -> BackendRuntimeConfig:
+    """Load a reusable cluster/cloud :class:`RuntimeProfile` from a YAML or JSON file."""
+    p = Path(path).expanduser().resolve()
+    text = p.read_text(encoding="utf-8")
+    payload = loads_yaml(text) if p.suffix.lower() in (".yaml", ".yml") else json.loads(text)
+    if not isinstance(payload, Mapping):
+        raise TypeError(f"Expected YAML/JSON object in runtime profile {p}")
+    return BackendRuntimeConfig.from_dict(payload)
+
+
+def _coerce_runtime(runtime: BackendRuntimeConfig | str | Path | None) -> BackendRuntimeConfig:
+    if runtime is None:
+        return BackendRuntimeConfig()
+    if isinstance(runtime, BackendRuntimeConfig):
+        return runtime
+    return load_runtime_profile(runtime)
 
 
 @dataclass(frozen=True)
@@ -296,7 +360,12 @@ class WorkflowSpec:
         for idx, wave in enumerate(self.execution_waves(), start=1):
             lines.append(f"  Wave {idx} ({len(wave)} parallel stage{'s' if len(wave) != 1 else ''}):")
             for st in wave:
-                gpu_s = f", gpu={st.resources.gpu}x{st.resources.min_gpus}" if st.resources.gpu else ""
+                if st.resources.gpu:
+                    gpu_s = f", gpu={st.resources.gpu}x{st.resources.min_gpus}"
+                elif st.resources.min_gpu_memory_gb:
+                    gpu_s = f", vram>={st.resources.min_gpu_memory_gb}Gx{st.resources.min_gpus}"
+                else:
+                    gpu_s = ""
                 scat_s = f" [scatter={st.scatter_by}:{len(st.scatter_items)}]" if st.is_scattered else ""
                 dep_s = f" <- {', '.join(st.depends_on)}" if st.depends_on else ""
                 lines.append(
@@ -367,15 +436,15 @@ class Pipeline:
         output_uri: str = "./magnetar_out",
         backend: str = "slurm",
         gpu: bool = False,
-        gpu_model: str = "L4",
-        runtime: BackendRuntimeConfig | None = None,
+        gpu_model: str | None = None,
+        runtime: BackendRuntimeConfig | str | Path | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
         self.patient_id = str(patient_id or "patient").strip()
         self.name = name or f"magnetar-{_slug_id(self.patient_id)}"
         self.genome_build = genome_build
         self.output_uri = output_uri
-        self.runtime = runtime or BackendRuntimeConfig(
+        self.runtime = _coerce_runtime(runtime) if runtime is not None else BackendRuntimeConfig(
             backend=backend,
             use_gpu=bool(gpu),
             gpu_model=gpu_model,
@@ -389,13 +458,17 @@ class Pipeline:
         *,
         tool: str,
         command: Sequence[str] = (),
+        shell: str | None = None,
         image: str | None = None,
         after: Sequence[str] = (),
         inputs: Mapping[str, str] | None = None,
         outputs: Mapping[str, str] | None = None,
+        params: Mapping[str, str] | None = None,
+        file_lists: Mapping[str, Sequence[str]] | None = None,
         temp_outputs: Sequence[str] = (),
         cpu: int = 8,
         ram_gb: int = 16,
+        vram_gb: int | None = None,
         gpu: str | None = None,
         min_gpus: int = 1,
         disk_gb: int | None = None,
@@ -407,6 +480,8 @@ class Pipeline:
         notes: str = "",
     ) -> Pipeline:
         """Append one containerized stage to the pipeline DAG (fluent builder)."""
+        if command and shell:
+            raise ValueError(f"Stage {stage_id!r} cannot specify both command and shell.")
         self._stages.append(
             StageSpec(
                 stage_id=stage_id,
@@ -416,6 +491,7 @@ class Pipeline:
                 resources=ResourceProfile(
                     min_cpu=cpu,
                     min_memory_gb=ram_gb,
+                    min_gpu_memory_gb=vram_gb,
                     gpu=gpu,
                     min_gpus=min_gpus,
                     min_disk_gb=disk_gb,
@@ -424,10 +500,13 @@ class Pipeline:
                 depends_on=tuple(after),
                 inputs=dict(inputs or {}),
                 outputs=dict(outputs or {}),
+                params=dict(params or {}),
+                file_lists={k: tuple(v) for k, v in (file_lists or {}).items()},
                 temp_outputs=tuple(temp_outputs),
                 scatter_by=scatter_by,
                 scatter_items=tuple(scatter_items),
                 command_template=tuple(command),
+                shell=shell,
                 retries=retries,
                 notes=notes,
             )
@@ -453,24 +532,26 @@ class Pipeline:
 
 @dataclass(frozen=True)
 class PipelineTemplate:
-    """Reusable, patient-agnostic pipeline configuration compiled dynamically over variable manifests.
+    """Reusable, patient-agnostic scientific pipeline compiled dynamically over variable manifests.
 
-    Define your cluster/GPU/mirror policy once, then compile against any number of patient
-    manifests with varying numbers of sites, timepoints, and sequencing modalities::
+    Keep scientific choices here (e.g. ``include_hifiasm_minisv``, ``scrna_quantifier``, ``vdj_caller``)
+    and bind cluster/GPU/mirror details at compile time via ``runtime="unc-slurm.yaml"`` or a
+    :class:`RuntimeProfile`::
 
-        template = PipelineTemplate(backend="slurm", use_gpu=True, mirror="r2")
-        wf = template.compile("manifests/colo829.json", output="/shared/COLO829")
+        pipeline = PipelineTemplate(include_hifiasm_minisv=True)
+        wf = pipeline.compile("colo829.yaml", runtime="unc-slurm.yaml")
     """
 
-    backend: str = "slurm"
-    use_gpu: bool = False
-    gpu_model: str = "L4"
-    use_parabricks_gpu_rna: bool = False
-    mirror: str | None = None
     include_hifiasm_minisv: bool = False
     scrna_quantifier: str = "simpleaf"
     vdj_caller: str = "cellranger-vdj"
     include_cellsnp_lite: bool = False
+    use_parabricks_gpu_rna: bool = False
+    # Optional convenience defaults if a caller doesn't pass runtime=... at compile time
+    backend: str = "slurm"
+    use_gpu: bool = False
+    gpu_model: str | None = None
+    mirror: str | None = None
     slurm_partition: str | None = None
     slurm_gpu_partition: str | None = None
     slurm_host: str | None = None
@@ -483,6 +564,7 @@ class PipelineTemplate:
     def runtime_config(self) -> BackendRuntimeConfig:
         return BackendRuntimeConfig(
             backend=self.backend,
+            mirror=self.mirror,
             slurm_partition=self.slurm_partition,
             slurm_gpu_partition=self.slurm_gpu_partition,
             slurm_host=self.slurm_host,
@@ -501,23 +583,25 @@ class PipelineTemplate:
         *,
         output: str | None = None,
         mirror: str | None = None,
+        runtime: BackendRuntimeConfig | str | Path | None = None,
     ) -> WorkflowSpec:
-        """Compile this reusable template dynamically against any patient manifest."""
+        """Compile this reusable pipeline dynamically against any patient YAML/JSON manifest."""
         manifest = (
             manifest_or_path
             if isinstance(manifest_or_path, PatientManifest)
             else load_patient_manifest(manifest_or_path)
         )
+        rt = _coerce_runtime(runtime) if runtime is not None else self.runtime_config()
         out_uri = output or f"./magnetar_out/{manifest.patient_id}"
         return compile_manifest_to_workflow(
             manifest,
             output=out_uri,
-            runtime=self.runtime_config(),
+            runtime=rt,
             include_hifiasm_minisv=self.include_hifiasm_minisv,
             scrna_quantifier=self.scrna_quantifier,
             vdj_caller=self.vdj_caller,
             include_cellsnp_lite=self.include_cellsnp_lite,
-            mirror=mirror if mirror is not None else self.mirror,
+            mirror=mirror if mirror is not None else rt.mirror,
             use_parabricks_gpu_rna=self.use_parabricks_gpu_rna,
         )
 
@@ -527,21 +611,22 @@ class PipelineTemplate:
         *,
         output_root: str = "./magnetar_cohort_out",
         mirror: str | None = None,
+        runtime: BackendRuntimeConfig | str | Path | None = None,
     ) -> list[WorkflowSpec]:
         """Compile a variable cohort of patient manifests into one WorkflowSpec per patient."""
         root_clean = output_root.rstrip("/")
         specs: list[WorkflowSpec] = []
         for item in manifests:
             m = item if isinstance(item, PatientManifest) else load_patient_manifest(item)
-            specs.append(self.compile(m, output=f"{root_clean}/{m.patient_id}", mirror=mirror))
+            specs.append(self.compile(m, output=f"{root_clean}/{m.patient_id}", mirror=mirror, runtime=runtime))
         return specs
 
 
 def compile_manifest_to_workflow(
-    manifest: PatientManifest,
+    manifest: PatientManifest | str | Path,
     *,
     output: str = "./magnetar_out",
-    runtime: BackendRuntimeConfig | None = None,
+    runtime: BackendRuntimeConfig | str | Path | None = None,
     scatter_chromosomes: Sequence[str] = DEFAULT_HUMAN_CHROMOSOMES,
     include_hifiasm_minisv: bool = False,
     scrna_quantifier: str = "simpleaf",
@@ -553,17 +638,21 @@ def compile_manifest_to_workflow(
     """Compile a multi-modality :class:`PatientManifest` into a multi-container :class:`WorkflowSpec` DAG.
 
     Dynamically adapts to variable numbers of sites, timepoints, aliquots, and sequencing
-    modalities without hardcoding patient IDs:
-    - GPU nodes only for stages with real 5-30x GPU wins (Parabricks ``fq2bam`` / ``minimap2`` /
-      opt-in ``rna_fq2bam``, ``deepsomatic``, ``clairs``)
+    modalities without hardcoding patient IDs or GPU SKUs:
+    - GPU stages declare minimum VRAM (``min_gpu_memory_gb``) so ``runplz`` selects the
+      cheapest eligible GPU unless ``runtime.gpu_model`` explicitly pins a card SKU
     - Chromosome-scattered ``mutect2`` on CPU so WGS never hits 24-36h single-threaded runtimes
     - Lightweight Rust ``simpleaf`` (~8 GB) or opt-in ``STARsolo`` + ``cellsnp-lite`` for 10x scRNA
     - PacBio Kinnex ``skera`` -> isolated 80 GB ``isoseq`` -> parallel ``pbfusion`` + ``oarfish`` + ``longcallR``
     - Paired 10x V(D)J + GEX TIL / T-cell repertoire pipeline converging into ``tcrsift`` when present
     - Optional truth-set benchmarking when ``truth_somatic_vcf`` / ``truth_sv_vcf`` are provided
     """
-    if mirror:
-        manifest = manifest.with_mirror(mirror)
+    if not isinstance(manifest, PatientManifest):
+        manifest = load_patient_manifest(manifest)
+    rt = _coerce_runtime(runtime)
+    eff_mirror = mirror if mirror is not None else rt.mirror
+    if eff_mirror:
+        manifest = manifest.with_mirror(eff_mirror)
     sc_quant = str(scrna_quantifier or "simpleaf").strip().lower()
     if sc_quant not in ("simpleaf", "starsolo"):
         raise ValueError(f"Unknown scrna_quantifier {scrna_quantifier!r}; choose 'simpleaf' or 'starsolo'.")
@@ -571,7 +660,6 @@ def compile_manifest_to_workflow(
     if vdj_tool not in ("cellranger-vdj", "trust4"):
         raise ValueError(f"Unknown vdj_caller {vdj_caller!r}; choose 'cellranger-vdj' or 'trust4'.")
 
-    rt = runtime or BackendRuntimeConfig()
     stages: list[StageSpec] = []
     leaf_stage_ids: list[str] = []
     snv_stage_ids: list[str] = []
@@ -612,7 +700,13 @@ def compile_manifest_to_workflow(
                             tool="parabricks",
                             modality=mod_key,
                             container_image=_container_for("parabricks"),
-                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, gpu=rt.gpu_model, timeout_seconds=7200),
+                            resources=ResourceProfile(
+                                min_cpu=16,
+                                min_memory_gb=32,
+                                min_gpu_memory_gb=16,
+                                gpu=rt.gpu_model,
+                                timeout_seconds=7200,
+                            ),
                             inputs={"tumor_r1": tum_f1_str, "normal_r1": norm_f1_str, "ref": ref_fa},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
                             command_template=("pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", "{tumor_r1}", "--out-bam", "{tumor_bam}"),
@@ -648,7 +742,13 @@ def compile_manifest_to_workflow(
                         tool="deepsomatic",
                         modality=mod_key,
                         container_image=_container_for("deepsomatic"),
-                        resources=ResourceProfile(min_cpu=12, min_memory_gb=32, gpu=rt.gpu_model, timeout_seconds=7200),
+                        resources=ResourceProfile(
+                            min_cpu=12,
+                            min_memory_gb=32,
+                            min_gpu_memory_gb=16,
+                            gpu=rt.gpu_model,
+                            timeout_seconds=7200,
+                        ),
                         depends_on=aln_deps,
                         inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
                         outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
@@ -774,6 +874,7 @@ def compile_manifest_to_workflow(
                         resources=ResourceProfile(
                             min_cpu=16,
                             min_memory_gb=24,
+                            min_gpu_memory_gb=16 if rt.use_gpu else None,
                             gpu=rt.gpu_model if rt.use_gpu else None,
                             timeout_seconds=14400,
                         ),
@@ -817,6 +918,7 @@ def compile_manifest_to_workflow(
                         resources=ResourceProfile(
                             min_cpu=16,
                             min_memory_gb=32,
+                            min_gpu_memory_gb=16 if rt.use_gpu else None,
                             gpu=rt.gpu_model if rt.use_gpu else None,
                             timeout_seconds=14400 if rt.use_gpu else 43200,
                         ),
@@ -837,6 +939,7 @@ def compile_manifest_to_workflow(
                         resources=ResourceProfile(
                             min_cpu=16,
                             min_memory_gb=32,
+                            min_gpu_memory_gb=16 if rt.use_gpu else None,
                             gpu=rt.gpu_model if rt.use_gpu else None,
                             timeout_seconds=7200 if rt.use_gpu else 43200,
                         ),
@@ -924,7 +1027,13 @@ def compile_manifest_to_workflow(
                             tool="parabricks",
                             modality=rna.modality_key,
                             container_image=_container_for("parabricks"),
-                            resources=ResourceProfile(min_cpu=16, min_memory_gb=36, gpu=rt.gpu_model, timeout_seconds=3600),
+                            resources=ResourceProfile(
+                                min_cpu=16,
+                                min_memory_gb=36,
+                                min_gpu_memory_gb=24,
+                                gpu=rt.gpu_model,
+                                timeout_seconds=3600,
+                            ),
                             inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "ref": ref_fa, "gtf": gtf},
                             outputs={"rna_bam": rna_bam_ref},
                             command_template=(
@@ -1326,7 +1435,7 @@ def compile_manifest_to_workflow(
             "modalities": list(manifest.modalities()),
             "cancer_type": manifest.cancer_type,
             "specimen_type": manifest.specimen_type,
-            "mirror": mirror,
+            "mirror": eff_mirror,
             "has_truth_set": bool(manifest.truth_somatic_vcf or manifest.truth_sv_vcf),
         },
     )
@@ -1393,12 +1502,20 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
             f"min_memory={st.resources.min_memory_gb!r}",
             f"timeout={st.resources.timeout_seconds!r}",
         ]
-        if st.resources.gpu:
-            dec_args.append(f"gpu={st.resources.gpu!r}")
+        if st.resources.uses_gpu:
+            if st.resources.gpu:
+                dec_args.append(f"gpu={st.resources.gpu!r}")
+            if st.resources.min_gpu_memory_gb:
+                dec_args.append(f"min_gpu_memory={st.resources.min_gpu_memory_gb!r}")
             if st.resources.min_gpus > 1:
                 dec_args.append(f"min_gpus={st.resources.min_gpus!r}")
         else:
             dec_args.append("gpu=None")
+        if st.retries > 0:
+            dec_args.append(f"retries={st.retries!r}")
+            dec_args.append("retry_memory_multiplier=2.0")
+        if rt.backend == "slurm" and st.resources.uses_gpu and rt.slurm_gpu_partition:
+            dec_args.append(f'backend_config={{"slurm": {{"partition": {rt.slurm_gpu_partition!r}}}}}')
         if rt.backend == "modal" and rt.modal_volume:
             dec_args.append(f'volumes={{"/out": {rt.modal_volume!r}}}')
         elif rt.backend == "slurm" and rt.shared_fs_root:
@@ -1406,7 +1523,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
 
         if st.is_scattered:
             sig = f"def stage_{st.stage_id}(shard: str) -> dict:"
-            shard_line = f'    ctx["{st.scatter_by}"] = shard'
+            shard_line = f'    base_ctx["{st.scatter_by}"] = shard'
         else:
             sig = f"def stage_{st.stage_id}() -> dict:"
             shard_line = '    shard = "all"'
@@ -1421,16 +1538,33 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     stage_meta = STAGE_BY_ID[{st.stage_id!r}]
     out_dir = Path(os.environ.get("RUNPLZ_OUT", "./magnetar_out"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    ctx = {{"cpus": str(os.cpu_count() or {st.resources.min_cpu}), **stage_meta["inputs"], **stage_meta["outputs"]}}
+    base_ctx = {{
+        "cpus": str(os.cpu_count() or {st.resources.min_cpu}),
+        "mem_gb": str({st.resources.min_memory_gb}),
+        **(stage_meta.get("params") or {{}}),
+    }}
 {shard_line}
-    cmd = [tok.format(**ctx) for tok in stage_meta["command_template"]]
-    expected_outputs = [val.format(**ctx) for val in stage_meta["outputs"].values()]
+    stage_inputs = {{k: _format_path_template(v, base_ctx) for k, v in (stage_meta.get("inputs") or {{}}).items()}}
+    stage_outputs = {{k: _format_path_template(v, base_ctx) for k, v in (stage_meta.get("outputs") or {{}}).items()}}
+    stage_lists = {{
+        k: [_format_path_template(p, base_ctx) for p in vals]
+        for k, vals in (stage_meta.get("file_lists") or {{}}).items()
+    }}
+    ctx = {{**base_ctx, **stage_inputs, **stage_outputs}}
+    expected_outputs = list(stage_outputs.values())
+    shell_tpl = stage_meta.get("shell")
+    cmd = [] if shell_tpl else [_format_path_template(tok, ctx) for tok in stage_meta.get("command_template") or ()]
     return execute_stage_command(
         {st.stage_id!r},
         cmd,
         out_dir=out_dir,
         shard=shard,
         expected_outputs=expected_outputs,
+        shell_template=shell_tpl,
+        logical_ctx=ctx,
+        stage_inputs=stage_inputs,
+        stage_outputs=stage_outputs,
+        stage_file_lists=stage_lists,
     )
 ''')
 
@@ -1464,6 +1598,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import shlex
 import shutil
@@ -1475,8 +1610,54 @@ from runplz import {", ".join(sorted(set(config_imports)))}
 
 WORKFLOW_SPEC = json.loads({spec_json!r})
 STAGE_BY_ID = {{st["stage_id"]: st for st in WORKFLOW_SPEC["stages"]}}
+_PLACEHOLDER_RE = re.compile(r"(?<!\\$)\\{{([A-Za-z_][A-Za-z0-9_]*)\\}}")
 
 app = App({app_slug!r}{app_cfg_str})
+
+
+def _collect_all_stage_outputs() -> set[str]:
+    known: set[str] = set()
+    for st in WORKFLOW_SPEC["stages"]:
+        scat_by = st.get("scatter_by")
+        scat_items = st.get("scatter_items") or ()
+        for val in (st.get("outputs") or {{}}).values():
+            if scat_by and scat_items and ("{{" + str(scat_by) + "}}") in val:
+                for item in scat_items:
+                    known.add(_format_path_template(val, {{scat_by: str(item)}}))
+            else:
+                known.add(str(val))
+    return known
+
+
+def _format_path_template(template: str, ctx: dict[str, str]) -> str:
+    return _PLACEHOLDER_RE.sub(lambda m: str(ctx[m.group(1)]) if m.group(1) in ctx else m.group(0), str(template))
+
+
+def _render_shell_script(
+    template: str,
+    ctx: dict[str, str],
+    *,
+    raw_tokens: dict[str, str] | None = None,
+) -> str:
+    """Substitute ``{{var}}`` placeholders safely while leaving Bash ``${{VAR}}`` and awk intact."""
+    raw = raw_tokens or {{}}
+
+    def _repl(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in raw:
+            return raw[key]
+        if key in ctx:
+            return shlex.quote(str(ctx[key]))
+        return match.group(0)
+
+    return _PLACEHOLDER_RE.sub(_repl, template)
+
+
+def _is_uri_or_abs(val: str) -> bool:
+    return val.startswith("/") or "://" in val
+
+
+ALL_STAGE_OUTPUTS = _collect_all_stage_outputs()
 
 
 def compute_stage_fingerprint(stage_id: str, cmd: list[str], shard: str) -> str:
@@ -1487,6 +1668,8 @@ def compute_stage_fingerprint(stage_id: str, cmd: list[str], shard: str) -> str:
         "container_image": meta["container_image"],
         "inputs": meta["inputs"],
         "outputs": meta["outputs"],
+        "params": meta.get("params") or {{}},
+        "file_lists": meta.get("file_lists") or {{}},
         "shard": shard,
         "command": cmd,
     }}
@@ -1503,8 +1686,18 @@ def _peak_rss_mb() -> float:
 def cleanup_temp_outputs(stage_id: str, *, out_dir: Path | None = None) -> list[str]:
     """Delete declared temp_outputs for a completed stage after downstream consumers finish."""
     base = out_dir or Path(os.environ.get("RUNPLZ_OUT", "./magnetar_out"))
+    meta = STAGE_BY_ID[stage_id]
+    scat_by = meta.get("scatter_by")
+    scat_items = meta.get("scatter_items") or ()
+    candidates: list[str] = []
+    for rel in meta.get("temp_outputs") or ():
+        if scat_by and scat_items and ("{{" + str(scat_by) + "}}") in rel:
+            for item in scat_items:
+                candidates.append(_format_path_template(rel, {{scat_by: str(item)}}))
+        else:
+            candidates.append(rel)
     removed: list[str] = []
-    for rel in STAGE_BY_ID[stage_id].get("temp_outputs") or ():
+    for rel in candidates:
         target = base / rel
         if target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
@@ -1524,16 +1717,31 @@ def execute_stage_command(
     out_dir: Path,
     shard: str = "all",
     expected_outputs: list[str] | None = None,
+    shell_template: str | None = None,
+    logical_ctx: dict[str, str] | None = None,
+    stage_inputs: dict[str, str] | None = None,
+    stage_outputs: dict[str, str] | None = None,
+    stage_file_lists: dict[str, list[str]] | None = None,
 ) -> dict:
     """Run one stage with content-hash caching, atomic staging, and peak RSS telemetry."""
     t0 = time.time()
     receipt_dir = out_dir / "_receipts"
     receipt_dir.mkdir(parents=True, exist_ok=True)
     receipt_path = receipt_dir / f"{{stage_id}}__{{shard}}.json"
-    fingerprint = compute_stage_fingerprint(stage_id, cmd, shard)
     force = os.environ.get("MAGNETAR_FORCE", "").strip().lower() in ("1", "true", "yes")
     dry_run = os.environ.get("MAGNETAR_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     exp = expected_outputs or []
+
+    logical_cmd = list(cmd)
+    if shell_template:
+        logical_raw = {{
+            k: " ".join(shlex.quote(p) for p in vals)
+            for k, vals in (stage_file_lists or {{}}).items()
+        }}
+        logical_script = _render_shell_script(shell_template, logical_ctx or {{}}, raw_tokens=logical_raw)
+        logical_cmd = ["bash", "-euo", "pipefail", "-c", logical_script]
+
+    fingerprint = compute_stage_fingerprint(stage_id, logical_cmd, shard)
 
     # Content-hash cache check: skip only when fingerprint matches AND declared outputs exist
     if not force and not dry_run and receipt_path.is_file():
@@ -1548,12 +1756,40 @@ def execute_stage_command(
 
     stage_tmp = out_dir / "_staging" / f"{{stage_id}}__{{shard}}.{{os.getpid()}}"
     stage_tmp.mkdir(parents=True, exist_ok=True)
-    print(f"[magnetar:{{stage_id}}:{{shard}}] $ {{shlex.join(cmd)}}", flush=True)
+
+    run_cmd = list(logical_cmd)
+    if shell_template:
+        exec_ctx = dict(logical_ctx or {{}})
+
+        def _resolve_in(val: str) -> str:
+            if not val or _is_uri_or_abs(val):
+                return val
+            if (out_dir / val).exists() or val in ALL_STAGE_OUTPUTS:
+                return str(out_dir / val)
+            return val
+
+        for k, v in (stage_inputs or {{}}).items():
+            exec_ctx[k] = _resolve_in(v)
+        for k, v in (stage_outputs or {{}}).items():
+            if v and not _is_uri_or_abs(v):
+                staged_dest = stage_tmp / v
+                staged_dest.parent.mkdir(parents=True, exist_ok=True)
+                exec_ctx[k] = str(staged_dest)
+            else:
+                exec_ctx[k] = v
+        exec_raw = {{
+            k: " ".join(shlex.quote(_resolve_in(p)) for p in vals)
+            for k, vals in (stage_file_lists or {{}}).items()
+        }}
+        exec_script = _render_shell_script(shell_template, exec_ctx, raw_tokens=exec_raw)
+        run_cmd = ["bash", "-euo", "pipefail", "-c", exec_script]
+
+    print(f"[magnetar:{{stage_id}}:{{shard}}] $ {{shlex.join(logical_cmd)}}", flush=True)
     rc = 0
     try:
-        if not dry_run and cmd:
+        if not dry_run and run_cmd:
             env = {{**os.environ, "MAGNETAR_STAGE_TMP": str(stage_tmp), "MAGNETAR_OUT_DIR": str(out_dir)}}
-            proc = subprocess.run(cmd, env=env, check=False)
+            proc = subprocess.run(run_cmd, env=env, check=False)
             rc = proc.returncode
             if rc != 0:
                 raise RuntimeError(f"Stage {{stage_id}} (shard={{shard}}) exited with code {{rc}}")
@@ -1572,7 +1808,7 @@ def execute_stage_command(
         "stage_id": stage_id,
         "shard": shard,
         "fingerprint": fingerprint,
-        "command": cmd,
+        "command": logical_cmd,
         "dry_run": dry_run,
         "cached": False,
         "returncode": rc,
@@ -1591,26 +1827,21 @@ def main() -> None:
 '''
 
 
-def save_workflow_spec(spec: WorkflowSpec, path: str | Path) -> Path:
+def save_workflow_spec(spec: WorkflowSpec, path: str | Path, *, fmt: str | None = None) -> Path:
     out = Path(path).expanduser().resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(spec.to_dict(), indent=2) + "\n", encoding="utf-8")
+    use_yaml = (fmt or "").lower() in ("yaml", "yml") or (fmt is None and out.suffix.lower() in (".yaml", ".yml"))
+    if use_yaml:
+        out.write_text(dumps_yaml(spec.to_dict()), encoding="utf-8")
+    else:
+        out.write_text(json.dumps(spec.to_dict(), indent=2) + "\n", encoding="utf-8")
     return out
 
 
 def load_workflow_spec(path: str | Path) -> WorkflowSpec:
     p = Path(path).expanduser().resolve()
     text = p.read_text(encoding="utf-8")
-    if p.suffix.lower() in (".yaml", ".yml"):
-        try:
-            yaml_mod = importlib.import_module("yaml")
-        except ImportError as exc:
-            raise ImportError(
-                f"Loading YAML workflow {p.name} requires PyYAML (`pip install pyyaml`), or use JSON."
-            ) from exc
-        payload = yaml_mod.safe_load(text)
-    else:
-        payload = json.loads(text)
+    payload = loads_yaml(text) if p.suffix.lower() in (".yaml", ".yml") else json.loads(text)
     if not isinstance(payload, Mapping):
         raise TypeError(f"Expected JSON/YAML object in workflow spec {p}")
     return WorkflowSpec.from_dict(payload)
