@@ -23,7 +23,7 @@ import sys
 from collections.abc import Sequence
 
 from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, run_vaxrank
-from .compare import compare_pipeline_runs
+from .compare import benchmark_against_truth, compare_pipeline_runs
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
 from .doctor import run_doctor
 from .intake import intake_from_sources
@@ -101,6 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Plan, render, and optionally execute an magnetar pipeline via runplz or locally.",
     )
     p_run.add_argument("--manifest", default=None, help="Multi-modality PatientManifest JSON/YAML file.")
+    p_run.add_argument("--mirror", default=None, help="Named storage mirror defined in --manifest (e.g. 'r2' or 'gcp') to rewrite input URIs.")
     p_run.add_argument("--dna-modality", default=None, help="Select DNA modality from --manifest (e.g. illumina_wgs, pacbio_hifi_wgs, ont_wgs).")
     p_run.add_argument("--rna-modality", default=None, help="Select RNA modality from --manifest (e.g. illumina_bulk_rna, pacbio_hifi_scrna).")
     p_run.add_argument("--intake", nargs="+", default=None, metavar="SRC", help="Vendor PDF(s), manifest(s), dirs, or URIs to auto-classify.")
@@ -251,9 +252,11 @@ def build_parser() -> argparse.ArgumentParser:
     wf_sub = p_wf.add_subparsers(dest="workflow_command", metavar="ACTION")
     p_wf_build = wf_sub.add_parser("build", help="Compile a PatientManifest into workflow_spec.json and a multi-container runplz script.")
     p_wf_build.add_argument("--manifest", required=True, help="Path to a PatientManifest JSON/YAML file.")
+    p_wf_build.add_argument("--mirror", default=None, help="Named storage mirror defined in manifest (e.g. 'r2' for Cloudflare R2 or 'gcp' for GCS).")
     p_wf_build.add_argument("--output", "-o", required=True, help="Directory to write rendered workflow artifacts.")
     p_wf_build.add_argument("--backend", default="slurm", choices=list(VALID_BACKENDS))
     p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
+    p_wf_build.add_argument("--gpu-rna", action="store_true", help="Use Parabricks 4.6 GPU rna_fq2bam (STAR) when --gpu is enabled.")
     p_wf_build.add_argument("--gpu-model", default="L4", help="GPU model label when --gpu is enabled (default: L4).")
     p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
     p_wf_build.add_argument("--scrna-quantifier", default="simpleaf", choices=("simpleaf", "starsolo"), help="Illumina 10x scRNA quantifier (default: simpleaf; starsolo adds cellsnp-lite).")
@@ -313,6 +316,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sl.add_argument("--sample", default="patient", help="Patient / cohort identifier.")
     p_sl.add_argument("--cancer-type", default=None, help="Annotated cancer type (e.g. SKCM, LUAD, COAD); inferred from RNA if omitted.")
+    p_sl.add_argument("--specimen-type", default="tissue", help="Specimen type: tissue, cell_line (e.g. COLO829), pdx, organoid, liquid_biopsy.")
     p_sl.add_argument("--germline", action="append", default=None, metavar="LABEL=VCF", help="Germline/fingerprint VCF for swap checks (repeatable).")
     p_sl.add_argument("--somatic", action="append", default=None, metavar="LABEL=VCF", help="Per-assay somatic VCF for replicate/long-vs-short agreement & TiN check (repeatable).")
     p_sl.add_argument("--site", action="append", default=None, metavar="LABEL=VCF", help="Per-site or per-timepoint somatic VCF for clonal sharing & driver checks (repeatable).")
@@ -320,6 +324,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_sl.add_argument("--trufflepig", default=None, help="Trufflepig output dir or JSON (deconvolution, purity, cancer-type inference; therapy recs excluded).")
     p_sl.add_argument("--output-dir", "-o", default=None, help="Directory to write <sample>.sleuth_report.json and .md.")
     p_sl.add_argument("--json", dest="output_json", action="store_true")
+
+    # benchmark (score somatic SNV/indel or SV calls against a truth set like COLO829)
+    p_bm = sub.add_parser(
+        "benchmark",
+        help="Score called somatic SNV/indel or SV VCF against a benchmark truth set (e.g. COLO829 NYGC / Valle-Inclan).",
+    )
+    p_bm.add_argument("called_vcf", help="Called somatic SNV/indel or SV VCF (.vcf or .vcf.gz).")
+    p_bm.add_argument("truth_vcf", help="Reference truth-set VCF (.vcf or .vcf.gz).")
+    p_bm.add_argument("--regions-bed", default=None, help="Optional high-confidence BED regions to restrict evaluation.")
+    p_bm.add_argument("--sv", action="store_true", help="Evaluate structural variants with breakpoint slop tolerance.")
+    p_bm.add_argument("--slop-bp", type=int, default=500, help="Breakpoint tolerance in bp when --sv is set (default: 500).")
+    p_bm.add_argument("--label", default="called", help="Label for this benchmark run.")
+    p_bm.add_argument("--output-md", default=None, help="Optional path to write Markdown benchmark summary.")
+    p_bm.add_argument("--json", dest="output_json", action="store_true")
     return parser
 
 
@@ -559,6 +577,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     include_hifiasm_minisv=bool(args.hifiasm_minisv),
                     scrna_quantifier=args.scrna_quantifier,
                     vdj_caller=args.vdj_caller,
+                    mirror=args.mirror,
+                    use_parabricks_gpu_rna=bool(args.gpu_rna),
                 )
                 spec_path = save_workflow_spec(wf_spec, out_dir / "workflow_spec.json")
                 script_path = out_dir / f"{wf_spec.name}.py"
@@ -691,6 +711,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             report = run_holistic_sleuth(
                 sample=args.sample,
                 annotated_cancer_type=args.cancer_type,
+                specimen_type=args.specimen_type,
                 germline_vcfs=germ_map or None,
                 assay_somatic_vcfs=som_map or None,
                 site_vcfs=site_map or None,
@@ -708,11 +729,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(report.render_markdown())
         return 0
 
+    if args.command == "benchmark":
+        from pathlib import Path
+
+        try:
+            bm = benchmark_against_truth(
+                args.called_vcf,
+                args.truth_vcf,
+                truth_regions_bed=args.regions_bed,
+                is_sv=bool(args.sv),
+                slop_bp=args.slop_bp,
+                label=args.label,
+            )
+            if args.output_md:
+                md_p = Path(args.output_md).expanduser().resolve()
+                md_p.parent.mkdir(parents=True, exist_ok=True)
+                md_p.write_text(bm.render_markdown(), encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+
+        if args.output_json:
+            print(json.dumps(bm.to_dict(), indent=2))
+        else:
+            print(bm.render_markdown())
+        return 0
+
     if args.command == "run":
         merged_kwargs: dict = {}
         if args.manifest:
             try:
                 patient_manifest = load_patient_manifest(args.manifest)
+                if args.mirror:
+                    patient_manifest = patient_manifest.with_mirror(args.mirror)
                 projected = patient_manifest.to_pipeline_inputs(
                     dna_modality=args.dna_modality,
                     rna_modality=args.rna_modality,

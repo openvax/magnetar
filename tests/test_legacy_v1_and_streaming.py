@@ -90,8 +90,10 @@ def test_streaming_decisions_and_real_posix_fifo(tmp_path):
     p_mm2 = plan_streaming_for_stage("minimap2", ["gs://igi/pb.fq.gz"], stream_enabled=True)
     assert p_mm2.mode == "stream_fifo"
     p_star = plan_streaming_for_stage("star", ["gs://igi/rna.fq.gz"], stream_enabled=True)
-    assert p_star.mode == "staged_download"
-    assert "2-pass" in p_star.reason
+    assert p_star.mode == "stream_pass1_tee"
+    assert "Pass 1" in p_star.reason
+    p_hifi = plan_streaming_for_stage("hifiasm", ["gs://igi/norm.hifi.fq.gz"], stream_enabled=True)
+    assert p_hifi.mode == "staged_download"
 
     # Real POSIX FIFO streaming test: producer streams FASTQ text straight to consumer
     payload = "@r1\nACGTACGT\n+\nIIIIIIII\n"

@@ -124,7 +124,7 @@ def _needs_cloud_cli(plan: PipelinePlan) -> tuple[bool, bool]:
         plan.inputs.transcriptome_fasta,
         plan.inputs.annotation_gtf,
     ]
-    needs_s3 = any(bool(u and str(u).lower().startswith("s3://")) for u in all_uris)
+    needs_s3 = any(bool(u and str(u).lower().startswith(("s3://", "r2://"))) for u in all_uris)
     needs_gs = any(bool(u and str(u).lower().startswith("gs://")) for u in all_uris)
     return needs_s3, needs_gs
 
@@ -1629,8 +1629,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
 
     if "star" in tools:
         blocks.append('''
-    # --- Stage: STAR 2-pass chimeric RNA alignment -> --bam (Isovar + SV-RNA + Arriba) ---
-    if "star" in stages and rna_r1 is not None:
+    # --- Stage: STAR 2-pass chimeric RNA alignment (Pass 1 streams via tee-FIFO when remote) ---
+    if "star" in stages and (rna_r1 is not None or inputs.get("rna_fastq_1")):
         if stage_already_done("star"):
             rna_bam_path = stage_resumed_output("star", (".bam", ".cram")) or rna_bam_path
         else:
@@ -1659,21 +1659,72 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     star_idx = str(idx_dir)
                 star_out = out_dir / "star"
                 star_out.mkdir(exist_ok=True)
-                read_files = [str(rna_r1)] + ([str(rna_r2)] if rna_r2 is not None else [])
-                cmd = [
-                    star_bin, "--runThreadN", str(ncpu), "--genomeDir", str(star_idx),
-                    "--readFilesIn", *read_files, "--outFileNamePrefix", str(star_out / f"{sample}."),
-                    "--outSAMtype", "BAM", "SortedByCoordinate", "--twopassMode", "Basic",
-                    "--chimSegmentMin", "12", "--chimJunctionOverhangMin", "12",
-                    "--chimOutType", "WithinBAM", "SoftClip", "--chimOutJunctionFormat", "1",
-                    "--peOverlapNbasesMin", "10", "--peOverlapMMp", "0.1",
-                ]
-                if str(rna_r1).endswith(".gz"):
-                    cmd.extend(["--readFilesCommand", "zcat"])
-                run_cmd(cmd)
+                raw_rna_r1 = inputs.get("rna_fastq_1")
+                raw_rna_r2 = inputs.get("rna_fastq_2")
+                allow_stream = bool(inputs.get("stream_inputs", True))
+                star_input_mode = "local"
+                if rna_r1 is None and raw_rna_r1 and is_remote_uri(raw_rna_r1) and allow_stream:
+                    # Pass 1 streams immediately from cloud via POSIX FIFO while tee-caching to work_dir!
+                    pass1_dir = work_dir / "star_pass1"
+                    pass1_dir.mkdir(exist_ok=True)
+                    cached_r1 = work_dir / (Path(str(raw_rna_r1).split("?", 1)[0]).name or "rna_R1.fq.gz")
+                    cached_r2 = (
+                        work_dir / (Path(str(raw_rna_r2).split("?", 1)[0]).name or "rna_R2.fq.gz")
+                        if raw_rna_r2
+                        else None
+                    )
+                    with ExitStack() as stack:
+                        fifo_r1, _ = stack.enter_context(open_streamed_input(raw_rna_r1, work_dir, allow_stream=True, tee_to=cached_r1))
+                        p1_reads = [str(fifo_r1)]
+                        if raw_rna_r2 and cached_r2 is not None:
+                            fifo_r2, _ = stack.enter_context(open_streamed_input(raw_rna_r2, work_dir, allow_stream=True, tee_to=cached_r2))
+                            p1_reads.append(str(fifo_r2))
+                        p1_cmd = [
+                            star_bin, "--runThreadN", str(ncpu), "--genomeDir", str(star_idx),
+                            "--readFilesIn", *p1_reads, "--outFileNamePrefix", str(pass1_dir / f"{sample}.pass1."),
+                            "--outSAMtype", "None",
+                        ]
+                        if str(cached_r1).endswith(".gz"):
+                            p1_cmd.extend(["--readFilesCommand", "zcat"])
+                        run_cmd(p1_cmd)
+                    rna_r1 = cached_r1
+                    rna_r2 = cached_r2
+                    sj_tab = pass1_dir / f"{sample}.pass1.SJ.out.tab"
+                    read_files = [str(rna_r1)] + ([str(rna_r2)] if rna_r2 is not None else [])
+                    p2_cmd = [
+                        star_bin, "--runThreadN", str(ncpu), "--genomeDir", str(star_idx),
+                        "--readFilesIn", *read_files, "--outFileNamePrefix", str(star_out / f"{sample}."),
+                        "--outSAMtype", "BAM", "SortedByCoordinate",
+                        "--chimSegmentMin", "12", "--chimJunctionOverhangMin", "12",
+                        "--chimOutType", "WithinBAM", "SoftClip", "--chimOutJunctionFormat", "1",
+                        "--peOverlapNbasesMin", "10", "--peOverlapMMp", "0.1",
+                    ]
+                    if sj_tab.is_file():
+                        p2_cmd.extend(["--sjdbFileChrStartEnd", str(sj_tab)])
+                    if str(rna_r1).endswith(".gz"):
+                        p2_cmd.extend(["--readFilesCommand", "zcat"])
+                    run_cmd(p2_cmd)
+                    star_input_mode = "stream_pass1_tee"
+                else:
+                    if rna_r1 is None and raw_rna_r1:
+                        rna_r1 = fetch_local(raw_rna_r1, work_dir)
+                        rna_r2 = fetch_local(raw_rna_r2, work_dir) if raw_rna_r2 else None
+                        star_input_mode = "staged_download"
+                    read_files = [str(rna_r1)] + ([str(rna_r2)] if rna_r2 is not None else [])
+                    cmd = [
+                        star_bin, "--runThreadN", str(ncpu), "--genomeDir", str(star_idx),
+                        "--readFilesIn", *read_files, "--outFileNamePrefix", str(star_out / f"{sample}."),
+                        "--outSAMtype", "BAM", "SortedByCoordinate", "--twopassMode", "Basic",
+                        "--chimSegmentMin", "12", "--chimJunctionOverhangMin", "12",
+                        "--chimOutType", "WithinBAM", "SoftClip", "--chimOutJunctionFormat", "1",
+                        "--peOverlapNbasesMin", "10", "--peOverlapMMp", "0.1",
+                    ]
+                    if str(rna_r1).endswith(".gz"):
+                        cmd.extend(["--readFilesCommand", "zcat"])
+                    run_cmd(cmd)
                 rna_bam_path = star_out / f"{sample}.Aligned.sortedByCoord.out.bam"
                 run_cmd(["samtools", "index", "-@", str(ncpu), str(rna_bam_path)])
-                manifest["stages"]["star"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(rna_bam_path.relative_to(out_dir))]}
+                manifest["stages"]["star"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "input_mode": star_input_mode, "outputs": [str(rna_bam_path.relative_to(out_dir))]}
             except Exception as exc:
                 record_stage_error("star", exc)
 ''')
@@ -2452,7 +2503,24 @@ def normalize_ensembl_id(identifier: str) -> str:
 
 
 def is_remote_uri(value: str | None) -> bool:
-    return bool(value and str(value).lower().startswith(("http://", "https://", "ftp://", "s3://", "gs://")))
+    return bool(value and str(value).lower().startswith(("http://", "https://", "ftp://", "s3://", "r2://", "gs://")))
+
+
+def _s3_endpoint_for(url: str) -> str | None:
+    low = url.lower()
+    if low.startswith("r2://"):
+        for k in ("MAGNETAR_R2_ENDPOINT_URL", "R2_ENDPOINT_URL", "MAGNETAR_S3_ENDPOINT_URL", "AWS_ENDPOINT_URL"):
+            v = os.environ.get(k, "").strip()
+            if v:
+                return v
+        acct = (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or os.environ.get("R2_ACCOUNT_ID") or "").strip()
+        return f"https://{{acct}}.r2.cloudflarestorage.com" if acct else None
+    if low.startswith("s3://"):
+        for k in ("MAGNETAR_S3_ENDPOINT_URL", "AWS_ENDPOINT_URL"):
+            v = os.environ.get(k, "").strip()
+            if v:
+                return v
+    return None
 
 
 def download_file(url: str, dest: Path) -> Path:
@@ -2460,8 +2528,15 @@ def download_file(url: str, dest: Path) -> Path:
     if dest.exists() and dest.stat().st_size > 0:
         return dest
     low = url.lower()
-    if low.startswith("s3://"):
-        run_cmd(["aws", "s3", "cp", url, str(dest)])
+    if low.startswith("r2://"):
+        ep = _s3_endpoint_for(url)
+        if not ep:
+            raise RuntimeError(f"Cloudflare R2 URI {{url}} requires MAGNETAR_R2_ENDPOINT_URL, AWS_ENDPOINT_URL, or CLOUDFLARE_ACCOUNT_ID.")
+        run_cmd(["aws", "--endpoint-url", ep, "s3", "cp", "s3://" + url[5:], str(dest)])
+    elif low.startswith("s3://"):
+        ep = _s3_endpoint_for(url)
+        cmd = ["aws", "--endpoint-url", ep, "s3", "cp", url, str(dest)] if ep else ["aws", "s3", "cp", url, str(dest)]
+        run_cmd(cmd)
     elif low.startswith("gs://"):
         if shutil.which("gcloud"):
             run_cmd(["gcloud", "storage", "cp", url, str(dest)])
@@ -2490,8 +2565,8 @@ def fetch_local(src: str, work: Path) -> Path:
 
 
 @contextmanager
-def open_streamed_input(src: str, work: Path, *, allow_stream: bool = True):
-    """Yield a POSIX FIFO streaming remote S3/GCS/HTTP reads directly, or a local file path."""
+def open_streamed_input(src: str, work: Path, *, allow_stream: bool = True, tee_to: Path | None = None):
+    """Yield a POSIX FIFO streaming remote S3/R2/GCS/HTTP reads directly (with optional tee cache), or a local file path."""
     if not is_remote_uri(src):
         yield Path(src), "local"
         return
@@ -2499,8 +2574,14 @@ def open_streamed_input(src: str, work: Path, *, allow_stream: bool = True):
         yield fetch_local(src, work), "staged_download"
         return
     low = src.lower()
-    if low.startswith("s3://"):
-        stream_cmd = ["aws", "s3", "cp", src, "-"]
+    if low.startswith("r2://"):
+        ep = _s3_endpoint_for(src)
+        if not ep:
+            raise RuntimeError(f"Cloudflare R2 URI {{src}} requires MAGNETAR_R2_ENDPOINT_URL, AWS_ENDPOINT_URL, or CLOUDFLARE_ACCOUNT_ID.")
+        stream_cmd = ["aws", "--endpoint-url", ep, "s3", "cp", "s3://" + src[5:], "-"]
+    elif low.startswith("s3://"):
+        ep = _s3_endpoint_for(src)
+        stream_cmd = ["aws", "--endpoint-url", ep, "s3", "cp", src, "-"] if ep else ["aws", "s3", "cp", src, "-"]
     elif low.startswith("gs://"):
         stream_cmd = ["gcloud", "storage", "cat", src] if shutil.which("gcloud") else ["gsutil", "cat", src]
     elif low.startswith(("http://", "https://")):
@@ -2513,13 +2594,21 @@ def open_streamed_input(src: str, work: Path, *, allow_stream: bool = True):
     fifo_path = fifo_dir / f"stream{{ext}}"
     os.mkfifo(fifo_path)
     err_log = fifo_dir / "stream.stderr.log"
-    writer = f"{{shlex.join(stream_cmd)}} > {{shlex.quote(str(fifo_path))}}"
-    print(f"[magnetar] streaming {{src}} -> FIFO {{fifo_path.name}} (zero download wait)", flush=True)
+    tee_tmp: Path | None = None
+    if tee_to is not None:
+        tee_to.parent.mkdir(parents=True, exist_ok=True)
+        tee_tmp = tee_to.with_name(f"{{tee_to.name}}.part.{{os.getpid()}}")
+        writer = f"set -o pipefail; {{shlex.join(stream_cmd)}} | tee {{shlex.quote(str(tee_tmp))}} > {{shlex.quote(str(fifo_path))}}"
+        mode_tag = "stream_fifo_tee"
+    else:
+        writer = f"{{shlex.join(stream_cmd)}} > {{shlex.quote(str(fifo_path))}}"
+        mode_tag = "stream_fifo"
+    print(f"[magnetar] streaming {{src}} -> FIFO {{fifo_path.name}} ({{mode_tag}})", flush=True)
     with open(err_log, "wb") as err_fh:
         proc = subprocess.Popen(["bash", "-c", writer], stderr=err_fh)
         consumer_exc = None
         try:
-            yield fifo_path, "stream_fifo"
+            yield fifo_path, mode_tag
         except BaseException as exc:
             consumer_exc = exc
             if proc.poll() is None:
@@ -2533,15 +2622,29 @@ def open_streamed_input(src: str, work: Path, *, allow_stream: bool = True):
                 rc = proc.wait()
             stderr_msg = err_log.read_text(encoding="utf-8", errors="replace").strip() if err_log.is_file() else ""
             shutil.rmtree(fifo_dir, ignore_errors=True)
-            if consumer_exc is None and rc != 0:
-                raise RuntimeError(f"Streaming download failed (exit {{rc}}) for {{src}}: {{stderr_msg}}")
+            if consumer_exc is None and rc == 0:
+                if tee_tmp is not None and tee_to is not None and tee_tmp.is_file():
+                    os.replace(tee_tmp, tee_to)
+            else:
+                if tee_tmp is not None:
+                    tee_tmp.unlink(missing_ok=True)
+                if consumer_exc is None and rc != 0:
+                    raise RuntimeError(f"Streaming download failed (exit {{rc}}) for {{src}}: {{stderr_msg}}")
 
 
 def sync_outputs_to_cloud(out_dir: Path, output_meta: dict) -> dict:
     scheme = output_meta.get("scheme")
     target_uri = output_meta.get("raw")
+    if scheme == "r2" and target_uri:
+        ep = _s3_endpoint_for(target_uri)
+        if not ep:
+            raise RuntimeError(f"Cloudflare R2 output {{target_uri}} requires MAGNETAR_R2_ENDPOINT_URL, AWS_ENDPOINT_URL, or CLOUDFLARE_ACCOUNT_ID.")
+        run_cmd(["aws", "--endpoint-url", ep, "s3", "sync", str(out_dir), "s3://" + target_uri[5:]])
+        return {{"synced": True, "destination": target_uri}}
     if scheme == "s3" and target_uri:
-        run_cmd(["aws", "s3", "sync", str(out_dir), target_uri])
+        ep = _s3_endpoint_for(target_uri)
+        cmd = ["aws", "--endpoint-url", ep, "s3", "sync", str(out_dir), target_uri] if ep else ["aws", "s3", "sync", str(out_dir), target_uri]
+        run_cmd(cmd)
         return {{"synced": True, "destination": target_uri}}
     if scheme == "gs" and target_uri:
         if shutil.which("gcloud"):
@@ -3040,7 +3143,13 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
 
     rna_r1: Path | None = None
     rna_r2: Path | None = None
-    if any(t in stages for t in ("star", "star-fusion", "t1k-rna", "piscem", "oarfish", "kallisto", "salmon", "simpleaf", "starsolo")):
+    star_will_stream_rna = (
+        "star" in stages
+        and bool(inputs.get("rna_fastq_1"))
+        and is_remote_uri(inputs.get("rna_fastq_1"))
+        and bool(inputs.get("stream_inputs", True))
+    )
+    if not star_will_stream_rna and any(t in stages for t in ("star", "star-fusion", "t1k-rna", "piscem", "oarfish", "kallisto", "salmon", "simpleaf", "starsolo")):
         if inputs.get("rna_fastq_1") or inputs.get("rna_sra_url") or (rna_aln_src and "skera" not in stages and "isoseq" not in stages):
             rna_ref_fa: Path | None = None
             if (
@@ -3054,7 +3163,7 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
 
     cdna_fa: Path | None = None
     tx_to_gene: dict[str, tuple[str, str]] = {{}}
-    if any(t in stages for t in ("piscem", "oarfish", "kallisto", "salmon")) and (rna_r1 is not None or "isoseq" in stages):
+    if any(t in stages for t in ("piscem", "oarfish", "kallisto", "salmon")) and (rna_r1 is not None or star_will_stream_rna or "isoseq" in stages):
         custom_cdna = inputs.get("transcriptome_fasta")
         if custom_cdna:
             cdna_fa = fetch_local(custom_cdna, work_dir)
