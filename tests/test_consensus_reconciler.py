@@ -255,3 +255,38 @@ def test_cli_consensus_and_assemble_reconcile_vcfs(tmp_path, capsys):
     assembled_2 = assemble_vaxrank_inputs(run_out, sample="PT9", reconcile_multi_assay=True)
     assert assembled_2.vcf_paths == assembled.vcf_paths
     assert assembled_2.sv_vcf_path == assembled.sv_vcf_path
+
+
+def test_sv_reconcile_and_benchmark_normalize_chr_prefixes_and_hartwig_bnd_dels(tmp_path):
+    """Real COLO829 regression: Hartwig unprefixed contigs (X/14) + BND-encoded DELs match chrX/chr14 ONT SVs."""
+    from magnetar.compare import benchmark_against_truth
+
+    ont_sv = tmp_path / "ont_sv.vcf"
+    ont_sv.write_text(
+        _vcf_text(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+            "chrX\t34041665\tONT_DEL1\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=34044590;SVLEN=-2925",
+            "chr1\t33053495\tONT_BND1\tA\tAAA[CHR6:2919923[\t.\tPASS\tSVTYPE=BND",
+        ),
+        encoding="utf-8",
+    )
+    hartwig_sv = tmp_path / "hartwig_sv.vcf"
+    hartwig_sv.write_text(
+        _vcf_text(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO",
+            "X\t34041661\ttruth_68_1\tC\tC[X:34044588[\t.\tPASS\tSVLEN=2927;SVTYPE=DEL",
+            "1\t33053500\ttruth_bnd_1\tA\tA[6:2919930[\t.\tPASS\tSVLEN=0;SVTYPE=BND",
+        ),
+        encoding="utf-8",
+    )
+    sv_cons = reconcile_sv_vcfs({"ONT_SV": ont_sv, "HARTWIG_ILMN": hartwig_sv}, tmp_path / "sv_cons.vcf")
+    assert sv_cons.total_events == 2
+    assert sv_cons.multi_platform_events == 2
+
+    bench = benchmark_against_truth(ont_sv, hartwig_sv, is_sv=True, label="COLO829_SV")
+    assert bench.tp == 2
+    assert bench.fp == 0
+    assert bench.fn == 0
+    assert bench.f1 == 1.0

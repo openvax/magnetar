@@ -513,6 +513,20 @@ class ConsensusSVSummary:
         }
 
 
+def canonical_chrom(chrom: str | None) -> str:
+    """Normalize contig names across ``1``/``X``/``MT``/``CHR6``/``chr6`` for cross-caller matching."""
+    raw = str(chrom or "").strip()
+    if not raw:
+        return ""
+    body = raw[3:] if raw.lower().startswith("chr") else raw
+    up = body.upper()
+    if up in ("M", "MT"):
+        return "chrM"
+    if up in ("X", "Y") or up.isdigit():
+        return f"chr{up}"
+    return f"chr{body}" if raw.lower().startswith("chr") else raw
+
+
 def _infer_sv_fields(chrom: str, pos: int, ref: str, alt: str, info_map: dict[str, str]) -> tuple[str, int | None, int | None, str | None, int | None]:
     svtype = (info_map.get("SVTYPE") or "").upper()
     mate_chrom: str | None = None
@@ -538,6 +552,15 @@ def _infer_sv_fields(chrom: str, pos: int, ref: str, alt: str, info_map: dict[st
 
     end = _safe_int(info_map.get("END"))
     svlen = _safe_int(info_map.get("SVLEN"))
+    if (
+        end is None
+        and mate_chrom is not None
+        and mate_pos is not None
+        and svtype in ("DEL", "DUP", "INV")
+        and canonical_chrom(mate_chrom) == canonical_chrom(chrom)
+        and mate_pos >= pos
+    ):
+        end = mate_pos
     if svlen is None and end is not None and svtype != "BND":
         svlen = abs(end - pos)
     elif svlen is not None:
@@ -551,13 +574,13 @@ def _infer_sv_fields(chrom: str, pos: int, ref: str, alt: str, info_map: dict[st
 
 
 def _svs_match(a: AssaySVCall, b: AssaySVCall, slop_bp: int, size_ratio_tol: float) -> bool:
-    if a.chrom != b.chrom or a.svtype != b.svtype:
+    if canonical_chrom(a.chrom) != canonical_chrom(b.chrom) or a.svtype != b.svtype:
         return False
     if abs(a.pos - b.pos) > slop_bp:
         return False
     if a.svtype == "BND":
         if a.mate_chrom and b.mate_chrom:
-            if a.mate_chrom != b.mate_chrom:
+            if canonical_chrom(a.mate_chrom) != canonical_chrom(b.mate_chrom):
                 return False
             if a.mate_pos is not None and b.mate_pos is not None and abs(a.mate_pos - b.mate_pos) > slop_bp:
                 return False

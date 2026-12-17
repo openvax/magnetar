@@ -621,14 +621,37 @@ def _load_somatic_records(
             norm_vals = cols[9 + normal_idx].split(":") if (normal_idx is not None and len(cols) > 9 + normal_idx) else []
 
             gene = (info_map.get("GENE") or info_map.get("SYMBOL") or "").strip().upper()
-            if not gene and "ANN" in info_map:
-                ann_parts = info_map["ANN"].split(",")[0].split("|")
-                if len(ann_parts) > 3 and ann_parts[3].strip():
-                    gene = ann_parts[3].strip().upper()
-            elif not gene and "CSQ" in info_map:
-                csq_parts = info_map["CSQ"].split(",")[0].split("|")
-                if len(csq_parts) > 3 and csq_parts[3].strip():
-                    gene = csq_parts[3].strip().upper()
+            impact: str | None = None
+            if "ANN" in info_map:
+                # SnpEff ANN: Allele|Annotation|Impact|Gene_Name|...
+                for ann_entry in info_map["ANN"].split(","):
+                    ann_parts = ann_entry.split("|")
+                    if len(ann_parts) > 3:
+                        imp = ann_parts[2].strip().upper()
+                        g_cand = ann_parts[3].strip().upper()
+                        if imp in ("HIGH", "MODERATE") and g_cand:
+                            gene = g_cand
+                            impact = imp
+                            break
+                        if not gene and g_cand:
+                            gene = g_cand
+                        if impact is None and imp:
+                            impact = imp
+            elif "CSQ" in info_map:
+                # VEP CSQ: Allele|Consequence|IMPACT|SYMBOL|...
+                for csq_entry in info_map["CSQ"].split(","):
+                    csq_parts = csq_entry.split("|")
+                    if len(csq_parts) > 3:
+                        imp = csq_parts[2].strip().upper()
+                        g_cand = csq_parts[3].strip().upper()
+                        if imp in ("HIGH", "MODERATE") and g_cand:
+                            gene = g_cand
+                            impact = imp
+                            break
+                        if not gene and g_cand:
+                            gene = g_cand
+                        if impact is None and imp:
+                            impact = imp
 
             for alt_idx, alt in enumerate(cols[4].split(",")):
                 if not alt or alt == ".":
@@ -643,11 +666,14 @@ def _load_somatic_records(
                 hotspot = KNOWN_GRCH38_HOTSPOTS.get(key)
                 if not gene and hotspot is not None:
                     gene = hotspot[0]
+                is_coding_or_hotspot = hotspot is not None or impact in (None, "HIGH", "MODERATE")
                 calls[key] = {
                     "vaf": t_vaf,
                     "dp": t_dp,
                     "normal_vaf": n_vaf,
                     "gene": gene or None,
+                    "impact": impact,
+                    "is_coding_or_hotspot": is_coding_or_hotspot,
                     "hotspot": hotspot[1] if hotspot else None,
                 }
     return calls, tin_normal_vafs
@@ -779,7 +805,7 @@ def analyze_multisite_clonality(
     for k, sl in sorted(presence.items()):
         meta = meta_by_key[k]
         gene = meta.get("gene")
-        if gene and gene in panels.pan_cancer_driver_genes:
+        if gene and gene in panels.pan_cancer_driver_genes and meta.get("is_coding_or_hotspot", True):
             vafs = {s: by_site[s][k]["vaf"] for s in sl if by_site[s][k]["vaf"] is not None}
             entry = {
                 "gene": gene,
@@ -932,19 +958,60 @@ def load_trufflepig_sleuthing_summary(trufflepig_path: str | Path) -> dict[str, 
     }
 
 
-def _load_symbol_tpm(tsv_path: Path) -> dict[str, float]:
-    sym_tpm: dict[str, float] = {}
+def _load_ensembl_to_symbol_map(*, pirlygenes_mod: Any = None) -> dict[str, str]:
+    """Load an Ensembl gene ID -> uppercase gene symbol lookup table from ``pirlygenes`` when installed."""
+    mod = pirlygenes_mod
+    if mod is None:
+        try:
+            mod = importlib.import_module("pirlygenes")
+        except ImportError:
+            return {}
+    get_data_fn = getattr(mod, "get_data", None)
+    if not callable(get_data_fn):
+        return {}
+    mapping: dict[str, str] = {}
+    try:
+        try:
+            df = get_data_fn("canonical-gene-reference", copy=False)
+        except TypeError:
+            df = get_data_fn("canonical-gene-reference")
+        for row in _iter_table_rows(df):
+            eid = str(row.get("ensembl_gene_id") or row.get("Ensembl_Gene_ID") or "").strip().upper().split(".")[0]
+            sym = str(row.get("symbol") or row.get("Symbol") or "").strip().upper()
+            if eid and sym:
+                mapping[eid] = sym
+    except _PIRLYGENES_LOOKUP_ERRORS as exc:
+        logger.debug("pirlygenes canonical-gene-reference lookup unavailable: %s", exc)
+    return mapping
+
+
+def _load_symbol_tpm(tsv_path: Path, *, ensg_to_symbol: Mapping[str, str] | None = None) -> dict[str, float]:
+    raw_rows: list[tuple[str, float]] = []
+    has_ensg = False
     with open(tsv_path, encoding="utf-8") as fh:
         for row in csv.DictReader(fh, delimiter="\t"):
-            sym = (row.get("gene_symbol") or row.get("symbol") or row.get("gene_id") or "").strip().upper()
+            raw_sym = (row.get("gene_symbol") or row.get("symbol") or "").strip().upper()
+            raw_gid = (row.get("gene_id") or "").strip().upper()
+            key = raw_sym or raw_gid
             raw_v = row.get("tpm") or row.get("TPM")
-            if not sym or raw_v is None:
+            if not key or raw_v is None:
                 continue
             try:
                 val = float(raw_v)
             except ValueError:
                 continue
-            sym_tpm[sym] = max(sym_tpm.get(sym, 0.0), val)
+            if not raw_sym and key.startswith("ENSG"):
+                has_ensg = True
+            raw_rows.append((key, val))
+
+    id_map = ensg_to_symbol if ensg_to_symbol is not None else (_load_ensembl_to_symbol_map() if has_ensg else {})
+    sym_tpm: dict[str, float] = {}
+    for key, val in raw_rows:
+        target = key
+        if key.startswith("ENSG"):
+            base_id = key.split(".")[0]
+            target = id_map.get(base_id, base_id)
+        sym_tpm[target] = max(sym_tpm.get(target, 0.0), val)
     return sym_tpm
 
 
@@ -986,8 +1053,14 @@ def sleuth_bulk_rna(
         ranked = sorted(lineage_scores.items(), key=lambda kv: kv[1]["score_log2_tpm"], reverse=True)
         top_ct, top_info = ranked[0]
         second_score = ranked[1][1]["score_log2_tpm"] if len(ranked) > 1 else 0.0
+        # Infer cancer type cleanly: either unambiguous top hit, or annotated cancer type
+        # strongly expressed within its lineage family (e.g. SKCM alongside UVM/SARC_MMNST).
         if top_info["score_log2_tpm"] >= 2.5 and (top_info["score_log2_tpm"] - second_score) >= 0.75:
             marker_inferred_ct = top_ct
+        elif ann_ct and ann_ct in lineage_scores:
+            ann_score = lineage_scores[ann_ct]["score_log2_tpm"]
+            if ann_score >= 4.0 and (top_info["score_log2_tpm"] - ann_score) <= 1.0:
+                marker_inferred_ct = ann_ct
 
         imm_sc, imm_hits = _panel_log2_score(sym_tpm, panels.immune_markers)
         str_sc, str_hits = _panel_log2_score(sym_tpm, panels.stromal_markers)
@@ -1272,8 +1345,10 @@ def run_holistic_sleuth(
         all_findings.extend(swap_findings)
 
     if assay_somatic_vcfs:
-        rep_rows, rep_findings, _ = check_replicate_agreement(assay_somatic_vcfs)
+        rep_rows, rep_findings, loaded_assays = check_replicate_agreement(assay_somatic_vcfs)
         all_findings.extend(rep_findings)
+    else:
+        loaded_assays = {}
 
     if site_vcfs:
         clonality_summary, cl_findings = analyze_multisite_clonality(
@@ -1282,6 +1357,75 @@ def run_holistic_sleuth(
             gene_panels=panels,
         )
         all_findings.extend(cl_findings)
+    elif loaded_assays:
+        # Single-site / multi-assay somatic driver, hotspot, and immune-escape audit
+        merged_meta: dict[tuple[str, int, str, str], dict[str, Any]] = {}
+        merged_assays: dict[tuple[str, int, str, str], list[str]] = defaultdict(list)
+        for assay_label in sorted(loaded_assays):
+            for k, meta in loaded_assays[assay_label].items():
+                merged_assays[k].append(assay_label)
+                prev_m = merged_meta.get(k)
+                if (
+                    prev_m is None
+                    or (prev_m["gene"] is None and meta["gene"] is not None)
+                    or (not prev_m.get("is_coding_or_hotspot", True) and meta.get("is_coding_or_hotspot", True))
+                ):
+                    merged_meta[k] = meta
+        drivers_found: list[dict[str, Any]] = []
+        immune_escape_hits: list[dict[str, Any]] = []
+        for k, meta in sorted(merged_meta.items()):
+            gene = meta.get("gene")
+            if gene and gene in panels.pan_cancer_driver_genes and meta.get("is_coding_or_hotspot", True):
+                entry = {
+                    "gene": gene,
+                    "hotspot": meta.get("hotspot"),
+                    "variant": f"{k[0]}:{k[1]}:{k[2]}>{k[3]}",
+                    "clonality": "detected",
+                    "sites": merged_assays[k],
+                    "vafs": {
+                        a: loaded_assays[a][k]["vaf"]
+                        for a in merged_assays[k]
+                        if loaded_assays[a][k]["vaf"] is not None
+                    },
+                }
+                drivers_found.append(entry)
+                if gene in panels.immune_escape_genes:
+                    immune_escape_hits.append(entry)
+        if immune_escape_hits:
+            genes_s = ", ".join(sorted({d["gene"] for d in immune_escape_hits}))
+            all_findings.append(
+                SleuthFinding(
+                    severity="WARN",
+                    category="immune_escape",
+                    code="IMMUNE_ESCAPE_DRIVER_MUTATED",
+                    summary=f"Somatic mutation(s) detected in antigen-presentation / IFN-γ pathway gene(s): {genes_s}.",
+                    detail="Verify HLA/APM expression and clonal status before prioritizing vaccine targets.",
+                )
+            )
+        if resolved_ct and drivers_found:
+            expected = panels.cancer_type_expected_drivers.get(resolved_ct)
+            if expected:
+                matched = sorted({d["gene"] for d in drivers_found if d["gene"] in expected})
+                if matched:
+                    all_findings.append(
+                        SleuthFinding(
+                            severity="PASS",
+                            category="driver_concordance",
+                            code="EXPECTED_DRIVERS_PRESENT",
+                            summary=f"Canonical {resolved_ct} driver(s) detected: {', '.join(matched)}.",
+                        )
+                    )
+        clonality_summary = {
+            "sites": ["primary"],
+            "per_site_counts": {"primary": len(merged_meta)},
+            "total_unique_mutations": len(merged_meta),
+            "truncal_count": len(merged_meta),
+            "branch_count": 0,
+            "private_count": 0,
+            "truncal_fraction": 1.0 if merged_meta else 0.0,
+            "drivers_detected": drivers_found,
+            "immune_escape_hits": immune_escape_hits,
+        }
 
     if gene_expression_tsv is not None or trufflepig_path is not None:
         rna_summary, rna_findings = sleuth_bulk_rna(

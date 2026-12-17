@@ -364,3 +364,86 @@ def test_pirlygenes_gene_list_integration_and_provenance(tmp_path):
     assert any(f.code == "HIGH_GLOBIN_BLOOD_CONTENT" for f in rep.findings)
     md = rep.render_markdown()
     assert "pirlygenes (v5.19.0)" in md
+
+
+def test_sleuth_filters_intronic_ann_passengers_and_maps_ensg_tpm_and_lineage_family(tmp_path):
+    """Real WGS/CCLE regressions: ENSG-only TPM tables, melanocytic lineage family tie, and MODIFIER ANN filtering."""
+    from magnetar.sleuth import SleuthGenePanels, _load_symbol_tpm
+
+    # 1. ENSG-only TPM table resolves via mapping (stripping .N versions)
+    ensg_tsv = tmp_path / "ccle.tpm.tsv"
+    ensg_tsv.write_text(
+        _lines(
+            "gene_id\ttpm",
+            "ENSG00000120215.10\t210.0",
+            "ENSG00000185664\t215.0",
+            "ENSG00000077498\t750.0",
+            "ENSG00000080166\t480.0",
+            "ENSG00000187098\t80.0",
+        ),
+        encoding="utf-8",
+    )
+    mapped = _load_symbol_tpm(
+        ensg_tsv,
+        ensg_to_symbol={
+            "ENSG00000120215": "MLANA",
+            "ENSG00000185664": "PMEL",
+            "ENSG00000077498": "TYR",
+            "ENSG00000080166": "DCT",
+            "ENSG00000187098": "MITF",
+        },
+    )
+    assert mapped["MLANA"] == 210.0
+    assert mapped["TYR"] == 750.0
+
+    # 2. Intronic MODIFIER UV passengers in JAK1 do not trigger false immune-escape warnings,
+    #    while coding BRAF V600E + CDKN2A frameshift are detected even on single-site assay_somatic_vcfs.
+    wgs_vcf = tmp_path / "colo_wgs.vcf"
+    wgs_vcf.write_text(
+        _lines(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tT",
+            "chr1\t64973893\t.\tG\tA\t.\tPASS\tANN=A|intron_variant|MODIFIER|JAK1|ENSG00000162434\tGT:AF:DP\t0/1:0.95:60",
+            "chr7\t140753336\t.\tA\tT\t.\tPASS\tANN=T|missense_variant|MODERATE|BRAF|ENSG00000157764\tGT:AF:DP\t0/1:0.74:70",
+            "chr9\t21971154\t.\tCCG\tC\t.\tPASS\tANN=C|frameshift_variant|HIGH|CDKN2A|ENSG00000147889\tGT:AF:DP\t0/1:0.96:50",
+        ),
+        encoding="utf-8",
+    )
+    sym_expr = tmp_path / "colo_sym.tsv"
+    sym_expr.write_text(
+        _lines(
+            "gene_symbol\ttpm",
+            "MLANA\t210.0",
+            "PMEL\t215.0",
+            "TYR\t750.0",
+            "DCT\t480.0",
+            "MITF\t80.0",
+            "SOX10\t305.0",
+        ),
+        encoding="utf-8",
+    )
+    # Two closely tied melanocytic panels (UVM slightly above SKCM) should still confirm annotated SKCM!
+    mel_panels = SleuthGenePanels(
+        source="pirlygenes",
+        lineage_panels={
+            "UVM": ("MLANA", "PMEL", "TYR", "DCT", "MITF", "SOX10"),
+            "SKCM": ("MLANA", "PMEL", "TYR", "DCT", "MITF"),
+            "LUAD": ("NKX2-1", "NAPSA", "SFTPB"),
+        },
+    )
+    rep = run_holistic_sleuth(
+        sample="COLO829",
+        annotated_cancer_type="SKCM",
+        specimen_type="cell_line",
+        normal_specimen_type="lcl",
+        assay_somatic_vcfs={"ont_wgs": wgs_vcf},
+        gene_expression_tsv=sym_expr,
+        gene_panels=mel_panels,
+    )
+    assert rep.verdict == "PASS"
+    assert rep.inferred_cancer_type == "SKCM"
+    assert any(f.code == "CANCER_TYPE_CONFIRMED" for f in rep.findings)
+    assert any(f.code == "EXPECTED_DRIVERS_PRESENT" and "BRAF" in f.summary and "CDKN2A" in f.summary for f in rep.findings)
+    assert not any(f.code == "IMMUNE_ESCAPE_DRIVER_MUTATED" for f in rep.findings)
+    drv_genes = [d["gene"] for d in rep.multisite_clonality["drivers_detected"]]
+    assert drv_genes == ["BRAF", "CDKN2A"]
