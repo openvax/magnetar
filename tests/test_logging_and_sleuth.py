@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 from magnetar import (
     ARTIFACT_MANIFEST_SCHEMA,
@@ -25,7 +26,9 @@ from magnetar import (
     check_replicate_agreement,
     check_sample_swaps,
     inventory_artifacts,
+    load_sleuth_gene_panels,
     load_trufflepig_sleuthing_summary,
+    resolve_cancer_type_code,
     run_holistic_sleuth,
     sleuth_bulk_rna,
 )
@@ -250,3 +253,114 @@ def test_bulk_rna_lineage_trufflepig_deconvolution_and_sleuth_cli(tmp_path, caps
     # 3. Correctly annotated SKCM confirms cancer type
     rep_ok = run_holistic_sleuth(sample="PT_MEL", annotated_cancer_type="SKCM", gene_expression_tsv=expr, trufflepig_path=tp_dir)
     assert any(f.code == "CANCER_TYPE_CONFIRMED" for f in rep_ok.findings)
+
+
+def test_pirlygenes_gene_list_integration_and_provenance(tmp_path):
+    """Verify magnetar sleuth pulls every gene list from pirlygenes when available."""
+
+    def _fake_tme(cell_type=None):
+        table = {
+            "T_cell": {"CD3D", "CD3E", "CD8A", "CD4"},
+            "B_cell": {"CD19", "MS4A1"},
+            "myeloid": {"CD14", "CD68"},
+            "fibroblast": {"COL1A1", "FAP", "DCN"},
+            "endothelial": {"PECAM1", "VWF"},
+        }
+        return table.get(cell_type, set())
+
+    def _fake_get_data(name):
+        if name == "gene-sets":
+            return [
+                {"Symbol": "HLA-A", "Category": "MHC1_presentation"},
+                {"Symbol": "B2M", "Category": "MHC1_presentation"},
+                {"Symbol": "TAP1", "Category": "MHC1_presentation"},
+                {"Symbol": "NLRC5", "Category": "MHC1_presentation"},
+                {"Symbol": "JAK1", "Category": "Interferon_response"},
+                {"Symbol": "STAT1", "Category": "Interferon_response"},
+                {"Symbol": "IFNGR1", "Category": "Interferon_response"},
+                {"Symbol": "CTNNB1", "Category": "Oncogenes"},
+                {"Symbol": "TP53", "Category": "Tumor_suppressors"},
+            ]
+        if name == "cancer-type-genes":
+            return [
+                {"Symbol": "CTNNB1", "Cancer_Type": "ACC", "Role": "driver"},
+                {"Symbol": "TP53", "Cancer_Type": "ACC", "Role": "suppressor"},
+                {"Symbol": "ZNRF3", "Cancer_Type": "ACC", "Role": "suppressor"},
+            ]
+        return []
+
+    fake_pg = SimpleNamespace(
+        __version__="5.19.0",
+        lineage_genes_by_cancer_type=lambda direction="high": {
+            "ACC": ["CYP11B1", "CYP11B2", "CYP21A2", "NR5A1", "STAR"],
+            "LIHC": ["AFP", "ALB", "APOB", "CYP3A4", "F2", "HNF4A"],
+            "SKCM": ["MLANA", "PMEL", "TYR", "SOX10"],
+        },
+        tme_marker_gene_names=_fake_tme,
+        hemoglobin_gene_symbols=lambda: {"HBA1", "HBA2", "HBB", "HBD"},
+        get_data=_fake_get_data,
+        gene_sets_cancer=SimpleNamespace(
+            resolve_cancer_type=lambda raw, strict=True: {
+                "adrenocortical": "ACC",
+                "melanoma": "SKCM",
+            }.get(str(raw).lower(), str(raw).upper())
+        ),
+    )
+
+    assert resolve_cancer_type_code("adrenocortical", pirlygenes_mod=fake_pg) == "ACC"
+    panels = load_sleuth_gene_panels(pirlygenes_mod=fake_pg)
+    assert panels.source == "pirlygenes"
+    assert panels.pirlygenes_version == "5.19.0"
+    assert "ACC" in panels.lineage_panels
+    assert "AFP" not in panels.liver_background_markers
+    assert "ALB" in panels.liver_background_markers
+    assert "HBD" in panels.blood_background_markers
+    assert "STAT1" in panels.immune_escape_genes
+    assert "ZNRF3" in panels.cancer_type_expected_drivers["ACC"]
+    assert panels.panel_sources["lineage_panels"] == "pirlygenes:lineage_genes_by_cancer_type"
+    assert panels.panel_sources["cancer_type_expected_drivers"] == "pirlygenes:cancer-type-genes"
+
+    # End-to-end ACC sample using pirlygenes panels (not present in minimal builtin fallback)
+    acc_expr = tmp_path / "acc_expr.tsv"
+    acc_expr.write_text(
+        _lines(
+            "gene_id\tgene_symbol\ttpm",
+            "ENSG1\tCYP11B1\t250.0",
+            "ENSG2\tCYP11B2\t190.0",
+            "ENSG3\tCYP21A2\t310.0",
+            "ENSG4\tNR5A1\t140.0",
+            "ENSG5\tSTAR\t280.0",
+            "ENSG6\tHBB\t500.0",
+            "ENSG7\tHBA1\t420.0",
+            "ENSG8\tHBA2\t410.0",
+            "ENSG9\tHBD\t260.0",
+        ),
+        encoding="utf-8",
+    )
+    acc_vcf = tmp_path / "acc_primary.vcf"
+    acc_vcf.write_text(
+        _lines(
+            "##fileformat=VCFv4.2",
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tT",
+            "chr22\t29280000\t.\tC\tT\t.\tPASS\tGENE=ZNRF3\tGT:AF:DP\t0/1:0.45:80",
+            "chr2\t191840000\t.\tG\tA\t.\tPASS\tGENE=STAT1\tGT:AF:DP\t0/1:0.32:70",
+        ),
+        encoding="utf-8",
+    )
+
+    rep = run_holistic_sleuth(
+        sample="PT_ACC",
+        annotated_cancer_type="ACC",
+        site_vcfs={"primary": acc_vcf},
+        gene_expression_tsv=acc_expr,
+        gene_panels=panels,
+    )
+    assert rep.inferred_cancer_type == "ACC"
+    assert rep.gene_list_metadata["source"] == "pirlygenes"
+    assert rep.gene_list_metadata["pirlygenes_version"] == "5.19.0"
+    assert any(f.code == "CANCER_TYPE_CONFIRMED" for f in rep.findings)
+    assert any(f.code == "EXPECTED_DRIVERS_PRESENT" and "ZNRF3" in f.summary for f in rep.findings)
+    assert any(f.code == "IMMUNE_ESCAPE_DRIVER_MUTATED" and "STAT1" in f.summary for f in rep.findings)
+    assert any(f.code == "HIGH_GLOBIN_BLOOD_CONTENT" for f in rep.findings)
+    md = rep.render_markdown()
+    assert "pirlygenes (v5.19.0)" in md

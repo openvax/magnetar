@@ -26,11 +26,13 @@ high-signal scientific sanity checks across a patient's full sample set:
 from __future__ import annotations
 
 import csv
+import importlib
 import json
+import logging
 import math
 import statistics
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,6 +45,9 @@ from .consensus import (
     _pick_tumor_sample_index,
     normalize_allele,
 )
+
+logger = logging.getLogger(__name__)
+_PIRLYGENES_LOOKUP_ERRORS = (AttributeError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError)
 
 SLEUTH_REPORT_SCHEMA = "magnetar.sleuth_report.v1"
 
@@ -118,6 +123,318 @@ _THERAPY_KEYS_TO_STRIP = frozenset(
         "recommended_therapies",
     }
 )
+
+_DRIVER_ROLES = frozenset({"driver", "suppressor", "repair", "fusion", "subtype", "oncogene"})
+_PAN_CANCER_GENE_SET_CATEGORIES = frozenset({"Oncogenes", "Tumor_suppressors", "DNA_repair", "Growth_receptors"})
+
+
+@dataclass(frozen=True)
+class SleuthGenePanels:
+    """Resolved gene panels for ``magnetar sleuth``, sourced from ``pirlygenes`` when installed.
+
+    Keeping ``magnetar`` core stdlib-only means ``pirlygenes`` is imported lazily via
+    :func:`load_sleuth_gene_panels`; every panel records its provenance in ``panel_sources``.
+    """
+
+    source: str  # "pirlygenes" | "builtin_fallback"
+    pirlygenes_version: str | None = None
+    lineage_panels: dict[str, tuple[str, ...]] = field(default_factory=lambda: dict(LINEAGE_MARKER_PANELS))
+    immune_markers: tuple[str, ...] = IMMUNE_MARKERS
+    stromal_markers: tuple[str, ...] = STROMAL_MARKERS
+    apm_class_i_markers: tuple[str, ...] = APM_CLASS_I_MARKERS
+    liver_background_markers: tuple[str, ...] = LIVER_BACKGROUND_MARKERS
+    blood_background_markers: tuple[str, ...] = BLOOD_BACKGROUND_MARKERS
+    immune_escape_genes: frozenset[str] = IMMUNE_ESCAPE_GENES
+    cancer_type_expected_drivers: dict[str, frozenset[str]] = field(
+        default_factory=lambda: dict(CANCER_TYPE_EXPECTED_DRIVERS)
+    )
+    pan_cancer_driver_genes: frozenset[str] = PAN_CANCER_DRIVER_GENES
+    panel_sources: dict[str, str] = field(default_factory=dict)
+
+    def metadata(self) -> dict[str, Any]:
+        return {
+            "source": self.source,
+            "pirlygenes_version": self.pirlygenes_version,
+            "n_lineage_cancer_types": len(self.lineage_panels),
+            "n_driver_cancer_types": len(self.cancer_type_expected_drivers),
+            "n_pan_cancer_drivers": len(self.pan_cancer_driver_genes),
+            "n_immune_escape_genes": len(self.immune_escape_genes),
+            "panel_sources": dict(self.panel_sources),
+        }
+
+
+def _clean_symbols(raw: Iterable[Any]) -> tuple[str, ...]:
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for item in raw:
+        sym = str(item or "").strip().upper()
+        if sym and sym != "NAN" and sym not in seen_set:
+            seen_set.add(sym)
+            seen.append(sym)
+    return tuple(seen)
+
+
+def _iter_table_rows(table: Any) -> list[dict[str, Any]]:
+    """Duck-typed row iterator supporting pandas DataFrames and lightweight list/dict stubs."""
+    if table is None:
+        return []
+    if isinstance(table, list):
+        return [dict(r) for r in table if isinstance(r, Mapping)]
+    to_dict = getattr(table, "to_dict", None)
+    if callable(to_dict):
+        try:
+            records = to_dict(orient="records")
+            if isinstance(records, list):
+                return [dict(r) for r in records if isinstance(r, Mapping)]
+        except TypeError:
+            pass
+    iterrows = getattr(table, "iterrows", None)
+    if callable(iterrows):
+        rows_out: list[dict[str, Any]] = []
+        for item in iterrows():
+            if isinstance(item, tuple) and len(item) == 2:
+                _, row = item
+                if isinstance(row, Mapping):
+                    rows_out.append(dict(row))
+                elif hasattr(row, "to_dict"):
+                    rows_out.append(dict(row.to_dict()))
+        return rows_out
+    return []
+
+
+def resolve_cancer_type_code(
+    cancer_type: str | None,
+    *,
+    pirlygenes_mod: Any = None,
+) -> str | None:
+    """Resolve a cancer type alias/name to its canonical code via ``pirlygenes`` when installed."""
+    if cancer_type is None:
+        return None
+    raw = str(cancer_type).strip()
+    if not raw:
+        return None
+    mod = pirlygenes_mod
+    if mod is None:
+        try:
+            mod = importlib.import_module("pirlygenes")
+        except ImportError:
+            mod = None
+    if mod is not None:
+        resolver = getattr(mod, "resolve_cancer_type", None)
+        if resolver is None:
+            gsc = getattr(mod, "gene_sets_cancer", None)
+            resolver = getattr(gsc, "resolve_cancer_type", None) if gsc is not None else None
+        if callable(resolver):
+            try:
+                resolved = resolver(raw, strict=False)
+                if isinstance(resolved, str) and resolved.strip():
+                    return resolved.strip().upper()
+            except _PIRLYGENES_LOOKUP_ERRORS as exc:
+                logger.debug("pirlygenes resolve_cancer_type failed for %r: %s", raw, exc)
+    return raw.upper()
+
+
+def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
+    """Load curated cancer/TME/APM/driver/contamination gene lists from ``pirlygenes``.
+
+    Falls back cleanly to minimal built-in defaults when ``pirlygenes`` is not installed
+    (keeping ``magnetar`` core zero-dependency) and records exact per-panel provenance.
+    """
+    mod = pirlygenes_mod
+    if mod is None:
+        try:
+            mod = importlib.import_module("pirlygenes")
+        except ImportError:
+            return SleuthGenePanels(
+                source="builtin_fallback",
+                pirlygenes_version=None,
+                panel_sources={
+                    "lineage_panels": "builtin_fallback",
+                    "immune_markers": "builtin_fallback",
+                    "stromal_markers": "builtin_fallback",
+                    "apm_class_i_markers": "builtin_fallback",
+                    "liver_background_markers": "builtin_fallback",
+                    "blood_background_markers": "builtin_fallback",
+                    "immune_escape_genes": "builtin_fallback",
+                    "cancer_type_expected_drivers": "builtin_fallback",
+                },
+            )
+
+    pg_version = str(getattr(mod, "__version__", "") or "") or None
+    panel_sources: dict[str, str] = {}
+
+    # 1. Per-cancer lineage panels
+    lineage_panels: dict[str, tuple[str, ...]] = dict(LINEAGE_MARKER_PANELS)
+    panel_sources["lineage_panels"] = "builtin_fallback"
+    lineage_fn = getattr(mod, "lineage_genes_by_cancer_type", None)
+    if callable(lineage_fn):
+        try:
+            raw_lin = lineage_fn(direction="high")
+            if isinstance(raw_lin, Mapping):
+                parsed_lin = {
+                    str(ct).strip().upper(): _clean_symbols(genes)
+                    for ct, genes in raw_lin.items()
+                    if isinstance(genes, Iterable) and not isinstance(genes, (str, bytes))
+                }
+                parsed_lin = {ct: syms for ct, syms in parsed_lin.items() if syms}
+                if parsed_lin:
+                    lineage_panels = parsed_lin
+                    panel_sources["lineage_panels"] = "pirlygenes:lineage_genes_by_cancer_type"
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes lineage_genes_by_cancer_type unavailable: %s", exc)
+
+    # 2. TME immune & stromal markers
+    immune_markers = IMMUNE_MARKERS
+    stromal_markers = STROMAL_MARKERS
+    panel_sources["immune_markers"] = "builtin_fallback"
+    panel_sources["stromal_markers"] = "builtin_fallback"
+    tme_fn = getattr(mod, "tme_marker_gene_names", None)
+    if callable(tme_fn):
+        try:
+            imm_syms: list[str] = []
+            for ct in ("T_cell", "B_cell", "myeloid"):
+                got = tme_fn(cell_type=ct)
+                if isinstance(got, Iterable) and not isinstance(got, (str, bytes)):
+                    imm_syms.extend(str(g) for g in got)
+            cleaned_imm = _clean_symbols(imm_syms)
+            if cleaned_imm:
+                immune_markers = cleaned_imm
+                panel_sources["immune_markers"] = "pirlygenes:tme_marker_gene_names"
+
+            str_syms: list[str] = []
+            for ct in ("fibroblast", "endothelial"):
+                got = tme_fn(cell_type=ct)
+                if isinstance(got, Iterable) and not isinstance(got, (str, bytes)):
+                    str_syms.extend(str(g) for g in got)
+            cleaned_str = _clean_symbols(str_syms)
+            if cleaned_str:
+                stromal_markers = cleaned_str
+                panel_sources["stromal_markers"] = "pirlygenes:tme_marker_gene_names"
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes tme_marker_gene_names unavailable: %s", exc)
+
+    # 3. Hemoglobin / blood contamination markers
+    blood_markers = BLOOD_BACKGROUND_MARKERS
+    panel_sources["blood_background_markers"] = "builtin_fallback"
+    hb_fn = getattr(mod, "hemoglobin_gene_symbols", None)
+    if callable(hb_fn):
+        try:
+            raw_hb = hb_fn()
+            if isinstance(raw_hb, Iterable) and not isinstance(raw_hb, (str, bytes)):
+                cleaned_hb = _clean_symbols(raw_hb)
+                if cleaned_hb:
+                    blood_markers = cleaned_hb
+                    panel_sources["blood_background_markers"] = "pirlygenes:hemoglobin_gene_symbols"
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes hemoglobin_gene_symbols unavailable: %s", exc)
+
+    # 4. Normal adult hepatocyte / liver background markers (prefers future pirlygenes#704 panel,
+    # otherwise derives from pirlygenes LIHC lineage panel excluding oncofetal AFP)
+    liver_markers = LIVER_BACKGROUND_MARKERS
+    panel_sources["liver_background_markers"] = "builtin_fallback"
+    host_fn = getattr(mod, "host_organ_background_panels", None)
+    if callable(host_fn):
+        try:
+            host_panels = host_fn()
+            if isinstance(host_panels, Mapping):
+                liv_raw = host_panels.get("liver_hepatocyte") or host_panels.get("liver")
+                if isinstance(liv_raw, Iterable) and not isinstance(liv_raw, (str, bytes)):
+                    cleaned_liv = _clean_symbols(liv_raw)
+                    if cleaned_liv:
+                        liver_markers = cleaned_liv
+                        panel_sources["liver_background_markers"] = "pirlygenes:host_organ_background_panels"
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes host_organ_background_panels unavailable: %s", exc)
+    if panel_sources["liver_background_markers"] == "builtin_fallback" and "LIHC" in lineage_panels:
+        adult_liv = tuple(g for g in lineage_panels["LIHC"] if g != "AFP")
+        if adult_liv:
+            liver_markers = adult_liv
+            panel_sources["liver_background_markers"] = "pirlygenes:lineage_genes(LIHC-AFP)"
+
+    # 5. MHC-I APM, IFN-γ / immune-escape, and pan-cancer oncogene/TSG/repair sets from gene-sets.csv
+    apm_markers = APM_CLASS_I_MARKERS
+    immune_escape = IMMUNE_ESCAPE_GENES
+    panel_sources["apm_class_i_markers"] = "builtin_fallback"
+    panel_sources["immune_escape_genes"] = "builtin_fallback"
+    pan_from_gene_sets: set[str] = set()
+    get_data_fn = getattr(mod, "get_data", None)
+    gene_set_symbols_fn = getattr(mod, "gene_set_symbols", None)
+    if callable(gene_set_symbols_fn):
+        try:
+            mhc1_raw = gene_set_symbols_fn("MHC1_presentation")
+            if isinstance(mhc1_raw, Iterable) and not isinstance(mhc1_raw, (str, bytes)):
+                cleaned_apm = _clean_symbols(mhc1_raw)
+                if cleaned_apm:
+                    apm_markers = cleaned_apm
+                    panel_sources["apm_class_i_markers"] = "pirlygenes:gene_set_symbols(MHC1_presentation)"
+            esc_syms: list[str] = list(apm_markers)
+            for cat in ("Interferon_response", "Immune_escape"):
+                got = gene_set_symbols_fn(cat)
+                if isinstance(got, Iterable) and not isinstance(got, (str, bytes)):
+                    esc_syms.extend(str(g) for g in got)
+            cleaned_esc = _clean_symbols(esc_syms)
+            if cleaned_esc:
+                immune_escape = frozenset(cleaned_esc)
+                panel_sources["immune_escape_genes"] = "pirlygenes:gene_set_symbols(MHC1+IFN)"
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes gene_set_symbols unavailable: %s", exc)
+    elif callable(get_data_fn):
+        try:
+            gs_rows = _iter_table_rows(get_data_fn("gene-sets"))
+            by_cat: dict[str, list[str]] = defaultdict(list)
+            for row in gs_rows:
+                cat = str(row.get("Category") or "").strip()
+                sym = str(row.get("Symbol") or "").strip().upper()
+                if cat and sym:
+                    by_cat[cat].append(sym)
+            if by_cat.get("MHC1_presentation"):
+                apm_markers = _clean_symbols(by_cat["MHC1_presentation"])
+                panel_sources["apm_class_i_markers"] = "pirlygenes:gene-sets(MHC1_presentation)"
+            esc_list = by_cat.get("MHC1_presentation", []) + by_cat.get("Interferon_response", []) + by_cat.get("Immune_escape", [])
+            if esc_list:
+                immune_escape = frozenset(_clean_symbols(esc_list))
+                panel_sources["immune_escape_genes"] = "pirlygenes:gene-sets(MHC1+Interferon_response)"
+            for cat in _PAN_CANCER_GENE_SET_CATEGORIES:
+                pan_from_gene_sets.update(_clean_symbols(by_cat.get(cat, [])))
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes gene-sets dataset unavailable: %s", exc)
+
+    # 6. Per-cancer expected drivers from cancer-type-genes.csv (reads table directly to avoid
+    # pirlygenes#702 missing return in cancer_type_gene_sets())
+    expected_drivers: dict[str, frozenset[str]] = dict(CANCER_TYPE_EXPECTED_DRIVERS)
+    panel_sources["cancer_type_expected_drivers"] = "builtin_fallback"
+    if callable(get_data_fn):
+        try:
+            ct_rows = _iter_table_rows(get_data_fn("cancer-type-genes"))
+            by_ct: dict[str, set[str]] = defaultdict(set)
+            for row in ct_rows:
+                ct = str(row.get("Cancer_Type") or "").strip().upper()
+                sym = str(row.get("Symbol") or "").strip().upper()
+                role = str(row.get("Role") or "").strip().lower()
+                if ct and sym and (not role or role in _DRIVER_ROLES):
+                    by_ct[ct].add(sym)
+            if by_ct:
+                expected_drivers = {ct: frozenset(syms) for ct, syms in by_ct.items()}
+                panel_sources["cancer_type_expected_drivers"] = "pirlygenes:cancer-type-genes"
+        except _PIRLYGENES_LOOKUP_ERRORS as exc:
+            logger.debug("pirlygenes cancer-type-genes dataset unavailable: %s", exc)
+
+    pan_drivers = frozenset().union(*expected_drivers.values()) | pan_from_gene_sets | immune_escape
+    used_pg = any(v.startswith("pirlygenes:") for v in panel_sources.values())
+    return SleuthGenePanels(
+        source="pirlygenes" if used_pg else "builtin_fallback",
+        pirlygenes_version=pg_version,
+        lineage_panels=lineage_panels,
+        immune_markers=immune_markers,
+        stromal_markers=stromal_markers,
+        apm_class_i_markers=apm_markers,
+        liver_background_markers=liver_markers,
+        blood_background_markers=blood_markers,
+        immune_escape_genes=immune_escape,
+        cancer_type_expected_drivers=expected_drivers,
+        pan_cancer_driver_genes=pan_drivers,
+        panel_sources=panel_sources,
+    )
 
 
 @dataclass(frozen=True)
@@ -415,8 +732,10 @@ def analyze_multisite_clonality(
     site_vcfs: Mapping[str, str | Path],
     *,
     annotated_cancer_type: str | None = None,
+    gene_panels: SleuthGenePanels | None = None,
 ) -> tuple[dict[str, Any], list[SleuthFinding]]:
     """Identify truncal/shared clonal mutations, drivers, and immune-escape events across sites/timepoints."""
+    panels = gene_panels or load_sleuth_gene_panels()
     by_site: dict[str, dict[tuple[str, int, str, str], dict[str, Any]]] = {}
     for label, path in site_vcfs.items():
         p = Path(path).expanduser().resolve()
@@ -446,7 +765,7 @@ def analyze_multisite_clonality(
     for k, sl in sorted(presence.items()):
         meta = meta_by_key[k]
         gene = meta.get("gene")
-        if gene and gene in PAN_CANCER_DRIVER_GENES:
+        if gene and gene in panels.pan_cancer_driver_genes:
             vafs = {s: by_site[s][k]["vaf"] for s in sl if by_site[s][k]["vaf"] is not None}
             entry = {
                 "gene": gene,
@@ -457,7 +776,7 @@ def analyze_multisite_clonality(
                 "vafs": vafs,
             }
             drivers_found.append(entry)
-            if gene in IMMUNE_ESCAPE_GENES:
+            if gene in panels.immune_escape_genes:
                 immune_escape_hits.append(entry)
 
     findings: list[SleuthFinding] = []
@@ -495,8 +814,8 @@ def analyze_multisite_clonality(
         )
 
     if annotated_cancer_type and drivers_found:
-        ct = annotated_cancer_type.strip().upper()
-        expected = CANCER_TYPE_EXPECTED_DRIVERS.get(ct)
+        ct = resolve_cancer_type_code(annotated_cancer_type) or annotated_cancer_type.strip().upper()
+        expected = panels.cancer_type_expected_drivers.get(ct)
         if expected:
             matched = sorted({d["gene"] for d in drivers_found if d["gene"] in expected})
             if matched:
@@ -628,11 +947,13 @@ def sleuth_bulk_rna(
     gene_expression_tsv: str | Path | None = None,
     trufflepig_path: str | Path | None = None,
     annotated_cancer_type: str | None = None,
+    gene_panels: SleuthGenePanels | None = None,
 ) -> tuple[dict[str, Any], list[SleuthFinding]]:
     """Audit bulk RNA lineage identity, organ contamination, MHC/APM health, and Trufflepig deconvolution."""
+    panels = gene_panels or load_sleuth_gene_panels()
     findings: list[SleuthFinding] = []
-    result: dict[str, Any] = {}
-    ann_ct = annotated_cancer_type.strip().upper() if annotated_cancer_type else None
+    result: dict[str, Any] = {"gene_list_source": panels.source}
+    ann_ct = resolve_cancer_type_code(annotated_cancer_type) if annotated_cancer_type else None
 
     tp_summary: dict[str, Any] = {}
     if trufflepig_path is not None:
@@ -643,7 +964,7 @@ def sleuth_bulk_rna(
     if gene_expression_tsv is not None:
         sym_tpm = _load_symbol_tpm(Path(gene_expression_tsv).expanduser().resolve())
         lineage_scores: dict[str, dict[str, Any]] = {}
-        for ct, panel in LINEAGE_MARKER_PANELS.items():
+        for ct, panel in panels.lineage_panels.items():
             sc, hits = _panel_log2_score(sym_tpm, panel)
             lineage_scores[ct] = {"score_log2_tpm": sc, "markers": hits}
         ranked = sorted(lineage_scores.items(), key=lambda kv: kv[1]["score_log2_tpm"], reverse=True)
@@ -652,11 +973,11 @@ def sleuth_bulk_rna(
         if top_info["score_log2_tpm"] >= 2.5 and (top_info["score_log2_tpm"] - second_score) >= 0.75:
             marker_inferred_ct = top_ct
 
-        imm_sc, imm_hits = _panel_log2_score(sym_tpm, IMMUNE_MARKERS)
-        str_sc, str_hits = _panel_log2_score(sym_tpm, STROMAL_MARKERS)
-        apm_sc, apm_hits = _panel_log2_score(sym_tpm, APM_CLASS_I_MARKERS)
-        liv_sc, liv_hits = _panel_log2_score(sym_tpm, LIVER_BACKGROUND_MARKERS)
-        bld_sc, bld_hits = _panel_log2_score(sym_tpm, BLOOD_BACKGROUND_MARKERS)
+        imm_sc, imm_hits = _panel_log2_score(sym_tpm, panels.immune_markers)
+        str_sc, str_hits = _panel_log2_score(sym_tpm, panels.stromal_markers)
+        apm_sc, apm_hits = _panel_log2_score(sym_tpm, panels.apm_class_i_markers)
+        liv_sc, liv_hits = _panel_log2_score(sym_tpm, panels.liver_background_markers)
+        bld_sc, bld_hits = _panel_log2_score(sym_tpm, panels.blood_background_markers)
 
         result["expression_sleuthing"] = {
             "n_genes_loaded": len(sym_tpm),
@@ -761,6 +1082,7 @@ class HolisticSleuthReport:
     verdict: str  # "PASS" | "WARN" | "ALERT"
     annotated_cancer_type: str | None = None
     inferred_cancer_type: str | None = None
+    gene_list_metadata: dict[str, Any] = field(default_factory=dict)
     findings: tuple[SleuthFinding, ...] = field(default_factory=tuple)
     sample_swap_checks: list[dict[str, Any]] = field(default_factory=list)
     replicate_agreement: list[dict[str, Any]] = field(default_factory=list)
@@ -774,6 +1096,7 @@ class HolisticSleuthReport:
             "verdict": self.verdict,
             "annotated_cancer_type": self.annotated_cancer_type,
             "inferred_cancer_type": self.inferred_cancer_type,
+            "gene_list_metadata": self.gene_list_metadata,
             "findings": [f.to_dict() for f in self.findings],
             "sample_swap_checks": self.sample_swap_checks,
             "replicate_agreement": self.replicate_agreement,
@@ -782,12 +1105,16 @@ class HolisticSleuthReport:
         }
 
     def render_markdown(self) -> str:
+        gene_src = self.gene_list_metadata.get("source", "builtin_fallback")
+        pg_ver = self.gene_list_metadata.get("pirlygenes_version")
+        gene_src_label = f"{gene_src} (v{pg_ver})" if pg_ver else gene_src
         lines = [
             f"# Magnetar Holistic Sample Sleuthing Report — `{self.sample}`",
             "",
             f"- **Overall Verdict:** `{self.verdict}`",
             f"- **Annotated Cancer Type:** `{self.annotated_cancer_type or 'unknown'}`",
             f"- **Inferred Cancer Type (RNA):** `{self.inferred_cancer_type or 'undetermined'}`",
+            f"- **Gene Lists Source:** `{gene_src_label}`",
             "",
             "## Key Findings",
         ]
@@ -858,8 +1185,11 @@ def run_holistic_sleuth(
     gene_expression_tsv: str | Path | None = None,
     trufflepig_path: str | Path | None = None,
     output_dir: str | Path | None = None,
+    gene_panels: SleuthGenePanels | None = None,
 ) -> HolisticSleuthReport:
     """Execute holistic patient sample-set QC and optionally write JSON + Markdown reports."""
+    panels = gene_panels or load_sleuth_gene_panels()
+    resolved_ct = resolve_cancer_type_code(annotated_cancer_type) if annotated_cancer_type else None
     all_findings: list[SleuthFinding] = []
     swap_rows: list[dict[str, Any]] = []
     rep_rows: list[dict[str, Any]] = []
@@ -877,7 +1207,8 @@ def run_holistic_sleuth(
     if site_vcfs:
         clonality_summary, cl_findings = analyze_multisite_clonality(
             site_vcfs,
-            annotated_cancer_type=annotated_cancer_type,
+            annotated_cancer_type=resolved_ct,
+            gene_panels=panels,
         )
         all_findings.extend(cl_findings)
 
@@ -885,7 +1216,8 @@ def run_holistic_sleuth(
         rna_summary, rna_findings = sleuth_bulk_rna(
             gene_expression_tsv=gene_expression_tsv,
             trufflepig_path=trufflepig_path,
-            annotated_cancer_type=annotated_cancer_type,
+            annotated_cancer_type=resolved_ct,
+            gene_panels=panels,
         )
         all_findings.extend(rna_findings)
 
@@ -900,8 +1232,9 @@ def run_holistic_sleuth(
     report = HolisticSleuthReport(
         sample=sample,
         verdict=verdict,
-        annotated_cancer_type=annotated_cancer_type.strip().upper() if annotated_cancer_type else None,
+        annotated_cancer_type=resolved_ct,
         inferred_cancer_type=rna_summary.get("inferred_cancer_type"),
+        gene_list_metadata=panels.metadata(),
         findings=tuple(all_findings),
         sample_swap_checks=swap_rows,
         replicate_agreement=rep_rows,
