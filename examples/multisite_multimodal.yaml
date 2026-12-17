@@ -1,0 +1,95 @@
+# Minimal Standard Pipeline Example 3: Multi-Site, Longitudinal, Multi-Modality + Multiple Normals + scRNA & TIL VDJ
+# Magnetar's exact same default fast pipeline automatically:
+#   - Verifies relatedness / zero sample swaps across multiple normals (blood + skin) and all tumor sites
+#   - Reconciles short-read (Illumina) + long-read (PacBio/ONT) somatic SNVs & SVs with provenance
+#   - Splits mutations into truncal (shared across primary + met + progression) vs branch vs private
+#   - Confirms cancer-type lineage priors & TME deconvolution (pirlygenes + Trufflepig)
+#   - Quantifies 10x scRNA (simpleaf) and ranks TIL TCRs (tcrsift) alongside Isovar/Topiary/Vaxrank
+#
+# Run with ONE command:
+#   openvax run --manifest examples/multisite_multimodal.yaml --gpu -o gs://my-bucket/PT42
+
+patient:
+  id: PT42
+  cancer_type: SKCM
+
+reference:
+  build: GRCh38
+  genome: gs://my-bucket/ref/GRCh38.fa
+  gtf: gs://my-bucket/ref/gencode.v46.gtf
+
+samples:
+  # Multiple matched normals (Magnetar verifies concordance and flags tumor-in-normal contamination)
+  - id: normal_blood
+    role: normal
+    specimen_type: whole_blood
+    platform: illumina
+    assay: wgs
+    cram: gs://my-bucket/PT42/blood.cram
+
+  - id: normal_adjacent_skin
+    role: normal
+    specimen_type: fresh_frozen
+    platform: pacbio_hifi
+    assay: wgs
+    ubam: gs://my-bucket/PT42/normal_skin.hifi.ubam
+
+  # Baseline primary tumor (Illumina WGS + PacBio HiFi WGS + Bulk RNA)
+  - id: primary_t0_ilmn
+    role: tumor
+    site: primary_skin
+    timepoint: baseline
+    specimen_type: fresh_frozen
+    platform: illumina
+    assay: wgs
+    cram: gs://my-bucket/PT42/primary_t0.cram
+
+  - id: primary_t0_pacbio
+    role: tumor
+    site: primary_skin
+    timepoint: baseline
+    specimen_type: fresh_frozen
+    platform: pacbio_hifi
+    assay: wgs
+    ubam: gs://my-bucket/PT42/primary_t0.hifi.ubam
+
+  - id: primary_t0_rna
+    role: tumor
+    site: primary_skin
+    timepoint: baseline
+    specimen_type: fresh_frozen
+    platform: illumina
+    assay: bulk_rna
+    r1: gs://my-bucket/PT42/primary_t0_rna_R1.fq.gz
+    r2: gs://my-bucket/PT42/primary_t0_rna_R2.fq.gz
+
+  # Longitudinal metastatic progression biopsy (ONT WGS + 10x scRNA + 5' TIL VDJ)
+  - id: lung_met_t1_ont
+    role: tumor
+    site: lung_met
+    timepoint: progression
+    specimen_type: fresh_frozen
+    platform: ont
+    assay: wgs
+    ubam: gs://my-bucket/PT42/lung_met_t1.ont.ubam
+
+  - id: lung_met_t1_scrna
+    role: tumor
+    site: lung_met
+    timepoint: progression
+    specimen_type: fresh_frozen
+    platform: illumina
+    assay: scrna
+    chemistry: 10xv3
+    r1: gs://my-bucket/PT42/met_gex_R1.fq.gz
+    r2: gs://my-bucket/PT42/met_gex_R2.fq.gz
+
+  - id: lung_met_t1_til_vdj
+    role: tumor
+    site: lung_met
+    timepoint: progression
+    specimen_type: sorted_til
+    platform: illumina
+    assay: scrna_vdj
+    r1: gs://my-bucket/PT42/met_vdj_R1.fq.gz
+    r2: gs://my-bucket/PT42/met_vdj_R2.fq.gz
