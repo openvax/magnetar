@@ -117,8 +117,15 @@ worker preparation and includes subsequent setup and publication.
 
 ### When faster capacity is unavailable
 
+Ranking requests one device per HLA condition. The L4 and A100 plans use a
+g2-standard-24 with two L4s and 96 GB RAM for this step. The T4 plan uses
+an n1-highmem-32 with two T4s and 208 GB RAM. These sizes are specific to
+the two COLO829 passes. Measure peak host memory and device use again if
+the candidate set, model, or concurrency changes. See the
+[GCE GPU configurations](https://cloud.google.com/compute/docs/gpus).
+
 `--accelerator T4` selects four T4s on n1-highmem-64 for somatic calling
-and ranking and four on n1-highmem-96 for germline calling. The somatic
+and four on n1-highmem-96 for germline calling. The somatic
 worker has a four-hour limit including setup and delivery. The guard
 charges separately attached GPUs at [$0.35 per card-hour](https://cloud.google.com/compute/gpus-pricing?hl=en).
 Use this option to measure the workflow when A2 and G2 are unavailable.
