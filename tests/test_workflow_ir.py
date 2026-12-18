@@ -403,7 +403,7 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
     script = render_multicontainer_runplz_script(wf)
     ast.parse(script)
     assert "retries=Retries(2," in script
-    assert "dispatch_ready(STAGE_BY_ID, functions, cleanup_temp_outputs, 8" in script
+    assert "observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, 8" in script
 
     # Import the rendered workflow module cleanly via importlib (mocking runplz App)
     import importlib.util
