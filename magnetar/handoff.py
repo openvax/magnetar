@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from importlib import import_module
 from pathlib import Path
 
 
@@ -80,9 +81,9 @@ class ReceiptHandoff:
     def commit(self, key, shard, future):
         if key not in self.plans:
             return
-        from runplz.storage.publication import PUBLICATION_RECEIPT_RELPATH, read_publication_receipt
-
-        receipt = read_publication_receipt(Path(future.outputs_dir) / PUBLICATION_RECEIPT_RELPATH)
+        publication = import_module("runplz.storage.publication")
+        path = Path(future.outputs_dir) / publication.PUBLICATION_RECEIPT_RELPATH
+        receipt = publication.read_publication_receipt(path)
         dest = receipt.destination("default")
         if (
             receipt.compute_status != "succeeded"
@@ -117,7 +118,7 @@ class ReceiptHandoff:
 
 def fetch_handoff(bindings, directory):
     """Download at the consumer. Never trust a preexisting file in the work directory."""
-    from runplz import storage
+    storage = import_module("runplz.storage")
 
     paths = {}
     for rel, item in bindings.items():
