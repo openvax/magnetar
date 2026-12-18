@@ -64,7 +64,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
         row = rows[key]
         if row["start_s"] is None:
             row["start_s"] = elapsed
-        if status in ("cached", "completed"):
+        if status in ("cached", "completed", "simulated"):
             row["done"] += 1
             row["cached"] += int(status == "cached")
         if "worker_peak_rss_mb" in event:
@@ -73,7 +73,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
             row["state"] = "failed"
             row["end_s"] = elapsed
         elif row["done"] == row["total"]:
-            row["state"] = "cached" if row["cached"] == row["total"] else "completed"
+            row["state"] = "cached" if row["cached"] == row["total"] else ("simulated" if status == "simulated" else "completed")
             row["end_s"] = elapsed
         elif row["state"] != "failed":
             row["state"] = "submitted"

@@ -593,10 +593,12 @@ def test_friendly_dsl_executes_real_shell_dag_with_bash_vars_scatter_gather_and_
         assert not (out_dir / "COLO_MINI.chr1.vcf").exists()
         assert not (out_dir / "COLO_MINI.chr17.vcf").exists()
 
-        # Re-running the final gather stage hits the SHA-256 content-hash cache!
-        gather_receipt = mod.stage_gather_vcfs_colo_mini.remote()
-        assert gather_receipt["cached"] is True
-        assert gather_receipt["returncode"] == 0
+        # Missing inputs cannot validate a receipt. Replay parents before resuming the join.
+        with pytest.raises(RuntimeError):
+            mod.stage_gather_vcfs_colo_mini.remote()
+        mod.main()
+        assert '"state": "cached"' in (tmp_path / "events.jsonl").read_text()
+        assert merged.read_text().splitlines() == ["default_tag:chr1", "default_tag:chr17"]
     finally:
         if old_out is None:
             os.environ.pop("RUNPLZ_OUT", None)

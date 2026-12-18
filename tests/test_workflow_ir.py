@@ -479,6 +479,37 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
     assert r3["cached"] is False
     assert r3["fingerprint"] != r1["fingerprint"]
 
+    # A local receipt is tied to output integrity, input bytes and run identity.
+    (out_dir / "aligned.bam").write_text("broken")
+    assert not exec_fn("align", changed_cmd, out_dir=out_dir, expected_outputs=["aligned.bam"])["cached"]
+    reference = tmp_path / "reference.fa"
+    reference.write_text("ref")
+    settings = dsl_mod.WORKFLOW_SPEC
+    settings["runtime"].update(scratch_root=str(tmp_path / "scratch"), shared_cache_stages=["align"])
+    meta = dsl_mod.STAGE_BY_ID["align"]
+    meta["inputs"] = {"reference": str(reference)}
+    meta["container_image"] = "registry/tool@sha256:" + "b" * 64
+
+    def run():
+        return exec_fn("align", align_cmd, out_dir=out_dir, expected_outputs=["aligned.bam"])
+
+    initial = run()
+    assert not initial["cached"]
+    settings["metadata"]["run_id"] = "next-run"
+    (out_dir / "aligned.bam").unlink()
+    hit = run()
+    assert hit["cached"] and hit["source_run_id"] == "test-run"
+    assert hit["run_id"] == "next-run"
+    reference.write_text("new-ref")
+    updated = run()
+    assert updated["fingerprint"] != initial["fingerprint"] and not updated["cached"]
+    meta["container_image"] = "registry/tool@sha256:" + "c" * 64
+    assert not run()["cached"]
+    with pytest.raises(RuntimeError):
+        exec_fn("align", ["false"], out_dir=out_dir, expected_outputs=["aligned.bam"])
+    diagnostics = tmp_path / "scratch/runs/next-run/debug/align/all"
+    assert any(json.loads(p.read_text())["state"] == "failed" for p in diagnostics.glob("*/status.json"))
+
     # 4. Cleanup deletes temp_outputs while preserving final outputs
     removed = cleanup_fn("align", out_dir=out_dir)
     assert removed == ["intermediate.sam"]

@@ -25,6 +25,7 @@ with content-hash stage receipts, atomic output staging, and automatic ``temp_ou
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import re
@@ -35,6 +36,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import stage_store
 from .dispatch import dispatch_ready, observe_run
 from .io import DataURI, named_run_metadata
 from .manifest import PatientManifest, load_patient_manifest
@@ -242,8 +244,18 @@ class BackendRuntimeConfig:
     use_gpu: bool = False
     gpu_model: str | None = None
     max_workers: int = 8
+    scratch_root: str | None = None
+    shared_cache_stages: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if self.scratch_root is not None and not Path(self.scratch_root).is_absolute():
+            raise ValueError("scratch_root must be an absolute worker filesystem path")
+        stages = self.shared_cache_stages
+        if not isinstance(stages, (list, tuple)) or not all(isinstance(s, str) and s for s in stages):
+            raise ValueError("shared_cache_stages must be a list of stage IDs")
+        if stages and not self.scratch_root:
+            raise ValueError("Shared cache requires an explicit scratch_root")
+        object.__setattr__(self, "shared_cache_stages", tuple(stages))
         if type(self.max_workers) is not int or self.max_workers < 1:
             raise ValueError("max_workers must be a positive integer")
         b = str(self.backend or "slurm").strip().lower()
@@ -283,6 +295,8 @@ class BackendRuntimeConfig:
             use_gpu=bool(payload.get("use_gpu", False)),
             gpu_model=str(raw_gm).strip() if raw_gm else None,
             max_workers=payload.get("max_workers", 8),
+            scratch_root=payload.get("scratch_root"),
+            shared_cache_stages=payload.get("shared_cache_stages", ()),
         )
 
 
@@ -1695,6 +1709,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     content-hash stage caching, atomic output staging, ``temp_outputs`` cleanup,
     peak RSS telemetry, and bounded ready-stage dispatch."""
     rt = spec.runtime
+    worker_code = inspect.getsource(stage_store)
+    code_hash = hashlib.sha256((worker_code + inspect.getsource(render_multicontainer_runplz_script)).encode()).hexdigest()
     app_slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-") or "magnetar-workflow"
     spec_json = json.dumps(spec.to_dict(), indent=2, sort_keys=True)
     target_versions = {st.stage_id: st.target_version for st in spec.stages}
@@ -1908,22 +1924,31 @@ def _is_uri_or_abs(val: str) -> bool:
 
 
 ALL_STAGE_OUTPUTS = _collect_all_stage_outputs()
+WORKER_CODE_HASH = {code_hash!r}
+
+{worker_code}
 
 
-def compute_stage_fingerprint(stage_id: str, cmd: list[str], shard: str) -> str:
+def compute_stage_fingerprint(stage_id: str, cmd: list[str], shard: str, inputs=None, expected=None) -> str:
     """Deterministic SHA-256 fingerprint over container image, command, inputs, and shard."""
     meta = STAGE_BY_ID[stage_id]
     payload = {{
         "stage_id": stage_id,
         "container_image": meta["container_image"],
         "inputs": meta["inputs"],
+        "content": inputs,
+        "expected": expected,
+        "tool": meta["tool"],
+        "genome_build": WORKFLOW_SPEC["genome_build"],
+        "code": WORKER_CODE_HASH,
+        "resources": meta["resources"],
         "outputs": meta["outputs"],
         "params": meta.get("params") or {{}},
         "file_lists": meta.get("file_lists") or {{}},
         "shard": shard,
         "command": cmd,
     }}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _peak_rss_mb() -> float:
@@ -1982,7 +2007,7 @@ def execute_stage_command(
     t0 = time.time()
     receipt_dir = out_dir / "_receipts"
     receipt_dir.mkdir(parents=True, exist_ok=True)
-    receipt_path = receipt_dir / f"{{stage_id}}__{{shard}}.json"
+    receipt_path = receipt_dir / f"{{stage_id}}__{{_label(shard)}}.json"
     force = os.environ.get("MAGNETAR_FORCE", "").strip().lower() in ("1", "true", "yes")
     dry_run = os.environ.get("MAGNETAR_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
     exp = expected_outputs or []
@@ -1996,56 +2021,67 @@ def execute_stage_command(
         logical_script = _render_shell_script(shell_template, logical_ctx or {{}}, raw_tokens=logical_raw)
         logical_cmd = ["bash", "-euo", "pipefail", "-c", logical_script]
 
-    fingerprint = compute_stage_fingerprint(stage_id, logical_cmd, shard)
+    meta = STAGE_BY_ID[stage_id]
+    store = StageStore(out_dir, WORKFLOW_SPEC["runtime"], WORKFLOW_SPEC["metadata"].get("run_id"), meta, shard, exp)
+    def resolve_input(value):
+        if _is_uri_or_abs(value):
+            return value
+        if (out_dir / value).exists() or value in ALL_STAGE_OUTPUTS:
+            return str(out_dir / value)
+        return value
 
-    # Content-hash cache check: skip only when fingerprint matches AND declared outputs exist
-    if not force and not dry_run and receipt_path.is_file():
+    declared = stage_inputs if stage_inputs is not None else meta["inputs"]
+    lists = stage_file_lists if stage_file_lists is not None else meta.get("file_lists", {{}})
+    # A DSL list also has a space-joined placeholder. Only its members are files.
+    paths = [p for k, p in declared.items() if k not in lists]
+    paths.extend(p for group in lists.values() for p in group)
+    files = [Path(resolve_input(p) if shell_template else p) for p in paths]
+    inputs = None if dry_run or any("://" in p for p in paths) else input_hashes(files)
+    fingerprint = compute_stage_fingerprint(stage_id, logical_cmd, shard, inputs, exp)
+    reusable = inputs is not None and bool(exp)
+    store.share = store.share and bool(declared.get("reference") and inputs)
+    if not force and reusable and receipt_path.is_file():
         try:
             prev = json.loads(receipt_path.read_text(encoding="utf-8"))
-            outputs_ok = all((out_dir / rel).exists() for rel in exp) if exp else True
-            if prev.get("returncode") == 0 and prev.get("fingerprint") == fingerprint and outputs_ok:
-                print(f"[magnetar:{{stage_id}}:{{shard}}] cached (fingerprint={{fingerprint}})", flush=True)
-                return {{**prev, "cached": True, "run_id": WORKFLOW_SPEC["metadata"].get("run_id")}}
-        except (OSError, json.JSONDecodeError):
+            if (isinstance(prev, dict) and prev.get("run_id") == store.run_id
+                    and prev.get("returncode") == 0 and prev.get("dry_run") is False
+                    and prev.get("fingerprint") == fingerprint and prev.get("output_hashes")
+                    and prev["output_hashes"] == store.hashes(out_dir)):
+                store.record("resumed")
+                return {{**prev, "cached": True}}
+        except (OSError, ValueError):
             pass
 
-    stage_tmp = out_dir / "_staging" / f"{{stage_id}}__{{shard}}.{{os.getpid()}}"
-    stage_tmp.mkdir(parents=True, exist_ok=True)
-    scratch_root = Path(os.environ["RUNPLZ_SCRATCH"]) if os.environ.get("RUNPLZ_SCRATCH") else (out_dir / "_scratch")
-    stage_scratch = scratch_root / f"{{stage_id}}__{{shard}}.{{os.getpid()}}"
-    stage_scratch.mkdir(parents=True, exist_ok=True)
+    source = store.restore(fingerprint) if reusable and not force else None
+    stage_tmp = out_dir / "_staging" / store.attempt
+    stage_tmp.mkdir(parents=True, exist_ok=False)
+    stage_scratch = store.work
+    stage_scratch.mkdir(parents=True, exist_ok=False)
 
     run_cmd = list(logical_cmd)
-    if shell_template:
+    if shell_template and not source:
         exec_ctx = {{**dict(logical_ctx or {{}}), "scratch": str(stage_scratch)}}
 
-        def _resolve_in(val: str) -> str:
-            if not val or _is_uri_or_abs(val):
-                return val
-            if (out_dir / val).exists() or val in ALL_STAGE_OUTPUTS:
-                return str(out_dir / val)
-            return val
-
         for k, v in (stage_inputs or {{}}).items():
-            exec_ctx[k] = _resolve_in(v)
+            exec_ctx[k] = resolve_input(v)
         for k, v in (stage_outputs or {{}}).items():
             if v and not _is_uri_or_abs(v):
-                staged_dest = stage_tmp / v
+                staged_dest = _local_file(stage_tmp, v)
                 staged_dest.parent.mkdir(parents=True, exist_ok=True)
                 exec_ctx[k] = str(staged_dest)
             else:
                 exec_ctx[k] = v
         exec_raw = {{
-            k: " ".join(shlex.quote(_resolve_in(p)) for p in vals)
+            k: " ".join(shlex.quote(resolve_input(p)) for p in vals)
             for k, vals in (stage_file_lists or {{}}).items()
         }}
         exec_script = _render_shell_script(shell_template, exec_ctx, raw_tokens=exec_raw)
         run_cmd = ["bash", "-euo", "pipefail", "-c", exec_script]
 
-    print(f"[magnetar:{{stage_id}}:{{shard}}] $ {{shlex.join(logical_cmd)}}", flush=True)
+    print(f"[magnetar:{{stage_id}}:{{shard}}] {{'restoring' if source else 'executing'}}", flush=True)
     rc = 0
     try:
-        if not dry_run and run_cmd:
+        if not dry_run and not source and run_cmd:
             env = {{
                 **os.environ,
                 "MAGNETAR_STAGE_TMP": str(stage_tmp),
@@ -2062,10 +2098,25 @@ def execute_stage_command(
                 if not staged.is_file():
                     continue
                 rel_p = staged.relative_to(stage_tmp)
-                dest_p = out_dir / rel_p
+                if staged.is_symlink():
+                    raise ValueError("Cannot commit staged symlinks")
+                dest_p = _local_file(out_dir, str(rel_p))
                 dest_p.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(staged, dest_p)
-    finally:
+            for rel in exp:
+                if "://" not in rel and not (out_dir / rel).exists():
+                    raise RuntimeError(f"Stage {{stage_id}} did not create a declared output")
+        hashes = store.hashes(out_dir) if reusable else None
+        if store.share and reusable and not source:
+            if inputs != input_hashes(files):
+                raise RuntimeError("A declared input changed during execution")
+            store.publish(fingerprint, hashes)
+        store.record("dry-run" if dry_run else "cached" if source else "completed")
+    except BaseException:
+        # Preserve failed attempts for recovery and diagnostics.
+        store.record("failed")
+        raise
+    else:
         shutil.rmtree(stage_tmp, ignore_errors=True)
         shutil.rmtree(stage_scratch, ignore_errors=True)
 
@@ -2079,12 +2130,16 @@ def execute_stage_command(
         "fingerprint": fingerprint,
         "command": logical_cmd,
         "dry_run": dry_run,
-        "cached": False,
+        "cached": bool(source),
+        "source_run_id": source,
+        "output_hashes": hashes,
         "returncode": rc,
         "elapsed_s": round(time.time() - t0, 2),
         "peak_rss_mb": _peak_rss_mb(),
     }}
-    tmp_receipt = receipt_path.with_suffix(".json.tmp")
+    if dry_run:
+        return receipt
+    tmp_receipt = receipt_path.with_suffix("." + store.attempt + ".tmp")
     tmp_receipt.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     os.replace(tmp_receipt, receipt_path)
     return receipt

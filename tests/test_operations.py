@@ -84,3 +84,12 @@ def test_scatter(spec):
     result = estimate(wf, {"cpu": {"seconds": 60, "hourly_usd": 12}})
     assert result["seconds"] == [180, 180]
     assert result["compute_usd"] == [1, 1]
+
+
+def test_simulation_never_claims_success(tmp_path, spec):
+    def simulate(*args):
+        for key in spec.stage_map():
+            args[-1](key, None, "completed", {"dry_run": True})
+
+    observe_run(simulate, {}, {}, None, 1, tmp_path, spec.metadata["run_id"])
+    assert read_status(spec, tmp_path / "events.jsonl")["state"] == "simulated"

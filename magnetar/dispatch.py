@@ -93,7 +93,10 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id)
     root.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
     with (root / "events.jsonl").open("a", encoding="utf-8") as stream:
+        simulated = False
+
         def emit(key, shard, state, receipt):
+            nonlocal simulated
             event = {
                 "run_id": run_id,
                 "stage": key, "shard": ordinals.get(key, {}).get(shard), "state": state,
@@ -101,7 +104,10 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id)
                 "elapsed_s": round(time.monotonic() - start, 3),
             }
             if isinstance(receipt, dict):
-                if receipt.get("cached"):
+                if receipt.get("dry_run"):
+                    event["state"] = "simulated"
+                    simulated = True
+                elif receipt.get("cached"):
                     event["state"] = "cached"
                 for field in ("peak_rss_mb", "elapsed_s"):
                     if isinstance(receipt.get(field), (int, float)):
@@ -118,4 +124,4 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id)
         except BaseException:
             emit(None, None, "failed", None)
             raise
-        emit(None, None, "completed", None)
+        emit(None, None, "simulated" if simulated else "completed", None)
