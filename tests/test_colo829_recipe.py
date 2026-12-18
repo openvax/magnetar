@@ -143,3 +143,57 @@ def test_object_generation_and_checksum(monkeypatch, tmp_path):
         with pytest.raises(ValueError, match=message):
             worker.pump_reads({**item, **bad}, sink)
         assert sink.closed
+
+
+def test_sa_cigar_from_observed_alignment():
+    from examples.colo829.fusion_input import rewrite_links
+
+    entries = {("chr1", "7", "-"): [("5S3=1X1=", 30, 1)]}
+    assert rewrite_links("chr1,7,-,5S5M,30,1;", entries) == "chr1,7,-,5S3=1X1=,30,1;"
+    with pytest.raises(ValueError, match="Inconsistent"):
+        rewrite_links("chr1,7,-,5S5M,30,2;", entries)
+    with pytest.raises(ValueError, match="Missing"):
+        rewrite_links("chr2,7,-,5S5M,30,1;", entries)
+
+
+def test_rebuild_sa_does_not_modify_original(tmp_path):
+    pysam = pytest.importorskip("pysam")
+    from examples.colo829.fusion_input import convert
+
+    path = tmp_path / "in.bam"
+    dest = tmp_path / "out.bam"
+    header = pysam.AlignmentHeader.from_references(["chr1"], [200])
+    with pysam.AlignmentFile(path, "wb", header=header) as writer:
+        for flag, pos, cigar, nm, sa in [
+            (0, 1, "5=5S", 0, "chr1,20,+,5S5M,30,1;"),
+            (2048, 20, "5S2=1X2=", 1, "chr1,1,+,5M5S,30,0;"),
+        ]:
+            sam = f"id\t{flag}\tchr1\t{pos}\t30\t{cigar}\t*\t0\t0\tATGCATGCAT\tIIIIIIIIII\tNM:i:{nm}\tSA:Z:{sa}"
+            writer.write(pysam.AlignedSegment.fromstring(sam, header))
+        broken = sam.replace("id\t", "missing\t", 1)
+        writer.write(pysam.AlignedSegment.fromstring(broken, header))
+    before = path.read_bytes()
+    assert convert(path, dest, 1) == {
+        "records": 3,
+        "split_records": 3,
+        "updated_records": 2,
+        "excluded_groups": 1,
+        "excluded_records": 1,
+        "accepted_groups": 1,
+    }
+    assert path.read_bytes() == before
+    with pysam.AlignmentFile(dest, "rb") as reader:
+        assert [r.get_tag("SA") for r in reader] == ["chr1,20,+,5S2=1X2=,30,1;", "chr1,1,+,5=5S,30,0;"]
+
+
+def test_fusion_rejects_partial_bed_despite_success(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+
+    def fake_run(*args, **kwargs):
+        if args[:2] == ("pbfusion", "discover"):
+            (tmp_path / "pbfusion.breakpoints.groups.bed").write_text("partial")
+            kwargs["stdout"].write("thread panicked at src/transcript.rs")
+
+    monkeypatch.setattr(worker, "run", fake_run)
+    with pytest.raises(RuntimeError, match="panic"):
+        worker.fusions(tmp_path, 8)

@@ -289,8 +289,20 @@ def quantify(out, genes, cpus):
             for (gene, symbol), value in sorted(counts.items(), key=lambda item: -item[1]):
                 writer.writerow([gene, symbol, f"{value * 1e6 / total:.6f}"])
 
-    def fusions():
-        run("pbfusion", "gff-cache", "--gtf", "genes.gtf", "--gtf-out", "genes.bin")
+    parallel(expression, lambda: fusions(out, cpus))
+
+
+def fusions(out, cpus):
+    # minimap2 may abbreviate the SA tag to M even for --eqx alignments.
+    # Never replace the original RNA alignment seen by the other consumers.
+    with (out / "fusion-input.json").open("w") as metrics:
+        run(
+            "python", BASE / "fusion_input.py", out / "rna.bam", "fusion.bam", min(8, max(1, cpus // 6)), stdout=metrics
+        )
+    run("samtools", "quickcheck", "-v", "fusion.bam")
+    run("samtools", "index", "-@", min(8, cpus - 1), "fusion.bam")
+    run("pbfusion", "gff-cache", "--gtf", "genes.gtf", "--gtf-out", "genes.bin")
+    with open("fusion.log", "w") as log:
         run(
             "pbfusion",
             "discover",
@@ -299,11 +311,16 @@ def quantify(out, genes, cpus):
             "--output-prefix",
             out / "pbfusion",
             "--threads",
-            max(4, cpus // 3),
-            out / "rna.bam",
+            max(1, cpus // 3),
+            "fusion.bam",
+            stdout=log,
+            stderr=subprocess.STDOUT,
         )
-
-    parallel(expression, fusions)
+    with open("fusion.log", errors="replace") as log:
+        if any("panicked at" in line for line in log):
+            raise RuntimeError("pbfusion worker panic despite successful exit")
+    if not (out / "pbfusion.breakpoints.groups.bed").is_file():
+        raise RuntimeError("Missing pbfusion groups")
 
 
 def pbrun(tool, n, tiny=False):
@@ -656,8 +673,6 @@ def execute(config, bindings):
                     if role == "rna":
                         quantify(out, genes, cpus)
                         shutil.copy(out / "expression.tsv", out / "gene-expression.tsv")
-                        if not (out / "pbfusion.breakpoints.groups.bed").is_file():
-                            raise RuntimeError("Missing pbfusion groups")
             elif role == "probe":
                 from runplz import storage
 
