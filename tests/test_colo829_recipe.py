@@ -2,6 +2,7 @@
 
 import json
 import math
+import runpy
 from argparse import Namespace
 from pathlib import Path
 
@@ -64,13 +65,21 @@ def test_realization_without_submission(tmp_path):
         assert b.budget(roles, gpu, 8, 200)["planned_upper_usd"] <= 200
         spec = b.build(root, roles, args, {"run_id": "demo"})
         stages = {s.stage_id: s.to_dict() for s in spec.stages}
-        plans = b.plan_handoff(stages, spec.runtime.handoff_root, "demo")
+        plans = b.handoffs(stages, spec, args)
         assert stages["phase"]["depends_on"] == ["normal", "tumor", "germline"]
         assert "rna.bam.bai" in plans["rna"]["files"]["rank"]["None"]
         data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*b.ALIGN, "ref", "gtf")}
         b.prepare_code(root / "code")
         for s in spec.stages:
             b.bind(root / "code", spec, s, args, data, plans)
+            outputs = runpy.run_path(str(root / "code" / f"job_{s.stage_id}.py"))["outputs"]
+            target = outputs[0].target.uri.rstrip("/")
+            if s.stage_id in plans:
+                assert target == plans[s.stage_id]["prefix"]
+            if s.stage_id in b.ALIGN:
+                assert target == f"gs://example/results/scratch/runs/demo/work/{s.stage_id}"
+            else:
+                assert target == f"gs://example/results/demo/{s.stage_id}"
             plan = json.loads((root / (s.stage_id + ".plan.json")).read_text())
             if gpu == "T4" and s.resources.gpu:
                 assert plan["candidates"][0]["accelerator"] == "type=nvidia-tesla-t4,count=4"

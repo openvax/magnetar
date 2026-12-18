@@ -229,6 +229,20 @@ def prepare_code(folder):
     )
 
 
+def result_prefix(spec, args, role):
+    base = "/workspace/published" if spec.runtime.backend == "local" else args.storage.rstrip("/")
+    return base + "/" + spec.metadata["run_id"] + "/" + role
+
+
+def handoffs(stages, spec, args):
+    plans = plan_handoff(stages, spec.runtime.handoff_root, spec.metadata["run_id"])
+    for role, plan in plans.items():
+        # Callsets feed downstream stages directly from their retained publication.
+        if role not in ALIGN:
+            plan["prefix"] = result_prefix(spec, args, role)
+    return plans
+
+
 def bind(folder, spec, stage, args, data, links):
     role = stage.stage_id
     local = spec.runtime.backend == "local"
@@ -251,10 +265,8 @@ def bind(folder, spec, stage, args, data, links):
             z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != args.zone and gpu != "A100"
         ),
     }
-    results = (
-        ("/workspace/published" if local else args.storage.rstrip("/")) + "/" + spec.metadata["run_id"] + "/" + role
-    )
-    primary = links[role]["prefix"] if role in ALIGN else results
+    results = result_prefix(spec, args, role)
+    primary = links[role]["prefix"] if role in links else results
     if role in ALIGN:
         rules = storage.RetentionProfile("magnetar", {"default": (primary, 0), "reports": (results, None)})
         names = tuple(stage.outputs.values())
@@ -399,7 +411,7 @@ def main():
     spec = build(root, roles, args, meta)
     save_workflow_spec(spec, root / "workflow_spec.json")
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
-    links = plan_handoff(stages, spec.runtime.handoff_root, meta["run_id"])
+    links = handoffs(stages, spec, args)
     functions = {s.stage_id: bind(folder, spec, s, args, data, links) for s in spec.stages}
     if args.mode == "plan":
         return
