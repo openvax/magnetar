@@ -84,6 +84,11 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("directory", help="Directory containing workflow_spec.json.")
         command.add_argument("--json", dest="output_json", action="store_true")
 
+    cleanup = sub.add_parser("cleanup", help="Preview expiry of completed temporary handoffs.")
+    cleanup.add_argument("directory", help="Trusted, completed local submission directory.")
+    cleanup.add_argument("--hold", action="append", default=[], help="Protect a producer stage ID for this pass.")
+    cleanup.add_argument("--confirm", metavar="RUN_ID", help="Apply the preview rules to this exact run ID.")
+
     # tools
     p_tools = sub.add_parser("tools", help="List curated optional bioinformatics tools.")
     view = p_tools.add_mutually_exclusive_group()
@@ -452,6 +457,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.command:
         parser.print_help()
         return 0
+
+    if args.command == "cleanup":
+        from .expiry import expire
+
+        try:
+            report = expire(args.directory, holds=args.hold, confirm=args.confirm)
+            print(json.dumps(report, indent=2))
+            return 1 if any(row["status"] == "incomplete" for row in report) else 0
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as exc:
+            print(f"magnetar cleanup: {exc}", file=sys.stderr)
+            return 2
 
     if args.command in ("status", "estimate"):
         from .operations import inspect_workflow
