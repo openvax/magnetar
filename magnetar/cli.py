@@ -296,7 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--gcp-project", default=None, help="GCP project ID when --backend gcp.")
     p_wf_build.add_argument("--gcp-zone", default=None, help="GCP zone when --backend gcp.")
     p_wf_build.add_argument("--modal-volume", default=None, help="Modal Volume name mounted at /out when --backend modal.")
-    p_wf_build.add_argument("--shared-fs-root", default=None, help="Cluster shared filesystem path (e.g. UNC GPFS/Lustre root).")
+    p_wf_build.add_argument("--shared-fs-root", default=None, help="Cluster shared filesystem path (e.g. GPFS/Lustre root).")
     p_wf_build.add_argument("--json", dest="output_json", action="store_true")
 
     # preflight (expand patterns, check file presence/BGZF completeness, BAM/CRAM headers, build compatibility)

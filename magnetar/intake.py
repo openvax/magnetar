@@ -232,7 +232,9 @@ def extract_text_from_pdf(pdf_path: str | Path, *, password: str | None = None) 
                 )
             if reader.decrypt(password) == 0:
                 raise ValueError(f"Incorrect password for encrypted PDF {p.name}.")
-        return "\n".join(page.extract_text() or "" for page in reader.pages)
+        extracted = "\n".join(page.extract_text() or "" for page in reader.pages)
+        if extracted.strip():
+            return extracted
     except ImportError:
         pass
 

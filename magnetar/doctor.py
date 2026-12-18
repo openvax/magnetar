@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import importlib.util
 import shutil
+import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
@@ -146,6 +147,27 @@ def _find_spec_safe(mod_name: str):
         return None
 
 
+def _probe_samtools_libdeflate(samtools_path: str) -> tuple[bool | None, str]:
+    """Check whether ``samtools`` / ``htslib`` is built with SIMD ``libdeflate`` BGZF."""
+    try:
+        proc = subprocess.run(
+            [samtools_path, "version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, "found on PATH"
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    low = out.lower()
+    if "libdeflate=yes" in low or "using libdeflate" in low:
+        return True, "found on PATH (htslib + libdeflate fast BGZF enabled)"
+    if "libdeflate=no" in low:
+        return False, "found on PATH (WARNING: htslib built without libdeflate; BGZF sort/write is ~2-3x slower)"
+    return None, "found on PATH"
+
+
 def run_doctor(
     *,
     preset: str = "openvax",
@@ -180,7 +202,15 @@ def run_doctor(
     for bin_name, auto_fetch in sorted(seen_bins.items()):
         found = shutil.which(bin_name)
         if found:
-            checks.append(CheckItem(name=bin_name, kind="binary", status="ok", detail="found on PATH", resolved_path=found))
+            detail = "found on PATH"
+            if bin_name == "samtools":
+                has_libdeflate, detail = _probe_samtools_libdeflate(found)
+                if has_libdeflate is False:
+                    warnings_list.append(
+                        "Local `samtools` was built without libdeflate; reinstall samtools/htslib with libdeflate "
+                        "(e.g. bioconda samtools>=1.20) for ~2.5-3x faster BGZF compression/decompression."
+                    )
+            checks.append(CheckItem(name=bin_name, kind="binary", status="ok", detail=detail, resolved_path=found))
         elif backend_norm != "local":
             checks.append(
                 CheckItem(

@@ -563,11 +563,21 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 pbrun_bin = shutil.which("pbrun") if inputs.get("use_gpu") else None
                 ds_bin = shutil.which("run_deepsomatic")
                 if pbrun_bin is not None:
+                    pb_mode_map = {
+                        "PACBIO": "pacbio",
+                        "PACBIO_TUMOR_ONLY": "pacbio",
+                        "ONT": "ont",
+                        "ONT_TUMOR_ONLY": "ont",
+                        "WES": "wes",
+                        "WES_TUMOR_ONLY": "wes",
+                        "FFPE_WGS": "ffpe_wgs",
+                        "FFPE_WES": "ffpe_wes",
+                    }
+                    pb_mode = pb_mode_map.get(str(model_type).upper(), "shortread")
                     cmd = [
-                        pbrun_bin, "deepsomatic", "--ref", str(ref_fa),
+                        pbrun_bin, "deepsomatic", "--mode", pb_mode, "--ref", str(ref_fa),
                         "--in-tumor-bam", str(tum_full_bam),
                         "--out-variants", str(out_vcf),
-                        "--model-type", str(model_type),
                     ]
                     if norm_full_bam is not None:
                         cmd.extend(["--in-normal-bam", str(norm_full_bam)])

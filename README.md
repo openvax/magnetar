@@ -7,7 +7,13 @@
 [![Zero core dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)](https://github.com/openvax/magnetar/blob/main/pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/openvax/magnetar/blob/main/LICENSE)
 
-**Fast, zero-bloat multi-modality cancer NGS pipeline** from [OpenVax](https://github.com/openvax) — turning raw DNA & RNA reads into verified, Vaxrank/Topiary/Isovar-ready tumor-specific antigen (TSA) inputs on a **single execution backend: [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.0.0`)** (GCP, Modal, UNC Slurm HPC, Brev, AWS, Colab, or local).
+**FAST AF, zero-bloat multi-modality cancer NGS pipeline** from [OpenVax](https://github.com/openvax) — turning raw DNA & RNA reads in cloud buckets into verified [`vaxrank`](https://github.com/openvax/vaxrank)/[`topiary`](https://github.com/openvax/topiary)/[`isovar`](https://github.com/openvax/isovar) tumor-specific antigen (TSA) predictions on a **single execution backend: [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.0.0`)** across [Slurm HPC](https://slurm.schedmd.com/) ([Apptainer](https://apptainer.org/)/Singularity), [Google Cloud (GCP)](https://cloud.google.com/compute), [Modal](https://modal.com/), [NVIDIA Brev](https://brev.nvidia.com/), [AWS](https://aws.amazon.com/ec2/), [Google Colab](https://colab.research.google.com/), SSH, and local machines.
+
+## Mission & Speed Target
+
+> **Goal:** Take a full ~35× human tumor/normal WGS + RNA sample (short **or** long read) from a cloud bucket (`gs://`, `s3://`, `r2://`) to verified germline + somatic SNVs/indels + somatic SVs + RNA quantification/fusions + HLA + holistic QC + **Isovar / Topiary / Vaxrank** outputs in **under 1 hour on GPU** (and **under 30 minutes** on 4–8× GPU with pre-baked images and RAM-pinned indexes) — while streaming only final curated artifacts back to the bucket (**zero BAM / CellRanger bloat**).
+
+See **[Live Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** for real measured stage-by-stage wall-clock timings, RAM/VRAM/SSD peaks, SMaHT/Hartwig precision/recall/F1, and DIA-MS peptide recovery on COLO829, showing exactly where we stand against the `< 60 min` / `< 30 min` targets and what bottlenecks remain.
 
 ## One Command. One Default Fast Pipeline.
 
@@ -113,6 +119,7 @@ See [`examples/multisite_multimodal.yaml`](examples/multisite_multimodal.yaml) �
 
 | Guide | What it covers |
 |---|---|
+| **[Live Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** | Real measured COLO829 GPU wall-clock timings, RAM/VRAM/disk telemetry, SMaHT/Hartwig/DIA-MS accuracy, and gap to `< 30 min` |
 | **[Stage & Tool Reference (`docs/stages.md`)](docs/stages.md)** | Every typed `Stage` class and its exact properties (tool, language/Rust/CUDA, GPU speedup, streaming mode, CRAM & 5mC support, CPU/RAM/VRAM defaults, runtime, repo & paper links) |
 | **[Curated Tool Catalog (`docs/tools.md`)](docs/tools.md)** | Full citations, DOIs, container images, and external production benchmarks |
 | **[Patient Manifests & Preflight (`docs/manifests.md`)](docs/manifests.md)** | `patient:` + `samples:` YAML schema, brace ranges (`L{001..024}`), cloud globs, GCS/R2 mirrors, multiple normals, and preflight checks |

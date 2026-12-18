@@ -8,7 +8,13 @@ import unittest
 from pathlib import Path
 
 from magnetar import cli
-from magnetar.postprocess import run_postprocess_pipeline
+from magnetar.postprocess import (
+    extract_coding_exons_bed,
+    prefilter_germline_near_somatic,
+    prefilter_vcf_to_bed,
+    run_postprocess_pipeline,
+    sanitize_sv_vcf_for_varcode,
+)
 from magnetar.publish import (
     ArtifactPolicy,
     ArtifactPublisher,
@@ -199,6 +205,93 @@ class TestUnifiedFinalizePostprocess(unittest.TestCase):
             # CLI finalize round-trip
             rc = cli.main(["finalize", str(root), "--sample", "COLO829", "--cancer-type", "SKCM", "--json"])
             self.assertEqual(rc, 0)
+
+    def test_coding_exon_bed_extract_and_vcf_prefilter(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gtf = root / "mini.gtf"
+            gtf.write_text(
+                'chr7\tHAVANA\tCDS\t140753300\t140753399\t.\t-\t0\tgene_id "ENSG00000157764";\n'
+                'chr7\tHAVANA\tCDS\t140753380\t140753450\t.\t-\t0\tgene_id "ENSG00000157764";\n'
+                'chr7\tHAVANA\texon\t1000\t1200\t.\t+\t.\tgene_id "ENSG_NONCODING";\n',
+                encoding="utf-8",
+            )
+            bed = root / "coding_pad25.bed"
+            out_bed, n_iv = extract_coding_exons_bed(gtf, bed, pad_bp=25)
+            self.assertEqual(out_bed, bed.resolve())
+            self.assertEqual(n_iv, 1)  # overlapping CDS merged into one padded interval!
+            line = bed.read_text(encoding="utf-8").strip()
+            self.assertEqual(line, "chr7\t140753274\t140753475")
+
+            vcf_in = root / "wgs.vcf"
+            vcf_in.write_text(
+                "##fileformat=VCFv4.2\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                "chr7\t140753336\t.\tA\tT\t99\tPASS\t.\n"   # BRAF V600E inside CDS
+                "chr7\t140753460\t.\tG\tA\t99\tPASS\t.\n"   # splice site within +25bp pad
+                "chr7\t50000000\t.\tC\tT\t99\tPASS\t.\n",   # intergenic -> filtered out
+                encoding="utf-8",
+            )
+            vcf_out = root / "coding.vcf"
+            _, kept, total = prefilter_vcf_to_bed(vcf_in, bed, vcf_out)
+            self.assertEqual(total, 3)
+            self.assertEqual(kept, 2)
+            out_txt = vcf_out.read_text(encoding="utf-8")
+            self.assertIn("140753336", out_txt)
+            self.assertIn("140753460", out_txt)
+            self.assertNotIn("50000000", out_txt)
+
+    def test_prefilter_germline_near_somatic_scopes_window_and_drops_overlap(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            som_vcf = root / "somatic.vcf"
+            som_vcf.write_text(
+                "##fileformat=VCFv4.2\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                "chr7\t140753336\t.\tA\tT\t99\tPASS\t.\n",
+                encoding="utf-8",
+            )
+            germ_vcf = root / "germline.vcf"
+            germ_vcf.write_text(
+                "##fileformat=VCFv4.2\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                "chr7\t140753330\t.\tC\tG\t99\tPASS\t.\n"   # within +-10kb cis window -> keep
+                "chr7\t140753336\t.\tA\tT\t99\tPASS\t.\n"   # exact somatic overlap -> drop!
+                "chr7\t140753340\t.\tG\tA\t20\tLowQual\t.\n" # non-PASS -> drop
+                "chr7\t50000000\t.\tT\tC\t99\tPASS\t.\n",   # distant germline -> drop
+                encoding="utf-8",
+            )
+            out_vcf = root / "germline_som10kb.vcf"
+            res = prefilter_germline_near_somatic(germ_vcf, som_vcf, out_vcf, pad_bp=10_000)
+            self.assertEqual(res.somatic_loci_count, 1)
+            self.assertEqual(res.kept_count, 1)
+            self.assertEqual(res.dropped_somatic_overlap_count, 1)
+            txt = out_vcf.read_text(encoding="utf-8")
+            self.assertIn("140753330", txt)
+            self.assertNotIn("140753336", txt)
+            self.assertNotIn("140753340", txt)
+            self.assertNotIn("50000000", txt)
+
+    def test_sanitize_sv_vcf_for_varcode_rewrites_ref_n_resolved_ins(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sv_in = root / "severus.vcf"
+            sv_in.write_text(
+                "##fileformat=VCFv4.2\n"
+                "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+                "chr1\t140396\tsev_DEL0\tN\t<DEL>\t58.5\tPASS\tSVTYPE=DEL;SVLEN=595990\n"
+                "chr1\t34802227\tsev_INS1\tN\tGGTTTGGTTGGTTT\t60\tPASS\tSVTYPE=INS;SVLEN=14\n"
+                "chr1\t86871328\tsev_BND2\tN\tN]chr10:33097536]\t60\tPASS\tSVTYPE=BND\n",
+                encoding="utf-8",
+            )
+            sv_out = root / "severus.sanitized.vcf"
+            _, rewritten, total = sanitize_sv_vcf_for_varcode(sv_in, sv_out)
+            self.assertEqual(total, 3)
+            self.assertEqual(rewritten, 1)
+            txt = sv_out.read_text(encoding="utf-8")
+            self.assertIn("sev_DEL0\tN\t<DEL>", txt)
+            self.assertIn("sev_INS1\tN\t<INS>", txt)
+            self.assertIn("sev_BND2\tN\tN]chr10:33097536]", txt)
 
 
 if __name__ == "__main__":

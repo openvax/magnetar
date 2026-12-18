@@ -271,6 +271,10 @@ out_d = Path(sys.argv[sys.argv.index("--output_dir") + 1])
     assert manifest["stages"]["parabricks"]["status"] == "ok"
     assert manifest["stages"]["deepsomatic"]["status"] == "ok"
     assert manifest["stages"]["deepsomatic"]["model_type"] == "WGS"
+    pb_calls = [json.loads(ln) for ln in pb_log.read_text(encoding="utf-8").splitlines()]
+    ds_call = next(c for c in pb_calls if c[0] == "deepsomatic")
+    assert "--mode" in ds_call and "shortread" in ds_call
+    assert "--model-type" not in ds_call
     assert manifest["stages"]["clairs"]["status"] == "ok"
     assert manifest["stages"]["clairs"]["platform"] == "ilmn"
 
@@ -303,3 +307,23 @@ def test_cli_gpu_and_mutect2_chromosomes_dry_run(tmp_path, capsys):
     assert payload["plan"]["gpu_type"] == "A100"
     assert payload["plan"]["inputs"]["deepsomatic_model"] == "WES"
     assert payload["plan"]["inputs"]["mutect2_chromosomes"] == ["chr1", "chr2", "chr3"]
+
+
+def test_doctor_reports_samtools_libdeflate_status(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "fake_samtools"
+    bin_dir.mkdir()
+    sam = bin_dir / "samtools"
+    sam.write_text("#!/usr/bin/env bash\necho 'samtools 1.25'\necho 'Features: libdeflate=no'\n", encoding="utf-8")
+    sam.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}:/usr/bin:/bin")
+
+    rep_no = run_doctor(tools=("minimap2",), backend="local")
+    sam_chk = next(c for c in rep_no.checks if c.name == "samtools")
+    assert "without libdeflate" in sam_chk.detail
+    assert any("libdeflate" in w for w in rep_no.warnings)
+
+    sam.write_text("#!/usr/bin/env bash\necho 'samtools 1.25'\necho 'Features: libdeflate=yes'\n", encoding="utf-8")
+    rep_yes = run_doctor(tools=("minimap2",), backend="local")
+    sam_chk_yes = next(c for c in rep_yes.checks if c.name == "samtools")
+    assert "libdeflate fast BGZF enabled" in sam_chk_yes.detail
+    assert not any("libdeflate" in w for w in rep_yes.warnings)

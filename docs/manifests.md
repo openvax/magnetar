@@ -83,8 +83,8 @@ Declare `mirrors:` once in your manifest and switch data locality at run time wi
 # On GCP: intra-region GCS traffic (free)
 magnetar workflow build --manifest colo829.yaml --profile gcp-gpu.yaml --mirror gcp -o ./wf_gcp
 
-# On UNC Slurm / Modal / Colab: Cloudflare R2 (zero egress fees!)
-magnetar workflow build --manifest colo829.yaml --profile unc-slurm.yaml --mirror r2 -o ./wf_slurm
+# On Slurm HPC / Modal / Colab: Cloudflare R2 (zero egress fees!)
+magnetar workflow build --manifest colo829.yaml --profile slurm-hpc.yaml --mirror r2 -o ./wf_slurm
 ```
 
 ## Preflight Sanity Checks (`magnetar preflight`)

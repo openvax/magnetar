@@ -60,12 +60,12 @@ r2_endpoint_url: https://<account-id>.r2.cloudflarestorage.com
 ```
 
 ```bash
-magnetar workflow build --manifest colo829.yaml --profile unc-slurm.yaml --output ./wf_out
+magnetar workflow build --manifest colo829.yaml --profile slurm-hpc.yaml --output ./wf_out
 ```
 
 ## Capability-Based GPU Scheduling
 
-Stages declare **`vram_gb`** (`min_gpu_memory_gb`) instead of hardcoding a GPU SKU. `runplz`'s cost-aware machine selector picks the cheapest/most-available GPU meeting that VRAM floor (e.g., T4 16 GB on Colab, L4 24 GB on GCP/Modal, L40S on UNC Slurm). Only if you explicitly set `gpu_model:` in `RuntimeProfile` will a specific SKU be pinned.
+Stages declare **`vram_gb`** (`min_gpu_memory_gb`) instead of hardcoding a GPU SKU. `runplz`'s cost-aware machine selector picks the cheapest/most-available GPU meeting that VRAM floor (e.g., T4 16 GB on Colab, L4 24 GB on GCP/Modal, L40S/A100 on Slurm HPC). Only if you explicitly set `gpu_model:` in `RuntimeProfile` will a specific SKU be pinned.
 
 ## `runplz 5.0` Features Emitted Automatically
 
