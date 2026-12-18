@@ -118,6 +118,33 @@ Both commands include the ID in `--json` output for named runs.
 Python callers can use `run_name=` on `build_plan` or
 `compile_manifest_to_workflow`, or call `magnetar.new_run_id(description, sample=sample)`.
 
+## Pass a file between isolated workers
+
+For a named workflow with explicit file dependencies, add one optional
+site profile field, for example `handoff_root: gs://magnetar-scratch`.
+A shared absolute filesystem path or an S3 prefix also works with the
+corresponding runplz provider. Use a trusted root in the worker region.
+Verify the region, access controls and worker credentials before launch.
+The compiler cannot infer them from a bucket name.
+
+A producer declares a relative file in `outputs`. A consumer lists the
+producer in `depends_on` and the same filename in `inputs` or `file_lists`.
+The driver asks runplz to publish the producer's declared files under
+`runs/<run-id>/work/<stage>/`, with runplz attempt isolation beneath it.
+A committed receipt must cover each declared output. Consumers stage
+only the matching files and declared companion indexes on their own
+workers, then verify size and SHA-256. The driver passes references.
+A missing or failed delivery blocks the child. An integrity failure
+stops the consumer before its tool runs.
+
+This opt-in mode requires a local plan directory. It covers explicit file
+edges. External source staging, directory scans, aggregate assembly and
+final delivery still need site-specific bindings. A producer's extra
+declared outputs stay in its publication. Copy retained results to the
+durable root before releasing scratch. No remote expiration or deletion
+is performed. Runplz owns transfer and publication. Magnetar maps the
+workflow's file dependencies to publication receipts.
+
 ## Worker scratch and reuse on a filesystem
 
 Put an absolute worker-visible path in the site profile, or pass
