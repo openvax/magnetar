@@ -687,7 +687,10 @@ def assemble_vaxrank_inputs(
         effective_fallback = "always"
     if effective_fallback is not None:
         flags.extend(["--reference-fallback", effective_fallback])
-    if effective_cancer_type:
+    # Vaxrank >= 3.134 forbids passing both --gene-expression and --cancer-type together
+    # ("Pass --gene-expression or --cancer-type, not both."). Reserve --cancer-type for
+    # proxy-expression runs while still recording assembled.cancer_type for sleuth QC.
+    if effective_cancer_type and gene_expr_path is None:
         flags.extend(["--cancer-type", effective_cancer_type])
     if clonality_path:
         flags.extend(["--clonality-input", clonality_path])

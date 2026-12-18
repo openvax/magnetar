@@ -838,7 +838,9 @@ Path({str(vaxrank_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="
     assert "--purity-evidence" in vr_argv
     assert "--allow-rna-purity-proxy" in vr_argv
     assert "--tumor-purity" not in vr_argv
-    assert "--cancer-type" in vr_argv and "SKCM" in vr_argv
+    # Vaxrank rejects passing --cancer-type alongside --gene-expression; preserve it on the manifest only.
+    assert "--cancer-type" not in vr_argv
+    assert res1.assembled.cancer_type == "SKCM"
     assert "--output-dir" in vr_argv and str(vr_out) in vr_argv
     assert "--mhc-predictor" in vr_argv and "random" in vr_argv
 

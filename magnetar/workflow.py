@@ -18,7 +18,7 @@ Provides two ergonomic entrypoints that produce the same validated :class:`Workf
 2. :func:`compile_manifest_to_workflow` — compiles a 7-modality :class:`PatientManifest`
    directly into a right-sized multi-container DAG.
 
-Compiles strictly to multi-``@app.function`` **``runplz``** scripts targeting **UNC Slurm HPC**
+Compiles strictly to multi-``@app.function`` **``runplz``** scripts targeting **Slurm HPC**
 (Apptainer/Singularity), **Modal**, **GCP**, **Colab**, **Brev**, **AWS**, **SSH**, and **local**
 with content-hash stage receipts, atomic output staging, and automatic ``temp_outputs`` cleanup.
 """
@@ -777,7 +777,8 @@ def compile_manifest_to_workflow(
                                 outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
                                 shell=(
                                     f"{realign_pipe} -1 \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" -2 \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\"\n"
-                                    "pbrun fq2bam --ref {ref} --in-fq \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\" --out-bam {tumor_bam}"
+                                    "pbrun fq2bam --ref {ref} --in-fq \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\" "
+                                    "--bwa-options \"-Y -K 100000000\" --fix-mate --out-bam {tumor_bam}"
                                 ),
                                 notes=f"GPU Parabricks alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG{lane_note}.",
                             )
@@ -794,8 +795,8 @@ def compile_manifest_to_workflow(
                                 file_lists={"tumor_in": tum_src_list, **({"normal_in": norm_src_list} if norm_src_list else {})},
                                 outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
                                 shell=(
-                                    f"{realign_pipe} | bwa-mem2 mem -p -C -t {{cpus}} {{ref}} - "
-                                    "| samtools sort -@ 4 --write-index -o {tumor_bam} -"
+                                    f"{realign_pipe} | bwa-mem2 mem -Y -K 100000000 -p -C -t {{cpus}} {{ref}} - "
+                                    "| samtools sort -l 1 -@ 4 --write-index -o {tumor_bam} -"
                                 ),
                                 notes=f"Streaming bwa-mem2 alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG (-T RG | -p -C){lane_note}.",
                             )
@@ -817,7 +818,10 @@ def compile_manifest_to_workflow(
                             ),
                             inputs={"tumor_r1": tum_f1_str, "normal_r1": norm_f1_str, "ref": ref_fa},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
-                            command_template=("pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", "{tumor_r1}", "--out-bam", "{tumor_bam}"),
+                            command_template=(
+                                "pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", "{tumor_r1}",
+                                "--bwa-options", "-Y -K 100000000", "--fix-mate", "--out-bam", "{tumor_bam}",
+                            ),
                             notes=f"GPU-accelerated Illumina alignment + sort + markdup (NVIDIA Clara Parabricks){lane_note}.",
                         )
                     )
@@ -831,7 +835,7 @@ def compile_manifest_to_workflow(
                             resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=28800),
                             inputs={"tumor_r1": tum_f1_str, "normal_r1": norm_f1_str, "ref": ref_fa},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
-                            command_template=("bwa-mem2", "mem", "-t", "{cpus}", "{ref}", "{tumor_r1}"),
+                            command_template=("bwa-mem2", "mem", "-Y", "-K", "100000000", "-t", "{cpus}", "{ref}", "{tumor_r1}"),
                             notes=f"Battle-tested short-read DNA alignment (bwa-mem2){lane_note}.",
                         )
                     )
@@ -997,16 +1001,36 @@ def compile_manifest_to_workflow(
                             file_lists={"tumor_ubam": tum_src, **({"normal_ubam": norm_src} if norm_src else {})},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
                             shell=(
-                                f"{extract_cmd} | minimap2 -y -ax {mm_preset} -t {{cpus}} {{ref}} - "
-                                "| samtools sort -@ 4 --write-index -o {tumor_bam} -"
+                                f"{extract_cmd} | minimap2 -y -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset} -t {{cpus}} {{ref}} - "
+                                "| samtools sort -l 1 -@ 6 --write-index -o {tumor_bam} -"
                             ),
                             notes=(
                                 f"Streaming long-read {'realignment' if tum.realign else 'uBAM alignment'} "
-                                f"(-ax {mm_preset}) preserving 5mC/5hmC MM/ML tags & @RG (samtools fastq -T MM,ML,Mm,Ml,RG | minimap2 -y)."
+                                f"(-y -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}) "
+                                "preserving 5mC/5hmC MM/ML tags, soft-clipped SV supplementaries, and avoiding centromeric DP stalls."
                             ),
                         )
                     )
                 else:
+                    gpu_vram_req = 24 if (rt.use_gpu and rt.gpu_model and any(g in rt.gpu_model.upper() for g in ("L4", "A100", "H100", "L40"))) else (16 if rt.use_gpu else None)
+                    pb_mm_cmd: tuple[str, ...] = (
+                        "pbrun",
+                        "minimap2",
+                        "--ref",
+                        "{ref}",
+                        "--in-fq",
+                        "{tumor_fq}",
+                        "--preset",
+                        mm_preset,
+                        "--num-threads",
+                        "{cpus}",
+                        "--max-queue-reads",
+                        "100000",
+                        "--gpusort",
+                        *(("--gpuwrite", "--gpuwrite-deflate-algo", "1") if (gpu_vram_req or 0) >= 24 else ()),
+                        "--out-bam",
+                        "{tumor_bam}",
+                    )
                     stages.append(
                         StageSpec(
                             stage_id=aln_stage_id,
@@ -1014,17 +1038,22 @@ def compile_manifest_to_workflow(
                             modality=mod_key,
                             container_image=_container_for("parabricks" if rt.use_gpu else "minimap2"),
                             resources=ResourceProfile(
-                                min_cpu=16,
-                                min_memory_gb=24,
-                                min_gpu_memory_gb=16 if rt.use_gpu else None,
+                                min_cpu=24 if rt.use_gpu else 16,
+                                min_memory_gb=48 if rt.use_gpu else 24,
+                                min_gpu_memory_gb=gpu_vram_req,
                                 gpu=rt.gpu_model if rt.use_gpu else None,
                                 local_nvme_gb=300 if rt.use_gpu else None,
                                 timeout_seconds=14400,
                             ),
                             inputs={"tumor_fq": tum.fastq_1 or "", "normal_fq": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
-                            command_template=("minimap2", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}"),
-                            notes=f"Long-read alignment using platform preset -ax {mm_preset}.",
+                            command_template=pb_mm_cmd if rt.use_gpu else (
+                                "minimap2", "-Y", "--MD", "--eqx", "--secondary=no", "-r", "500,500", "-z", "400,50",
+                                "-K", "1G", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}",
+                            ),
+                            notes=(
+                                f"Long-read alignment using {'Parabricks GPU minimap2 (--gpusort, bounded --max-queue-reads 100000)' if rt.use_gpu else f'minimap2 -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}'}."
+                            ),
                         )
                     )
             aln_deps = (aln_stage_id,) if aln_stage_id else ()
@@ -1198,8 +1227,27 @@ def compile_manifest_to_workflow(
                             resources=ResourceProfile(min_cpu=16, min_memory_gb=36, local_nvme_gb=250, timeout_seconds=7200),
                             inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "gtf": gtf},
                             outputs={"rna_bam": rna_bam_ref},
-                            command_template=("STAR", "--twopassMode", "Basic", "--chimSegmentMin", "12"),
-                            notes="2-pass chimeric STAR alignment (Pass 1 streams via tee-FIFO when remote) for Isovar + Arriba.",
+                            command_template=(
+                                "STAR", "--twopassMode", "Basic",
+                                "--chimSegmentMin", "12",
+                                "--chimOutType", "WithinBAM", "SoftClip",
+                                "--chimJunctionOverhangMin", "10",
+                                "--chimScoreDropMax", "30",
+                                "--chimScoreJunctionNonGTAG", "0",
+                                "--chimScoreSeparation", "1",
+                                "--chimSegmentReadGapMax", "3",
+                                "--chimMultimapNmax", "50",
+                                "--peOverlapNbasesMin", "10",
+                                "--alignSplicedMateMapLminOverLmate", "0.5",
+                                "--alignSJstitchMismatchNmax", "5", "-1", "5", "5",
+                                "--alignIntronMax", "1000000",
+                                "--alignMatesGapMax", "1000000",
+                                "--outFilterMismatchNmax", "999",
+                                "--outFilterMismatchNoverLmax", "0.1",
+                                "--outFilterMultimapNmax", "50",
+                                "--outSAMattributes", "NH", "HI", "AS", "nM", "NM", "MD", "jM", "jI", "ch",
+                            ),
+                            notes="2-pass chimeric STAR alignment tuned for Arriba fusions, cryptic/mutant splicing, hypermutated melanoma, HERVs, and viral isoforms.",
                         )
                     )
             preferred_sv = next((sid for sid in sv_stage_ids if "severus" in sid or "minisv" in sid), sv_stage_ids[0] if sv_stage_ids else None)
@@ -1387,7 +1435,7 @@ def compile_manifest_to_workflow(
                         inputs={"in_cram": rna.bam, "ref": ref_fa},
                         outputs={"out_bam": lr_aligned_bam},
                         temp_outputs=(lr_aligned_bam,),
-                        shell="samtools view -@ {cpus} -b -T {ref} -o {out_bam} {in_cram}\nsamtools index {out_bam}",
+                        shell="samtools view -@ {cpus} -1 -b -T {ref} -o {out_bam} {in_cram}\nsamtools index -@ {cpus} {out_bam}",
                         notes="Auto-inserted temporary CRAM->BAM conversion for BAM-only long-read RNA callers (pbfusion/longcallR).",
                     )
                 )

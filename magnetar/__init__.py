@@ -116,8 +116,13 @@ from .planner import (
 )
 from .postprocess import (
     POSTPROCESS_SUMMARY_SCHEMA,
+    GermlinePrefilterResult,
     PostprocessResult,
+    extract_coding_exons_bed,
+    prefilter_germline_near_somatic,
+    prefilter_vcf_to_bed,
     run_postprocess_pipeline,
+    sanitize_sv_vcf_for_varcode,
 )
 from .preflight import (
     PREFLIGHT_REPORT_SCHEMA,
@@ -320,6 +325,7 @@ __all__ = [
     "DataURI",
     "DnaPairView",
     "DoctorReport",
+    "GermlinePrefilterResult",
     "GpuMetric",
     "HardwareSnapshot",
     "HolisticSleuthReport",
@@ -398,6 +404,7 @@ __all__ = [
     "expand_brace_pattern",
     "expand_sra_accession",
     "expand_uri_pattern",
+    "extract_coding_exons_bed",
     "extract_uris_from_pdf",
     "extract_uris_from_text",
     "get_preset",
@@ -430,6 +437,8 @@ __all__ = [
     "parse_nvidia_smi_csv",
     "parse_sam_header_text",
     "plan_streaming_for_stage",
+    "prefilter_germline_near_somatic",
+    "prefilter_vcf_to_bed",
     "purity_estimate_from_purple_tsv",
     "purity_estimate_from_trufflepig_result",
     "read_alignment_header",
@@ -452,6 +461,7 @@ __all__ = [
     "run_preflight_checks",
     "run_vaxrank",
     "sample_hardware",
+    "sanitize_sv_vcf_for_varcode",
     "save_patient_manifest",
     "save_purity_evidence_record",
     "save_workflow_spec",

@@ -346,7 +346,7 @@ def load_sleuth_gene_panels(*, pirlygenes_mod: Any = None) -> SleuthGenePanels:
         except _PIRLYGENES_LOOKUP_ERRORS as exc:
             logger.debug("pirlygenes host_organ_background_panels unavailable: %s", exc)
     if panel_sources["liver_background_markers"] == "builtin_fallback" and "LIHC" in lineage_panels:
-        adult_liv = tuple(g for g in lineage_panels["LIHC"] if g != "AFP")
+        adult_liv = _clean_symbols((*(g for g in lineage_panels["LIHC"] if g != "AFP"), *LIVER_BACKGROUND_MARKERS))
         if adult_liv:
             liver_markers = adult_liv
             panel_sources["liver_background_markers"] = "pirlygenes:lineage_genes(LIHC-AFP)"
@@ -1019,7 +1019,11 @@ def _panel_log2_score(sym_tpm: Mapping[str, float], markers: tuple[str, ...]) ->
     present = {g: round(sym_tpm[g], 2) for g in markers if g in sym_tpm}
     if not present:
         return 0.0, {}
-    score = sum(math.log2(max(0.0, v) + 1.0) for v in present.values()) / len(markers)
+    # Score top-min(6, len(markers)) expressed panel members so large pirlygenes panels (20-50 genes)
+    # stay on the same log2(TPM+1) scale as focused 5-6 gene fallback panels.
+    k = min(len(markers), 6)
+    top_vals = sorted(present.values(), reverse=True)[:k]
+    score = sum(math.log2(max(0.0, v) + 1.0) for v in top_vals) / k
     return round(score, 3), present
 
 
@@ -1053,14 +1057,15 @@ def sleuth_bulk_rna(
         ranked = sorted(lineage_scores.items(), key=lambda kv: kv[1]["score_log2_tpm"], reverse=True)
         top_ct, top_info = ranked[0]
         second_score = ranked[1][1]["score_log2_tpm"] if len(ranked) > 1 else 0.0
-        # Infer cancer type cleanly: either unambiguous top hit, or annotated cancer type
-        # strongly expressed within its lineage family (e.g. SKCM alongside UVM/SARC_MMNST).
-        if top_info["score_log2_tpm"] >= 2.5 and (top_info["score_log2_tpm"] - second_score) >= 0.75:
-            marker_inferred_ct = top_ct
-        elif ann_ct and ann_ct in lineage_scores:
+        # Infer cancer type cleanly: when an annotated cancer type is strongly expressed and
+        # competitive within its lineage family (e.g. SKCM alongside UVM/SARC_MMNST), accept it;
+        # otherwise require an unambiguous top hit.
+        if ann_ct and ann_ct in lineage_scores:
             ann_score = lineage_scores[ann_ct]["score_log2_tpm"]
-            if ann_score >= 4.0 and (top_info["score_log2_tpm"] - ann_score) <= 1.0:
+            if ann_score >= 3.5 and (top_info["score_log2_tpm"] - ann_score) <= 1.5:
                 marker_inferred_ct = ann_ct
+        if marker_inferred_ct is None and top_info["score_log2_tpm"] >= 2.5 and (top_info["score_log2_tpm"] - second_score) >= 0.75:
+            marker_inferred_ct = top_ct
 
         imm_sc, imm_hits = _panel_log2_score(sym_tpm, panels.immune_markers)
         str_sc, str_hits = _panel_log2_score(sym_tpm, panels.stromal_markers)
@@ -1092,7 +1097,8 @@ def sleuth_bulk_rna(
         }
 
         # Organ/blood contamination sleuthing
-        if liv_sc >= 5.0 and (ann_ct or marker_inferred_ct) != "LIHC":
+        effective_ct = ann_ct or tp_summary.get("inferred_cancer_type") or marker_inferred_ct
+        if liv_sc >= 5.0 and effective_ct != "LIHC":
             findings.append(
                 SleuthFinding(
                     severity="INFO",

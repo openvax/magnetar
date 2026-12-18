@@ -350,7 +350,11 @@ def test_preflight_checks_bgzf_truncation_ubam_detection_and_reference_build_gat
     assert any(f.code == "REFERENCE_BUILD_REALIGN_CONFIRMED" for f in allowed.warnings)
     wf_realign = compile_manifest_to_workflow(realign_manifest, allow_realign=True)
     aln_st = wf_realign.stage_map()["align_illumina_wgs"]
-    assert aln_st.shell is not None and "samtools collate -u -O" in aln_st.shell and "bwa-mem2 mem -p -C" in aln_st.shell
+    assert (
+        aln_st.shell is not None
+        and "samtools collate -u -O" in aln_st.shell
+        and "bwa-mem2 mem -Y -K 100000000 -p -C" in aln_st.shell
+    )
 
 
 def test_cram_native_dna_chain_ubam_methylation_preservation_and_lcl_ffpe_sleuth(tmp_path):
@@ -389,7 +393,7 @@ def test_cram_native_dna_chain_ubam_methylation_preservation_and_lcl_ffpe_sleuth
     pb_aln = stages["align_pacbio_hifi_wgs"]
     assert pb_aln.shell is not None
     assert "samtools cat {tumor_ubam} | samtools fastq -T MM,ML,Mm,Ml,RG -" in pb_aln.shell
-    assert "minimap2 -y -ax map-hifi" in pb_aln.shell
+    assert "minimap2 -y -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax map-hifi" in pb_aln.shell
     assert len(pb_aln.file_lists["tumor_ubam"]) == 2
 
     # Long-read PacBio RNA CRAM auto-inserts temporary CRAM->BAM shim feeding pbfusion + longcallR
