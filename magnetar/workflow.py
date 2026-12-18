@@ -39,7 +39,7 @@ from typing import Any
 from . import stage_store
 from .dispatch import dispatch_ready, observe_run
 from .io import DataURI, named_run_metadata
-from .manifest import PatientManifest, load_patient_manifest
+from .manifest import AssayInput, PatientManifest, load_patient_manifest
 from .preflight import resolve_manifest_patterns
 from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS, tool_target
 from .tcrsift_bridge import normalize_tcrsift_context
@@ -688,6 +688,51 @@ class PipelineTemplate:
         return specs
 
 
+def _long_read_alignment(assay: AssayInput, stage_id: str, prefix: str, output: str, ref: str, *, rna: bool = False) -> StageSpec:
+    """Bind exactly one input sample to one sorted, indexed BAM."""
+    key = f"{prefix}_ubam"
+    sources = assay.all_bams if assay.realign else assay.all_ubams
+    if sources:
+        source = "samtools cat {" + key + "} | " if len(sources) > 1 else ""
+        tail = "-" if source else "{" + key + "}"
+        if assay.realign:
+            source += f"samtools reset -O bam,level=0 --no-PG {tail} | "
+            tail = "-"
+        # Assign the read group explicitly so minimap2 also writes its header.
+        source += f"samtools fastq -T MM,ML,Mm,Ml {tail} | "
+        reads = "-"
+    else:
+        key = f"{prefix}_fq"
+        sources = assay.all_fastq_1
+        if not sources:
+            raise ValueError(f"No reads available for {stage_id}")
+        source, reads = "", "{" + key + "}"
+    flags = (
+        "-ax splice:hq -uf -G 500k --secondary=no -K 500M"
+        if rna else f"--secondary=no -r 500,500 -z 400,50 -K 1G -ax {assay.minimap2_preset}"
+    )
+    name = re.sub(r"[^A-Za-z0-9_.-]", "-", assay.assay_id)
+    group = rf"@RG\tID:{name}\tSM:{name}\tPL:{'PACBIO' if assay.platform == 'pacbio_hifi' else 'ONT'}"
+    bam_key = f"{prefix}_bam"
+    bam = "{" + bam_key + "}"
+    index = "{" + bam_key + "_index}"
+    return StageSpec(
+        stage_id=stage_id,
+        tool="minimap2",
+        modality=assay.modality_key,
+        container_image=_container_for("minimap2"),
+        resources=ResourceProfile(min_cpu=16, min_memory_gb=24, timeout_seconds=14400),
+        inputs={key: " ".join(sources), "ref": ref},
+        file_lists={key: sources},
+        outputs={bam_key: output, bam_key + "_index": output + ".bai"},
+        shell=(
+            f"{source}minimap2 -y -Y --MD --eqx {flags} -R '{group}' -t {{cpus}} {{ref}} {reads} "
+            f"| samtools sort -l 1 -@ 6 -o {bam} -\nsamtools index -@ 2 {bam} {index}"
+        ),
+        notes="Long-read alignment with sample read group, MM/ML forwarding and explicit BAM index.",
+    )
+
+
 def compile_manifest_to_workflow(
     manifest: PatientManifest | str | Path,
     *,
@@ -1021,90 +1066,70 @@ def compile_manifest_to_workflow(
         else:
             # --- Long-read DNA (ONT WGS or PacBio HiFi WGS) ---
             mm_preset = tum.minimap2_preset
-            if need_align:
+            paired_inputs = bool(tum.ubam or tum.realign or (norm and (norm.ubam or norm.realign)))
+            aln_deps = ()
+            tum_bam_ref = tum.bam or ""
+            norm_bam_ref = (norm.bam or "") if norm else ""
+            if need_align and paired_inputs:
+                if tum_needs_aln:
+                    aln_stage_id = f"align_{mod_slug}"
+                    tum_bam_ref = f"{mod_slug}/tumor.longread.bam"
+                    stages.append(_long_read_alignment(tum, aln_stage_id, "tumor", tum_bam_ref, ref_fa))
+                    aln_deps = (aln_stage_id,)
+                if norm and norm_needs_aln:
+                    normal_id = f"align_normal_{mod_slug}"
+                    norm_bam_ref = f"{mod_slug}/normal.longread.bam"
+                    stages.append(_long_read_alignment(norm, normal_id, "normal", norm_bam_ref, ref_fa))
+                    aln_deps = (*aln_deps, normal_id)
+            elif need_align:
                 aln_stage_id = f"align_{mod_slug}"
-                use_lr_ubam = bool(tum.ubam or tum.realign or (norm and (norm.ubam or norm.realign)))
-                if use_lr_ubam:
-                    tum_src = tum.all_ubams if tum.ubam else tum.all_bams
-                    norm_src = (norm.all_ubams if norm.ubam else norm.all_bams) if norm else ()
-                    extract_cmd = (
-                        "samtools cat {tumor_ubam} | samtools fastq -T MM,ML,Mm,Ml,RG -"
-                        if len(tum_src) > 1
-                        else "samtools fastq -T MM,ML,Mm,Ml,RG {tumor_ubam}"
+                gpu_vram_req = 24 if (rt.use_gpu and rt.gpu_model and any(g in rt.gpu_model.upper() for g in ("L4", "A100", "H100", "L40"))) else (16 if rt.use_gpu else None)
+                pb_mm_cmd: tuple[str, ...] = (
+                    "pbrun",
+                    "minimap2",
+                    "--ref",
+                    "{ref}",
+                    "--in-fq",
+                    "{tumor_fq}",
+                    "--preset",
+                    mm_preset,
+                    "--num-threads",
+                    "{cpus}",
+                    "--max-queue-reads",
+                    "100000",
+                    "--gpusort",
+                    *(("--gpuwrite", "--gpuwrite-deflate-algo", "1") if (gpu_vram_req or 0) >= 24 else ()),
+                    "--out-bam",
+                    "{tumor_bam}",
+                )
+                stages.append(
+                    StageSpec(
+                        stage_id=aln_stage_id,
+                        tool="parabricks" if rt.use_gpu else "minimap2",
+                        modality=mod_key,
+                        container_image=_container_for("parabricks" if rt.use_gpu else "minimap2"),
+                        resources=ResourceProfile(
+                            min_cpu=24 if rt.use_gpu else 16,
+                            min_memory_gb=48 if rt.use_gpu else 24,
+                            min_gpu_memory_gb=gpu_vram_req,
+                            gpu=rt.gpu_model if rt.use_gpu else None,
+                            local_nvme_gb=300 if rt.use_gpu else None,
+                            timeout_seconds=14400,
+                        ),
+                        inputs={"tumor_fq": tum.fastq_1 or "", "normal_fq": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
+                        outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
+                        command_template=pb_mm_cmd if rt.use_gpu else (
+                            "minimap2", "-Y", "--MD", "--eqx", "--secondary=no", "-r", "500,500", "-z", "400,50",
+                            "-K", "1G", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}",
+                        ),
+                        notes=(
+                            f"Long-read alignment using {'Parabricks GPU minimap2 (--gpusort, bounded --max-queue-reads 100000)' if rt.use_gpu else f'minimap2 -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}'}."
+                        ),
                     )
-                    stages.append(
-                        StageSpec(
-                            stage_id=aln_stage_id,
-                            tool="minimap2",
-                            modality=mod_key,
-                            container_image=_container_for("minimap2"),
-                            resources=ResourceProfile(
-                                min_cpu=16,
-                                min_memory_gb=24,
-                                timeout_seconds=14400,
-                            ),
-                            inputs={"tumor_ubam": " ".join(tum_src), "normal_ubam": " ".join(norm_src), "ref": ref_fa},
-                            file_lists={"tumor_ubam": tum_src, **({"normal_ubam": norm_src} if norm_src else {})},
-                            outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
-                            shell=(
-                                f"{extract_cmd} | minimap2 -y -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset} -t {{cpus}} {{ref}} - "
-                                "| samtools sort -l 1 -@ 6 --write-index -o {tumor_bam} -"
-                            ),
-                            notes=(
-                                f"Streaming long-read {'realignment' if tum.realign else 'uBAM alignment'} "
-                                f"(-y -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}) "
-                                "preserving 5mC/5hmC MM/ML tags, soft-clipped SV supplementaries, and avoiding centromeric DP stalls."
-                            ),
-                        )
-                    )
-                else:
-                    gpu_vram_req = 24 if (rt.use_gpu and rt.gpu_model and any(g in rt.gpu_model.upper() for g in ("L4", "A100", "H100", "L40"))) else (16 if rt.use_gpu else None)
-                    pb_mm_cmd: tuple[str, ...] = (
-                        "pbrun",
-                        "minimap2",
-                        "--ref",
-                        "{ref}",
-                        "--in-fq",
-                        "{tumor_fq}",
-                        "--preset",
-                        mm_preset,
-                        "--num-threads",
-                        "{cpus}",
-                        "--max-queue-reads",
-                        "100000",
-                        "--gpusort",
-                        *(("--gpuwrite", "--gpuwrite-deflate-algo", "1") if (gpu_vram_req or 0) >= 24 else ()),
-                        "--out-bam",
-                        "{tumor_bam}",
-                    )
-                    stages.append(
-                        StageSpec(
-                            stage_id=aln_stage_id,
-                            tool="parabricks" if rt.use_gpu else "minimap2",
-                            modality=mod_key,
-                            container_image=_container_for("parabricks" if rt.use_gpu else "minimap2"),
-                            resources=ResourceProfile(
-                                min_cpu=24 if rt.use_gpu else 16,
-                                min_memory_gb=48 if rt.use_gpu else 24,
-                                min_gpu_memory_gb=gpu_vram_req,
-                                gpu=rt.gpu_model if rt.use_gpu else None,
-                                local_nvme_gb=300 if rt.use_gpu else None,
-                                timeout_seconds=14400,
-                            ),
-                            inputs={"tumor_fq": tum.fastq_1 or "", "normal_fq": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
-                            outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
-                            command_template=pb_mm_cmd if rt.use_gpu else (
-                                "minimap2", "-Y", "--MD", "--eqx", "--secondary=no", "-r", "500,500", "-z", "400,50",
-                                "-K", "1G", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}",
-                            ),
-                            notes=(
-                                f"Long-read alignment using {'Parabricks GPU minimap2 (--gpusort, bounded --max-queue-reads 100000)' if rt.use_gpu else f'minimap2 -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}'}."
-                            ),
-                        )
-                    )
-            aln_deps = (aln_stage_id,) if aln_stage_id else ()
-            tum_bam_ref = f"{mod_slug}/tumor.longread.bam" if aln_stage_id else (tum.bam or "")
-            norm_bam_ref = (f"{mod_slug}/normal.longread.bam" if (aln_stage_id and norm) else (norm.bam if norm else "")) or ""
+                )
+                aln_deps = (aln_stage_id,)
+                tum_bam_ref = f"{mod_slug}/tumor.longread.bam"
+                norm_bam_ref = f"{mod_slug}/normal.longread.bam" if norm else ""
 
             # Instant Rust BAM/CRAM QC (cramino)
             qc_id = f"qc_cramino_{mod_slug}"
@@ -1467,6 +1492,12 @@ def compile_manifest_to_workflow(
                 )
                 lr_deps = (iso_id,)
                 lr_quant_reads = f"{mod_slug}/isoseq.dedup.bam"
+            elif rna.platform == "pacbio_hifi" and (rna.ubam or rna.realign):
+                splice_id = f"align_rna_{mod_slug}"
+                lr_aligned_bam = f"{mod_slug}/rna.splice.bam"
+                stages.append(_long_read_alignment(rna, splice_id, "rna", lr_aligned_bam, ref_fa, rna=True))
+                lr_deps = (splice_id,)
+                lr_quant_reads = lr_aligned_bam
             elif rna.bam and DataURI.parse(rna.bam).is_cram:
                 # pbfusion and longcallR are BAM-only; insert a lightweight temp CRAM->BAM shim only when needed
                 c2b_id = f"cram_to_bam_{mod_slug}"

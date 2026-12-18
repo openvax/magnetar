@@ -1,10 +1,7 @@
-# Minimal Standard Pipeline Example 2: Ultra-Fast PacBio HiFi WGS + PacBio Kinnex RNA (<1 hr on GPU)
-# Streams directly from GCS/R2, preserves 5mC MM/ML tags, calls DeepVariant + DeepSomatic on GPU,
-# phases with Rust HiPhase, calls SVs with Severus, quantifies RNA with Rust oarfish + pbfusion,
-# sleuths with pirlygenes, and runs GPU Vaxrank preserving standalone Isovar & Topiary outputs.
-#
-# Run with ONE command:
-#   openvax run --manifest examples/pacbio_wgs_kinnex.yaml --gpu -o gs://my-bucket/COLO829
+# PacBio HiFi WGS and Kinnex workflow planning example.
+# Replace placeholder input URIs and inspect the compiled stages before submission.
+# This example does not reproduce the timed v7 custom workers. See Magnetar issue #29.
+#   magnetar workflow build --manifest examples/pacbio_wgs_kinnex.yaml --gpu -o ./plan
 
 patient:
   id: COLO829
