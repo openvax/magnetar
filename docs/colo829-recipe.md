@@ -28,6 +28,25 @@ on a fourth worker. Save the resulting submission.json as the fixture
 receipt. It tests the alignment and handoff path. It excludes the GPU
 callers and reports.
 
+## Overlap transfer and mapping
+
+To test sequential input, add `--stream-reads` to the fixture and to
+each subsequent invocation. Keep the fixture receipt for that mode.
+The default still stages complete input files. Streaming opens at most
+four 8 MiB ranges in parallel per input on a pinned generation, orders
+the returned bytes and writes them to samtools reset with backpressure.
+The BAM must have a CRC32C in its GCS metadata. The worker compares it
+with a checksum computed over the entire stream before accepting output.
+This mode adds google-crc32c 1.9.1 to the worker bundle. A local fixture
+uses SHA-256. Missing generations, read failures, truncation or a checksum
+mismatch invalidate the stage. Restart from the beginning on failure.
+
+The reference and GTF remain local files. Downstream random-access
+consumers still require published alignments and their indexes. Streaming
+changes the timing of input transfer. Record the mode when comparing
+runs. The synthetic test validates read identity and tags. A real full
+workflow is needed to measure any improvement.
+
 ## Plan without launching
 
 Start from examples/pacbio_wgs_kinnex.yaml. Use the three v7 **aligned**

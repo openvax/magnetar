@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import gzip
+import hashlib
 import itertools
 import json
 import os
@@ -13,8 +15,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -122,7 +125,72 @@ def annotation():
     return genes
 
 
-def align(role, out, cpus, tiny):
+def ordered_ranges(read_at, size, *, block_size=8 << 20, workers=4):
+    """Bound the read-ahead window even if the first range or consumer stalls."""
+    if min(size, block_size, workers) < 1:
+        raise ValueError("Require a positive length, block size and worker count")
+    offsets = iter(range(0, size, block_size))
+    pending = deque()
+
+    def submit():
+        offset = next(offsets, None)
+        if offset is not None:
+            length = min(block_size, size - offset)
+            pending.append((pool.submit(read_at, offset, length), length))
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        try:
+            for _ in range(workers):
+                submit()
+            while pending:
+                future, length = pending.popleft()
+                chunk = future.result()
+                if len(chunk) != length:
+                    raise ValueError("Truncated or oversized input range")
+                yield chunk
+                del chunk
+                submit()
+        finally:
+            for future, _ in pending:
+                future.cancel()
+
+
+def pump_reads(item, sink):
+    """Finish validation before sending EOF to samtools. Errors invalidate the whole stage."""
+    with sink:
+        if "local" in item:
+
+            def read_at(offset, length):
+                with (BASE / item["local"]).open("rb") as src:
+                    src.seek(offset)
+                    return src.read(length)
+
+            checksum = hashlib.sha256()
+            expected = item["sha256"]
+        else:
+            import google_crc32c
+            from runplz import storage
+
+            if not item.get("version") or not item.get("crc32c"):
+                raise ValueError("Streaming requires a pinned object generation and CRC32C")
+            ref = storage.ref(item["uri"], version=item["version"], kind="file")
+
+            def read_at(offset, length):
+                with ref.open("rb", offset=offset, length=length) as src:
+                    return src.read(length + 1)
+
+            checksum = google_crc32c.Checksum()
+            expected = base64.b64decode(item["crc32c"], validate=True).hex()
+        with closing(ordered_ranges(read_at, item["size"])) as chunks:
+            for chunk in chunks:
+                checksum.update(chunk)
+                if sink.write(chunk) != len(chunk):
+                    raise OSError("Short write to samtools")
+        if checksum.digest().hex() != expected:
+            raise ValueError("Read stream checksum mismatch")
+
+
+def align(role, out, cpus, tiny, stream=None):
     sample = "COLO829BL" if role == "normal" else "COLO829"
     group = "COLO829_RNA" if role == "rna" else sample
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
@@ -145,16 +213,22 @@ def align(role, out, cpus, tiny):
             children.append(
                 subprocess.Popen(["bash", "-euo", "pipefail", "-c", command, "align", rg], stdin=subprocess.PIPE)
             )
-        with subprocess.Popen(
-            [
-                "bash",
-                "-euo",
-                "pipefail",
-                "-c",
-                "samtools reset -@ 4 -O bam,level=0 --no-PG input.bam | samtools fastq -@ 4 -T MM,ML,Mm,Ml -",
-            ],
-            stdout=subprocess.PIPE,
-        ) as source:
+        reads = "-" if stream else "input.bam"
+        with (
+            ThreadPoolExecutor(max_workers=1) as writer,
+            subprocess.Popen(
+                [
+                    "bash",
+                    "-euo",
+                    "pipefail",
+                    "-c",
+                    f"samtools reset -@ 4 -O bam,level=0 --no-PG {reads} | samtools fastq -@ 4 -T MM,ML,Mm,Ml -",
+                ],
+                stdin=subprocess.PIPE if stream else None,
+                stdout=subprocess.PIPE,
+            ) as source,
+        ):
+            feeding = writer.submit(pump_reads, stream, source.stdin) if stream else None
             count = 0
             for name in source.stdout:
                 batch = [name, source.stdout.readline(), source.stdout.readline(), source.stdout.readline()]
@@ -162,6 +236,8 @@ def align(role, out, cpus, tiny):
                     raise ValueError("Partial FASTQ record")
                 children[(count // (1 if tiny else 500)) % pieces].stdin.writelines(batch)
                 count += 1
+            if feeding:
+                feeding.result()
             if not count or source.wait():
                 raise RuntimeError("Read reset or conversion failed")
     finally:
@@ -516,6 +592,7 @@ def execute(config, bindings):
     n = config["devices"]
     cpus = config["cpus"]
     inputs = config["inputs"]
+    stream = inputs["reads"] if config.get("stream_reads") else None
     out = Path(os.environ["RUNPLZ_OUT"]).resolve()
     out.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -559,7 +636,7 @@ def execute(config, bindings):
             calls = [lambda: fetch_handoff(bindings, Path(root))]
             if role not in ("verify", "probe"):
                 calls.append(lambda: reference(inputs, tiny))
-            if "reads" in inputs:
+            if "reads" in inputs and not stream:
                 calls.append(lambda: checked_fetch(inputs["reads"], "input.bam"))
             if "gtf" in inputs and role != "probe":
                 calls.append(lambda: checked_fetch(inputs["gtf"], "genes.gtf"))
@@ -571,7 +648,8 @@ def execute(config, bindings):
             record["ready"] = time.time()
             if role in ("normal", "tumor", "rna"):
                 genes = annotation() if role == "rna" and not tiny else {}
-                count = align(role, out, cpus, tiny)
+                record["stream_reads"] = bool(stream)
+                count = align(role, out, cpus, tiny, stream)
                 if not tiny:
                     with (out / f"{role}.qc.txt").open("w") as handle:
                         run("cramino", "-t", 12, out / f"{role}.bam", stdout=handle)

@@ -85,3 +85,61 @@ def test_realization_without_submission(tmp_path):
                 assert plan["candidates"][0]["accelerator"] == "type=nvidia-tesla-t4,count=4"
             assert plan["worker"]["lifetime"]["termination_action"] == "DELETE"
             assert plan["candidates"][0]["machine"] == s.params["shape"]
+
+
+def test_bounded_prefetch_and_order():
+    import threading
+
+    finished = threading.Event()
+    seen = []
+
+    def read_at(offset, count):
+        seen.append(offset)
+        if offset == 0:
+            assert finished.wait(3)
+        else:
+            finished.set()
+        return b"abcdefghijk"[offset : offset + count]
+
+    stream = worker.ordered_ranges(read_at, 11, block_size=4, workers=2)
+    assert next(stream) == b"abcd"
+    assert sorted(seen) == [0, 4]
+    assert list(stream) == [b"efgh", b"ijk"]
+    with pytest.raises(ValueError, match="input range"):
+        list(worker.ordered_ranges(lambda *_: b"", 1))
+    with pytest.raises(ValueError, match="positive"):
+        list(worker.ordered_ranges(read_at, 0))
+
+
+def test_object_generation_and_checksum(monkeypatch, tmp_path):
+    import base64
+    import io
+
+    crc = pytest.importorskip("google_crc32c")
+    storage = pytest.importorskip("runplz.storage")
+    payload = b"AGTC" * (2**21 + 43)
+    checksum = base64.b64encode(crc.Checksum(payload).digest()).decode("ascii")
+    item = {"uri": "gs://example/reads.bam", "size": len(payload), "version": "321", "crc32c": checksum}
+
+    class Ref:
+        def open(self, mode, *, offset, length):
+            assert mode == "rb" and length <= 8 << 20
+            return io.BytesIO(payload[offset : offset + length])
+
+    def ref(uri, **kwargs):
+        assert uri == item["uri"] and kwargs == {"version": "321", "kind": "file"}
+        return Ref()
+
+    monkeypatch.setattr(storage, "ref", ref)
+    path = tmp_path / "reads"
+    worker.pump_reads(item, path.open("wb"))
+    assert path.read_bytes() == payload
+    for bad, message in (
+        ({"version": None}, "generation"),
+        ({"crc32c": "AAAAAA=="}, "checksum"),
+        ({"size": len(payload) + 1}, "range"),
+    ):
+        sink = path.open("wb")
+        with pytest.raises(ValueError, match=message):
+            worker.pump_reads({**item, **bad}, sink)
+        assert sink.closed

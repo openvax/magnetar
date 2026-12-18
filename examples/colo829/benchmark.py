@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import random
@@ -116,7 +117,11 @@ def fixture(folder):
             ["samtools", "view", "-bo", str(folder / (role + ".bam")), "-"], input=sam, text=True, check=True
         )
     return {
-        k: {"local": p, "size": (folder / p).stat().st_size}
+        k: {
+            "local": p,
+            "size": (folder / p).stat().st_size,
+            "sha256": hashlib.sha256((folder / p).read_bytes()).hexdigest(),
+        }
         for k, p in {"ref": "ref.fa", **{s: s + ".bam" for s in ALIGN}}.items()
     }
 
@@ -132,14 +137,19 @@ def source(uri):
                 "objects",
                 "describe",
                 uri,
-                "--format=json(generation,size,storageClass,storage_class)",
+                "--format=json(generation,size,crc32c_hash)",
             ],
             timeout=45,
         )
     )
     if not info["generation"] or int(info["size"]) <= 0:
         raise ValueError("Expected nonempty versioned input")
-    return {"uri": uri, "size": int(info["size"]), "version": str(info["generation"])}
+    return {
+        "uri": uri,
+        "size": int(info["size"]),
+        "version": str(info["generation"]),
+        "crc32c": info.get("crc32c_hash"),
+    }
 
 
 def verify_sources(path, dest):
@@ -215,17 +225,20 @@ def build(root, roles, args, metadata):
     )
 
 
-def prepare_code(folder):
+def prepare_code(folder, stream_reads=False):
     folder.mkdir()
     # Ship only the package, the checked-in recipe and public fixture data.
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
+    deps = ["runplz==5.6.0"]
+    if stream_reads:
+        deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
         '[build-system]\nrequires=["setuptools>=68"]\nbuild-backend="setuptools.build_meta"\n'
         '[project]\nname="magnetar-benchmark"\nversion="0.1"\nrequires-python=">=3.11"\n'
-        'dependencies=["runplz==5.6.0"]\n[tool.setuptools.packages.find]\ninclude=["magnetar*"]\n'
+        f'dependencies={json.dumps(deps)}\n[tool.setuptools.packages.find]\ninclude=["magnetar*"]\n'
     )
 
 
@@ -287,6 +300,7 @@ def bind(folder, spec, stage, args, data, links):
         "required": list(stage.outputs.values()),
         "devices": stage.resources.min_gpus if gpu else 0,
         "cpus": stage.resources.min_cpu,
+        "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
     }
     # runplz loads decorated functions by file path on both sides.
     entry = folder / ("job_" + role + ".py")
@@ -377,6 +391,11 @@ def main():
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
     parser.add_argument("--fixture-receipt", type=Path)
+    parser.add_argument(
+        "--stream-reads",
+        action="store_true",
+        help="Read generation-pinned ranges into samtools reset with whole-object verification.",
+    )
     args = parser.parse_args()
     local = args.mode == "fixture"
     roles = (
@@ -389,7 +408,7 @@ def main():
     folder = root / "code"
     root.mkdir(parents=True, exist_ok=False)
     print(root, flush=True)
-    prepare_code(folder)
+    prepare_code(folder, args.stream_reads)
     if local:
         data = fixture(folder)
     else:
@@ -401,12 +420,16 @@ def main():
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))
         data = verify_sources(args.manifest, args.storage)
+        if args.stream_reads and any(not data[role]["crc32c"] for role in ALIGN):
+            raise ValueError("Streaming requires CRC32C on every BAM")
         if args.mode != "plan":
             if not args.fixture_receipt:
                 parser.error("Supply a successful paired --fixture-receipt before cloud submission")
             check = json.loads(args.fixture_receipt.read_text())
             if check["state"] != "completed" or check["metrics"]["verify"]["count"] != 24:
                 raise ValueError("No verified paired handoff")
+            if any(check["metrics"][role].get("stream_reads", False) != args.stream_reads for role in ALIGN):
+                raise ValueError("Run the paired fixture with the requested streaming mode")
     (root / "inputs.json").write_text(json.dumps(data, indent=2))
     spec = build(root, roles, args, meta)
     save_workflow_spec(spec, root / "workflow_spec.json")
