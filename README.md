@@ -7,17 +7,17 @@
 [![Zero core dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)](https://github.com/openvax/magnetar/blob/main/pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/openvax/magnetar/blob/main/LICENSE)
 
-**FAST AF, zero-bloat multi-modality cancer NGS pipeline** from [OpenVax](https://github.com/openvax) — turning raw DNA & RNA reads in cloud buckets into verified [`vaxrank`](https://github.com/openvax/vaxrank)/[`topiary`](https://github.com/openvax/topiary)/[`isovar`](https://github.com/openvax/isovar) tumor-specific antigen (TSA) predictions on a **single execution backend: [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.0.0`)** across [Slurm HPC](https://slurm.schedmd.com/) ([Apptainer](https://apptainer.org/)/Singularity), [Google Cloud (GCP)](https://cloud.google.com/compute), [Modal](https://modal.com/), [NVIDIA Brev](https://brev.nvidia.com/), [AWS](https://aws.amazon.com/ec2/), [Google Colab](https://colab.research.google.com/), SSH, and local machines.
+**Fast low-bloat multi-modality cancer NGS pipeline** from [OpenVax](https://github.com/openvax) for turning raw DNA & RNA reads in cloud buckets into [`vaxrank`](https://github.com/openvax/vaxrank)/[`topiary`](https://github.com/openvax/topiary)/[`isovar`](https://github.com/openvax/isovar) tumor-specific antigen (TSA) predictions on using any of [Slurm HPC](https://slurm.schedmd.com/) ([Apptainer](https://apptainer.org/)/Singularity), [Google Cloud (GCP)](https://cloud.google.com/compute), [Modal](https://modal.com/), [NVIDIA Brev](https://brev.nvidia.com/), [AWS](https://aws.amazon.com/ec2/), [Google Colab](https://colab.research.google.com/), SSH, and local machines.
 
 ## Mission & Speed Target
 
-> **Goal:** Take a full ~35× human tumor/normal WGS + RNA sample (short **or** long read) from a cloud bucket (`gs://`, `s3://`, `r2://`) to verified germline + somatic SNVs/indels + somatic SVs + RNA quantification/fusions + HLA + holistic QC + **Isovar / Topiary / Vaxrank** outputs in **under 1 hour on GPU** (and **under 30 minutes** on 4–8× GPU with pre-baked images and RAM-pinned indexes) — while streaming only final curated artifacts back to the bucket (**zero BAM / CellRanger bloat**).
+> **Goal:** Take a full ~30× normal/~60× tumor WGS + tumor RNA sample (short **or** long read) from a cloud bucket (`gs://`, `s3://`, `r2://`), perform holistic QC then identify germline/somatic SNVs/indels/SVs, quantify their expression RNA, identify HLA type and get outputs from Isovar / Topiary / Vaxrank in **under 1 hour on GPU** (and **under 30 minutes** on 4–8× GPU with pre-baked images and RAM-pinned indexes) — while streaming only final curated artifacts back to a result bucket.
 
 See **[Live Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** for real measured stage-by-stage wall-clock timings, RAM/VRAM/SSD peaks, SMaHT/Hartwig precision/recall/F1, and DIA-MS peptide recovery on COLO829, showing exactly where we stand against the `< 60 min` / `< 30 min` targets and what bottlenecks remain.
 
 ## One Command. One Default Fast Pipeline.
 
-You do **not** need to memorize six separate subcommands. Point **`openvax`** (or **`magnetar`**) at a patient YAML manifest and one output directory or cloud bucket:
+Point **`openvax`** (or **`magnetar`**) at a patient YAML manifest and one output directory or cloud bucket:
 
 ```bash
 # Recommended front door (runs Magnetar NGS + Sleuth QC + Vaxrank preserving Isovar & Topiary outputs)
