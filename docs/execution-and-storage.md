@@ -1,5 +1,63 @@
 # Scheduling and storage across workers
 
+## Validate before submission
+
+`magnetar preflight --manifest case.yaml --strict` checks remote object
+metadata and requires readable alignment headers. Default preflight reports
+skipped checks separately. A successful metadata check establishes access
+and a positive object size. It does not verify the complete file contents.
+For a GCS BAM, the reader requests at most 4 MiB with gcloud before falling
+back to samtools. Use `--allow-realign` only for a deliberate realignment.
+
+A site profile can specify `max_cpus`, `max_gpus` and `max_memory_gb`
+alongside `max_workers`. With an explicit GPU budget, ready GPU work
+that fits goes first. Smaller CPU tasks can use remaining slots. Dispatch
+and estimates count the declared resources of running shards and reserve
+host memory for the largest configured retry (doubling per retry).
+These are workflow-wide reservations. Leave headroom for runtime memory,
+buffers, sorting and compression. The provider can allocate a larger
+machine. The scheduler cannot enforce a process RSS or a VRAM ceiling. Set
+`stage_resources` by stage ID to adjust the minima for the chosen tool
+and site. For example, this fragment requests four A100s for one stage.
+
+```yaml
+max_workers: 6
+max_gpus: 8
+max_memory_gb: 1024
+stage_resources:
+  snv_pacbio_hifi_wgs:
+    gpu: A100
+    min_gpus: 4
+    min_memory_gb: 280
+```
+
+Resource overrides affect placement. Confirm the executable actually
+uses the requested devices. With runplz 5.4 the generated driver inspects
+all placement plans before the first spawn. Offline planning does not
+check live availability.
+
+Once a fixture passes, append `--submit` to a fresh `workflow build`.
+This can allocate paid workers. Use a new local output directory or
+`--run-name`. Configure GCP project and zone, AWS region and key name,
+or SSH host in the site profile as appropriate. `--worker-lifetime-seconds`
+requests an enforced per-VM limit on GCP with a compatible runplz. Bound
+the total separately. Submission runs strict preflight, rejects unbound
+outputs and raw object-store paths, and requires a named `handoff_root`
+for cross-worker files. Stage external data on a filesystem accessible
+inside the selected containers first. Some generated plans, including
+the [COLO829 example](colo829-speed-plan.md), still lack fully bound commands.
+
+Submission omits the two convergence placeholders from the worker DAG.
+Use `--run-vaxrank` to finalize the collected `jobs/` directory on the
+driver with Magnetar and Vaxrank installed. Add `--no-reconcile` to skip
+consensus. Ensure the worker backend delivers the necessary VCFs and RNA
+alignments to the driver. A publication receipt alone does not provide a
+local copy. The driver event log covers worker execution. `submission.json`
+records the subsequent submission outcome and elapsed time including any
+requested ranking, excluding preflight. Completion requires three nonempty
+result tables when ranking was requested. Validate benchmark contents and
+published checksums separately.
+
 ## What works today
 
 `magnetar run` renders the preset pipeline as one remote function or runs

@@ -305,6 +305,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--output", "-o", required=True, help="Directory to write rendered workflow artifacts.")
     p_wf_build.add_argument("--run-name", metavar="DESCRIPTION", help=run_name_help)
     p_wf_build.add_argument("--backend", default=None, choices=list(VALID_BACKENDS), help="Execution backend override (default: from --profile or 'slurm').")
+    p_wf_build.add_argument("--submit", action="store_true", help="Strictly preflight and submit a fresh plan via runplz.")
+    p_wf_build.add_argument("--run-vaxrank", action="store_true", help="After submission, finalize delivered files on the driver.")
+    p_wf_build.add_argument("--sample", help="Sample name for --run-vaxrank (defaults to the patient ID).")
+    p_wf_build.add_argument("--no-reconcile", action="store_true", help="Skip consensus during --run-vaxrank.")
+    p_wf_build.add_argument("--worker-lifetime-seconds", type=int, help="Require a provider-enforced GCP VM lifetime.")
     p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
     p_wf_build.add_argument("--gpu-rna", action="store_true", help="Use Parabricks 4.6 GPU rna_fq2bam (STAR) when --gpu is enabled.")
     p_wf_build.add_argument("--gpu-model", default=None, help="Request a specific GPU model. Otherwise, the profile and backend determine placement.")
@@ -330,6 +335,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pre.add_argument("--manifest", required=True, help="Path to a patient YAML/JSON manifest.")
     p_pre.add_argument("--mirror", default=None, help="Optional named storage mirror (e.g. 'r2' or 'gcp') before checking.")
+    p_pre.add_argument("--strict", action="store_true", help="Require verifiable remote metadata and alignment headers.")
     p_pre.add_argument("--allow-realign", action="store_true", help="Authorize realigning aligned BAM/CRAM files marked `realign: true`.")
     p_pre.add_argument("--resolve-out", default=None, help="Write frozen manifest with expanded file lists to this YAML/JSON path.")
     p_pre.add_argument("--json", dest="output_json", action="store_true")
@@ -659,7 +665,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.workflow_command == "build":
             from pathlib import Path
 
+            from .submission import submit_workflow, worker_workflow
+
+            submission = None
             try:
+                if not args.submit and (args.run_vaxrank or args.worker_lifetime_seconds is not None):
+                    raise ValueError("Use --submit for execution options")
+                if not args.run_vaxrank and (args.sample or args.no_reconcile):
+                    raise ValueError("--sample and --no-reconcile require --run-vaxrank")
+                if "://" in args.output:
+                    raise ValueError("Workflow plans require a local output directory")
                 manifest = load_patient_manifest(args.manifest)
                 base_rt = load_runtime_profile(args.profile) if args.profile else BackendRuntimeConfig()
                 rt = replace(
@@ -676,12 +691,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     gcp_zone=args.gcp_zone or base_rt.gcp_zone,
                     modal_volume=args.modal_volume or base_rt.modal_volume,
                     shared_fs_root=args.shared_fs_root or base_rt.shared_fs_root,
-                    use_gpu=bool(args.gpu) or base_rt.use_gpu,
+                    use_gpu=bool(args.gpu or args.gpu_model) or base_rt.use_gpu,
                     gpu_model=args.gpu_model if args.gpu_model is not None else base_rt.gpu_model,
                 )
-                if args.preflight:
+                if args.preflight or args.submit:
                     pre_manifest = manifest.with_mirror(rt.mirror) if rt.mirror else manifest
-                    pre_rep = run_preflight_checks(pre_manifest, allow_realign=bool(args.allow_realign))
+                    pre_rep = run_preflight_checks(
+                        pre_manifest, allow_realign=bool(args.allow_realign), strict=args.submit
+                    )
+                    manifest = pre_rep.resolved_manifest
                     if not pre_rep.ok:
                         for err in pre_rep.errors:
                             print(f"magnetar preflight ERROR [{err.code}]: {err.message}", file=sys.stderr)
@@ -694,16 +712,27 @@ def main(argv: Sequence[str] | None = None) -> int:
                     include_hifiasm_minisv=bool(args.hifiasm_minisv),
                     scrna_quantifier=args.scrna_quantifier,
                     vdj_caller=args.vdj_caller,
-                    mirror=args.mirror,
+                    mirror="" if args.preflight or args.submit else args.mirror,
+                    resolve_patterns=not (args.preflight or args.submit),
                     use_parabricks_gpu_rna=bool(args.gpu_rna),
                     allow_realign=bool(args.allow_realign),
                 )
+                if args.preflight or args.submit:
+                    wf_spec.metadata["mirror"] = rt.mirror
                 out_dir = Path(wf_spec.output_uri)
+                if args.submit:
+                    wf_spec = worker_workflow(wf_spec)
+                    out_dir.mkdir(parents=True, exist_ok=False)
                 spec_path = save_workflow_spec(wf_spec, out_dir / "workflow_spec.json")
                 script_path = out_dir / f"{wf_spec.name}.py"
                 script_path.write_text(render_multicontainer_runplz_script(wf_spec), encoding="utf-8")
                 script_path.chmod(0o755)
-            except (OSError, ValueError, TypeError, ImportError) as exc:
+                if args.submit:
+                    submission = submit_workflow(
+                        wf_spec, script_path, manifest, lifetime=args.worker_lifetime_seconds,
+                        rank=args.run_vaxrank, sample=args.sample, reconcile=not args.no_reconcile,
+                    )
+            except (OSError, ValueError, TypeError, ImportError, RuntimeError) as exc:
                 print(f"magnetar: error: {exc}", file=sys.stderr)
                 raise SystemExit(2) from exc
 
@@ -712,6 +741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     json.dumps(
                         {
                             **({"run_id": wf_spec.metadata["run_id"]} if "run_id" in wf_spec.metadata else {}),
+                            **({"submission": submission} if submission else {}),
                             "workflow_spec_path": str(spec_path),
                             "runplz_script_path": str(script_path),
                             "workflow": wf_spec.to_dict(),
@@ -723,6 +753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(wf_spec.render_summary())
                 print(f"  Spec:   {spec_path}")
                 print(f"  Script: {script_path}")
+                if submission:
+                    print(f"  Completed in {submission['elapsed_seconds']}s. See {script_path.parent / 'submission.json'}")
             return 0
 
     if args.command == "preflight":
@@ -730,7 +762,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest = load_patient_manifest(args.manifest)
             if args.mirror:
                 manifest = manifest.with_mirror(args.mirror)
-            report = run_preflight_checks(manifest, allow_realign=bool(args.allow_realign))
+            report = run_preflight_checks(manifest, allow_realign=bool(args.allow_realign), strict=args.strict)
             if args.resolve_out:
                 save_patient_manifest(report.resolved_manifest, args.resolve_out)
         except (OSError, ValueError, TypeError, ImportError) as exc:

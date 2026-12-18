@@ -3,7 +3,47 @@
 from __future__ import annotations
 
 
-def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff=None):
+def next_ready(ready, active_keys, resources, limits):
+    """Prefer a fitting GPU job under an explicit GPU budget, then backfill with CPU work."""
+    if not limits or all(limit is None for limit in limits):
+        return ready.popleft()
+    cpu_limit, gpu_limit, *memory = limits
+    memory_limit = memory[0] if memory else None
+
+    def request(key):
+        stage = resources[key]
+        spec = stage.get("resources", {})
+        gpu = spec.get("min_gpus", 1) if spec.get("gpu") or spec.get("min_gpu_memory_gb") else 0
+        ram = spec.get("min_memory_gb", 1)
+        if memory_limit is not None:
+            # Runplz may double the host request on each memory retry.
+            retries = stage.get("retries", 0)
+            ram = ram << retries if retries < memory_limit.bit_length() else memory_limit + 1
+        return spec.get("min_cpu", 1), gpu, ram
+
+    used = [request(key) for key in active_keys]
+    available = [
+        None if limit is None else limit - sum(row[i] for row in used)
+        for i, limit in enumerate((cpu_limit, gpu_limit, memory_limit))
+    ]
+    candidate = None
+    for key in ready:
+        need = request(key)
+        if any(free is not None and count > free for free, count in zip(available, need, strict=True)):
+            continue
+        if gpu_limit is not None and need[1]:
+            candidate = key
+            break
+        if candidate is None:
+            candidate = key
+    if candidate is not None:
+        ready.remove(candidate)
+    elif not used:
+        raise ValueError("No ready stage fits the configured CPU, GPU and host memory limits")
+    return candidate
+
+
+def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff=None, limits=None):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
     import time
     from collections import deque
@@ -32,7 +72,9 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
         while ready or active:
             # Round-robin ready stages so a scatter cannot monopolize every slot.
             while ready and len(active) < max_workers:
-                key = ready.popleft()
+                key = next_ready(ready, (job[0] for job in active), stages, limits)
+                if key is None:
+                    break
                 shard = shards[key].popleft()
                 if shards[key]:
                     ready.append(key)
@@ -87,7 +129,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                 emit(key, shard, state, receipt)
 
 
-def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id, handoff=None):
+def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id, handoff=None, limits=None):
     """Keep a driver-local, append-only history without arguments or worker logs."""
     import json
     import time
@@ -124,8 +166,8 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id,
             stream.write("\n")
         emit(None, None, "started", None)
         try:
-            if handoff:
-                dispatch(stages, functions, cleanup, max_workers, emit, handoff)
+            if handoff or limits:
+                dispatch(stages, functions, cleanup, max_workers, emit, handoff, limits)
             else:
                 dispatch(stages, functions, cleanup, max_workers, emit)
         except BaseException:

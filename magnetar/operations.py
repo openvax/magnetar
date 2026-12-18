@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .dispatch import next_ready
 from .workflow import WorkflowSpec, load_workflow_spec
 
 
@@ -46,14 +47,33 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
                 or not {"at", "elapsed_s", "state", "stage"} <= event.keys()
             ):
                 continue
-            if event["stage"] is not None and event["stage"] not in rows:
+            try:
+                timestamp = datetime.fromisoformat(event["at"])
+                elapsed = float(event["elapsed_s"])
+            except (ValueError, TypeError, OverflowError):
+                continue
+            if timestamp.tzinfo is None or not math.isfinite(elapsed) or elapsed < 0:
+                continue
+            key = event["stage"]
+            if key is not None:
+                if not isinstance(key, str) or key not in rows:
+                    continue
+                shard = event.get("shard")
+                if shard is not None and (type(shard) is not int or not 1 <= shard <= rows[key]["total"]):
+                    continue
+                if rows[key]["total"] > 1 and shard is None:
+                    continue
+                if event["state"] not in ("submitted", "failed", "completed", "simulated", "cached"):
+                    continue
+            elif event["state"] not in ("started", "failed", "completed", "simulated"):
                 continue
             if event["stage"] is None and event["state"] == "started":
                 history.clear()
-            if history or event["state"] == "started":
+            if history or (key is None and event["state"] == "started"):
                 history.append(event)
     state = "planned"
     elapsed = 0.0
+    finished = set()
     for event in history:
         key = event["stage"]
         elapsed = float(event["elapsed_s"])
@@ -65,11 +85,15 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
         if row["start_s"] is None:
             row["start_s"] = elapsed
         if status in ("cached", "completed", "simulated"):
+            identity = (key, event.get("shard") or 1)
+            if identity in finished:
+                continue
+            finished.add(identity)
             row["done"] += 1
             row["cached"] += int(status == "cached")
-        if "worker_peak_rss_mb" in event:
+        if type(event.get("worker_peak_rss_mb")) in (float, int):
             row["peak_rss_mb"] = max(row.get("peak_rss_mb", 0), event["worker_peak_rss_mb"])
-        if status == "failed":
+        if status == "failed" or row["state"] == "failed":
             row["state"] = "failed"
             row["end_s"] = elapsed
         elif row["done"] == row["total"]:
@@ -77,6 +101,8 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
             row["end_s"] = elapsed
         elif row["state"] != "failed":
             row["state"] = "submitted"
+    if state == "completed" and any(r["state"] not in ("completed", "cached") for r in rows.values()):
+        state = "incomplete"
     if state == "running":
         elapsed = max(elapsed, (datetime.now(UTC) - datetime.fromisoformat(history[0]["at"])).total_seconds())
     for row in rows.values():
@@ -177,6 +203,9 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
                 )
         return max(finish.values())
 
+    requests = {k: {"resources": stage.resources.to_dict(), "retries": stage.retries} for k, stage in stages.items()}
+    limits = (spec.runtime.max_cpus, spec.runtime.max_gpus, spec.runtime.max_memory_gb)
+
     def simulate(side):
         ready = deque(key for key, stage in stages.items() if not stage.depends_on)
         left = {key: len(stage.scatter_items) if stage.is_scattered else 1 for key, stage in stages.items()}
@@ -187,11 +216,13 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
         now = 0.0
         while ready or active:
             while ready and len(active) < spec.runtime.max_workers:
-                key = ready.popleft()
+                key = next_ready(ready, (job[1] for job in active), requests, limits)
+                if key is None:
+                    break
                 duration, price, allocation = plans[key]
                 end = now + (duration[side] if duration else 0)
                 pending[key] -= 1
-                identity = ("shared", allocation) if allocation else (key, pending[key])
+                identity = ("shared", allocation) if allocation else ("call", key, pending[key])
                 rate = price[side] if price else None
                 start, stop, previous = windows.get(identity, (now, end, rate))
                 if previous != rate:

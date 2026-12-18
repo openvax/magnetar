@@ -62,6 +62,34 @@ between zones `us-east1-d` and `us-east1-c` within the VPC can cost
 [$0.01 per GiB](https://cloud.google.com/vpc/network-pricing).
 The logs do not establish the billed transfer volume or final invoice.
 
+### Elapsed time
+
+**6 h 19 min 29 s from first download through the recorded audit.**
+The three primary tables were available together in GCS after
+**6 h 21 min 25 s**. These are historical v7 times on December 18, 2026.
+They include stalls, failed attempts and recovery on the custom workers.
+They exclude setup and the 29.3-second preflight.
+
+| UTC | Elapsed from first download | Evidence |
+|---|---:|---|
+| 02:54:24 | 0:00:00 | `logs/cpu_d_master.log` starts all three transfers |
+| 04:03:20 | 1:08:56 | `logs/gpu_d_master.log` starts the partitioned DeepSomatic attempt |
+| 05:30:35 | 2:36:11 | The first attempt fails |
+| 05:33:23 → 07:59:47 | 2:38:59 → 5:05:23 | Successful single-process Parabricks start and end in `stage_pbrun_deepsomatic_4gpu_nopart.log` |
+| 09:06:38 | 6:12:14 | Primary ranked CSV modification time in the archived summaries |
+| 09:13:53 | 6:19:29 | `benchmark/speedtest_audit_summary.json` modification time in the same archive |
+| 09:14:33 → 09:15:49 | 6:20:09 → 6:21:25 | GCS object timestamps for Isovar, Topiary (09:15:09) and Vaxrank ranked tables |
+| 09:16:21 | 6:21:57 | GCS timestamp of the second HLA condition's PDF |
+
+The audit checks all three tables, reports 209 ranked candidates, and
+finds all five assay peptides in both Isovar and Topiary. Archive
+modification times and GCS timestamps give a reconstruction to the
+second. They do not identify the exact instant the executables exited.
+The former 3.8-hour estimate counted one alignment and only the successful
+caller and ranker. The CPU worker actually aligned the two genomes in
+sequence. See the [under-one-hour plan](colo829-speed-plan.md) for the
+next experiment.
+
 ### Stage timings
 
 | Wave | Stage | Node | Tool / Key Flags | Measured Wall-Clock | Peak RAM / Notes |
@@ -76,7 +104,7 @@ The logs do not establish the billed transfer volume or final invoice.
 | 1 | RNA QC + Fusions + Transcript Quant | `CPU-D` | Rust `cramino` + Rust `pbfusion 0.6` + Rust `oarfish 0.14 --genome-alignments` | **5.4 min** (`12.2 s + 60.8 s + 253.7 s`) | `17.17M` FLNC reads quantified cleanly |
 | 2 | Early Holistic Sleuth QC (RNA) | `GPU-C` | `magnetar sleuth` + `pirlygenes 6.5.0` | **8.5 s** | **`PASS`** (`SKCM`, `CELL_LINE_PURE_PROFILE`: immune `0.69`, stromal `1.44`, MHC-I/APM `6.55`) |
 | 2 | Germline SNV/Indel Calling (42× Normal) | `GPU-C` | Clara Parabricks 4.6 `pbrun deepvariant --mode pacbio` (4× T4) | **33.9 min** (`2,031.9 s`) | `5,394,717` germline variants (`125 MB` `.vcf.gz`) |
-| 2 | **Somatic SNV/Indel Calling (41×/42× T/N)** | **`GPU-D`** | Clara Parabricks 4.6 `pbrun deepsomatic --mode pacbio --num-gpus 4` (single-proc, `-L chr1..chrY`) | **146.4 min** (`8,761.0 s`) | `42,410` WGS PASS calls; `104–217 GiB` RAM used (`187–300 GiB` free, zero OOM!) |
+| 2 | **Somatic SNV/Indel Calling (41×/42× T/N)** | **`GPU-D`** | Clara Parabricks 4.6 `pbrun deepsomatic --mode pacbio --num-gpus 4` (single-proc, `-L chr1..chrY`) | **146.4 min** (`8,784 s`) | `42,410` WGS PASS calls; `104–217 GiB` RAM used (`187–300 GiB` free, zero OOM!) |
 | 3 | Joint Germline Phasing + T/N Haplotagging | `CPU-D` | Rust `hiphase --threads 160 --io-threads 32` | **22.8 min** (`1,370.3 s`) | **`97.82%` het variants phased** (`2.95M/3.02M`), **N50 `657.5 kb`**, max block `18.38 Mb` |
 | 3 | Haplotype-Resolved Somatic SV Calling | `CPU-D` | `Severus 1.7 --threads 160 --output-LOH` | **13.0 min** (`777.2 s`) | `164` PASS somatic SVs (`DEL/DUP/INV/INS/BND`) |
 | 4 | Coding Exon `±25 bp` & Germline `±10 kb` Prefilter | `GPU-C` | `bcftools` + `magnetar.postprocess` | **12.8 s** (`1.27 s + 11.54 s`) | `42,410 -> 480` coding somatic; `5.39M -> 1,132` phased germline (`1` somatic overlap dropped) |
@@ -136,16 +164,12 @@ In `vaxrank 3.134.0`'s ranked vaccine windows (`ranked_candidates.csv`):
 
 ---
 
-## 4. Engineering Bottlenecks & Exact Roadmap to `< 60 min` / `< 30 min`
+## 4. Engineering plan
 
-Our 4× Tesla T4 (2018 Turing) baseline demonstrated ~`3.8 h` critical-path end-to-end (`~33 min` align + `146 min` T4 `DeepSomatic` + `46 min` `vaxrank`), and pinpointed **three exact bottlenecks** that bring the same 41× WGS + 17M Kinnex RNA run under **30–45 minutes**:
-
-| Bottleneck | Measured on T4 / Bioconda | Root Cause Found Live | Concrete Fix | Projected Wall-Clock |
-|---|---:|---|---|---:|
-| **1. `pbrun deepsomatic`** | **146.4 min** (4× T4) | Tesla T4 (SM75, 16 GB) is ~6–8× slower than L4/H100 on Parabricks 4.6 TensorRT CNN inference; `--run-partition` OOMed on `chr9` HSAT3 (`188 GiB`/partition) | Run single-process `--num-gpus 4` on **4× L4 / 4× H100** (or 8× L4) with `-L chr1..chrY` | **~15–22 min** |
-| **2. `minimap2` WGS alignment** | **32–33 min** × 2 (seq on 1 node) | Bioconda `minimap2 2.28` is compiled **SSE4.1-only** (`0` AVX2/AVX-512 instructions!); default `map-hifi` `-r 500,20000 -z 400,200` caused a 30× centromere KSW2 stall (already fixed in `magnetar` to `-r 500,500 -z 400,50 --secondary=no`) | Build `minimap2` / `mm2-fast` with `-march=native` (AVX-512) + run Tumor & Normal on **2 parallel CPU nodes** | **~10–14 min** |
-| **3. `vaxrank` / `isovar` / `topiary`** | **45.8 min** (single-core `isovar` + unbatched GPU `MHCflurry`) | `isovar --num-workers > 1` deadlocks under Linux `fork` (`openvax/isovar#851`); `topiary`/`vaxrank` calls `MHCflurry` in small per-variant batches (`0%` avg GPU util, `14–22 min` CPU-bound, `openvax/topiary#743`) | `spawn`-safe `isovar --num-workers 16` (`16 min -> ~2 min`) + cross-variant batched GPU `MHCflurry` (`~25 min -> ~15 s`) + `.tsv.gz` exports | **~3–5 min** |
-| **Total Critical Path** | **~228 min (3.8 h on 4× T4)** | — | **2× AVX-512 align + 4× L4/H100 + parallel `isovar`/batched `topiary`** | **~30–42 min (`< 1 h`!)** |
+The [under-one-hour plan](colo829-speed-plan.md) budgets each dependency
+path, compares A100 and L4 machines in the input region, and defines the
+cost and correctness checks before another run. Faster hardware and new
+software still need measurements on this workload.
 
 ---
 
