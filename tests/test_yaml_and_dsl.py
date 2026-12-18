@@ -410,7 +410,7 @@ shared_fs_root: /work/users/igi
     assert len(cohort[1].stages) == 8  # 2 sites x (2 aligns + mutect2 + merge)
 
     by_id = wf_gpu.stage_map()
-    # Capability-based VRAM scheduling (no hardcoded GPU SKU!) -> lets runplz pick cheapest eligible GPU
+    # Capability-based VRAM scheduling (no hardcoded GPU SKU!)
     assert by_id["align_dna_pt1_tum"].resources.min_gpu_memory_gb == 16
     assert by_id["align_dna_pt1_tum"].resources.gpu is None
     assert by_id["align_dna_pt1_tum"].resources.uses_gpu is True

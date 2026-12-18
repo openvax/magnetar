@@ -1,0 +1,204 @@
+# Scheduling and storage across workers
+
+## What works today
+
+`magnetar run` renders the preset pipeline as one remote function or runs
+it locally. `magnetar workflow build` writes a workflow spec and a Python
+driver. Building alone launches no workers. The driver groups stages into
+dependency waves and can run independent calls concurrently. The next wave
+waits for all jobs in the current wave. This can leave a GPU waiting for
+an unrelated CPU job. The [COLO829 benchmark](benchmarks.md) used custom
+workers, so its allocation pattern does not describe the generated driver.
+
+A reusable [runtime profile](dsl.md#decoupled-cluster--cloud-runtimeprofile-yaml)
+already sets backend, location and storage preferences. For example, from
+the repository root with a site-provided profile, build and inspect a plan.
+
+```sh
+magnetar workflow build --manifest examples/pacbio_wgs_kinnex.yaml --profile site.yaml --output ./plan
+magnetar tools --workflow ./plan/workflow_spec.json
+```
+
+Here `--output` is a local directory for the spec and script. It does not
+provision a bucket or configure a storage lifecycle.
+
+For jobs submitted through runplz, use its [CLI](https://github.com/pirl-unc/runplz/tree/4e51750#cli-cheat-sheet)
+with the output directory of the job you want to inspect.
+
+```sh
+runplz ps gcp
+runplz status --outputs-dir ./out
+runplz tail -f --outputs-dir ./out
+```
+
+Status is per job and depends on backend support. In runplz 5.3.0,
+`runplz plan` inspects declared storage transfers for one function. It
+cannot infer every file access inside a command. Magnetar has no built-in
+whole-run dashboard or pre-run price quote. Machine selection varies by
+backend. For example, [GCP selection](https://github.com/pirl-unc/runplz/blob/4e51750/runplz/backends/provisioning.py#L689-L724)
+uses a catalog of eligible shapes.
+
+The [runplz publisher](https://github.com/pirl-unc/runplz/blob/4e51750/runplz/storage/publication.py)
+can isolate attempts, verify checksums and publish a manifest last. Magnetar's
+`temp_outputs` cleanup operates on local paths after the last declared
+consumer wave. It cannot reclaim published objects. A relative path on one
+worker isn't automatically available to the next worker. A workflow needs
+shared storage or a verified handoff. Magnetar's curated artifact filter is
+separate from runplz output publication.
+
+## Sortable run directories
+
+`--run-name` gives each plan a dated directory directly under the chosen
+output root. Use a short description of the change you are testing. Named
+runs include the sample ID from the plan or the patient ID for a workflow.
+Use de-identified IDs. The default placeholder `patient` is omitted.
+
+```sh
+magnetar run --manifest examples/illumina_wes_rna.yaml --run-name "Baseline v7" --output ./results --dry-run
+magnetar workflow build --manifest examples/pacbio_wgs_kinnex.yaml --run-name "Baseline v7" --output ./plans
+```
+
+For example, `2026-12-18-16h16m46s-baseline-v7-COLO829-f4a86d901b` sorts by UTC
+plan creation time to the second. The path uses a custom clock format.
+The matching `run_created_at` value is `2026-12-18T16:16:46Z` in
+[RFC 3339](https://www.rfc-editor.org/rfc/rfc3339.html#section-5.6).
+The description is normalized to up to 40 lowercase
+ASCII letters, digits and hyphens. The sample or patient ID keeps its
+case and uses up to 48 characters. Punctuation becomes hyphens in the
+path. Look up the original identifier in the metadata. A random 10-digit
+hexadecimal suffix distinguishes runs created in the same second. The suffix is independent of cache identity.
+
+Each new invocation with `--run-name` creates a new ID. Reuse the generated
+script and staging directory to resume a run with its original ID. Without
+this option, `--output` keeps its existing meaning. For a cloud destination,
+`magnetar run` appends the ID to the remote output and local staging roots.
+For `workflow build`, the directory holds the local spec and driver.
+Both commands include the ID in `--json` output for named runs.
+Python callers can use `run_name=` on `build_plan` or
+`compile_manifest_to_workflow`, or call `magnetar.new_run_id(description, sample=sample)`.
+
+## Proposed storage layout
+
+Use two roots in the same region, one for retained results and one for
+disposable scratch. Both can be bucket prefixes or filesystem paths.
+Prefer separate buckets when deletion protection or access policies differ.
+Keep worker-local files on local scratch until a handoff is required.
+
+```text
+gs://magnetar-outputs/<run-id>/
+    manifest.json
+    outputs/
+    metrics.json
+    report.html
+
+gs://magnetar-scratch/
+    runs/<run-id>/
+        work/<stage>/<attempt>/
+        debug/<stage>/<attempt>/
+    cache/<stage>/<content-hash>/
+```
+
+The same run ID locates the results and both kinds of temporary data.
+The scratch root groups run-specific files under `runs/` so a run listing
+never needs to traverse the cache. A stage is a named workflow step, such
+as `align_pacbio_hifi_wgs`. Its path label would be `align-pacbio-hifi-wgs`.
+The tool, image, parameters, dependencies and resources belong in the
+stage specification. The stage ID stays stable when a different tool
+performs the same operation. A split stage can add a shard before the
+attempt, as in `snv-illumina-wes/chr17/attempt-2/`.
+
+Store a checkpoint by extending
+the lifetime of a work artifact in place. Keep reusable cache objects outside
+any individual run. Within a single access boundary, many runs can reference
+one cached artifact. Deleting a run's temporary data must leave shared cache
+objects and retained results intact.
+
+| Class | Suggested starting policy |
+| --- | --- |
+| Worker scratch | Remove after verified handoff or last local use. |
+| Work | Release after all consumers succeed, with 24 hours of recovery time. |
+| Checkpoint | Keep expensive restart points for 3 days after termination. |
+| Diagnostics | Keep redacted logs, checksums and metrics for 7 days. Allow a time-limited hold for selected failure artifacts. |
+| Shared cache | Evict unused entries after 30 days or as needed for the space budget. Protect active references. |
+| Results | Retain approved deliverables and provenance under project policy. Exclude from temporary cleanup. |
+
+[GCS lifecycle prefixes](https://docs.cloud.google.com/storage/docs/lifecycle)
+cannot match a wildcard like `*/debug/`. With this layout, run-aware cleanup
+must track when each artifact becomes disposable. If separate native prefix
+rules are the priority, put `work/` and `debug/` above the run ID on that site.
+Keep the same logical storage classes in either case.
+
+The site supplies its allowed locations, credentials by reference, shared
+roots, rate card and retention defaults once. The workflow declares
+dependencies, resource requirements and which outputs are temporary,
+resumable or final. Allow a per-run debugging override.
+
+These windows are examples. Inputs and reference caches have independent
+owners. Never register them for run cleanup. Apply the same access controls
+to intermediates as to inputs. Paths, logs and arguments can contain sensitive
+information.
+
+### Place the compute before copying data
+
+1. Prefer workers near the largest verified input replica. Use a shared
+   filesystem when both workers have access. Co-locate a producer and its
+   consumer when transferring their large intermediate costs more than
+   keeping a suitable worker. Favor the same zone for direct VM transfers.
+2. For a remote handoff, publish once near the workers. Share an immutable
+   reference with consumers. Each reads only the required files directly.
+   Count every read when estimating transfer costs. Require explicit opt-in
+   for a different region, provider or relay through the submitting machine.
+3. Write each attempt to a fresh location. Verify size and checksum, then
+   commit the manifest last. Consumers use the winning manifest and check
+   that its outputs still exist. Record exact object versions, upstream
+   digests, tool and image identity, options and time. Never select a result
+   by listing a prefix and guessing which attempt is newest.
+
+### Reclaim space safely
+
+Start the grace period when the last consumer releases an object. Preserve
+active readers, retries, holds and the last recoverable copy of required
+outputs. Preview the exact object versions and bytes, then conditionally
+delete only those versions. Be conservative where conditional deletion is
+unavailable. Keep the small audit record after deleting payloads.
+
+Use prefix lifecycle rules as a backstop for abandoned attempts. Age rules
+can start at upload, long before a run finishes. Keep active or held data
+outside expiring prefixes or give it a sufficiently long protected lifetime.
+[GCS soft delete and versioning](https://docs.cloud.google.com/storage/docs/lifecycle)
+can retain deleted data. [S3 lifecycle](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-rules.html)
+needs separate handling for noncurrent versions and unfinished multipart uploads.
+
+### Plan and monitor from the same records
+
+Dispatch a stage as soon as its own inputs are committed and its resource
+limits permit it. Track time waiting for inputs separately from queue,
+provisioning, compute, upload and idle time. Estimate elapsed time along
+the longest dependent path subject to resource limits. Estimate dollars
+from each allocation's billable window, plus storage and transfers. Include
+startup and retries, count a shared allocation once and mark unknown costs
+explicitly. Show the same events in a CLI and a read-only timeline.
+
+## Prior art and open work
+
+See the [OpenVax cloud genomics reading guide](https://www.openvax.org/openvax/cloud-genomics/)
+for an annotated comparison of cohort scheduling, reuse, cost planning and
+release testing.
+
+- [Nextflow profiles and labels](https://docs.seqera.io/nextflow/config)
+  centralize site-specific settings. [Local scratch](https://docs.seqera.io/nextflow/reference/process/directives/scratch)
+  keeps task files close to the worker. Its [resume checks](https://docs.seqera.io/nextflow/cache-and-resume)
+  require both a matching task and surviving outputs.
+- [Snakemake profiles](https://snakemake.readthedocs.io/en/stable/executing/cli.html#profiles)
+  separate system and workflow defaults. Its [temporary files and grouping](https://snakemake.readthedocs.io/en/stable/snakefiles/rules.html#protected-and-temporary-files)
+  let dependent jobs share a node.
+- [Prefect work pools](https://www.prefect.io/docs/v3/concepts/work-pools)
+  supply shared infrastructure defaults and concurrency controls.
+
+The runplz issues cover [locality and byte accounting](https://github.com/pirl-unc/runplz/issues/289),
+[expiry and holds](https://github.com/pirl-unc/runplz/issues/290),
+[price estimates](https://github.com/pirl-unc/runplz/issues/291),
+[grouped status](https://github.com/pirl-unc/runplz/issues/292) and
+[bounded worker reuse](https://github.com/pirl-unc/runplz/issues/293).
+Track [failed required uploads on detached GCP workers](https://github.com/pirl-unc/runplz/issues/287)
+before depending on automatic teardown to preserve the only copy.

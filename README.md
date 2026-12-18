@@ -1,9 +1,7 @@
 # Magnetar
 
-[![Checks](https://github.com/openvax/magnetar/actions/workflows/checks.yml/badge.svg)](https://github.com/openvax/magnetar/actions/workflows/checks.yml)
-[![Python 3.11â€“3.14](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue)](https://github.com/openvax/magnetar/blob/main/pyproject.toml)
-[![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
-[![Checked with ty](https://img.shields.io/badge/type--checked-ty-261230)](https://github.com/astral-sh/ty)
+[![CI](https://github.com/openvax/magnetar/actions/workflows/checks.yml/badge.svg?branch=main)](https://github.com/openvax/magnetar/actions/workflows/checks.yml)
+[![Docs](https://img.shields.io/badge/docs-guides-blue)](docs/index.md)
 [![Zero core dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)](https://github.com/openvax/magnetar/blob/main/pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/openvax/magnetar/blob/main/LICENSE)
 
@@ -119,7 +117,9 @@ See [`examples/multisite_multimodal.yaml`](examples/multisite_multimodal.yaml) â
 
 | Guide | What it covers |
 |---|---|
-| **[Live Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** | Real measured COLO829 GPU wall-clock timings, RAM/VRAM/disk telemetry, SMaHT/Hartwig/DIA-MS accuracy, and gap to `< 30 min` |
+| **[Live Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** | COLO829 timings, estimated cloud costs, resource use and accuracy |
+| **[Scheduling and storage](docs/execution-and-storage.md)** | Sortable run IDs with `--run-name`, CLI status, worker handoffs and proposed storage policies |
+| **[Tool versions and compatibility](docs/compatibility.md)** | Image defaults, versions used in the benchmark and the proposed policy for CLI changes |
 | **[Stage & Tool Reference (`docs/stages.md`)](docs/stages.md)** | Every typed `Stage` class and its exact properties (tool, language/Rust/CUDA, GPU speedup, streaming mode, CRAM & 5mC support, CPU/RAM/VRAM defaults, runtime, repo & paper links) |
 | **[Curated Tool Catalog (`docs/tools.md`)](docs/tools.md)** | Full citations, DOIs, container images, and external production benchmarks |
 | **[Patient Manifests & Preflight (`docs/manifests.md`)](docs/manifests.md)** | `patient:` + `samples:` YAML schema, brace ranges (`L{001..024}`), cloud globs, GCS/R2 mirrors, multiple normals, and preflight checks |
@@ -130,7 +130,7 @@ See [`examples/multisite_multimodal.yaml`](examples/multisite_multimodal.yaml) â
 
 ## Advanced: Composing Custom Pipelines with Typed `Stage` Classes
 
-When you need to customize or build a brand-new workflow beyond `DefaultFastPipeline`, every pipeline step is a strongly-typed, instantiatable Python class in `magnetar.stages` with inspectable `.tool`, `.container`, `.gpu_accelerated`, `.streaming_mode`, `.cram_native`, `.preserves_methylation`, `.default_cpus`, and `.default_ram_gb` properties â€” no raw CLI command strings required:
+Use `DefaultFastPipeline` to inspect the stages selected for a manifest. The typed classes describe inputs, outputs and compute requirements. Use `magnetar tools --versions` for workflow defaults or `magnetar tools --workflow ./out/workflow_spec.json` for the images and flags in a compiled plan. See [tool versions and compatibility](docs/compatibility.md) for the differences.
 
 ```python
 from magnetar.stages import (
@@ -150,7 +150,7 @@ pipe = DefaultFastPipeline.from_manifest("examples/pacbio_wgs_kinnex.yaml", outp
 for st in pipe.stages:
     print(f"{st.__class__.__name__:<26s} tool={st.tool:<22s} gpu={st.gpu_accelerated!s:<5s} stream={st.streaming_mode}")
 
-# Or instantiate and tune individual typed stages directly:
+# Inspect individual stage settings independently of the compiled workflow
 align = AlignLongReads(preset="map-hifi", minibatch_size="2G", fast_bam_compression=True)
 germline = CallGermlineDeepVariant(model_type="PACBIO", multi_gpu_shards=True)
 somatic = CallSomaticDeepSomatic(model_type="PACBIO", multi_gpu_shards=True)
@@ -168,7 +168,7 @@ Power-user standalone subcommands (`magnetar preflight`, `magnetar finalize`, `m
 ```bash
 pip install magnetar                  # zero core dependencies (pure Python stdlib)
 pip install "magnetar[runplz]"        # adds runplz>=5.0.0 cloud/HPC execution
-pip install "magnetar[sleuth]"        # adds pirlygenes>=6.5.0 biological gene panels
+pip install "magnetar[sleuth]"        # adds pirlygenes biological gene panels
 ```
 
 ## License

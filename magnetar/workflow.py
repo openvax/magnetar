@@ -34,10 +34,10 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .io import DataURI
+from .io import DataURI, named_run_metadata
 from .manifest import PatientManifest, load_patient_manifest
 from .preflight import resolve_manifest_patterns
-from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS
+from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS, tool_target
 from .tcrsift_bridge import normalize_tcrsift_context
 from .yaml_io import dumps_yaml, loads_yaml
 
@@ -161,6 +161,11 @@ class StageSpec:
         )
 
     @property
+    def target_version(self) -> str | None:
+        """The workflow target, if this exact image is known to the current registry."""
+        return tool_target(self.tool, self.container_image).target_version
+
+    @property
     def is_scattered(self) -> bool:
         return bool(self.scatter_by and self.scatter_items)
 
@@ -217,10 +222,8 @@ class StageSpec:
 class BackendRuntimeConfig:
     """Cluster / cloud execution target profile kept separate from scientific pipeline definitions.
 
-    By default ``gpu_model`` is ``None`` so GPU stages declare only minimum VRAM
-    (``min_gpu_memory``) and let ``runplz``'s cost-aware machine selector pick the
-    cheapest / most-available eligible GPU (e.g. T4, L4, L40S, A100) rather than
-    hardcoding a specific card SKU.
+    With ``gpu_model=None``, GPU stages declare a minimum VRAM requirement.
+    Each runplz backend chooses an eligible resource according to its own policy.
     """
 
     backend: str = "slurm"
@@ -360,6 +363,23 @@ class WorkflowSpec:
             raise ValueError("WorkflowSpec contains a dependency cycle.")
         return waves
 
+    def tool_report(self) -> list[dict[str, Any]]:
+        """Show the exact planned images and unexpanded options without running the workflow."""
+        return [
+            {
+                "stage_id": st.stage_id,
+                "tool": st.tool,
+                "target_version": st.target_version,
+                "container_image": st.container_image,
+                "command_template": list(st.command_template),
+                "shell": st.shell,
+                "params": dict(st.params),
+                "scatter_by": st.scatter_by,
+                "scatter_items": list(st.scatter_items),
+            }
+            for st in self.stages
+        ]
+
     def render_summary(self) -> str:
         """Render a concise, readable ASCII overview of all waves, containers, and resources."""
         lines = [
@@ -368,6 +388,8 @@ class WorkflowSpec:
                 f"backend={self.runtime.backend}, gpu={'on' if self.runtime.use_gpu else 'off'}) -> {self.output_uri}"
             ),
         ]
+        if self.metadata.get("run_id"):
+            lines.append(f"  Run ID: {self.metadata['run_id']}")
         for idx, wave in enumerate(self.execution_waves(), start=1):
             lines.append(f"  Wave {idx} ({len(wave)} parallel stage{'s' if len(wave) != 1 else ''}):")
             for st in wave:
@@ -650,6 +672,7 @@ def compile_manifest_to_workflow(
     manifest: PatientManifest | str | Path,
     *,
     output: str = "./magnetar_out",
+    run_name: str | None = None,
     runtime: BackendRuntimeConfig | str | Path | None = None,
     scatter_chromosomes: Sequence[str] = DEFAULT_HUMAN_CHROMOSOMES,
     include_hifiasm_minisv: bool = False,
@@ -669,8 +692,8 @@ def compile_manifest_to_workflow(
     - Expands deterministic brace ranges (``L{001..024}``) & globs with R1<->R2 lockstep validation
     - Supports CRAM natively end-to-end across all WGS DNA tools, first-class ``ubam`` with
       ``MM``/``ML`` + ``@RG`` tag preservation, and gated ``realign: true`` (requires ``allow_realign=True``)
-    - GPU stages declare minimum VRAM (``min_gpu_memory_gb``) so ``runplz`` selects the
-      cheapest eligible GPU unless ``runtime.gpu_model`` explicitly pins a card SKU
+    - GPU stages declare minimum VRAM (``min_gpu_memory_gb``) for backend-specific
+      selection unless ``runtime.gpu_model`` explicitly pins a card SKU
     - Chromosome-scattered ``mutect2`` on CPU so WGS never hits 24-36h single-threaded runtimes
     - Lightweight Rust ``simpleaf`` (~8 GB) or opt-in ``STARsolo`` + ``cellsnp-lite`` for 10x scRNA
     - PacBio Kinnex ``skera`` -> isolated 80 GB ``isoseq`` -> parallel ``pbfusion`` + ``oarfish`` + ``longcallR``
@@ -680,6 +703,9 @@ def compile_manifest_to_workflow(
     if not isinstance(manifest, PatientManifest):
         manifest = load_patient_manifest(manifest)
     rt = _coerce_runtime(runtime)
+    run = named_run_metadata(run_name, sample=manifest.patient_id)
+    if run:
+        output = f"{str(output).rstrip('/')}/{run['run_id']}"
     eff_mirror = mirror if mirror is not None else rt.mirror
     if eff_mirror:
         manifest = manifest.with_mirror(eff_mirror)
@@ -1646,6 +1672,7 @@ def compile_manifest_to_workflow(
         stages=tuple(stages),
         runtime=rt,
         metadata={
+            **run,
             "modalities": list(manifest.modalities()),
             "cancer_type": manifest.cancer_type,
             "specimen_type": manifest.effective_tumor_specimen_type,
@@ -1664,6 +1691,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     rt = spec.runtime
     app_slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-") or "magnetar-workflow"
     spec_json = json.dumps(spec.to_dict(), indent=2, sort_keys=True)
+    target_versions = {st.stage_id: st.target_version for st in spec.stages}
 
     config_imports = ["App", "Image"]
     config_kwargs: list[str] = []
@@ -1872,6 +1900,7 @@ import time
 from runplz import {", ".join(sorted(set(config_imports)))}
 {storage_import_line}{output_endpoint_line}
 WORKFLOW_SPEC = json.loads({spec_json!r})
+TARGET_VERSIONS = {target_versions!r}
 STAGE_BY_ID = {{st["stage_id"]: st for st in WORKFLOW_SPEC["stages"]}}
 _PLACEHOLDER_RE = re.compile(r"(?<!\\$)\\{{([A-Za-z_][A-Za-z0-9_]*)\\}}")
 
@@ -2013,7 +2042,7 @@ def execute_stage_command(
             outputs_ok = all((out_dir / rel).exists() for rel in exp) if exp else True
             if prev.get("returncode") == 0 and prev.get("fingerprint") == fingerprint and outputs_ok:
                 print(f"[magnetar:{{stage_id}}:{{shard}}] cached (fingerprint={{fingerprint}})", flush=True)
-                return {{**prev, "cached": True}}
+                return {{**prev, "cached": True, "run_id": WORKFLOW_SPEC["metadata"].get("run_id")}}
         except (OSError, json.JSONDecodeError):
             pass
 
@@ -2079,6 +2108,10 @@ def execute_stage_command(
 
     receipt = {{
         "stage_id": stage_id,
+        "run_id": WORKFLOW_SPEC["metadata"].get("run_id"),
+        "tool": STAGE_BY_ID[stage_id]["tool"],
+        "container_image": STAGE_BY_ID[stage_id]["container_image"],
+        "target_version": TARGET_VERSIONS[stage_id],
         "shard": shard,
         "fingerprint": fingerprint,
         "command": logical_cmd,

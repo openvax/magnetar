@@ -21,6 +21,8 @@ import json
 import shlex
 import sys
 from collections.abc import Sequence
+from dataclasses import replace
+from typing import Any
 
 from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, run_vaxrank
 from .compare import benchmark_against_truth, compare_pipeline_runs
@@ -42,7 +44,7 @@ from .purity import (
     load_purity_evidence_record,
     select_purity_for_dna_ccf,
 )
-from .registry import PRESETS, VALID_BACKENDS, list_presets, list_tools
+from .registry import PRESETS, TOOL_CONTAINER_IMAGES, VALID_BACKENDS, list_presets, list_tools, tool_target
 from .runner import run_pipeline
 from .sleuth import run_holistic_sleuth
 from .version import __version__
@@ -50,6 +52,7 @@ from .workflow import (
     BackendRuntimeConfig,
     compile_manifest_to_workflow,
     load_runtime_profile,
+    load_workflow_spec,
     render_multicontainer_runplz_script,
     save_workflow_spec,
 )
@@ -67,8 +70,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"magnetar {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
+    run_name_help = (
+        "Create a new UTC-dated subdirectory under --output and any cloud staging directory. "
+        "The directory name includes the description and de-identified sample or patient ID."
+    )
+
     # tools
     p_tools = sub.add_parser("tools", help="List curated optional bioinformatics tools.")
+    view = p_tools.add_mutually_exclusive_group()
+    view.add_argument("--versions", action="store_true", help="List workflow image references and target versions.")
+    view.add_argument("--workflow", metavar="SPEC", help="Inspect images and command templates in a saved workflow spec.")
     p_tools.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON.")
 
     # presets
@@ -183,6 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--skip-tools", default=None, help="Comma-separated tools to skip.")
     p_run.add_argument("--backend", default="colab", choices=list(VALID_BACKENDS))
     p_run.add_argument("--output", "-o", required=True, help="Output destination: local directory, s3://bucket/prefix, or gs://bucket/prefix.")
+    p_run.add_argument("--run-name", metavar="DESCRIPTION", help=run_name_help)
     p_run.add_argument("--staging-dir", default=None, help="Local staging directory when --output is s3:// or gs://.")
     p_run.add_argument("--runplz-bin", default=None)
     p_run.add_argument("--max-runtime-seconds", type=int, default=5400)
@@ -280,10 +292,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--profile", default=None, help="Path to a reusable cluster/cloud RuntimeProfile YAML/JSON file (e.g. unc-slurm.yaml).")
     p_wf_build.add_argument("--mirror", default=None, help="Named storage mirror defined in manifest (e.g. 'r2' for Cloudflare R2 or 'gcp' for GCS).")
     p_wf_build.add_argument("--output", "-o", required=True, help="Directory to write rendered workflow artifacts.")
+    p_wf_build.add_argument("--run-name", metavar="DESCRIPTION", help=run_name_help)
     p_wf_build.add_argument("--backend", default=None, choices=list(VALID_BACKENDS), help="Execution backend override (default: from --profile or 'slurm').")
-    p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages (lets runplz pick cheapest eligible GPU by VRAM).")
+    p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
     p_wf_build.add_argument("--gpu-rna", action="store_true", help="Use Parabricks 4.6 GPU rna_fq2bam (STAR) when --gpu is enabled.")
-    p_wf_build.add_argument("--gpu-model", default=None, help="Optional explicit GPU SKU pin (default: unset, let runplz pick cheapest GPU meeting min_gpu_memory).")
+    p_wf_build.add_argument("--gpu-model", default=None, help="Request a specific GPU model. Otherwise, the profile and backend determine placement.")
     p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
     p_wf_build.add_argument("--allow-realign", action="store_true", help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true`.")
     p_wf_build.add_argument("--preflight", action="store_true", help="Run preflight file/header/reference sanity checks before compiling workflow.")
@@ -380,6 +393,36 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _show_tool_targets(workflow: str | None, output_json: bool) -> int:
+    rows: list[dict[str, Any]]
+    if workflow is not None:
+        try:
+            rows = load_workflow_spec(workflow).tool_report()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            print(f"magnetar tools: cannot read workflow: {exc}", file=sys.stderr)
+            return 2
+    else:
+        rows = [
+            {"tool": name, "container_image": image, "target_version": tool_target(name, image).target_version}
+            for name, image in sorted(TOOL_CONTAINER_IMAGES.items())
+        ]
+    if output_json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print("Workflow targets (installed versions unverified)")
+        for row in rows:
+            label = f"{row['stage_id']} / " if "stage_id" in row else ""
+            print(f"{label}{row['tool']}  {row['target_version'] or 'unknown'}  {row['container_image']}")
+            if "stage_id" in row:
+                template = row["shell"] or shlex.join(row["command_template"]) or "(no command)"
+                print("    " + template.replace("\n", "\n    "))
+                if row["params"]:
+                    print(f"    params = {json.dumps(row['params'], sort_keys=True)}")
+                if row["scatter_by"]:
+                    print(f"    {row['scatter_by']} = {json.dumps(row['scatter_items'])}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     try:
@@ -394,6 +437,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "tools":
+        if args.versions or args.workflow is not None:
+            return _show_tool_targets(args.workflow, args.output_json)
         if args.output_json:
             print(json.dumps([t.to_dict() for t in list_tools()], indent=2))
         else:
@@ -595,7 +640,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             try:
                 manifest = load_patient_manifest(args.manifest)
                 base_rt = load_runtime_profile(args.profile) if args.profile else BackendRuntimeConfig()
-                rt = BackendRuntimeConfig(
+                rt = replace(
+                    base_rt,
                     backend=args.backend or base_rt.backend,
                     mirror=args.mirror if args.mirror is not None else base_rt.mirror,
                     slurm_partition=args.slurm_partition or base_rt.slurm_partition,
@@ -609,8 +655,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     use_gpu=bool(args.gpu) or base_rt.use_gpu,
                     gpu_model=args.gpu_model if args.gpu_model is not None else base_rt.gpu_model,
                 )
-                out_dir = Path(args.output).expanduser().resolve()
-                out_dir.mkdir(parents=True, exist_ok=True)
                 if args.preflight:
                     pre_manifest = manifest.with_mirror(rt.mirror) if rt.mirror else manifest
                     pre_rep = run_preflight_checks(pre_manifest, allow_realign=bool(args.allow_realign))
@@ -620,7 +664,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         return 2
                 wf_spec = compile_manifest_to_workflow(
                     manifest,
-                    output=str(out_dir),
+                    output=str(Path(args.output).expanduser().resolve()),
+                    run_name=args.run_name,
                     runtime=rt,
                     include_hifiasm_minisv=bool(args.hifiasm_minisv),
                     scrna_quantifier=args.scrna_quantifier,
@@ -629,6 +674,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     use_parabricks_gpu_rna=bool(args.gpu_rna),
                     allow_realign=bool(args.allow_realign),
                 )
+                out_dir = Path(wf_spec.output_uri)
                 spec_path = save_workflow_spec(wf_spec, out_dir / "workflow_spec.json")
                 script_path = out_dir / f"{wf_spec.name}.py"
                 script_path.write_text(render_multicontainer_runplz_script(wf_spec), encoding="utf-8")
@@ -641,6 +687,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(
                     json.dumps(
                         {
+                            **({"run_id": wf_spec.metadata["run_id"]} if "run_id" in wf_spec.metadata else {}),
                             "workflow_spec_path": str(spec_path),
                             "runplz_script_path": str(script_path),
                             "workflow": wf_spec.to_dict(),
@@ -932,6 +979,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 high_mem=not args.no_high_mem,
                 max_runtime_seconds=args.max_runtime_seconds,
                 local_staging_dir=args.staging_dir,
+                run_name=args.run_name,
             )
             result = run_pipeline(
                 plan,
@@ -953,6 +1001,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             rt_label = f"GPU={plan.gpu_type}" if plan.runtime_profile == "gpu" else "CPU-only"
             print(f"magnetar ({plan.preset}) for {plan.inputs.sample} -> {plan.output.raw} [{plan.backend}, {rt_label}, ~{plan.recommended_ram_gb}G]:")
+            if plan.run_id:
+                print(f"  Run ID:  {plan.run_id}")
             for st in plan.stages:
                 print(f"  - {st.tool:<18s} ({st.display_name}): {st.reason}")
             print(f"  Plan:    {result.plan_path}")

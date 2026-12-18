@@ -40,7 +40,7 @@ def somatic_dna(patient, chroms=("chr1", "chr17")):
 
 - **Bash-safe `sh(...)`**: `{var}` placeholders are shell-quoted automatically while Bash `${VAR}` and `awk '{print $1}'` stay untouched.
 - **Automatic DAG inference**: passing `t_aln.out` or `shards.out` into a downstream task wires `depends_on` and scatter-gather lists automatically.
-- **Automatic `temp(...)` cleanup**: files wrapped in `temp(...)` are deleted once every downstream consumer wave succeeds.
+- **Local cleanup** removes `temp(...)` files after every downstream consumer wave succeeds. It does not delete remote copies. See the [proposed retention policy](execution-and-storage.md#reclaim-space-safely).
 - **Cohort fan-out**: compile the exact same `@workflow` over any variable list of patient YAML files via `somatic_dna.compile_cohort([pt1_yaml, pt2_yaml, ...], runtime="unc-slurm.yaml")`.
 
 ## Decoupled Cluster / Cloud `RuntimeProfile` YAML
@@ -48,7 +48,7 @@ def somatic_dna(patient, chroms=("chr1", "chr17")):
 Keep backend, partition, mirror, and S3/R2 endpoint details out of your scientific code:
 
 ```yaml
-# unc-slurm.yaml
+# slurm-hpc.yaml
 backend: slurm
 use_gpu: true
 slurm_partition: general
@@ -65,7 +65,7 @@ magnetar workflow build --manifest colo829.yaml --profile slurm-hpc.yaml --outpu
 
 ## Capability-Based GPU Scheduling
 
-Stages declare **`vram_gb`** (`min_gpu_memory_gb`) instead of hardcoding a GPU SKU. `runplz`'s cost-aware machine selector picks the cheapest/most-available GPU meeting that VRAM floor (e.g., T4 16 GB on Colab, L4 24 GB on GCP/Modal, L40S/A100 on Slurm HPC). Only if you explicitly set `gpu_model:` in `RuntimeProfile` will a specific SKU be pinned.
+GPU stages declare a minimum memory requirement with `vram_gb` (`min_gpu_memory_gb`). A runtime profile can request a specific `gpu_model`. Machine selection depends on the backend. See [scheduling and storage](execution-and-storage.md) for how to plan placement and costs.
 
 ## `runplz 5.0` Features Emitted Automatically
 

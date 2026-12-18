@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from magnetar import (
+    TOOL_CONTAINER_IMAGES,
     WORKFLOW_SPEC_SCHEMA,
     AssayInput,
     BackendRuntimeConfig,
@@ -131,6 +132,66 @@ def _igi_multimodal_manifest() -> PatientManifest:
     )
 
 
+def test_workflow_tool_views(tmp_path, capsys):
+    assert cli_main(["tools", "--versions", "--json"]) == 0
+    rows = {row["tool"]: row for row in json.loads(capsys.readouterr().out)}
+    assert {name: row["container_image"] for name, row in rows.items()} == TOOL_CONTAINER_IMAGES
+    assert rows["deepsomatic"]["target_version"] == "1.9.0"
+    assert rows["parabricks"]["target_version"] == "4.6.0-1"
+    assert rows["simpleaf"]["target_version"] == "0.17.3"
+    for name in ("assemble", "bcftools-germline", "cramino"):
+        assert rows[name]["target_version"] is None
+
+    custom = "localhost:5000/team/other@sha256:" + "a" * 64
+    wf = (
+        Pipeline("demo", output_uri="./out")
+        .stage("one", tool="deepsomatic", command=("other", "--key", "two words"))
+        .stage("two", tool="deepsomatic", image=custom, shell="printf '%s' {value}", params={"value": "demo"})
+        .build()
+    )
+    spec = str(save_workflow_spec(wf, tmp_path / "demo.json"))
+    assert cli_main(["tools", "--workflow", spec, "--json"]) == 0
+    first, second = json.loads(capsys.readouterr().out)
+    assert first["command_template"] == ["other", "--key", "two words"]
+    assert first["target_version"] == "1.9.0"
+    assert second["container_image"] == custom
+    assert second["target_version"] is None
+    assert second["shell"] == "printf '%s' {value}"
+    assert second["params"] == {"value": "demo"}
+    assert cli_main(["tools", "--workflow", spec]) == 0
+    report = capsys.readouterr().out
+    assert "unknown" in report and custom in report
+    assert "other --key 'two words'" in report
+    assert "printf '%s' {value}" in report
+    assert cli_main(["tools", "--workflow", str(tmp_path / "missing")]) == 2
+    assert "cannot read workflow" in capsys.readouterr().err
+
+
+def _command_snapshot():
+    """One line per distinct planned invocation, using synthetic inputs only."""
+    modes = {}
+    for gpu in (False, True):
+        workflow = compile_manifest_to_workflow(
+            _igi_multimodal_manifest(),
+            output="./synthetic",
+            runtime=BackendRuntimeConfig(use_gpu=gpu),
+            include_hifiasm_minisv=True,
+            use_parabricks_gpu_rna=gpu,
+            resolve_patterns=False,
+        )
+        for row in workflow.tool_report():
+            stage_id = row.pop("stage_id")
+            details = {key: value for key, value in row.items() if value}
+            line = f"{stage_id} {json.dumps(details, sort_keys=True)}"
+            modes.setdefault(line, []).append("gpu" if gpu else "cpu")
+    return "".join(f"{'+'.join(modes[line])} {line}\n" for line in sorted(modes))
+
+
+def test_workflow_command_snapshot():
+    expected = Path(__file__).with_name("workflow_commands.txt").read_text(encoding="utf-8")
+    assert _command_snapshot() == expected
+
+
 def test_workflow_spec_dag_validation_and_cycle_rejection():
     with pytest.raises(ValueError, match="dependency cycle"):
         WorkflowSpec(
@@ -239,6 +300,40 @@ def test_compile_seven_modalities_cpu_slurm_and_gpu_modal(tmp_path):
     assert "gpu=None" in script_modal
 
 
+def test_workflow_build_keeps_profile_settings_when_overriding_backend(tmp_path):
+    manifest = save_patient_manifest(_igi_multimodal_manifest(), tmp_path / "manifest.json")
+    profile = tmp_path / "site.json"
+    endpoint = "https://storage.example.org"
+    profile.write_text(json.dumps({"backend": "local", "r2_endpoint_url": endpoint}), encoding="utf-8")
+    assert cli_main([
+        "workflow", "build", "--manifest", str(manifest),
+        "--profile", str(profile), "--backend", "slurm", "--output", str(tmp_path),
+    ]) == 0
+    runtime = load_workflow_spec(tmp_path / "workflow_spec.json").runtime
+    assert runtime.backend == "slurm"
+    assert runtime.s3_endpoint_url == endpoint
+
+
+def test_named_workflow_cli(tmp_path, capsys):
+    manifest = save_patient_manifest(_igi_multimodal_manifest(), tmp_path / "manifest.json")
+    assert cli_main([
+        "workflow", "build", "--manifest", str(manifest),
+        "--run-name", "Smoke test", "--output", str(tmp_path), "--json",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    run_id = result["run_id"]
+    assert "-smoke-test-IGI-7MOD-" in run_id
+    spec = load_workflow_spec(result["workflow_spec_path"])
+    assert spec.metadata["run_id"] == run_id
+    assert spec.metadata["run_created_at"].endswith("Z")
+    assert spec.patient_id == "IGI_7MOD"
+    assert Path(spec.output_uri) == tmp_path.resolve() / run_id
+    assert Path(result["workflow_spec_path"]).parent == Path(spec.output_uri)
+    script = Path(result["runplz_script_path"])
+    assert script.parent == Path(spec.output_uri)
+    assert run_id in script.read_text(encoding="utf-8")
+
+
 def test_workflow_build_cli_gcp_and_slurm(tmp_path, capsys):
     manifest_file = save_patient_manifest(_igi_multimodal_manifest(), tmp_path / "pt.manifest.json")
     out_slurm = tmp_path / "wf_slurm"
@@ -302,6 +397,7 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
         )
         .build()
     )
+    wf.metadata["run_id"] = "test-run"
     script = render_multicontainer_runplz_script(wf)
     ast.parse(script)
     assert "stage_call_sv.map(['chr1', 'chr2'], retries=2)" in script
@@ -361,6 +457,10 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
     r1 = exec_fn("align", align_cmd, out_dir=out_dir, expected_outputs=["aligned.bam"])
     assert r1["cached"] is False
     assert r1["returncode"] == 0
+    assert r1["tool"] == "minimap2"
+    assert r1["run_id"] == "test-run"
+    assert r1["container_image"] == "ajslee/minimap2:2.31"
+    assert r1["target_version"] == "2.31"
     assert (out_dir / "aligned.bam").read_text(encoding="utf-8") == "BAM"
     assert (out_dir / "intermediate.sam").is_file()
     assert "peak_rss_mb" in r1
@@ -368,6 +468,7 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
     # 2. Second run with identical command + existing output hits content-hash cache
     r2 = exec_fn("align", align_cmd, out_dir=out_dir, expected_outputs=["aligned.bam"])
     assert r2["cached"] is True
+    assert r2["run_id"] == "test-run"
     assert r2["fingerprint"] == r1["fingerprint"]
 
     # 3. Changing command invalidates fingerprint and re-executes

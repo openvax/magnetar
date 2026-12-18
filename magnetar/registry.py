@@ -29,63 +29,92 @@ from typing import Any
 VALID_BACKENDS = ("colab", "brev", "gcp", "aws", "modal", "slurm", "ssh", "local")
 VALID_GENOME_BUILDS = ("GRCh37", "GRCh38")
 
-# Pinned container images per curated tool for multi-container runplz (Slurm/Apptainer,
-# Modal, GCP, local Docker). Reuses proven pirl-unc/nexus and upstream vendor images
-# rather than cramming incompatible toolchains into one monolithic Ubuntu container.
-TOOL_CONTAINER_IMAGES: dict[str, str] = {
-    "chopper": "ubuntu:22.04",
-    "cramino": "ubuntu:22.04",
-    "minibwa": "ubuntu:22.04",
-    "bwa-mem2": "ajslee/bwamem2:2.3",
-    "minimap2": "ajslee/minimap2:2.31",
-    "mutect2": "ajslee/gatk4:4.4.0.0",
-    "strelka2": "ajslee/strelka2:2.9.10",
-    "deepsomatic": "google/deepsomatic:1.9.0",
-    "clairs": "hkubal/clairs:v0.3.0",
-    "parabricks": "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1",
-    "samtools": "ajslee/samtools:1.18",
-    "bcftools-germline": "ajslee/samtools:1.18",
-    "manta": "ajslee/manta:1.6.0",
-    "delly": "ajslee/delly2:1.2.6",
-    "severus": "ajslee/severus:1.1",
-    "savana": "ajslee/savana:1.3.8",
-    "nanomonsv": "friend1ws/nanomonsv:v0.8.0",
-    "sniffles2": "ajslee/sniffles2:2.3.3",
-    "hifiasm": "ajslee/hifiasm:0.25.0-r726",
-    "minisv": "ubuntu:22.04",
-    "hiphase": "ajslee/hiphase:1.6.0",
-    "longphase": "ajslee/longphase:2.0.1",
-    "modkit": "ubuntu:22.04",
-    "trgt": "ajslee/trgt:4.0.0",
-    "facets": "ubuntu:22.04",
-    "sequenza": "ajslee/sequenza:3.0.0",
-    "purple": "ubuntu:22.04",
-    "lilac": "ubuntu:22.04",
-    "t1k-dna": "ubuntu:22.04",
-    "mhc-baf": "ubuntu:22.04",
-    "lohhla": "ubuntu:22.04",
-    "star": "ajslee/star:2.7.11b",
-    "arriba": "ajslee/arriba:2.4.0",
-    "star-fusion": "trinityctat/starfusion:1.15.1",
-    "t1k-rna": "ubuntu:22.04",
-    "arcashla": "ajslee/arcashla:0.6.0",
-    "piscem": "ubuntu:22.04",
-    "simpleaf": "quay.io/biocontainers/simpleaf:0.17.3--ha6fb395_0",
-    "starsolo": "ajslee/star:2.7.11b",
-    "cellsnp-lite": "quay.io/biocontainers/cellsnp-lite:1.2.3--h919a2d8_2",
-    "skera": "quay.io/biocontainers/pbskera:1.4.0--h9ee0642_0",
-    "oarfish": "ajslee/oarfish:0.6.2",
-    "pbfusion": "ajslee/pbfusion:0.5.1",
-    "isoseq": "ajslee/isoseq:4.0.0",
-    "longcallr": "ajslee/longcallr:2.0.0",
-    "cellranger-vdj": "cumulusprod/cellranger:8.0.1",
-    "trust4": "quay.io/biocontainers/trust4:1.1.5--h5ca1c30_0",
-    "tcrsift": "python:3.12-slim",
-    "kallisto": "ajslee/kallisto:0.51.1",
-    "salmon": "ajslee/salmon:1.10.3",
-    "trufflepig": "python:3.12-slim",
-    "assemble": "python:3.12-slim",
+
+@dataclass(frozen=True)
+class ToolTarget:
+    """Declared workflow image and intended release, independent of runtime verification."""
+
+    container_image: str
+    target_version: str | None = None
+
+
+def _release(repository: str, version: str, *, prefix: str = "", suffix: str = "") -> ToolTarget:
+    """Keep the intended release and its image tag together, including packaging details."""
+    return ToolTarget(f"{repository}:{prefix}{version}{suffix}", version)
+
+
+# Only declare a version when the tag identifies the primary tool. An OS, interpreter
+# or companion tool (e.g. samtools for bcftools-germline) does not establish one.
+TOOL_TARGETS: dict[str, ToolTarget] = {
+    "chopper": ToolTarget("ubuntu:22.04"),
+    "cramino": ToolTarget("ubuntu:22.04"),
+    "minibwa": ToolTarget("ubuntu:22.04"),
+    "bwa-mem2": _release("ajslee/bwamem2", "2.3"),
+    "minimap2": _release("ajslee/minimap2", "2.31"),
+    "mutect2": _release("ajslee/gatk4", "4.4.0.0"),
+    "strelka2": _release("ajslee/strelka2", "2.9.10"),
+    "deepsomatic": _release("google/deepsomatic", "1.9.0"),
+    "clairs": _release("hkubal/clairs", "0.3.0", prefix="v"),
+    "parabricks": _release("nvcr.io/nvidia/clara/clara-parabricks", "4.6.0-1"),
+    "samtools": _release("ajslee/samtools", "1.18"),
+    "bcftools-germline": ToolTarget("ajslee/samtools:1.18"),
+    "manta": _release("ajslee/manta", "1.6.0"),
+    "delly": _release("ajslee/delly2", "1.2.6"),
+    "severus": _release("ajslee/severus", "1.1"),
+    "savana": _release("ajslee/savana", "1.3.8"),
+    "nanomonsv": _release("friend1ws/nanomonsv", "0.8.0", prefix="v"),
+    "sniffles2": _release("ajslee/sniffles2", "2.3.3"),
+    "hifiasm": _release("ajslee/hifiasm", "0.25.0-r726"),
+    "minisv": ToolTarget("ubuntu:22.04"),
+    "hiphase": _release("ajslee/hiphase", "1.6.0"),
+    "longphase": _release("ajslee/longphase", "2.0.1"),
+    "modkit": ToolTarget("ubuntu:22.04"),
+    "trgt": _release("ajslee/trgt", "4.0.0"),
+    "facets": ToolTarget("ubuntu:22.04"),
+    "sequenza": _release("ajslee/sequenza", "3.0.0"),
+    "purple": ToolTarget("ubuntu:22.04"),
+    "lilac": ToolTarget("ubuntu:22.04"),
+    "t1k-dna": ToolTarget("ubuntu:22.04"),
+    "mhc-baf": ToolTarget("ubuntu:22.04"),
+    "lohhla": ToolTarget("ubuntu:22.04"),
+    "star": _release("ajslee/star", "2.7.11b"),
+    "arriba": _release("ajslee/arriba", "2.4.0"),
+    "star-fusion": _release("trinityctat/starfusion", "1.15.1"),
+    "t1k-rna": ToolTarget("ubuntu:22.04"),
+    "arcashla": _release("ajslee/arcashla", "0.6.0"),
+    "piscem": ToolTarget("ubuntu:22.04"),
+    "simpleaf": _release("quay.io/biocontainers/simpleaf", "0.17.3", suffix="--ha6fb395_0"),
+    "starsolo": _release("ajslee/star", "2.7.11b"),
+    "cellsnp-lite": _release("quay.io/biocontainers/cellsnp-lite", "1.2.3", suffix="--h919a2d8_2"),
+    "skera": _release("quay.io/biocontainers/pbskera", "1.4.0", suffix="--h9ee0642_0"),
+    "oarfish": _release("ajslee/oarfish", "0.6.2"),
+    "pbfusion": _release("ajslee/pbfusion", "0.5.1"),
+    "isoseq": _release("ajslee/isoseq", "4.0.0"),
+    "longcallr": _release("ajslee/longcallr", "2.0.0"),
+    "cellranger-vdj": _release("cumulusprod/cellranger", "8.0.1"),
+    "trust4": _release("quay.io/biocontainers/trust4", "1.1.5", suffix="--h5ca1c30_0"),
+    "tcrsift": ToolTarget("python:3.12-slim"),
+    "kallisto": _release("ajslee/kallisto", "0.51.1"),
+    "salmon": _release("ajslee/salmon", "1.10.3"),
+    "trufflepig": ToolTarget("python:3.12-slim"),
+    "assemble": ToolTarget("python:3.12-slim"),
 }
+
+# These typed stages have an image but no workflow or DSL default.
+STAGE_ONLY_TARGETS = {
+    "deepvariant": _release("google/deepvariant", "1.8.0", suffix="-gpu"),
+    "t1k": _release("quay.io/biocontainers/t1k", "1.0.5", suffix="--h43eeafb_0"),
+}
+
+# Keep the image-string API used by the DSL and existing callers.
+TOOL_CONTAINER_IMAGES: dict[str, str] = {name: target.container_image for name, target in TOOL_TARGETS.items()}
+
+
+def tool_target(tool: str, image: str) -> ToolTarget:
+    """Never assign the default version to an override or to a different implementation."""
+    default = TOOL_TARGETS.get(tool) or STAGE_ONLY_TARGETS.get(tool)
+    return default if default and default.container_image == image else ToolTarget(image)
+
 
 # Verified CRAM compatibility across the multi-modality tool chain:
 # - All 60x WGS DNA alignment/calling/SV/CN/HLA stages work natively on CRAM when given the reference FASTA.

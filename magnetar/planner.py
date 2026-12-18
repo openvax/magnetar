@@ -19,7 +19,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from .io import DataURI, OutputLocation, expand_sra_accession
+from .io import DataURI, OutputLocation, expand_sra_accession, named_run_metadata
 from .registry import (
     VALID_BACKENDS,
     VALID_GENOME_BUILDS,
@@ -255,6 +255,8 @@ class PipelinePlan:
     max_runtime_seconds: int = 5400
     recommended_ram_gb: int = 16
     notes: tuple[str, ...] = field(default_factory=tuple)
+    run_id: str | None = None
+    run_created_at: str | None = None
 
     @property
     def tool_names(self) -> tuple[str, ...]:
@@ -263,6 +265,7 @@ class PipelinePlan:
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": "magnetar.pipeline_plan.v1",
+            **({"run_id": self.run_id, "run_created_at": self.run_created_at} if self.run_id else {}),
             "preset": self.preset,
             "backend": self.backend,
             "runtime_profile": self.runtime_profile,
@@ -312,6 +315,7 @@ def build_plan(
     high_mem: bool = True,
     max_runtime_seconds: int = 5400,
     local_staging_dir: str | None = None,
+    run_name: str | None = None,
 ) -> PipelinePlan:
     """Resolve raw local/cloud inputs + preset/tools into a validated :class:`PipelinePlan`."""
     backend_norm = str(backend or "colab").strip().lower()
@@ -325,6 +329,13 @@ def build_plan(
         if isinstance(output, OutputLocation)
         else OutputLocation.parse(output, local_staging_dir=local_staging_dir)
     )
+    run = named_run_metadata(run_name, sample=inputs.sample)
+    run_id = run.get("run_id")
+    if run_id:
+        out_loc = OutputLocation.parse(
+            f"{out_loc.raw.rstrip('/')}/{run_id}",
+            local_staging_dir=f"{out_loc.local_staging_dir}/{run_id}",
+        )
     preset_norm = str(preset or "auto").strip().lower()
     get_preset(preset_norm)
 
@@ -562,6 +573,8 @@ def build_plan(
         stages=tuple(stages),
         missing_vaxrank_inputs=missing,
         output=out_loc,
+        run_id=run_id,
+        run_created_at=run.get("run_created_at"),
         preset=preset_norm if use_preset else "custom",
         backend=backend_norm,
         runtime_profile=runtime_profile,
