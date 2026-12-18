@@ -108,6 +108,23 @@ class ResourceProfile:
     def uses_gpu(self) -> bool:
         return bool(self.gpu or self.min_gpu_memory_gb)
 
+    def runplz_options(self) -> dict[str, Any]:
+        """Share exactly the same placement inputs between estimation and execution."""
+        args: dict[str, Any] = {
+            "min_cpu": self.min_cpu, "min_memory": self.min_memory_gb, "timeout": self.timeout_seconds,
+        }
+        if self.min_disk_gb:
+            args["min_disk"] = self.min_disk_gb
+        if self.local_nvme_gb:
+            args["local_nvme_gb"] = self.local_nvme_gb
+        if self.gpu or not self.uses_gpu:
+            args["gpu"] = self.gpu
+        if self.min_gpu_memory_gb:
+            args["min_gpu_memory"] = self.min_gpu_memory_gb
+        if self.min_gpus > 1:
+            args["min_gpus"] = self.min_gpus
+        return args
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -265,8 +282,13 @@ class BackendRuntimeConfig:
     scratch_root: str | None = None
     handoff_root: str | None = None
     shared_cache_stages: tuple[str, ...] = ()
+    gcp_boot_disk_type: str | None = None
 
     def __post_init__(self) -> None:
+        if self.gcp_boot_disk_type is not None and (
+            not isinstance(self.gcp_boot_disk_type, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", self.gcp_boot_disk_type)
+        ):
+            raise ValueError("Invalid gcp_boot_disk_type")
         if type(self.use_gpu) is not bool:
             raise ValueError("use_gpu must be true or false")
         if self.max_cpus is not None and (type(self.max_cpus) is not int or self.max_cpus < 1):
@@ -306,6 +328,10 @@ class BackendRuntimeConfig:
         object.__setattr__(self, "mirror", mr or None)
         ep = str(self.s3_endpoint_url).strip() if self.s3_endpoint_url else None
         object.__setattr__(self, "s3_endpoint_url", ep or None)
+
+    def gcp_options(self) -> dict[str, str]:
+        fields = {"project": self.gcp_project, "zone": self.gcp_zone, "boot_disk_type": self.gcp_boot_disk_type}
+        return {name: value for name, value in fields.items() if value}
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1809,11 +1835,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         config_kwargs.append(f"slurm_config=SlurmConfig({', '.join(sl_args)})")
     elif rt.backend == "gcp":
         config_imports.append("GcpConfig")
-        gcp_args: list[str] = []
-        if rt.gcp_project:
-            gcp_args.append(f"project={rt.gcp_project!r}")
-        if rt.gcp_zone:
-            gcp_args.append(f"zone={rt.gcp_zone!r}")
+        gcp_args = [f"{key}={value!r}" for key, value in rt.gcp_options().items()]
         config_kwargs.append(f"gcp_config=GcpConfig({', '.join(gcp_args)})")
     elif rt.backend == "aws":
         config_imports.append("AwsConfig")
@@ -1849,23 +1871,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     for st in spec.stages:
         dec_args = [
             f"image=Image.from_registry({st.container_image!r})",
-            f"min_cpu={st.resources.min_cpu!r}",
-            f"min_memory={st.resources.min_memory_gb!r}",
-            f"timeout={st.resources.timeout_seconds!r}",
+            *(f"{key}={value!r}" for key, value in st.resources.runplz_options().items()),
         ]
-        if st.resources.min_disk_gb:
-            dec_args.append(f"min_disk={st.resources.min_disk_gb!r}")
-        if st.resources.local_nvme_gb:
-            dec_args.append(f"local_nvme_gb={st.resources.local_nvme_gb!r}")
-        if st.resources.uses_gpu:
-            if st.resources.gpu:
-                dec_args.append(f"gpu={st.resources.gpu!r}")
-            if st.resources.min_gpu_memory_gb:
-                dec_args.append(f"min_gpu_memory={st.resources.min_gpu_memory_gb!r}")
-            if st.resources.min_gpus > 1:
-                dec_args.append(f"min_gpus={st.resources.min_gpus!r}")
-        else:
-            dec_args.append("gpu=None")
         if st.retries > 0:
             dec_args.append(f"retries=Retries({st.retries!r}, memory_multiplier=2.0, timeout_multiplier=1.5)")
         if rt.backend == "slurm" and st.resources.uses_gpu and rt.slurm_gpu_partition:

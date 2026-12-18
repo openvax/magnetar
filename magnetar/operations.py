@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import html
+import importlib
 import json
 import math
 import os
@@ -166,6 +167,36 @@ def _bounds(value, field):
     return pair
 
 
+def _gcp_price(runtime, stage, duration):
+    """Use runplz offline placement only. Never import or run the supplied workflow script."""
+    if not runtime.gcp_project or not runtime.gcp_zone:
+        return None
+    try:
+        rp = importlib.import_module("runplz")
+        importlib.import_module("runplz.prices")
+    except ImportError:
+        return None
+    app = rp.App("magnetar-estimate", gcp_config=rp.GcpConfig(**runtime.gcp_options()))
+
+    @app.function(image=rp.Image.from_registry(stage.container_image), **stage.resources.runplz_options())
+    def worker():
+        pass
+
+    candidates = worker.plan("gcp", duration_seconds=duration)["candidates"]
+    # Never assume the cheapest alternative wins, or that a partial quote is complete.
+    if len(candidates) != 1:
+        return None
+    candidate = candidates[0]
+    price = candidate["estimate"]
+    if price.get("rate_source") != "bundled":
+        return None
+    return {
+        "machine": candidate["machine"], "zone": candidate["zone"], "as_of": price["as_of"],
+        "hourly_usd": price["hourly_usd"], "billable_seconds": price["billable_seconds"],
+        "allocation_usd": price["allocation_usd"],
+    }
+
+
 def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
     """Simulate bounded dispatch at the two endpoints of user-supplied duration and rate ranges."""
     if not isinstance(rates, dict) or set(rates) - {"cpu", "gpu", "stages", "storage_usd", "transfer_usd"}:
@@ -178,6 +209,7 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
     if set(by_stage) - set(stages):
         raise ValueError("Unknown stage in rate card")
     plans = {}
+    quotes = {}
     for key, stage in stages.items():
         group = "gpu" if stage.resources.uses_gpu else "cpu"
         params = {**rates.get(group, {}), **by_stage.get(key, {})}
@@ -189,8 +221,16 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
         price = _bounds(params.get("hourly_usd"), "hourly_usd")
         if duration is None:
             unknown.add(key + ".seconds")
+        if spec.runtime.backend == "gcp" and "hourly_usd" not in params and not params.get("allocation"):
+            quote = _gcp_price(spec.runtime, stage, duration)
+            if quote is not None:
+                quotes[key] = quote
         if price is None:
-            unknown.add(key + ".hourly_usd")
+            quote = quotes.get(key)
+            if not quote or None in quote["hourly_usd"].values():
+                unknown.add(key + ".hourly_usd")
+            elif duration is not None and quote["allocation_usd"] is None:
+                unknown.add(key + ".billing")
         plans[key] = (duration, price, params.get("allocation"))
 
     def critical_path(side):
@@ -241,6 +281,11 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
                         if key in stage.depends_on and complete.issuperset(stage.depends_on):
                             ready.append(child)
         dollars = sum((stop - start) * rate / 3600 for start, stop, rate in windows.values() if rate is not None)
+        for key, quote in quotes.items():
+            if quote["allocation_usd"] is not None:
+                stage = stages[key]
+                count = len(stage.scatter_items) if stage.is_scattered else 1
+                dollars += quote["allocation_usd"][side] * count
         return now, dollars
 
     times, costs = zip(simulate(0), simulate(1), strict=True)
@@ -249,6 +294,8 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
         "seconds": sorted(times) if timed else None,
         "compute_usd": sorted(costs) if not unknown else None,
     }
+    if quotes:
+        result["runplz_per_call"] = quotes
     result["critical_path_seconds"] = [critical_path(i) for i in (0, 1)] if timed else None
     for field in ("storage_usd", "transfer_usd"):
         result[field] = _bounds(rates.get(field), field)
@@ -291,7 +338,7 @@ def inspect_workflow(args) -> int:
         if args.output_json:
             print(json.dumps(data, indent=2))
         else:
-            print("Offline estimate from supplied rates and durations")
+            print("Offline estimate using supplied durations and available rates")
             for key, value in data.items():
                 print(key, value if value is not None else "unknown")
         return 0

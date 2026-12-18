@@ -145,6 +145,37 @@ obeys the plan's worker limit. The two endpoint scenarios are estimates,
 not guaranteed bounds. Unknown durations or charges suppress a total.
 Storage and transfer are whole-run amounts. No provider APIs are queried.
 
+### Use the runplz price snapshot
+
+With [runplz offline prices](https://github.com/pirl-unc/runplz/pull/306)
+installed, a GCP site can specify the project, zone and boot disk type.
+Set the boot size per stage using `min_disk_gb`. These settings affect
+both the generated driver and estimates. For example, the following
+profile selects a four-A100 worker for one named stage.
+
+```json
+{
+  "backend": "gcp", "gcp_project": "example", "gcp_zone": "us-east1-b",
+  "gcp_boot_disk_type": "pd-ssd",
+  "stage_resources": {
+    "snv_pacbio_hifi_wgs": {"gpu": "A100", "min_gpus": 4, "min_disk_gb": 1000}
+  }
+}
+```
+
+Pass a timings file such as `{"gpu":{"seconds":[1200,1440]}}` with
+`--rates`. The JSON result includes the price date, machine, hourly
+components, billable seconds and estimated dollars per call in
+`runplz_per_call`. Each scatter shard incurs the billing minimum.
+These prices assume a single successful allocation per call, with setup
+and teardown included in the duration. Use explicit hourly rates for
+shared allocations, retries on different hardware, unpriced regions and
+ambiguous placements. A supplied hourly rate takes precedence. Missing
+disk rates or sizes leave compute cost unknown. Supply whole-run storage
+and transfer estimates separately for a total. The built-in rates cover
+selected on-demand Linux machines in `us-east1`. They are a dated planning
+aid. Check current rates before spending.
+
 ## Sortable run directories
 
 `--run-name` gives each plan a dated directory directly under the chosen
