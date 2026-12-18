@@ -303,7 +303,10 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
             elif any(tok in rel_l for tok in ("mutect2", "strelka2", "deepsomatic", "clairs", "somatic_snv", "somatic.snvs", "somatic.indels", "consensus")):
                 found["somatic_vcf"].append(path)
         elif name_l.endswith((".bam", ".cram")):
-            if "star" in rel_l or "isoseq" in rel_l or "aligned.sortedbycoord.out.bam" in name_l or "tumor_rna" in name_l:
+            if (
+                "star" in rel_l or "isoseq" in rel_l or "aligned.sortedbycoord.out.bam" in name_l
+                or "tumor_rna" in name_l or name_l in ("rna.splice.bam", "rna.from_cram.bam")
+            ):
                 found["rna_bam"].append(path)
         elif (
             name_l in ("fusions.tsv", "star-fusion.fusion_predictions.tsv", "star-fusion.fusion_predictions.abridged.tsv")

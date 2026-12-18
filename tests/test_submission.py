@@ -13,7 +13,7 @@ import pytest
 from magnetar import AssayInput, PatientManifest, Pipeline
 from magnetar.contracts import check_binary
 from magnetar.dispatch import next_ready, observe_run
-from magnetar.operations import estimate, read_status
+from magnetar.operations import estimate, read_status, submission_status
 from magnetar.preflight import parse_sam_header_text, run_preflight_checks
 from magnetar.registry import VALID_BACKENDS
 from magnetar.submission import submission_command, submit_workflow
@@ -153,6 +153,7 @@ def test_submission_verifies_delivery(tmp_path, monkeypatch, mode):
         return SimpleNamespace(returncode=0)
 
     def finalize(root, **kwargs):
+        assert submission_status(spec, tmp_path)["state"] == "finalizing"
         assert kwargs["execute_vaxrank"] and not kwargs["reconcile_vcfs"]
         if mode == "ranked":
             for rel in ["vaxrank/demo.ranked_candidates.csv", "isovar/demo.isovar.csv", "topiary/demo.epitopes.tsv"]:
@@ -173,6 +174,7 @@ def test_submission_verifies_delivery(tmp_path, monkeypatch, mode):
     else:
         with pytest.raises(RuntimeError):
             submit()
+    assert submission_status(spec, tmp_path)["state"] == ("completed" if mode == "ranked" else "failed")
     assert json.loads(Path(tmp_path / "submission.json").read_text())["state"] == (
         "completed" if mode == "ranked" else "failed"
     )
@@ -215,3 +217,12 @@ def test_reserve_for_gpu_and_memory_retries(tmp_path):
         replace(wf, runtime=rt, stages=(replace(cpu, retries=2),))
     with pytest.raises(ValueError):
         replace(rt, max_memory_gb=True)
+
+
+def test_discover_bulk_rna_from_job(tmp_path):
+    from magnetar.assemble import discover_outputs
+
+    path = tmp_path / "jobs" / "spawn" / "rna.splice.bam"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"test")
+    assert discover_outputs(tmp_path)["rna_bam"] == [path]

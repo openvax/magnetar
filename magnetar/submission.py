@@ -66,6 +66,12 @@ def submission_command(spec: WorkflowSpec, script: Path, lifetime: int | None) -
     return command
 
 
+def _write_progress(root: Path, result: dict) -> None:
+    tmp = root / ".submission.tmp"
+    tmp.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(root / "submission.json")
+
+
 def submit_workflow(
     spec: WorkflowSpec, script: Path, manifest: PatientManifest, *, lifetime: int | None,
     rank: bool, sample: str | None, reconcile: bool,
@@ -80,6 +86,7 @@ def submit_workflow(
     started = time.monotonic()
     result = {"started_at": datetime.now(UTC).isoformat(), "state": "failed", "jobs": str(jobs)}
     try:
+        _write_progress(root, {**result, "state": "running"})
         proc = subprocess.run(
             command, env={**os.environ, "MAGNETAR_RUN_DIR": str(root)}, stdout=sys.stderr, check=False
         )
@@ -89,6 +96,7 @@ def submit_workflow(
             raise RuntimeError("No complete real driver run recorded. Check events.jsonl.")
         result["driver_seconds"] = round(time.monotonic() - started, 3)
         if rank:
+            _write_progress(root, {**result, "state": "finalizing"})
             if not any(p.is_file() and p.name.endswith((".vcf", ".vcf.gz")) for p in jobs.rglob("*")):
                 raise RuntimeError("No variant calls delivered to jobs/. Check runplz publication receipts.")
             summary = run_postprocess_pipeline(
@@ -108,4 +116,4 @@ def submit_workflow(
     finally:
         result["ended_at"] = datetime.now(UTC).isoformat()
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
-        (root / "submission.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        _write_progress(root, result)

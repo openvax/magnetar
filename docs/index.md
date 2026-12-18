@@ -4,6 +4,8 @@
 
 See the [COLO829 under-one-hour plan](colo829-speed-plan.md) and [measured v7 timeline](benchmarks.md#elapsed-time).
 
+See [live local integration checks](local-smoke-tests.md) for the paired read test and the small COLO829 ranking fixture.
+
 ## Architecture
 
 ```

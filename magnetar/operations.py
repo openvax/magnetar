@@ -262,6 +262,26 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
     return {**result, "total_usd": total, "unknown": sorted(unknown)}
 
 
+def submission_status(spec: WorkflowSpec, root: Path) -> dict[str, Any]:
+    """Include collection and optional host-side ranking when monitoring explicit submission."""
+    data = read_status(spec, root / "events.jsonl")
+    path = root / "submission.json"
+    if not path.exists():
+        return data
+    progress = json.loads(path.read_text(encoding="utf-8"))
+    state = progress["state"]
+    if state in ("running", "finalizing"):
+        started = datetime.fromisoformat(progress["started_at"])
+        data["elapsed_s"] = round(max(data["elapsed_s"], (datetime.now(UTC) - started).total_seconds()), 3)
+        if data["state"] != "failed":
+            data["state"] = state
+    elif state == "failed" or (state == "completed" and data["state"] == "completed"):
+        data["state"] = state
+        data["elapsed_s"] = progress["elapsed_seconds"]
+        data["last_event"] = progress["ended_at"]
+    return data
+
+
 def inspect_workflow(args) -> int:
     root = Path(args.directory)
     spec = load_workflow_spec(root / "workflow_spec.json")
@@ -276,8 +296,8 @@ def inspect_workflow(args) -> int:
                 print(key, value if value is not None else "unknown")
         return 0
     while True:
-        data = read_status(spec, root / "events.jsonl")
-        watch = args.watch and data["state"] in ("running", "planned")
+        data = submission_status(spec, root)
+        watch = args.watch and data["state"] in ("running", "planned", "finalizing")
         if args.html:
             tmp = root / f".status-{os.getpid()}.tmp"
             tmp.write_text(render_status(data, dashboard=True, refresh=watch), encoding="utf-8")

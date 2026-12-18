@@ -167,6 +167,27 @@ GPUs only where profiles show that GPUs limit throughput.
 
 ## Spending guard
 
+The [runplz offline pricing change](https://github.com/pirl-unc/runplz/pull/306)
+reproduced these estimates using the December 18, 2026 snapshot and
+1,000 GiB of zonal pd-ssd per VM. The example assumes that all billable
+time, including startup and teardown, fits the stated interval.
+The results cover one VM only.
+
+| DeepSomatic worker | 24 billable minutes | 60 billable minutes |
+|---|---:|---:|
+| 4 A100 | $5.97 | $14.93 |
+| 8 L4 | $3.29 | $8.24 |
+| 8 A100 | $11.85 | $29.62 |
+
+At these [machine](https://cloud.google.com/products/compute/pricing/accelerator-optimized)
+and [disk](https://cloud.google.com/compute/disks-image-pricing) rates the
+four-A100 worker needs about 1.81 times the throughput of the eight-L4
+worker to break even. If both meet the deadline, prefer the lower total
+cost. If only one meets it, check the complete allocation against the
+budget. These numbers exclude all other workers, separate scratch,
+object storage and transfers. Recheck regional list prices and the project
+billing agreement before spending.
+
 Treat **$200 as the cap for all attempts together**. Reserve up to $40
 for comparisons, $140 for the full allocation and $20 for storage, network
 and teardown. These limits require a fresh price quote. Check [regional
