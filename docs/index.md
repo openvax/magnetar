@@ -6,6 +6,8 @@ See the [COLO829 under-one-hour plan](colo829-speed-plan.md) and [measured v7 ti
 
 See [live local integration checks](local-smoke-tests.md) for the paired read test and the small COLO829 ranking fixture.
 
+Read about [purity, clone prevalence and mutant expression](clonality.md) across assays, sites and visits.
+
 ## Architecture
 
 ```

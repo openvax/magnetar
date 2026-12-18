@@ -228,7 +228,7 @@ De novo diploid assembly of matched normal with hifiasm + lh3/minisv joint evalu
 
 ### `CopyNumberPurityPurple` (`cn_purity_purple`)
 
-Clinical-grade allele-specific copy number, tumor purity, ploidy, and clonality estimation feeding shared purity_evidence.v1 and Vaxrank.
+Intended AMBER, COBALT and PURPLE analysis of matched DNA for allele-specific copy number, purity and ploidy. The generated workflow still needs per-specimen validation.
 
 - **Tool / Container**: `purple` (`ubuntu:22.04`)
 - **Modalities**: `illumina_wgs, pacbio_hifi_wgs, ont_wgs`
@@ -358,7 +358,7 @@ Normalizes contigs (chr-prefix + paired BND-DEL END) and reconciles somatic SNVs
 
 ### `HolisticSleuth` (`holistic_sleuth`)
 
-Checks sample swaps across multiple normals/tumors, short-vs-long concordance, truncal vs branch multi-site/timepoint clonality, pirlygenes cancer-type priors, coding drivers/immune escape, and bulk TME deconvolution (with optional Trufflepig integration).
+Checks sample swaps across multiple normals/tumors, short-vs-long concordance, shared VCF detections across sites and timepoints, pirlygenes cancer-type priors, coding drivers/immune escape, and bulk TME deconvolution (with optional Trufflepig integration).
 
 - **Tool / Container**: `magnetar-sleuth+pirlygenes` (`python:3.12-slim`)
 - **Modalities**: `all`
