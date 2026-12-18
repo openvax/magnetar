@@ -16,10 +16,10 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None):
             pass
 
     deps = {key: set(stage.get("depends_on", ())) for key, stage in stages.items()}
-    consumers = {key: set() for key in stages}
+    consumers = {key: [] for key in stages}
     for child, parents in deps.items():
         for parent in parents:
-            consumers[parent].add(child)
+            consumers[parent].append(child)
     shards = {
         key: deque(stage.get("scatter_items") or [None]) if stage.get("scatter_by") else deque([None])
         for key, stage in stages.items()
@@ -67,7 +67,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None):
                     if not deps[child]:
                         ready.append(child)
                 for producer in (*stages[key].get("depends_on", ()), key):
-                    if stages[producer].get("temp_outputs") and consumers[producer] <= completed:
+                    if stages[producer].get("temp_outputs") and completed.issuperset(consumers[producer]):
                         cleanup(producer)
         if len(completed) != len(stages):
             raise ValueError("Unresolved workflow dependencies")
