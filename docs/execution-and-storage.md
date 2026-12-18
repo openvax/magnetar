@@ -106,6 +106,43 @@ worker isn't automatically available to the next worker. A workflow needs
 shared storage or a verified handoff. Magnetar's curated artifact filter is
 separate from runplz output publication.
 
+## Inspect resource and input requirements
+
+```sh
+magnetar tools --execution
+magnetar tools --execution --workflow ./plan/workflow_spec.json --json
+```
+
+The catalog covers workflow images, typed stages and composite tools.
+A profile describes the adapter's intended execution mode. The second
+command shows the actual request, task count and CPU binding for each
+stage. Review warnings for unused GPUs and commands with no explicit
+device count. A site image can change tool behavior, so custom images
+default to complete files. A resource request cannot prove utilization.
+
+| Read access | What the scheduler can overlap |
+|---|---|
+| `sequential_reads` | A supported raw-read adapter can begin consuming a pipe during download. References and indexes remain separate. |
+| `tee_first_pass` | A two-pass adapter may retain a complete first-pass copy for the second read. |
+| `indexed_alignment` | Prepare the reference, environment and independent inputs while a closed alignment and its index arrive. |
+| `complete_files` | Run independent producers in parallel. Wait for committed inputs before launching the command. |
+
+These are input capabilities. A generated driver always verifies handoff
+files before execution. By default it fetches up to two files concurrently
+per worker, largest first. Set `handoff_concurrency: 1` in the site profile
+for serial transfers. The worker's CPU allocation also caps this count.
+Only complete, verified outputs can supply a downstream stage.
+
+Generated commands can use `{cpus}`, `{gpus}` and `{mem_gb}` as well as
+`MAGNETAR_CPUS`, `MAGNETAR_GPUS` and `MAGNETAR_MEMORY_GB`. CPUs are bounded
+by worker affinity. The driver preserves device visibility and applies
+native thread limits for OpenMP and Rayon. It defaults nested BLAS and
+NumExpr pools to one thread. External executables can ignore these hints.
+The streaming alignment templates divide the CPU budget between mapping,
+upstream conversion and sorting. Pipeline processes still need at least
+one thread each on a small worker. Receipts record the requested budget.
+Measure actual CPU time, peak memory, GPU busy time and wall time to tune a site.
+
 ## Watch a driver or estimate a plan
 
 ```sh

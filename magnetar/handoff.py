@@ -131,12 +131,17 @@ class ReceiptHandoff:
             self.receipts.append({"stage": key, "receipt": receipt.to_dict()})
 
 
-def fetch_handoff(bindings, directory):
+def fetch_handoff(bindings, directory, workers=1):
     """Download at the consumer. Never trust a preexisting file in the work directory."""
     storage = import_module("runplz.storage")
 
-    paths = {}
-    for rel, item in bindings.items():
+    from concurrent.futures import ThreadPoolExecutor
+
+    if type(workers) is not int or workers < 1:
+        raise ValueError("Invalid handoff concurrency")
+
+    def fetch(rel):
+        item = bindings[rel]
         path = directory / rel
         if path.resolve() != directory.resolve() / rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
             raise ValueError("Invalid handoff path")
@@ -151,5 +156,11 @@ def fetch_handoff(bindings, directory):
                 or "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]
             ):
                 raise ValueError("Incorrect handoff checksum")
-        paths[rel] = str(path)
-    return paths
+        return rel, str(path)
+
+    if len(bindings) < 2 or workers == 1:
+        return dict(map(fetch, bindings))
+    # Largest transfers first. Nothing is handed to the command until all hashes match.
+    ordered = sorted(bindings, key=lambda name: -bindings[name]["size"])
+    with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
+        return dict(pool.map(fetch, ordered))
