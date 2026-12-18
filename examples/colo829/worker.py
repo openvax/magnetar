@@ -1,0 +1,616 @@
+"""COLO829-only worker entry points. Invoked once per isolated runplz call."""
+
+from __future__ import annotations
+
+import csv
+import gzip
+import itertools
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
+from pathlib import Path
+
+from magnetar.handoff import fetch_handoff
+
+IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1"
+ALLELES = "HLA-A*01:01,HLA-B*08:01,HLA-B*40:02,HLA-C*03:04,HLA-C*07:06"
+PEPTIDES = ("AELLLLHGGAQL", "AEAATLYGI", "FIDSEPALV", "AELLLLHGGA", "LLESGGREDLTY")
+BASE = Path(__file__).resolve().parent
+
+
+def run(*argv, **options):
+    print(datetime.now(UTC).isoformat(), argv[0], str(argv[1])[:50], flush=True)
+    subprocess.run([str(s) for s in argv], check=True, **options)
+
+
+def parallel(*calls):
+    with ThreadPoolExecutor(max_workers=len(calls)) as executor:
+        futures = [executor.submit(fn) for fn in calls]
+        return [f.result() for f in futures]
+
+
+def script(command, *args):
+    run("bash", "-euo", "pipefail", "-c", command, "magnetar", *args)
+
+
+def checked_fetch(item, target):
+    from runplz import storage
+
+    if "uri" not in item:
+        shutil.copyfile(BASE / item["local"], target)
+    else:
+        remote = storage.ref(item["uri"], version=item["version"], kind="file")
+        result = remote.materialize(Path(target))
+        if result.version != item["version"]:
+            raise ValueError("Input generation changed")
+    if Path(target).stat().st_size != item["size"]:
+        raise ValueError("Input length mismatch")
+
+
+def reference(inputs, tiny):
+    checked_fetch(inputs["ref"], "source.fa")
+    if tiny:
+        Path("source.fa").rename("ref.fa")
+    else:
+        # Reproduce the exact v7 selection, including chrM and unplaced records.
+        run("samtools", "faidx", "source.fa")
+        contigs = [line.split()[0] for line in Path("source.fa.fai").read_text().splitlines()]
+        selected = [
+            c
+            for c in contigs
+            if re.fullmatch(r"chr([0-9]+|X|Y|M)(_.*_random)?", c)
+            or (c.startswith("chrUn_") and not c.endswith("_decoy"))
+        ]
+        if len(selected) != 194:
+            raise ValueError(f"Unexpected GRCh38 contig count {len(selected)}")
+        with open("ref.fa", "wb") as handle:
+            run("samtools", "faidx", "source.fa", *selected, stdout=handle)
+    run("samtools", "faidx", "ref.fa")
+
+
+def annotation():
+    exons = defaultdict(list)
+    coding = defaultdict(list)
+    genes = {}
+    with open("genes.gtf") as data:
+        for row in data:
+            if row.startswith("#"):
+                continue
+            fields = row.rstrip().split("\t")
+            if len(fields) != 9:
+                continue
+            chrom, _, kind, start, end, _, strand, _, tags = fields
+            if kind in ("CDS", "start_codon", "stop_codon"):
+                coding[chrom].append((max(0, int(start) - 26), int(end) + 25))
+            if kind not in ("exon", "transcript"):
+                continue
+            attrs = dict(re.findall(r'(\w+) "([^"]*)"', tags))
+            transcript = attrs["transcript_id"]
+            if kind == "exon":
+                exons[(chrom, strand, transcript)].append((int(start) - 1, int(end)))
+            else:
+                genes[transcript] = attrs["gene_id"].split(".")[0], attrs.get("gene_name", "")
+    junctions = set()
+    for (chrom, strand, _), spans in exons.items():
+        spans.sort()
+        for (_, left), (right, _) in itertools.pairwise(spans):
+            if right > left:
+                junctions.add((chrom, left, right, strand))
+    with open("junctions.bed", "w") as output:
+        for i, (chrom, start, end, strand) in enumerate(sorted(junctions)):
+            a, b = max(0, start - 1), end + 1
+            print(chrom, a, b, f"j{i}", 0, strand, a, b, 0, 2, "1,1", f"0,{b - a - 1}", sep="\t", file=output)
+    with open("coding.bed", "w") as output:
+        for chrom in sorted(coding):
+            spans = sorted(coding[chrom])
+            a, b = spans[0]
+            for s, e in spans[1:]:
+                if s > b:
+                    print(chrom, a, b, sep="\t", file=output)
+                    a, b = s, e
+                else:
+                    b = max(b, e)
+            print(chrom, a, b, sep="\t", file=output)
+    return genes
+
+
+def align(role, out, cpus, tiny):
+    sample = "COLO829BL" if role == "normal" else "COLO829"
+    group = "COLO829_RNA" if role == "rna" else sample
+    rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
+    pieces = 2 if tiny else min(8, max(1, cpus // 12))
+    threads = max(1, cpus // pieces - 3)
+    rna = role == "rna"
+    preset = "splice:hq" if rna else "map-hifi"
+    run("minimap2", "-t", min(48, cpus), "-x", preset, "-d", "ref.mmi", "ref.fa")
+    # A bounded byte stream to each minimap2 subprocess. Drain and check every pipeline.
+    options = "-uf -G 500k -K 500M" if rna else "-r 500,500 -z 400,50 -K 1G"
+    if rna and not tiny:
+        options += " --junc-bed junctions.bed"
+    children = []
+    try:
+        for i in range(pieces):
+            command = (
+                f"minimap2 -y -Y --MD --eqx --secondary=no {options} -t {threads} "
+                f'-ax {preset} -R "$1" ref.mmi - | samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -'
+            )
+            children.append(
+                subprocess.Popen(["bash", "-euo", "pipefail", "-c", command, "align", rg], stdin=subprocess.PIPE)
+            )
+        with subprocess.Popen(
+            [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                "samtools reset -@ 4 -O bam,level=0 --no-PG input.bam | samtools fastq -@ 4 -T MM,ML,Mm,Ml -",
+            ],
+            stdout=subprocess.PIPE,
+        ) as source:
+            count = 0
+            for name in source.stdout:
+                batch = [name, source.stdout.readline(), source.stdout.readline(), source.stdout.readline()]
+                if not name.startswith(b"@") or not batch[-1]:
+                    raise ValueError("Partial FASTQ record")
+                children[(count // (1 if tiny else 500)) % pieces].stdin.writelines(batch)
+                count += 1
+            if not count or source.wait():
+                raise RuntimeError("Read reset or conversion failed")
+    finally:
+        for child in children:
+            if child.stdin:
+                child.stdin.close()
+        codes = [child.wait() for child in children]
+    if any(codes):
+        raise RuntimeError(f"One or more alignment partitions failed {codes}")
+    bam = out / (role + ".bam")
+    run("samtools", "merge", "-@", min(cpus, 32), "-l", 1, "-o", bam, *[f"part{i}.bam" for i in range(pieces)])
+    run("samtools", "index", "-@", min(cpus, 32), bam)
+    run("samtools", "quickcheck", "-v", bam)
+    primary = int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 16)), "-c", "-F", "0x900", bam]))
+    if count != primary:
+        raise ValueError("Alignment lost primary reads")
+    return count
+
+
+def quantify(out, genes, cpus):
+    def expression():
+        run("samtools", "collate", "-@", 12, "-o", "collated.bam", out / "rna.bam")
+        run(
+            "oarfish",
+            "--genome-alignments",
+            "collated.bam",
+            "--annotation",
+            "genes.gtf",
+            "--genome-fasta",
+            "ref.fa",
+            "--output",
+            out / "oarfish",
+            "--model-coverage",
+            "--threads",
+            max(4, cpus // 2),
+        )
+        counts = defaultdict(float)
+        with (out / "oarfish.quant").open() as handle:
+            for row in csv.DictReader(handle, delimiter="\t"):
+                tx = row["tname"].split("|")[0]
+                if float(row["num_reads"]) > 0:
+                    counts[genes.get(tx, (tx, ""))] += float(row["num_reads"])
+        total = sum(counts.values())
+        if not total or not any(sym for _, sym in counts):
+            raise ValueError("No usable expression records")
+        with (out / "expression.tsv").open("w") as handle:
+            writer = csv.writer(handle, delimiter="\t")
+            writer.writerow(["gene_id", "gene_symbol", "tpm"])
+            for (gene, symbol), value in sorted(counts.items(), key=lambda item: -item[1]):
+                writer.writerow([gene, symbol, f"{value * 1e6 / total:.6f}"])
+
+    def fusions():
+        run("pbfusion", "gff-cache", "--gtf", "genes.gtf", "--gtf-out", "genes.bin")
+        run(
+            "pbfusion",
+            "discover",
+            "--gtf",
+            "genes.bin",
+            "--output-prefix",
+            out / "pbfusion",
+            "--threads",
+            max(4, cpus // 3),
+            out / "rna.bam",
+        )
+
+    parallel(expression, fusions)
+
+
+def pbrun(tool, n, tiny=False):
+    cmd = [
+        "pbrun",
+        tool,
+        "--mode",
+        "pacbio",
+        "--num-gpus",
+        str(n),
+        "--num-streams-per-gpu",
+        "1",
+        "--num-cpu-threads-per-stream",
+        str(min(8, 48 // n)),
+        "--ref",
+        "ref.fa",
+    ]
+    if tool == "deepvariant":
+        cmd += ["--in-bam", "normal.bam", "--out-variants", "germline.vcf"]
+        if not tiny:
+            cmd += ["--run-partition", "--gpu-num-per-partition", str(max(1, n // 4))]
+    elif tool == "deepsomatic":
+        cmd += ["--in-tumor-bam", "tumor.bam", "--in-normal-bam", "normal.bam", "--out-variants", "somatic.vcf.gz"]
+        for chrom in ["1"] if tiny else [*range(1, 23), "X", "Y"]:
+            cmd.extend(["-L", f"chr{chrom}"])
+    else:
+        raise ValueError(tool)
+    return cmd
+
+
+def prepare_gpu(out, n, image):
+    devices = subprocess.check_output(["nvidia-smi", "-L"], text=True).splitlines()
+    if len(devices) != n:
+        raise RuntimeError("Unexpected GPU allocation")
+    (out / "devices.txt").write_text("\n".join(devices))
+    if image:
+        run("bash", BASE / "gpu.sh", image)
+        (out / "image.json").write_bytes(
+            subprocess.check_output(["sudo", "docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image])
+        )
+
+
+def call(role, n, out, tiny):
+    tool = "deepvariant" if role == "germline" else "deepsomatic"
+    cmd = pbrun(tool, n, tiny)
+    docker = [
+        "sudo",
+        "docker",
+        "run",
+        "--rm",
+        "--gpus",
+        "all",
+        "--ipc=host",
+        "--memory=310g",
+        "-v",
+        f"{Path.cwd()}:/work",
+        "-w",
+        "/work",
+        IMAGE,
+    ]
+    (out / (tool + ".argv.json")).write_text(json.dumps(cmd))
+    run(*docker, *cmd)
+    vcf = out / f"{role}.vcf.gz"
+    opts = ["-f", "PASS"] if role == "somatic" else []
+    run(
+        "bcftools",
+        "view",
+        "--threads",
+        8,
+        *opts,
+        "-Oz",
+        "-o",
+        vcf,
+        "somatic.vcf.gz" if role == "somatic" else "germline.vcf",
+    )
+    run("tabix", "-p", "vcf", vcf)
+    return int(subprocess.check_output(["bcftools", "index", "-n", vcf]))
+
+
+def phase(out, cpus):
+    phased = out / "phased.vcf.gz"
+    run(
+        "hiphase",
+        "--threads",
+        cpus - 16,
+        "--io-threads",
+        16,
+        "--ignore-read-groups",
+        "--reference",
+        "ref.fa",
+        "--bam",
+        "normal.bam",
+        "--bam",
+        "tumor.bam",
+        "--output-bam",
+        "normal.ht.bam",
+        "--output-bam",
+        "tumor.ht.bam",
+        "--vcf",
+        "germline.vcf.gz",
+        "--output-vcf",
+        phased,
+        "--summary-file",
+        out / "phase.tsv",
+    )
+    for path in ("normal.ht.bam", "tumor.ht.bam"):
+        if not Path(path + ".bai").exists():
+            run("samtools", "index", "-@", 16, path)
+    if not Path(str(phased) + ".tbi").exists():
+        run("tabix", "-p", "vcf", phased)
+    run(
+        "severus",
+        "--target-bam",
+        "tumor.ht.bam",
+        "--control-bam",
+        "normal.ht.bam",
+        "--out-dir",
+        "severus",
+        "--threads",
+        cpus - 16,
+        "--phasing-vcf",
+        phased,
+        "--output-LOH",
+    )
+    run("bcftools", "view", "-f", "PASS", "-Oz", "-o", out / "sv.vcf.gz", "severus/somatic_SVs/severus_somatic.vcf")
+    run("tabix", "-p", "vcf", out / "sv.vcf.gz")
+    return int(subprocess.check_output(["bcftools", "index", "-n", out / "sv.vcf.gz"]))
+
+
+def prepare_rank(out):
+    run(
+        sys.executable,
+        "-m",
+        "pip",
+        "install",
+        "-q",
+        "vaxrank==3.134.0",
+        "isovar==2.8.1",
+        "topiary==6.18.0",
+        "pirlygenes==6.5.2",
+        "mhcflurry==2.5.45",
+        "pyensembl==2.47.0",
+    )
+    with (out / "ranking-versions.txt").open("w") as versions:
+        run(sys.executable, "-m", "pip", "freeze", stdout=versions)
+    run(sys.executable, "-c", "import torch; assert torch.cuda.is_available()")
+    parallel(
+        lambda: run("mhcflurry-downloads", "--quiet", "fetch", "models_class1_presentation"),
+        lambda: run("pyensembl", "install", "--release", 115, "--species", "homo_sapiens"),
+    )
+
+
+def rank(out):
+    from magnetar.postprocess import prefilter_germline_near_somatic
+    from magnetar.sleuth import run_holistic_sleuth
+
+    annotation()
+    coding = out / "coding.vcf.gz"
+    context = out / "germline-context.vcf"
+    run("bcftools", "view", "-R", "coding.bed", "-Oz", "-o", coding, "somatic.vcf.gz")
+    run("tabix", "-p", "vcf", coding)
+    run("bcftools", "view", "-R", "coding.bed", "-f", "PASS", "-Oz", "-o", "coding-normal.vcf.gz", "phased.vcf.gz")
+    prefilter_germline_near_somatic("coding-normal.vcf.gz", coding, context, pad_bp=10000)
+    if not int(subprocess.check_output(["bcftools", "index", "-n", coding])):
+        raise RuntimeError("No coding somatic variants")
+
+    def score(loh):
+        folder = out / ("unc-loh" if loh else "all-five")
+        folder.mkdir()
+        args = [
+            "vaxrank",
+            "--vcf",
+            coding,
+            "--germline-vcf",
+            context,
+            "--genome-fasta",
+            "ref.fa",
+            "--bam",
+            "rna.bam",
+            "--gene-expression",
+            "expression.tsv",
+            "--reference-fallback",
+            "always",
+            "--mhc-predictor",
+            "mhcflurry",
+            "--mhc-alleles",
+            ALLELES,
+            "--tumor-purity",
+            "1.0",
+            "--genome",
+            "GRCh38",
+            "--output-dir",
+            folder,
+            "--output-patient-id",
+            "COLO829_UNC_LOH" if loh else "COLO829",
+            "--output-csv",
+            folder / "ranked.csv",
+            "--output-isovar-csv",
+            folder / "isovar.csv",
+            "--output-tumor-board-dossier",
+            folder / "dossier.json",
+            "--force-overwrite",
+        ]
+        if loh:
+            args += ["--mhc-loh-alleles", "HLA-B*08:01,HLA-C*07:06", "--no-output-epitopes"]
+        else:
+            args += [
+                "--output-epitopes",
+                folder / "epitopes.tsv",
+                "--output-antigens",
+                folder / "antigens.json",
+                "--output-neoepitope-report",
+                folder / "neoepitopes.csv",
+                "--output-passing-variants-csv",
+                folder / "passing.csv",
+                "--output-ascii-report",
+                folder / "report.txt",
+                "--output-json-file",
+                folder / "report.json",
+            ]
+        run(*args, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(int(loh)), "OMP_NUM_THREADS": "4"})
+
+    parallel(lambda: score(False), lambda: score(True))
+    audit = {}
+    for name in (
+        "all-five/ranked.csv",
+        "all-five/isovar.csv",
+        "all-five/epitopes.tsv",
+        "unc-loh/ranked.csv",
+        "unc-loh/isovar.csv",
+    ):
+        table = out / name
+        with table.open() as handle:
+            rows = csv.reader(
+                (line for line in handle if not line.startswith("#")), delimiter="\t" if name.endswith(".tsv") else ","
+            )
+            header = next(rows)
+            count, hits = 0, set()
+            for row in rows:
+                if len(row) != len(header):
+                    raise ValueError(f"Malformed table {name}")
+                count += 1
+                if len(hits) < len(PEPTIDES):
+                    line = "\t".join(row)
+                    hits.update(p for p in PEPTIDES if p in line)
+            if not count:
+                raise ValueError(f"Empty table {name}")
+            audit[name] = {"rows": count, "peptides": sorted(hits)}
+        if name.endswith(".tsv"):
+            with table.open("rb") as source, gzip.open(str(table) + ".gz", "wb", compresslevel=1) as compressed:
+                shutil.copyfileobj(source, compressed)
+            table.unlink()
+    for stage in ("early", "final"):
+        result = run_holistic_sleuth(
+            sample="COLO829",
+            annotated_cancer_type="SKCM",
+            specimen_type="cell_line",
+            gene_expression_tsv="expression.tsv",
+            output_dir=out / stage,
+            assay_somatic_vcfs={"pacbio": coding} if stage == "final" else None,
+        )
+        audit[stage] = result.verdict
+    (out / "audit.json").write_text(json.dumps(audit, indent=2))
+    return audit["all-five/ranked.csv"]["rows"]
+
+
+def verify(out):
+    names = []
+    for role in ("tumor", "normal", "rna"):
+        bam = role + ".bam"
+        run("samtools", "quickcheck", "-v", bam)
+        reads = subprocess.check_output(["samtools", "view", bam, "chr1"], text=True).splitlines()
+        if len(reads) != 8 or any("MM:Z:" not in x or "ML:B:C,200" not in x for x in reads):
+            raise RuntimeError("Incomplete synthetic alignment or missing modification tags")
+        names += [r.split("\t")[0] for r in reads]
+    if sorted(names) != sorted(f"{role}_{i}" for role in ("tumor", "normal", "rna") for i in range(8)):
+        raise RuntimeError("Incorrect read identity")
+    (out / "verified.txt").write_text("\n".join(names) + "\n")
+    return len(names)
+
+
+def execute(config, bindings):
+    """Bind only declared immutable inputs and write only within the assigned worker."""
+    role = config["role"]
+    tiny = config["tiny"]
+    n = config["devices"]
+    cpus = config["cpus"]
+    inputs = config["inputs"]
+    out = Path(os.environ["RUNPLZ_OUT"]).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    monitor = None
+    record = {"role": role, "started": time.time(), "tool_image": IMAGE if role in ("germline", "somatic") else None}
+    with tempfile.TemporaryDirectory(dir=os.getenv("RUNPLZ_SCRATCH") or str(Path.home())) as root:
+        os.chdir(root)
+        try:
+            if not tiny:
+                run(
+                    "sudo",
+                    "apt-get",
+                    "install",
+                    "-y",
+                    "-q",
+                    "curl",
+                    "gpg",
+                    "libpango-1.0-0",
+                    "libpangoft2-1.0-0",
+                    "libharfbuzz-subset0",
+                    "fonts-dejavu-core",
+                )
+                run("bash", BASE / "bootstrap.sh", root, BASE / "linux-64.txt")
+                shutil.copy("versions.json", out / "versions.json")
+                if n:
+                    monitor = subprocess.Popen(
+                        [
+                            "nvidia-smi",
+                            "--query-gpu=timestamp,index,utilization.gpu,memory.used,memory.total",
+                            "--format=csv",
+                            "-l",
+                            "10",
+                            "-f",
+                            str(out / "gpu.csv"),
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                os.environ["PATH"] = str(Path(root) / "tools" / "bin") + ":" + os.environ["PATH"]
+            record["fetch_started"] = time.time()
+            calls = [lambda: fetch_handoff(bindings, Path(root))]
+            if role not in ("verify", "probe"):
+                calls.append(lambda: reference(inputs, tiny))
+            if "reads" in inputs:
+                calls.append(lambda: checked_fetch(inputs["reads"], "input.bam"))
+            if "gtf" in inputs and role != "probe":
+                calls.append(lambda: checked_fetch(inputs["gtf"], "genes.gtf"))
+            if n:
+                calls.append(lambda: prepare_gpu(out, n, role != "rank" and IMAGE))
+            if role == "rank":
+                calls.append(lambda: prepare_rank(out))
+            parallel(*calls)
+            record["ready"] = time.time()
+            if role in ("normal", "tumor", "rna"):
+                genes = annotation() if role == "rna" and not tiny else {}
+                count = align(role, out, cpus, tiny)
+                if not tiny:
+                    with (out / f"{role}.qc.txt").open("w") as handle:
+                        run("cramino", "-t", 12, out / f"{role}.bam", stdout=handle)
+                    if role == "rna":
+                        quantify(out, genes, cpus)
+                        shutil.copy(out / "expression.tsv", out / "gene-expression.tsv")
+                        if not (out / "pbfusion.breakpoints.groups.bed").is_file():
+                            raise RuntimeError("Missing pbfusion groups")
+            elif role == "probe":
+                from runplz import storage
+
+                for item in inputs.values():
+                    info = storage.ref(item["uri"], version=item["version"], kind="file").stat()
+                    if info.size != item["size"]:
+                        raise ValueError("Read access or metadata mismatch")
+                count = n
+            elif role == "verify":
+                count = verify(out)
+            elif role == "phase":
+                count = phase(out, cpus)
+            elif role in ("germline", "somatic"):
+                count = call(role, n, out, tiny)
+            elif role == "rank":
+                count = rank(out)
+            else:
+                raise ValueError("Unknown benchmark role")
+            if not count:
+                raise RuntimeError(f"Empty {role} result")
+            size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+            if size > ((180 if role in ("normal", "tumor", "rna") else 10) << 30):
+                raise ValueError("Output exceeds the per-stage publication budget")
+            for name in config["required"]:
+                if not (out / name).is_file() or not (out / name).stat().st_size:
+                    raise RuntimeError(f"Missing or empty {name}")
+            record.update(elapsed_s=round(time.monotonic() - started, 3), count=count, ended=time.time())
+            (out / "metrics.json").write_text(json.dumps(record, indent=2))
+            return record
+        finally:
+            if monitor:
+                monitor.terminate()
+                monitor.wait(timeout=20)
+            os.chdir(BASE)
