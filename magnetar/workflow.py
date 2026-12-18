@@ -25,6 +25,7 @@ with content-hash stage receipts, atomic output staging, and automatic ``temp_ou
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import textwrap
@@ -34,6 +35,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .dispatch import dispatch_ready
 from .io import DataURI, named_run_metadata
 from .manifest import PatientManifest, load_patient_manifest
 from .preflight import resolve_manifest_patterns
@@ -239,8 +241,11 @@ class BackendRuntimeConfig:
     s3_endpoint_url: str | None = None
     use_gpu: bool = False
     gpu_model: str | None = None
+    max_workers: int = 8
 
     def __post_init__(self) -> None:
+        if type(self.max_workers) is not int or self.max_workers < 1:
+            raise ValueError("max_workers must be a positive integer")
         b = str(self.backend or "slurm").strip().lower()
         if b not in VALID_BACKENDS:
             raise ValueError(f"Unknown backend {self.backend!r}; choose from: {', '.join(VALID_BACKENDS)}")
@@ -277,6 +282,7 @@ class BackendRuntimeConfig:
             s3_endpoint_url=str(raw_ep).strip() if raw_ep else None,
             use_gpu=bool(payload.get("use_gpu", False)),
             gpu_model=str(raw_gm).strip() if raw_gm else None,
+            max_workers=payload.get("max_workers", 8),
         )
 
 
@@ -1687,7 +1693,7 @@ def compile_manifest_to_workflow(
 def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     """Render a multi-``@app.function`` ``runplz`` script with per-stage containers,
     content-hash stage caching, atomic output staging, ``temp_outputs`` cleanup,
-    peak RSS telemetry, and ``.map()`` scatter."""
+    peak RSS telemetry, and bounded ready-stage dispatch."""
     rt = spec.runtime
     app_slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-") or "magnetar-workflow"
     spec_json = json.dumps(spec.to_dict(), indent=2, sort_keys=True)
@@ -1721,35 +1727,10 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
 
     app_cfg_str = (", " + ", ".join(config_kwargs)) if config_kwargs else ""
 
-    # Determine which wave is the last consumer of each stage (for safe temp_outputs cleanup)
-    waves = spec.execution_waves()
-    stage_wave_idx = {st.stage_id: idx for idx, wave in enumerate(waves) for st in wave}
-    cleanup_after_wave: dict[int, list[str]] = defaultdict(list)
-    consumers_of: dict[str, list[str]] = defaultdict(list)
-    for st in spec.stages:
-        for dep in st.depends_on:
-            consumers_of[dep].append(st.stage_id)
-    for st in spec.stages:
-        if not st.temp_outputs:
-            continue
-        if consumers_of[st.stage_id]:
-            last_consumer_wave = max(stage_wave_idx[c] for c in consumers_of[st.stage_id])
-        else:
-            last_consumer_wave = stage_wave_idx[st.stage_id]
-        cleanup_after_wave[last_consumer_wave].append(st.stage_id)
-
     fn_blocks: list[str] = []
     uses_retries_obj = any(st.retries > 0 for st in spec.stages)
     if uses_retries_obj:
         config_imports.append("Retries")
-    uses_spawn_gather = any(
-        len([s for s in wave if not s.is_scattered]) > 1
-        or (any(not s.is_scattered for s in wave) and any(s.is_scattered for s in wave))
-        for wave in waves
-    )
-    if uses_spawn_gather:
-        config_imports.append("gather")
-
     out_uri_clean = str(spec.output_uri or "").strip().rstrip("/")
     is_remote_output = out_uri_clean.startswith(("gs://", "s3://", "r2://"))
     is_s3_or_r2_output = out_uri_clean.startswith(("s3://", "r2://"))
@@ -1846,30 +1827,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     )
 ''')
 
-    dispatch_lines: list[str] = []
-    for wave_idx, wave in enumerate(waves):
-        dispatch_lines.append(f"    # --- Wave {wave_idx + 1} ---")
-        non_scattered = [st for st in wave if not st.is_scattered]
-        scattered = [st for st in wave if st.is_scattered]
-        concurrent_spawn = len(non_scattered) > 1 or (bool(non_scattered) and bool(scattered))
-        if concurrent_spawn:
-            fut_var = f"wave_{wave_idx + 1}_futures"
-            dispatch_lines.append(f"    {fut_var} = [")
-            for st in non_scattered:
-                dispatch_lines.append(f"        stage_{st.stage_id}.spawn(),")
-            dispatch_lines.append("    ]")
-            for st in scattered:
-                retry_kw = f", retries={st.retries!r}" if st.retries > 0 else ""
-                dispatch_lines.append(f"    stage_{st.stage_id}.map({list(st.scatter_items)!r}{retry_kw})")
-            dispatch_lines.append(f"    gather({fut_var})")
-        else:
-            for st in non_scattered:
-                dispatch_lines.append(f"    stage_{st.stage_id}.remote()")
-            for st in scattered:
-                retry_kw = f", retries={st.retries!r}" if st.retries > 0 else ""
-                dispatch_lines.append(f"    stage_{st.stage_id}.map({list(st.scatter_items)!r}{retry_kw})")
-        for done_stage_id in cleanup_after_wave.get(wave_idx, ()):
-            dispatch_lines.append(f"    cleanup_temp_outputs({done_stage_id!r})")
+    function_map = ", ".join(f"{st.stage_id!r}: stage_{st.stage_id}" for st in spec.stages)
 
     return f'''#!/usr/bin/env python3
 """Auto-generated multi-container magnetar runplz workflow.
@@ -1988,9 +1946,14 @@ def cleanup_temp_outputs(stage_id: str, *, out_dir: Path | None = None) -> list[
                 candidates.append(_format_path_template(rel, {{scat_by: str(item)}}))
         else:
             candidates.append(rel)
+    if os.environ.get("MAGNETAR_DRY_RUN", "").strip().lower() in ("1", "true", "yes"):
+        return []
     removed: list[str] = []
+    root = base.resolve()
     for rel in candidates:
         target = base / rel
+        if Path(rel).is_absolute() or ".." in Path(rel).parts or root not in target.resolve().parents or target.is_symlink():
+            raise ValueError(f"Unsafe temporary output path: {{rel!r}}")
         if target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
             removed.append(rel)
@@ -2127,9 +2090,12 @@ def execute_stage_command(
     return receipt
 {"".join(fn_blocks)}
 
+{inspect.getsource(dispatch_ready)}
+
 @app.local_entrypoint()
 def main() -> None:
-{chr(10).join(dispatch_lines)}
+    functions = {{{function_map}}}
+    dispatch_ready(STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r})
 '''
 
 

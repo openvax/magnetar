@@ -4,10 +4,13 @@
 
 `magnetar run` renders the preset pipeline as one remote function or runs
 it locally. `magnetar workflow build` writes a workflow spec and a Python
-driver. Building alone launches no workers. The driver groups stages into
-dependency waves and can run independent calls concurrently. The next wave
-waits for all jobs in the current wave. This can leave a GPU waiting for
-an unrelated CPU job. The [COLO829 benchmark](benchmarks.md) used custom
+driver. Building alone launches no workers. The driver dispatches each stage as soon as
+its dependencies succeed and a slot opens. A join waits for every shard of
+each parent. Set `max_workers` in the site profile or pass `--max-workers`
+to `workflow build` to limit concurrent calls (default 8). This limit counts
+shards individually. Quotas and worker reuse are separate backend concerns.
+The displayed waves describe the graph, without imposing runtime barriers.
+After failure the driver drains outstanding calls and stops new submissions. The [COLO829 benchmark](benchmarks.md) used custom
 workers, so its allocation pattern does not describe the generated driver.
 
 A reusable [runtime profile](dsl.md#decoupled-cluster--cloud-runtimeprofile-yaml)
@@ -41,7 +44,7 @@ uses a catalog of eligible shapes.
 The [runplz publisher](https://github.com/pirl-unc/runplz/blob/4e51750/runplz/storage/publication.py)
 can isolate attempts, verify checksums and publish a manifest last. Magnetar's
 `temp_outputs` cleanup operates on local paths after the last declared
-consumer wave. It cannot reclaim published objects. A relative path on one
+consumer succeeds. It cannot reclaim published objects. A relative path on one
 worker isn't automatically available to the next worker. A workflow needs
 shared storage or a verified handoff. Magnetar's curated artifact filter is
 separate from runplz output publication.

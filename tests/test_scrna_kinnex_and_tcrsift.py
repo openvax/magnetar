@@ -170,7 +170,7 @@ def test_multimodal_manifest_workflow_scrna_kinnex_and_til_tcrsift(tmp_path):
 
     script = render_multicontainer_runplz_script(wf)
     ast.parse(script)
-    assert "cleanup_temp_outputs('skera_kinnex_scrna')" in script
+    assert "dispatch_ready(STAGE_BY_ID, functions, cleanup_temp_outputs" in script
 
     # 2. STARsolo + cellsnp-lite + TRUST4 mode via CLI `magnetar workflow build`
     manifest_p = save_patient_manifest(manifest, tmp_path / "pt99.json")

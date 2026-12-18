@@ -40,7 +40,7 @@ def somatic_dna(patient, chroms=("chr1", "chr17")):
 
 - **Bash-safe `sh(...)`**: `{var}` placeholders are shell-quoted automatically while Bash `${VAR}` and `awk '{print $1}'` stay untouched.
 - **Automatic DAG inference**: passing `t_aln.out` or `shards.out` into a downstream task wires `depends_on` and scatter-gather lists automatically.
-- **Local cleanup** removes `temp(...)` files after every downstream consumer wave succeeds. It does not delete remote copies. See the [proposed retention policy](execution-and-storage.md#reclaim-space-safely).
+- **Local cleanup** removes `temp(...)` files after all declared consumers succeed. It does not delete remote copies. See the [proposed retention policy](execution-and-storage.md#reclaim-space-safely).
 - **Cohort fan-out**: compile the exact same `@workflow` over any variable list of patient YAML files via `somatic_dna.compile_cohort([pt1_yaml, pt2_yaml, ...], runtime="unc-slurm.yaml")`.
 
 ## Decoupled Cluster / Cloud `RuntimeProfile` YAML
@@ -72,8 +72,8 @@ GPU stages declare a minimum memory requirement with `vram_gb` (`min_gpu_memory_
 | Feature | How `magnetar` wires it |
 |---|---|
 | **Retries & OOM escalation** | `retries=Retries(n, memory_multiplier=2.0, timeout_multiplier=1.5)` |
-| **Concurrent wave dispatch** | Independent stages within a DAG wave launch concurrently via `.spawn()` + `gather(wave_N_futures)` |
-| **Scatter-gather** | `.map(scatter_items, retries=...)` for chromosome-scattered Mutect2 shards |
+| **Dependency scheduling** | A stage starts when its dependencies finish and a slot opens. Set `max_workers` in the site profile or use `--max-workers` (default 8). |
+| **Scatter-gather** | Each shard uses a runplz `.spawn()` slot. Consumers wait for all shards. |
 | **Local NVMe scratch** | Heavy staging stages (Parabricks 400 GB, STAR / `hifiasm` 250 GB, `isoseq` 200 GB) request `local_nvme_gb`; generated wrappers point `TMPDIR`, `MAGNETAR_SCRATCH_DIR`, and `{scratch}` at `$RUNPLZ_SCRATCH` |
 | **Durable cloud publication** | `r2://`, `s3://`, and `gs://` output URIs emit `runplz.storage.output(..., endpoint_url=...)` |
 | **Caching & receipts** | Deterministic SHA-256 stage fingerprints, atomic `os.replace` commits, and peak child RSS + walltime JSON receipts |
