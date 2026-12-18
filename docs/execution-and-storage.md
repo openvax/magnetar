@@ -145,9 +145,47 @@ obeys the plan's worker limit. The two endpoint scenarios are estimates,
 not guaranteed bounds. Unknown durations or charges suppress a total.
 Storage and transfer are whole-run amounts. No provider APIs are queried.
 
+### Share GCE quota on one driver host
+
+For concurrent experiments, set one field in the GCP site profile on each
+cooperating driver. Choose the same absolute path in an existing private
+directory on a local disk. For example, a site might use the following
+settings and declare the boot disk size for every stage.
+
+```yaml
+backend: gcp
+gcp_project: example
+gcp_zone: us-east1-b
+gcp_boot_disk_type: pd-ssd
+gcp_quota_db: /srv/magnetar/private/pending.sqlite
+```
+
+The generated driver uses [runplz 5.7 reservations](https://github.com/pirl-unc/runplz/blob/v5.7.0/docs/planning.md#share-claims-across-local-drivers).
+Only dispatch reads project and regional quotas through gcloud. Build and
+estimate stay offline with respect to quota. Omit the database setting to
+disable the check. Each worker needs one unambiguous placement with
+deletion on finish. Retries that can change placement, detached workers
+and worker pools are incompatible with this mode.
+
+Each shard must claim the planned allocation before launch. If quota runs
+out, other ready tasks can proceed. Status shows `quota_wait`. When no
+jobs are active the driver waits up to `gcp_quota_wait_seconds` (default
+300, zero for immediate failure). A missing quota metric, stale observation
+or missing read access stops submission. GCP can still run out of capacity.
+A fresh observation can include an active reservation twice. This can
+delay launches until a worker finishes. Estimates exclude quota waits.
+
+Successful returns and rejected submissions release their claims. An
+interrupted driver or uncertain remote failure leaves the claim in the
+database. Inspect `runplz.quota.Reservations(path).pending()` locally.
+Check the other drivers and provider before calling `release(token)` on
+an abandoned claim. A token has no time-based expiry. Keep this database
+off shared filesystems and object storage. Drivers on different hosts
+need a separate coordinator.
+
 ### Use the runplz price snapshot
 
-With [runplz offline prices](https://github.com/pirl-unc/runplz/pull/306)
+With [runplz 5.7 offline prices](https://github.com/pirl-unc/runplz/blob/v5.7.0/runplz/prices.py)
 installed, a GCP site can specify the project, zone and boot disk type.
 Set the boot size per stage using `min_disk_gb`. These settings affect
 both the generated driver and estimates. For example, the following
@@ -164,7 +202,7 @@ profile selects a four-A100 worker for one named stage.
 ```
 
 Pass a timings file such as `{"gpu":{"seconds":[1200,1440]}}` with
-`--rates`. The JSON result includes the price date, machine, hourly
+`--rates`. The JSON result includes the price date, source links, machine, hourly
 components, billable seconds and estimated dollars per call in
 `runplz_per_call`. Each scatter shard incurs the billing minimum.
 These prices assume a single successful allocation per call, with setup
@@ -173,7 +211,7 @@ shared allocations, retries on different hardware, unpriced regions and
 ambiguous placements. A supplied hourly rate takes precedence. Missing
 disk rates or sizes leave compute cost unknown. Supply whole-run storage
 and transfer estimates separately for a total. The built-in rates cover
-selected on-demand Linux machines in `us-east1`. They are a dated planning
+selected on-demand Linux machines in `us-east1`. Use site rates for separately attached cards such as the T4. They are a dated planning
 aid. Check current rates before spending.
 
 ## Sortable run directories

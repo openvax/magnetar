@@ -64,7 +64,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
                     continue
                 if rows[key]["total"] > 1 and shard is None:
                     continue
-                if event["state"] not in ("submitted", "failed", "completed", "simulated", "cached"):
+                if event["state"] not in ("quota_wait", "submitted", "failed", "completed", "simulated", "cached"):
                     continue
             elif event["state"] not in ("started", "failed", "completed", "simulated"):
                 continue
@@ -94,7 +94,9 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
             row["cached"] += int(status == "cached")
         if type(event.get("worker_peak_rss_mb")) in (float, int):
             row["peak_rss_mb"] = max(row.get("peak_rss_mb", 0), event["worker_peak_rss_mb"])
-        if status == "failed" or row["state"] == "failed":
+        if status == "quota_wait" and row["state"] != "failed":
+            row["state"] = status
+        elif status == "failed" or row["state"] == "failed":
             row["state"] = "failed"
             row["end_s"] = elapsed
         elif row["done"] == row["total"]:
@@ -107,7 +109,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
     if state == "running":
         elapsed = max(elapsed, (datetime.now(UTC) - datetime.fromisoformat(history[0]["at"])).total_seconds())
     for row in rows.values():
-        if state == "failed" and row["state"] in ("waiting", "submitted"):
+        if state == "failed" and row["state"] in ("waiting", "submitted", "quota_wait"):
             row["state"] = "blocked"
         if row["start_s"] is not None:
             stop = row["end_s"] if row["end_s"] is not None else elapsed
@@ -182,7 +184,10 @@ def _gcp_price(runtime, stage, duration):
     def worker():
         pass
 
-    candidates = worker.plan("gcp", duration_seconds=duration)["candidates"]
+    plan = worker.plan("gcp", duration_seconds=duration)
+    if not plan["ok"]:
+        return None
+    candidates = plan["candidates"]
     # Never assume the cheapest alternative wins, or that a partial quote is complete.
     if len(candidates) != 1:
         return None
@@ -191,6 +196,7 @@ def _gcp_price(runtime, stage, duration):
     if price.get("rate_source") != "bundled":
         return None
     return {
+        "source": price["rate_source"], "rate_urls": price["rate_urls"],
         "machine": candidate["machine"], "zone": candidate["zone"], "as_of": price["as_of"],
         "hourly_usd": price["hourly_usd"], "billable_seconds": price["billable_seconds"],
         "allocation_usd": price["allocation_usd"],

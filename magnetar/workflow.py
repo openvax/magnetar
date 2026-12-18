@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from . import contracts, handoff, stage_store
-from .dispatch import dispatch_ready, next_ready, observe_run
+from .dispatch import GcpQuota, dispatch_ready, next_ready, observe_run
 from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
 from .preflight import resolve_manifest_patterns
@@ -283,6 +283,8 @@ class BackendRuntimeConfig:
     handoff_root: str | None = None
     shared_cache_stages: tuple[str, ...] = ()
     gcp_boot_disk_type: str | None = None
+    gcp_quota_db: str | None = None
+    gcp_quota_wait_seconds: int = 300
     handoff_grace_seconds: int | None = None
 
     def __post_init__(self) -> None:
@@ -322,6 +324,13 @@ class BackendRuntimeConfig:
         b = str(self.backend or "slurm").strip().lower()
         if b not in VALID_BACKENDS:
             raise ValueError(f"Unknown backend {self.backend!r}; choose from: {', '.join(VALID_BACKENDS)}")
+        if type(self.gcp_quota_wait_seconds) is not int or self.gcp_quota_wait_seconds < 0:
+            raise ValueError("gcp_quota_wait_seconds must be a nonnegative integer")
+        if self.gcp_quota_db is not None and (
+            b != "gcp" or not self.gcp_project or not self.gcp_zone or not self.gcp_boot_disk_type
+            or not isinstance(self.gcp_quota_db, str) or not Path(self.gcp_quota_db).is_absolute()
+        ):
+            raise ValueError("gcp_quota_db requires an absolute local path, GCP project, zone and boot disk type")
         object.__setattr__(self, "backend", b)
         rt = str(self.slurm_runtime or "apptainer").strip().lower()
         if rt not in _SLURM_RUNTIMES:
@@ -2271,6 +2280,7 @@ def execute_stage_command(
     return receipt
 {"".join(fn_blocks)}
 
+{inspect.getsource(GcpQuota)}
 {inspect.getsource(next_ready)}
 {inspect.getsource(dispatch_ready)}
 {inspect.getsource(observe_run)}
@@ -2287,7 +2297,7 @@ def main() -> None:
                 raise ValueError(f"{{key}}: {{plan['error']}}")
     root = Path(os.environ.get("MAGNETAR_RUN_DIR", Path(__file__).resolve().parent))
     bindings = {f"ReceiptHandoff({links!r}, STAGE_BY_ID)" if links else "None"}
-    observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r}, root, WORKFLOW_SPEC["metadata"].get("run_id"), bindings, {(rt.max_cpus, rt.max_gpus, rt.max_memory_gb)!r})
+    observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r}, root, WORKFLOW_SPEC["metadata"].get("run_id"), bindings, {(rt.max_cpus, rt.max_gpus, rt.max_memory_gb)!r}, {rt.gcp_quota_db!r}, {rt.gcp_quota_wait_seconds!r})
     if bindings and WORKFLOW_SPEC["runtime"].get("handoff_grace_seconds") is not None:
         bindings.save(root, os.environ.get("MAGNETAR_INVOCATION"))
 '''

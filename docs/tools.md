@@ -6,7 +6,7 @@ For the images configured in this checkout, see the generated [image defaults](s
 
 | Tool | Repository | Role in `magnetar` |
 |---|---|---|
-| **runplz** (`>=5.0.0`) | [pirl-unc/runplz](https://github.com/pirl-unc/runplz) | Sole execution backend (Slurm/Apptainer, GCP, Modal, Brev, AWS, Colab, SSH, local) |
+| **runplz** (`>=5.7.0`) | [pirl-unc/runplz](https://github.com/pirl-unc/runplz) | Sole execution backend (Slurm/Apptainer, GCP, Modal, Brev, AWS, Colab, SSH, local) |
 | **OpenVax CLI** | [openvax/openvax](https://github.com/openvax/openvax) | Lightweight zero-dep front-door router into `vaxrank` or `magnetar` |
 | **Vaxrank** | [openvax/vaxrank](https://github.com/openvax/vaxrank) | Downstream neoantigen / tumor-specific antigen vaccine ranking |
 | **Isovar** | [openvax/isovar](https://github.com/openvax/isovar) | RNA-supported mutant peptide assembly & phasing |
