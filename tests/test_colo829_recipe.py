@@ -50,7 +50,7 @@ def test_realization_without_submission(tmp_path):
             b.budget(roles, "L4", bad, 200)
     with pytest.raises(ValueError):
         b.budget(roles, "A100", 0, 999)
-    for gpu in ("A100", "L4"):
+    for gpu in ("A100", "L4", "T4"):
         root = tmp_path / gpu
         root.mkdir()
         args = Namespace(
@@ -72,5 +72,7 @@ def test_realization_without_submission(tmp_path):
         for s in spec.stages:
             b.bind(root / "code", spec, s, args, data, plans)
             plan = json.loads((root / (s.stage_id + ".plan.json")).read_text())
+            if gpu == "T4" and s.resources.gpu:
+                assert plan["candidates"][0]["accelerator"] == "type=nvidia-tesla-t4,count=4"
             assert plan["worker"]["lifetime"]["termination_action"] == "DELETE"
             assert plan["candidates"][0]["machine"] == s.params["shape"]

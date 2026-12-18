@@ -92,3 +92,12 @@ constructs and PDF to v7 before drawing a speed conclusion. Worker
 timestamps use UTC and depend on synchronized clocks. Driver elapsed time
 includes provisioning. The first input download split excludes initial
 worker preparation and includes subsequent setup and publication.
+
+### When faster capacity is unavailable
+
+`--accelerator T4` selects four T4s on n1-highmem-64 for somatic calling
+and ranking and four on n1-highmem-96 for germline calling. The somatic
+worker has a four-hour limit including setup and delivery. The guard
+charges separately attached GPUs at [$0.35 per card-hour](https://cloud.google.com/compute/gpus-pricing?hl=en).
+Use this option to measure the workflow when A2 and G2 are unavailable.
+The v7 T4 somatic call alone exceeded the one-hour target.

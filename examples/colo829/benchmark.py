@@ -29,6 +29,9 @@ HERE = Path(__file__).resolve().parent
 # CPU, host memory, GPU model, GPU count, hourly USD before disk.
 SHAPES = {
     "c3-standard-176": (176, 704, None, 0, 8.88),
+    # Include the four attached T4s ($0.35 per GPU-hour).
+    "n1-highmem-64": (64, 416, "T4", 4, 5.19),
+    "n1-highmem-96": (96, 624, "T4", 4, 7.08),
     "n2-standard-64": (64, 256, None, 0, 3.11),
     "a2-highgpu-4g": (48, 340, "A100", 4, 14.70),
     "g2-standard-96": (96, 384, "L4", 8, 8.01),
@@ -70,15 +73,16 @@ FILES = {
 def allocations(accelerator):
     # No VM reuse, retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
     cpu = "c3-standard-176"
-    gpu = "a2-highgpu-4g" if accelerator == "A100" else "g2-standard-96"
+    gpu = {"A100": "a2-highgpu-4g", "L4": "g2-standard-96", "T4": "n1-highmem-64"}[accelerator]
+    t4 = accelerator == "T4"
     return {
         "normal": (cpu, 115),
         "tumor": (cpu, 115),
         "rna": ("n2-standard-64", 155),
-        "germline": ("g2-standard-96", 110),
-        "somatic": (gpu, 210),
+        "germline": ("n1-highmem-96" if t4 else "g2-standard-96", 110),
+        "somatic": (gpu, 240 if t4 else 210),
         "phase": (cpu, 110),
-        "rank": ("g2-standard-48", 155),
+        "rank": ("n1-highmem-64" if t4 else "g2-standard-48", 155),
         "probe": (gpu, 25),
         "verify": ("n2-standard-64", 15),
     }
@@ -301,6 +305,7 @@ def execute(bindings):
             or bound["worker_lifetime_seconds"] != lifetime
             or not bound["survives_launcher_loss"]
             or not plan["ok"]
+            or any(c["gpu_count"] != stage.resources.min_gpus for c in plan["candidates"] if gpu)
             or plan["worker"].get("error")
             or not plan["candidates"]
             or any(c["machine"] != stage.params["shape"] or c["region"] != "us-east1" for c in plan["candidates"])
@@ -356,7 +361,7 @@ def main():
     parser.add_argument("--storage")
     parser.add_argument("--subnet")
     parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
-    parser.add_argument("--accelerator", choices=("L4", "A100"), default="A100")
+    parser.add_argument("--accelerator", choices=("L4", "A100", "T4"), default="A100")
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
     parser.add_argument("--fixture-receipt", type=Path)
