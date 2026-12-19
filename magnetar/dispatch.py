@@ -43,7 +43,54 @@ def next_ready(ready, active_keys, resources, limits):
     return candidate
 
 
-def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff=None, limits=None):
+class GcpQuota:
+    """Optional same-host admission using the runplz 5.7 ledger. Only the driver calls GCE."""
+
+    def __init__(self, functions, stages, path, wait_seconds):
+        import time
+
+        try:
+            from runplz import quota
+        except ImportError as exc:
+            raise RuntimeError("gcp_quota_db requires runplz >=5.7") from exc
+        self.quota = quota
+        self.ledger = quota.Reservations(path)
+        self.wait_seconds = wait_seconds
+        self.candidates = {}
+        self.snapshot = None
+        self.refresh_at = time.monotonic()
+        for key, fn in functions.items():
+            plan = fn.plan("gcp")
+            worker = plan["worker"]
+            if (
+                not plan["ok"] or len(plan["candidates"]) != 1
+                or worker["detached"] or worker["on_finish"] != "delete" or worker.get("reuse")
+                or stages[key].get("retries")
+            ):
+                raise ValueError(f"{key}: quota accounting requires one fixed, attached GCE placement with deletion and no retries")
+            self.candidates[key] = plan["candidates"][0]
+        if len({(c["project"], c["region"]) for c in self.candidates.values()}) != 1:
+            raise ValueError("All quota-controlled stages must target one project and region")
+
+    def claim(self, key):
+        import time
+
+        candidate = self.candidates[key]
+        if self.snapshot is None or time.monotonic() >= self.refresh_at:
+            self.snapshot = self.quota.snapshot(candidate)
+            self.refresh_at = time.monotonic() + 15
+        decision = self.ledger.reserve(candidate, self.snapshot, max_age=60)
+        if decision["status"] == "exhausted":
+            return None
+        if decision["status"] != "fits":
+            raise RuntimeError(f"{key}: unknown GCE quota, check permissions, disk size, type and quota metrics")
+        return decision["reservation"]
+
+    def release(self, token):
+        self.ledger.release(token)
+
+
+def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff=None, limits=None, quota=None):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
     import time
     from collections import deque
@@ -68,42 +115,86 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
     ready = deque(key for key in stages if not deps[key])
     active = []
     completed = set()
+    deferred = {}
+    waiting = set()
+    stalled_since = None
+
+    def collect(handle, token):
+        # Keep an uncertain launch reserved for explicit reconciliation after failure.
+        result = handle.result()
+        if quota is not None and token is not None:
+            quota.release(token)
+        return result
+
     try:
-        while ready or active:
+        while ready or active or deferred:
+            now = time.monotonic()
+            for pending_key, retry_at in list(deferred.items()):
+                if now >= retry_at:
+                    ready.append(pending_key)
+                    del deferred[pending_key]
             # Round-robin ready stages so a scatter cannot monopolize every slot.
             while ready and len(active) < max_workers:
                 key = next_ready(ready, (job[0] for job in active), stages, limits)
                 if key is None:
                     break
-                shard = shards[key].popleft()
-                if shards[key]:
-                    ready.append(key)
+                shard = shards[key][0]
                 args = () if shard is None else (shard,)
+                token = None
                 try:
                     if handoff:
                         args = (*args, handoff.inputs(key, shard))
-                    handle = functions[key].spawn(*args)
+                    if quota is not None:
+                        token = quota.claim(key)
+                        if token is None:
+                            if (key, shard) not in waiting:
+                                emit(key, shard, "quota_wait", None)
+                                waiting.add((key, shard))
+                            deferred[key] = time.monotonic() + 5
+                            continue
+                    try:
+                        handle = functions[key].spawn(*args)
+                    except Exception:
+                        if quota is not None and token is not None:
+                            quota.release(token)
+                        raise
                 except BaseException:
                     emit(key, shard, "failed", None)
                     raise
-                active.append((key, shard, handle))
+                active.append((key, shard, handle, token))
+                waiting.discard((key, shard))
+                shards[key].popleft()
+                if shards[key]:
+                    ready.append(key)
                 emit(key, shard, "submitted", None)
 
+            if quota is not None and deferred and not active:
+                if stalled_since is None:
+                    stalled_since = time.monotonic()
+                if time.monotonic() - stalled_since >= quota.wait_seconds:
+                    key = next(iter(deferred))
+                    emit(key, shards[key][0], "failed", None)
+                    raise TimeoutError(f"{key}: GCE quota exhausted, check usage and pending reservations")
+            else:
+                stalled_since = None
             finished = [item for item in active if item[2].done()]
             if not finished:
                 time.sleep(0.05)
                 continue
             for item in finished:
-                key, shard, handle = item
+                key, shard, handle, token = item
                 active.remove(item)
                 try:
-                    receipt = handle.result()
+                    receipt = collect(handle, token)
                     if handoff:
                         handoff.commit(key, shard, handle)
                 except BaseException:
                     emit(key, shard, "failed", None)
                     raise
                 emit(key, shard, "completed", receipt)
+                if deferred:
+                    ready.extend(deferred)
+                    deferred.clear()
                 remaining[key] -= 1
                 if remaining[key]:
                     continue
@@ -119,17 +210,17 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
             raise ValueError("Unresolved workflow dependencies")
     finally:
         # A failed branch must not leave billable sibling calls unobserved.
-        for key, shard, handle in active:
+        for key, shard, handle, token in active:
             receipt = None
             state = "failed"
             with suppress(Exception):
-                receipt = handle.result()
+                receipt = collect(handle, token)
                 state = "completed"
             with suppress(Exception):
                 emit(key, shard, state, receipt)
 
 
-def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id, handoff=None, limits=None):
+def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id, handoff=None, limits=None, quota_db=None, quota_wait=300):
     """Keep a driver-local, append-only history without arguments or worker logs."""
     import json
     import time
@@ -166,7 +257,10 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id,
             stream.write("\n")
         emit(None, None, "started", None)
         try:
-            if handoff or limits:
+            if quota_db is not None:
+                guard = GcpQuota(functions, stages, quota_db, quota_wait)
+                dispatch(stages, functions, cleanup, max_workers, emit, handoff, limits, guard)
+            elif handoff or limits:
                 dispatch(stages, functions, cleanup, max_workers, emit, handoff, limits)
             else:
                 dispatch(stages, functions, cleanup, max_workers, emit)

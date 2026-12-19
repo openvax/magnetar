@@ -125,8 +125,8 @@ See [`examples/multisite_multimodal.yaml`](examples/multisite_multimodal.yaml) â
 | **[Patient Manifests & Preflight (`docs/manifests.md`)](docs/manifests.md)** | `patient:` + `samples:` YAML schema, brace ranges (`L{001..024}`), cloud globs, GCS/R2 mirrors, multiple normals, and preflight checks |
 | **[Holistic QC (`sleuth`) & Benchmarking (`docs/sleuth.md`)](docs/sleuth.md)** | Sample-swap/TiN checks, short-vs-long concordance, multi-site/timepoint clonality, `pirlygenes` cancer-type priors, `trufflepig` TME deconvolution, and truth-set scoring |
 | **[CRAM & uBAM Guide (`docs/cram-and-ubam.md`)](docs/cram-and-ubam.md)** | CRAM-native WGS chain, streaming ONT/PacBio uBAM preserving `MM`/`ML`/`RG` tags, and OpenVax downstream support |
-| **[Architecture & Legacy `openvax-v1` (`docs/index.md`)](docs/index.md)** | Multi-container `runplz 5.0` architecture, streaming artifact publisher / watchdog, and legacy parity mode |
-| **[Composing Custom Pipelines (`docs/dsl.md`)](docs/dsl.md)** | Typed `Stage` classes, `@task`/`@workflow`, decoupled `RuntimeProfile` YAML, and `runplz 5.0` primitives |
+| **[Architecture & Legacy `openvax-v1` (`docs/index.md`)](docs/index.md)** | Multi-container `runplz 5.7` architecture, streaming artifact publisher / watchdog, and legacy parity mode |
+| **[Composing Custom Pipelines (`docs/dsl.md`)](docs/dsl.md)** | Typed `Stage` classes, `@task`/`@workflow`, decoupled `RuntimeProfile` YAML, and `runplz 5.7` primitives |
 
 ## Advanced: Composing Custom Pipelines with Typed `Stage` Classes
 
@@ -167,7 +167,7 @@ Power-user standalone subcommands (`magnetar preflight`, `magnetar finalize`, `m
 
 ```bash
 pip install magnetar                  # zero core dependencies (pure Python stdlib)
-pip install "magnetar[runplz]"        # adds runplz>=5.0.0 cloud/HPC execution
+pip install "magnetar[runplz]"        # adds runplz>=5.7.0 cloud/HPC execution
 pip install "magnetar[sleuth]"        # adds pirlygenes biological gene panels
 ```
 

@@ -59,7 +59,7 @@ that. Changing an image alone cannot adapt a command to a different CLI.
 
 | Question | Where to look |
 | --- | --- |
-| Which Python packages can I install? | [Package metadata](../pyproject.toml) requires Python 3.11 or later. The optional `runplz` and `vaxrank` extras require at least 5.0.0 and 3.131.0 respectively. These are installation constraints. |
+| Which Python packages can I install? | [Package metadata](../pyproject.toml) requires Python 3.11 or later. The optional `runplz` and `vaxrank` extras require at least 5.7.0 and 3.131.0 respectively. These are installation constraints. |
 | Which binaries are available? | [`magnetar doctor`](../magnetar/doctor.py) checks local paths, optional imports and selected features such as samtools libdeflate support. Remote provisioning can be assumed at this step. |
 | Which image does a stage name? | The generated [image table](stages.md#image-defaults) compares typed stage metadata with the workflow registry. A base OS tag says nothing about the installed tool version. Tags can also move. |
 | Which command will run? | For a compiled workflow, inspect the [`StageSpec`](../magnetar/workflow.py) image and command or shell script, including [DSL overrides](dsl.md). The [preset runner](../magnetar/runner.py) builds commands separately and can install packages without exact pins. |

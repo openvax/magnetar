@@ -9,7 +9,10 @@ and both ranking passes. The goal and baseline are in the
 
 ## Verify the environment
 
-Use Python 3.12, an editable Magnetar checkout and runplz 5.6 or newer.
+Use Python 3.12, an editable Magnetar checkout and runplz 5.7 or newer.
+The benchmark worker bundle pins 5.6.0 for reproducibility. The dedicated
+benchmark driver allows zonal fallback and uses its own static cost guard.
+The optional shared quota database applies to generated drivers.
 Run from the repository root. Supply a private output directory outside
 the checkout. Build a [small local Docker image](local-smoke-tests.md)
 with samtools, minimap2 and runplz 5.6 or newer for the paired test.

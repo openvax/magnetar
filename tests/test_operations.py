@@ -115,6 +115,7 @@ def test_gcp_estimate_with_only_timings(spec, gpu, count, machine, usd, tmp_path
     result = json.loads(capsys.readouterr().out)
     q = result["runplz_per_call"]["first"]
     assert q["machine"] == machine and q["as_of"] == prices.AS_OF
+    assert q["source"] == "bundled" and q["rate_urls"] == list(prices.SOURCES)
     assert q["billable_seconds"] == [60, 1440]
     assert result["total_usd"] == pytest.approx([2 * v + 1 for v in q["allocation_usd"]])
     if prices.AS_OF == "2026-12-18":
