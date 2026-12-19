@@ -1,0 +1,103 @@
+# Run the paired COLO829 benchmark
+
+Use the checkout's [benchmark driver](https://github.com/openvax/magnetar/tree/main/examples/colo829)
+for the v7 comparison. The generic PacBio manifest example also explores
+other callers. Its stage set is different. The dedicated recipe keeps
+the original stock, normal, splice junctions, caller modes, HLA sets
+and both ranking passes. The goal and baseline are in the
+[speed plan](colo829-speed-plan.md). This is a research integration test.
+
+## Verify the environment
+
+Use Python 3.12, an editable Magnetar checkout and runplz 5.6 or newer.
+Run from the repository root. Supply a private output directory outside
+the checkout. Build a [small local Docker image](local-smoke-tests.md)
+with samtools, minimap2 and runplz 5.6 or newer for the paired test.
+
+```sh
+python -m examples.colo829.benchmark fixture --directory "$directory" --image magnetar-smoke:local
+```
+
+This runs three isolated workers, streams reset reads to two mapping
+partitions each, checks primary counts and indexes, publishes only
+declared intermediate files and checks read identity and MM/ML tags
+on a fourth worker. Save the resulting submission.json as the fixture
+receipt. It tests the alignment and handoff path. It excludes the GPU
+callers and reports.
+
+## Plan without launching
+
+Start from examples/pacbio_wgs_kinnex.yaml. Use the three v7 **aligned**
+inputs from the COLO829 catalog. Use `bam` and `realign: true` for
+each. Use the 2024 Q4 SPRQ pair and UW Kinnex FLNC, GRCh38 and GENCODE
+v44. Set `--project`, `--subnet` and `--storage` explicitly. The project
+needs private egress, OS Login/IAP access and a worker identity with
+read access to the inputs and read/write access to the destination.
+Planning verifies five nonempty object generations, three headers
+and bucket locations. It writes jobs and offline placement plans.
+Workers request a 1,000 GiB pd-ssd, private networking, no spot or
+automatic workflow retries and provider-enforced deletion.
+
+```sh
+options=(--directory "$directory" --project "$project" --subnet "$subnet"
+  --storage "gs://$bucket/benchmarks" --manifest "$manifest" --limit-usd 200
+  --zone us-east1-b --accelerator A100)
+python -m examples.colo829.benchmark plan "${options[@]}"
+```
+
+The static cost guard assumes on-demand Linux in us-east1 and rounds
+up the [machine](https://cloud.google.com/products/compute/pricing/general-purpose),
+[GPU](https://cloud.google.com/products/compute/pricing/accelerator-optimized)
+and [disk](https://cloud.google.com/compute/disks-image-pricing) list rates
+reviewed on 2026-12-18. It charges every worker its full lifetime plus
+two minutes, adds prior spending and sets aside $25 for regional storage,
+network and contingency. It is a planning check. Cloud billing does
+not enforce that dollar ceiling. Recheck current costs, quota, IAP,
+[regional transfer and soft delete](https://cloud.google.com/storage/pricing)
+before paid use. Include previous attempts in `--prior-usd` on each launch.
+
+## Paid modes
+
+`probe` starts a single GPU worker with a 25-minute deadline. It checks
+GPU count, driver visibility, the Parabricks image, access to the pinned
+inputs, and direct publication of a small receipt. `full` runs the complete
+graph. Both modes require `--fixture-receipt`. The probe is a separate
+billable submission. Choose the hardware only after verifying capacity.
+The following commands are examples for an authorized benchmark budget.
+
+```sh
+python -m examples.colo829.benchmark probe "${options[@]}" --fixture-receipt "$receipt" --prior-usd "$prior"
+python -m examples.colo829.benchmark full "${options[@]}" --fixture-receipt "$receipt" --prior-usd "$updated_prior"
+magnetar status "$directory/$run_id" --watch --html
+```
+
+Three alignment workers run concurrently. Normal completion releases
+DeepVariant. Both DNA alignments release single-process DeepSomatic across
+chr1 through chrY. Joint HiPhase consumes the normal callset and both
+BAMs. Severus consumes both haplotagged BAMs on the same worker. This
+first implementation waits for Severus before ranking. RNA processing
+uses name collation, oarfish genome projection and pbfusion, in parallel
+with DNA processing. Coding ±25 and nearby phased germline ±10 kb
+filtering precede concurrent Vaxrank passes on separate GPUs. The
+[Parabricks 4.6 DeepSomatic reference](https://docs.nvidia.com/clara/parabricks/4.6.0/documentation/tooldocs/man_deepsomatic.html)
+documents interval selection. Full run inputs are downloaded fresh.
+Each worker records its versions and GPU workers sample usage.
+
+The driver retains receipts and metrics. Inspect the individual destination
+manifests for object names, versions, bytes and SHA-256. Only the three
+alignment handoffs are temporary. A separate retained destination holds
+diagnostics. After verification use [explicit cleanup](execution-and-storage.md#release-temporary-publications).
+Compare counts, normalized calls, phasing, candidate order, peptides,
+constructs and PDF to v7 before drawing a speed conclusion. Worker
+timestamps use UTC and depend on synchronized clocks. Driver elapsed time
+includes provisioning. The first input download split excludes initial
+worker preparation and includes subsequent setup and publication.
+
+### When faster capacity is unavailable
+
+`--accelerator T4` selects four T4s on n1-highmem-64 for somatic calling
+and ranking and four on n1-highmem-96 for germline calling. The somatic
+worker has a four-hour limit including setup and delivery. The guard
+charges separately attached GPUs at [$0.35 per card-hour](https://cloud.google.com/compute/gpus-pricing?hl=en).
+Use this option to measure the workflow when A2 and G2 are unavailable.
+The v7 T4 somatic call alone exceeded the one-hour target.

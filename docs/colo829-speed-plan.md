@@ -198,3 +198,5 @@ transfer and storage bounds and subtract all earlier spend. Configure
 [provider-enforced deletion](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime)
 and auto-deleting disks. Skip the launch if the total cannot be bounded
 or the smoke test fails. Check for leftover instances and disks afterwards.
+
+See the [paired run recipe](colo829-recipe.md) for the benchmark driver and cloud prerequisites.

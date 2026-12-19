@@ -42,7 +42,7 @@ def expire(directory, *, holds=(), confirm=None):
         dest = receipt.destination("default")
         if (
             not temporary_only(stages[key])
-            or len(receipt.destinations) != 1
+            or any(d.retention != "retain" for d in receipt.destinations if d.name != "default")
             or not {f.path for f in dest.files} <= set(plan["publish"])
         ):
             raise ValueError("Receipt includes undeclared or retained files")
@@ -57,7 +57,7 @@ def expire(directory, *, holds=(), confirm=None):
             report = policy.preview(receipt, **opts)
         else:
             report = policy.cleanup(receipt, confirm=True, **opts)
-        dest = report["destinations"][0]
+        dest = next(d for d in report["destinations"] if d["destination"] == "default")
         rows.append({
             "stage": key, "status": dest.get("status", "preview"), "reason": dest.get("reason"),
             "eligible_bytes": report["eligible_bytes"], "deleted_bytes": report.get("deleted_bytes", 0),

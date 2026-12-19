@@ -1,0 +1,440 @@
+"""Run the specific COLO829 comparison with the Magnetar scheduler and runplz."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import random
+import runpy
+import shutil
+import subprocess
+import time
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+
+from runplz import storage
+from runplz.storage import publication
+
+import magnetar
+from magnetar.dispatch import dispatch_ready, observe_run
+from magnetar.handoff import ReceiptHandoff, plan_handoff
+from magnetar.io import named_run_metadata
+from magnetar.manifest import load_patient_manifest
+from magnetar.preflight import run_preflight_checks
+from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
+
+HERE = Path(__file__).resolve().parent
+# CPU, host memory, GPU model, GPU count, hourly USD before disk.
+SHAPES = {
+    "c3-standard-176": (176, 704, None, 0, 8.88),
+    # Include the four attached T4s ($0.35 per GPU-hour).
+    "n1-highmem-64": (64, 416, "T4", 4, 5.19),
+    "n1-highmem-96": (96, 624, "T4", 4, 7.08),
+    "n2-standard-64": (64, 256, None, 0, 3.11),
+    "a2-highgpu-4g": (48, 340, "A100", 4, 14.70),
+    "g2-standard-96": (96, 384, "L4", 8, 8.01),
+    "g2-standard-48": (48, 192, "L4", 4, 4.01),
+}
+ALIGN = ("normal", "tumor", "rna")
+READS = {role: [role + ".bam", role + ".bam.bai"] for role in ALIGN}
+DEPS = {
+    "normal": (),
+    "tumor": (),
+    "rna": (),
+    "germline": ("normal",),
+    "somatic": ("normal", "tumor"),
+    "phase": ("normal", "tumor", "germline"),
+    "rank": ("somatic", "phase", "rna"),
+    "verify": ALIGN,
+    "probe": (),
+}
+FILES = {
+    **READS,
+    "rna": READS["rna"] + ["expression.tsv"],
+    "germline": ["germline.vcf.gz", "germline.vcf.gz.tbi"],
+    "somatic": ["somatic.vcf.gz", "somatic.vcf.gz.tbi"],
+    "phase": ["phased.vcf.gz", "phased.vcf.gz.tbi", "sv.vcf.gz", "sv.vcf.gz.tbi", "phase.tsv"],
+    "rank": [
+        "all-five/ranked.csv",
+        "all-five/epitopes.tsv.gz",
+        "all-five/isovar.csv",
+        "all-five/dossier.json",
+        "unc-loh/ranked.csv",
+        "unc-loh/isovar.csv",
+        "audit.json",
+    ],
+    "verify": ["verified.txt"],
+    "probe": ["devices.txt", "image.json"],
+}
+
+
+def allocations(accelerator):
+    # No VM reuse, retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
+    cpu = "c3-standard-176"
+    gpu = {"A100": "a2-highgpu-4g", "L4": "g2-standard-96", "T4": "n1-highmem-64"}[accelerator]
+    t4 = accelerator == "T4"
+    return {
+        "normal": (cpu, 115),
+        "tumor": (cpu, 115),
+        "rna": ("n2-standard-64", 155),
+        "germline": ("n1-highmem-96" if t4 else "g2-standard-96", 110),
+        "somatic": (gpu, 240 if t4 else 210),
+        "phase": (cpu, 110),
+        "rank": ("n1-highmem-64" if t4 else "g2-standard-48", 155),
+        "probe": (gpu, 25),
+        "verify": ("n2-standard-64", 15),
+    }
+
+
+def budget(roles, accelerator, prior, limit):
+    if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
+        raise ValueError("Invalid spending limit")
+    sizes = allocations(accelerator)
+    costs = {k: math.ceil((SHAPES[sizes[k][0]][4] + 0.24) * (sizes[k][1] + 2) / 60 * 100) / 100 for k in roles}
+    total = round(sum(costs.values()) + prior + 25, 2)
+    if total > limit:
+        raise ValueError(f"Plan including earlier spend and reserve exceeds limit ({total:.2f} USD)")
+    return {
+        "workers_usd": costs,
+        "prior_usd": prior,
+        "storage_network_and_contingency_usd": 25,
+        "planned_upper_usd": total,
+        "limit_usd": limit,
+    }
+
+
+def fixture(folder):
+    ref = "".join(random.Random(321).choices("ACGT", k=20000))
+    (folder / "ref.fa").write_text(">chr1\n" + ref + "\n")
+    for role in ALIGN:
+        sam = "@HD\tVN:1.6\tSO:unknown\n"
+        for i in range(8):
+            sam += f"{role}_{i}\t4\t*\t0\t0\t*\t*\t0\t0\t{ref[3000:5000]}\t{'I' * 2000}\tMM:Z:C+m,0;\tML:B:C,200\n"
+        subprocess.run(
+            ["samtools", "view", "-bo", str(folder / (role + ".bam")), "-"], input=sam, text=True, check=True
+        )
+    return {
+        k: {"local": p, "size": (folder / p).stat().st_size}
+        for k, p in {"ref": "ref.fa", **{s: s + ".bam" for s in ALIGN}}.items()
+    }
+
+
+def source(uri):
+    if not uri.startswith("gs://") or any(c in uri for c in "#?*[]"):
+        raise ValueError("Require concrete GCS input objects")
+    info = json.loads(
+        subprocess.check_output(
+            [
+                "gcloud",
+                "storage",
+                "objects",
+                "describe",
+                uri,
+                "--format=json(generation,size,storageClass,storage_class)",
+            ],
+            timeout=45,
+        )
+    )
+    if not info["generation"] or int(info["size"]) <= 0:
+        raise ValueError("Expected nonempty versioned input")
+    return {"uri": uri, "size": int(info["size"]), "version": str(info["generation"])}
+
+
+def verify_sources(path, dest):
+    manifest = load_patient_manifest(path)
+    if manifest.patient_id != "COLO829" or len(manifest.assays) != 3:
+        raise ValueError("This benchmark only supports the three COLO829 v7 inputs")
+    reads = {("rna" if a.assay_type == "bulk_rna" else a.role): a.bam or a.ubam for a in manifest.assays}
+    if set(reads) != set(ALIGN) or any(not a.realign for a in manifest.assays):
+        raise ValueError("Expected normal, tumor and RNA with explicit realignment")
+    data = {**reads, "ref": manifest.reference_fasta, "gtf": manifest.annotation_gtf}
+    for bucket in {s.split("/")[2] for s in [*data.values(), dest]}:
+        location = (
+            subprocess.check_output(
+                ["gcloud", "storage", "buckets", "describe", "gs://" + bucket, "--format=value(location)"],
+                text=True,
+                timeout=45,
+            )
+            .strip()
+            .lower()
+        )
+        if location != "us-east1":
+            raise ValueError("All source and destination buckets must be in us-east1")
+    report = run_preflight_checks(manifest, strict=True, allow_realign=True)
+    if not report.ok or report.headers_checked != 3 or report.skipped_checks:
+        raise ValueError("Incomplete input verification")
+    return {name: source(uri) for name, uri in data.items()}
+
+
+def build(root, roles, args, metadata):
+    local = args.mode == "fixture"
+    prefix = "/workspace/published" if local else args.storage.rstrip("/") + "/scratch"
+    rt = BackendRuntimeConfig(
+        backend="local" if local else "gcp",
+        handoff_root=prefix,
+        max_workers=4,
+        handoff_grace_seconds=0,
+        gcp_project=args.project,
+        gcp_zone=args.zone,
+        gcp_boot_disk_type="pd-ssd",
+        max_gpus=16,
+    )
+    stages = []
+    for role in roles:
+        shape, minutes = allocations(args.accelerator)[role]
+        cpu, memory, model, n, _ = SHAPES[shape]
+        deps = DEPS[role]
+        required = READS[role] if local and role in ALIGN else FILES[role]
+        inputs = [name for parent in deps for name in (READS[parent] if local else FILES[parent])]
+        resources = ResourceProfile(
+            min_cpu=2 if local else cpu,
+            min_memory_gb=2 if local else memory,
+            gpu=model,
+            min_gpus=max(1, n),
+            min_disk_gb=1000,
+            timeout_seconds=minutes * 60,
+        )
+        stages.append(
+            StageSpec(
+                role,
+                tool=role,
+                container_image=args.image if local else "ubuntu:24.04",
+                resources=resources,
+                depends_on=deps,
+                inputs={p: p for p in inputs},
+                outputs={p: p for p in required},
+                temp_outputs=tuple(required) if role in ALIGN else (),
+                params={"shape": shape},
+                command_template=("python", "job.py", role),
+            )
+        )
+    return WorkflowSpec(
+        "magnetar-colo829", "COLO829", stages=tuple(stages), runtime=rt, metadata=metadata, output_uri=str(root)
+    )
+
+
+def prepare_code(folder):
+    folder.mkdir()
+    # Ship only the package, the checked-in recipe and public fixture data.
+    package = Path(magnetar.__file__).parent
+    shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
+    for name in ("worker.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
+        shutil.copyfile(HERE / name, folder / name)
+    (folder / "pyproject.toml").write_text(
+        '[build-system]\nrequires=["setuptools>=68"]\nbuild-backend="setuptools.build_meta"\n'
+        '[project]\nname="magnetar-benchmark"\nversion="0.1"\nrequires-python=">=3.11"\n'
+        'dependencies=["runplz==5.6.0"]\n[tool.setuptools.packages.find]\ninclude=["magnetar*"]\n'
+    )
+
+
+def result_prefix(spec, args, role):
+    base = "/workspace/published" if spec.runtime.backend == "local" else args.storage.rstrip("/")
+    return base + "/" + spec.metadata["run_id"] + "/" + role
+
+
+def handoffs(stages, spec, args):
+    plans = plan_handoff(stages, spec.runtime.handoff_root, spec.metadata["run_id"])
+    for role, plan in plans.items():
+        # Callsets feed downstream stages directly from their retained publication.
+        if role not in ALIGN:
+            plan["prefix"] = result_prefix(spec, args, role)
+    return plans
+
+
+def bind(folder, spec, stage, args, data, links):
+    role = stage.stage_id
+    local = spec.runtime.backend == "local"
+    gpu = stage.resources.gpu
+    family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if gpu else "ubuntu-2404-lts-amd64"
+    gcp = {
+        "project": args.project,
+        "zone": args.zone,
+        "subnet": args.subnet,
+        "no_address": True,
+        "iap_tunnel": True,
+        "scopes": "storage-rw",
+        "machine_type": stage.params["shape"],
+        "image_family": family,
+        "image_project": "ubuntu-os-accelerator-images" if gpu else "ubuntu-os-cloud",
+        "use_docker": False,
+        "boot_disk_type": "pd-ssd",
+        "boot_disk_gb": 1000,
+        "fallback_zones": tuple(
+            z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != args.zone and gpu != "A100"
+        ),
+    }
+    results = result_prefix(spec, args, role)
+    primary = links[role]["prefix"] if role in links else results
+    if role in ALIGN:
+        rules = storage.RetentionProfile("magnetar", {"default": (primary, 0), "reports": (results, None)})
+        names = tuple(stage.outputs.values())
+        outputs = [rules.output("default", include=names), rules.output("reports", exclude=names)]
+    else:
+        outputs = [storage.output(primary)]
+    inputs = data.copy() if role == "probe" else {}
+    if role in ALIGN:
+        inputs["reads"] = data[role]
+    if role not in ("verify", "probe"):
+        inputs["ref"] = data["ref"]
+    if not local and role in ("rna", "rank"):
+        inputs["gtf"] = data["gtf"]
+    config = {
+        "role": role,
+        "tiny": local,
+        "inputs": inputs,
+        "required": list(stage.outputs.values()),
+        "devices": stage.resources.min_gpus if gpu else 0,
+        "cpus": stage.resources.min_cpu,
+    }
+    # runplz loads decorated functions by file path on both sides.
+    entry = folder / ("job_" + role + ".py")
+    entry.write_text(f"""from runplz import App, GcpConfig, Image, storage
+app = App("magnetar-{role}",gcp_config={("GcpConfig(**" + repr(gcp) + ")") if not local else "None"})
+outputs = [storage.OutputDestination.from_dict(d) for d in {[d.to_dict() for d in outputs]!r}]
+@app.function(image=Image.from_registry({stage.container_image!r}), stage={role!r}, outputs=outputs,
+              **{stage.resources.runplz_options()!r})
+def execute(bindings):
+    import worker
+    return worker.execute({config!r}, bindings)
+""")
+    mod = runpy.run_path(str(entry))
+    app, fn = mod["app"], mod["execute"]
+    lifetime = None if local else stage.resources.timeout_seconds
+    app.bind(
+        spec.runtime.backend,
+        repo_root=folder,
+        outputs_dir="out",
+        group_id=spec.metadata["run_id"],
+        worker_lifetime_seconds=lifetime,
+    )
+    if not local:
+        plan = fn.plan("gcp", worker_lifetime_seconds=lifetime)
+        bound = plan["worker"]["lifetime"]
+        if (
+            bound["termination_action"] != "DELETE"
+            or bound["worker_lifetime_seconds"] != lifetime
+            or not bound["survives_launcher_loss"]
+            or not plan["ok"]
+            or any(c["gpu_count"] != stage.resources.min_gpus for c in plan["candidates"] if gpu)
+            or plan["worker"].get("error")
+            or not plan["candidates"]
+            or any(c["machine"] != stage.params["shape"] or c["region"] != "us-east1" for c in plan["candidates"])
+        ):
+            raise ValueError(str(plan["worker"]))
+        (folder.parent / (role + ".plan.json")).write_text(json.dumps(plan, indent=2))
+    return fn
+
+
+class Delivery(ReceiptHandoff):
+    def __init__(self, root, plans, stages, local):
+        super().__init__(plans, stages)
+        self.root = root
+        self.local = local
+        self.metrics = {}
+
+    def commit(self, key, shard, future):
+        super().commit(key, shard, future)
+        receipt = publication.read_publication_receipt(
+            Path(future.outputs_dir) / publication.PUBLICATION_RECEIPT_RELPATH
+        )
+        if (
+            not receipt.delivery_ok
+            or receipt.compute_status != "succeeded"
+            or any(
+                d.status != "published" or not d.manifest_uri or (not self.local and not d.manifest_version)
+                for d in receipt.destinations
+            )
+        ):
+            raise ValueError("Worker delivery failed")
+        files = {f.path: f for dest in receipt.destinations for f in dest.files}
+        expected = set(self.stages[key]["outputs"].values()) | {"metrics.json"}
+        if expected - files.keys() or any(
+            not f.verified or not f.sha256 or (not self.local and not f.version) for f in files.values()
+        ):
+            raise ValueError(f"Incomplete {key} delivery")
+        if any(not files[name].size for name in expected):
+            raise ValueError("Empty output")
+        (self.root / (key + ".receipt.json")).write_text(receipt.to_json())
+        self.metrics[key] = future.result()
+        if self.metrics[key]["count"] <= 0:
+            raise ValueError("No verified records")
+        print("VERIFIED", key, self.metrics[key], flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("mode", choices=("fixture", "plan", "probe", "full"))
+    parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--image", default="magnetar-smoke:local")
+    parser.add_argument("--project")
+    parser.add_argument("--storage")
+    parser.add_argument("--subnet")
+    parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
+    parser.add_argument("--accelerator", choices=("L4", "A100", "T4"), default="A100")
+    parser.add_argument("--prior-usd", type=float, default=0)
+    parser.add_argument("--limit-usd", type=float, default=0)
+    parser.add_argument("--fixture-receipt", type=Path)
+    args = parser.parse_args()
+    local = args.mode == "fixture"
+    roles = (
+        (*ALIGN, "verify")
+        if local
+        else (("probe",) if args.mode == "probe" else (*ALIGN, "germline", "somatic", "phase", "rank"))
+    )
+    meta = named_run_metadata("pacbio-" + args.mode, sample="colo829")
+    root = args.directory.resolve() / meta["run_id"]
+    folder = root / "code"
+    root.mkdir(parents=True, exist_ok=False)
+    print(root, flush=True)
+    prepare_code(folder)
+    if local:
+        data = fixture(folder)
+    else:
+        if not (args.project and args.subnet and args.storage and args.storage.startswith("gs://") and args.manifest):
+            parser.error("GCP requires --project, --subnet, --storage and --manifest")
+        if args.accelerator == "A100" and args.zone != "us-east1-b":
+            parser.error("A100 requires us-east1-b")
+        cap = budget(roles, args.accelerator, args.prior_usd, args.limit_usd)
+        print(cap, flush=True)
+        (root / "budget.json").write_text(json.dumps(cap, indent=2))
+        data = verify_sources(args.manifest, args.storage)
+        if args.mode != "plan":
+            if not args.fixture_receipt:
+                parser.error("Supply a successful paired --fixture-receipt before cloud submission")
+            check = json.loads(args.fixture_receipt.read_text())
+            if check["state"] != "completed" or check["metrics"]["verify"]["count"] != 24:
+                raise ValueError("No verified paired handoff")
+    (root / "inputs.json").write_text(json.dumps(data, indent=2))
+    spec = build(root, roles, args, meta)
+    save_workflow_spec(spec, root / "workflow_spec.json")
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    links = handoffs(stages, spec, args)
+    functions = {s.stage_id: bind(folder, spec, s, args, data, links) for s in spec.stages}
+    if args.mode == "plan":
+        return
+    delivery = Delivery(root, links, stages, local)
+    invocation = uuid.uuid4().hex
+    progress = {"invocation": invocation, "started_at": datetime.now(UTC).isoformat(), "state": "running"}
+    record = root / "submission.json"
+    record.write_text(json.dumps(progress))
+    start = time.monotonic()
+    try:
+        observe_run(dispatch_ready, stages, functions, None, 4, root, meta["run_id"], delivery, (None, 16, None))
+        delivery.save(root, invocation)
+        progress.update(state="completed", metrics=delivery.metrics)
+        first_read = min(v["fetch_started"] for v in delivery.metrics.values())
+        progress["first_download_to_delivery_s"] = round(time.time() - first_read, 3)
+    except BaseException:
+        progress["state"] = "failed"
+        raise
+    finally:
+        progress.update(ended_at=datetime.now(UTC).isoformat(), elapsed_seconds=round(time.monotonic() - start, 3))
+        record.write_text(json.dumps(progress, indent=2))
+        print(progress, flush=True)
+
+
+if __name__ == "__main__":
+    main()

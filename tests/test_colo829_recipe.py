@@ -1,0 +1,87 @@
+"""The benchmark may never provision a worker in CI."""
+
+import json
+import math
+import runpy
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+
+from examples.colo829 import worker
+
+
+def test_somatic_avoids_oom_partition_and_covers_whole_genome():
+    cmd = worker.pbrun("deepsomatic", 4)
+    assert "--run-partition" not in cmd and cmd[2:6] == ["--mode", "pacbio", "--num-gpus", "4"]
+    assert [cmd[i + 1] for i, t in enumerate(cmd) if t == "-L"] == [f"chr{x}" for x in [*range(1, 23), "X", "Y"]]
+    assert cmd[cmd.index("--in-tumor-bam") + 1] == "tumor.bam"
+    assert cmd[cmd.index("--in-normal-bam") + 1] == "normal.bam"
+    normal = worker.pbrun("deepvariant", 8)
+    assert normal[normal.index("--gpu-num-per-partition") + 1] == "2"
+    assert "normal.bam" in normal and "tumor.bam" not in normal
+
+
+def test_gencode_windows_and_junctions(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path("genes.gtf").write_text(
+        "".join(
+            f'chr1\ttest\t{kind}\t{start}\t{end}\t.\t+\t.\tgene_id "G.2"; gene_name "name"; transcript_id "T.1";\n'
+            for kind, start, end in (
+                ("transcript", 10, 200),
+                ("exon", 10, 50),
+                ("exon", 101, 200),
+                ("CDS", 10, 50),
+                ("CDS", 101, 200),
+            )
+        )
+    )
+    assert worker.annotation() == {"T.1": ("G", "name")}
+    assert Path("coding.bed").read_text() == "chr1\t0\t225\n"
+    assert Path("junctions.bed").read_text().startswith("chr1\t49\t101\t")
+
+
+def test_realization_without_submission(tmp_path):
+    pytest.importorskip("runplz.storage.retention")
+    from examples.colo829 import benchmark as b
+
+    roles = (*b.ALIGN, "germline", "somatic", "phase", "rank")
+    for bad in (math.nan, -1, 190):
+        with pytest.raises(ValueError):
+            b.budget(roles, "L4", bad, 200)
+    with pytest.raises(ValueError):
+        b.budget(roles, "A100", 0, 999)
+    for gpu in ("A100", "L4", "T4"):
+        root = tmp_path / gpu
+        root.mkdir()
+        args = Namespace(
+            mode="plan",
+            project="example",
+            subnet="example",
+            storage="gs://example/results",
+            zone="us-east1-b",
+            accelerator=gpu,
+        )
+        assert b.budget(roles, gpu, 8, 200)["planned_upper_usd"] <= 200
+        spec = b.build(root, roles, args, {"run_id": "demo"})
+        stages = {s.stage_id: s.to_dict() for s in spec.stages}
+        plans = b.handoffs(stages, spec, args)
+        assert stages["phase"]["depends_on"] == ["normal", "tumor", "germline"]
+        assert "rna.bam.bai" in plans["rna"]["files"]["rank"]["None"]
+        data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*b.ALIGN, "ref", "gtf")}
+        b.prepare_code(root / "code")
+        for s in spec.stages:
+            b.bind(root / "code", spec, s, args, data, plans)
+            outputs = runpy.run_path(str(root / "code" / f"job_{s.stage_id}.py"))["outputs"]
+            target = outputs[0].target.uri.rstrip("/")
+            if s.stage_id in plans:
+                assert target == plans[s.stage_id]["prefix"]
+            if s.stage_id in b.ALIGN:
+                assert target == f"gs://example/results/scratch/runs/demo/work/{s.stage_id}"
+            else:
+                assert target == f"gs://example/results/demo/{s.stage_id}"
+            plan = json.loads((root / (s.stage_id + ".plan.json")).read_text())
+            if gpu == "T4" and s.resources.gpu:
+                assert plan["candidates"][0]["accelerator"] == "type=nvidia-tesla-t4,count=4"
+            assert plan["worker"]["lifetime"]["termination_action"] == "DELETE"
+            assert plan["candidates"][0]["machine"] == s.params["shape"]
