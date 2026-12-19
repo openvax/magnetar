@@ -371,7 +371,7 @@ def test_cram_native_dna_chain_ubam_methylation_preservation_and_lcl_ffpe_sleuth
             # Aligned CRAM short-read WGS stays 100% CRAM-native end-to-end!
             AssayInput("ilmn_t", "illumina", "wgs", "tumor", specimen_type="cell_line", bam="gs://b/t.cram"),
             AssayInput("ilmn_n", "illumina", "wgs", "normal", specimen_type="lcl", bam="gs://b/n.cram"),
-            # Multi-cell PacBio HiFi uBAM preserves MM/ML methylation tags via samtools fastq -T MM,ML,Mm,Ml,RG | minimap2 -y!
+            # Multi-cell PacBio HiFi uBAM preserves MM/ML methylation tags via samtools fastq -T MM,ML,Mm,Ml | minimap2 -y!
             AssayInput("pb_t", "pacbio_hifi", "wgs", "tumor", specimen_type="cell_line", ubam="gs://b/t.cell{1..2}.ubam"),
             AssayInput("pb_n", "pacbio_hifi", "wgs", "normal", specimen_type="lcl", ubam="gs://b/n.ubam"),
             # Long-read PacBio bulk RNA CRAM auto-inserts temp CRAM->BAM shim for BAM-only pbfusion/longcallR!
@@ -392,9 +392,16 @@ def test_cram_native_dna_chain_ubam_methylation_preservation_and_lcl_ffpe_sleuth
     # PacBio uBAM triggers streaming alignment preserving MM/ML methylation tags & multi-file samtools cat!
     pb_aln = stages["align_pacbio_hifi_wgs"]
     assert pb_aln.shell is not None
-    assert "samtools cat {tumor_ubam} | samtools fastq -T MM,ML,Mm,Ml,RG -" in pb_aln.shell
+    assert "samtools cat {tumor_ubam} | samtools fastq -T MM,ML,Mm,Ml -" in pb_aln.shell
     assert "minimap2 -y -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax map-hifi" in pb_aln.shell
     assert len(pb_aln.file_lists["tumor_ubam"]) == 2
+    normal = stages["align_normal_pacbio_hifi_wgs"]
+    assert normal.inputs["normal_ubam"] == "gs://b/n.ubam"
+    assert normal.shell and "{normal_bam}" in normal.shell
+    assert pb_aln.stage_id not in normal.depends_on
+    for caller in ("snv_pacbio_hifi_wgs", "sv_severus_pacbio_hifi_wgs"):
+        assert stages[caller].inputs["normal_bam"] == normal.outputs["normal_bam"]
+        assert set(stages[caller].depends_on) == {pb_aln.stage_id, normal.stage_id}
 
     # Long-read PacBio RNA CRAM auto-inserts temporary CRAM->BAM shim feeding pbfusion + longcallR
     assert "cram_to_bam_pb_rna" in stages
