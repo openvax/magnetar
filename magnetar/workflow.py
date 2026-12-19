@@ -32,12 +32,12 @@ import re
 import textwrap
 from collections import defaultdict, deque
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from . import handoff, stage_store
-from .dispatch import dispatch_ready, observe_run
+from . import contracts, handoff, stage_store
+from .dispatch import dispatch_ready, next_ready, observe_run
 from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
 from .preflight import resolve_manifest_patterns
@@ -80,6 +80,13 @@ class ResourceProfile:
     timeout_seconds: int = 7200
 
     def __post_init__(self) -> None:
+        for key, value in asdict(self).items():
+            if key != "gpu" and value is not None and type(value) is not int:
+                raise ValueError(f"{key} must be an integer")
+        if self.gpu is not None and (not isinstance(self.gpu, str) or not self.gpu.strip()):
+            raise ValueError("gpu must be a nonempty model name")
+        if self.min_gpus > 1 and not self.uses_gpu:
+            raise ValueError("min_gpus > 1 requires a GPU model or minimum GPU memory")
         if isinstance(self.min_cpu, bool) or self.min_cpu < 1:
             raise ValueError(f"min_cpu must be >= 1; got {self.min_cpu!r}")
         if isinstance(self.min_memory_gb, bool) or self.min_memory_gb < 1:
@@ -101,23 +108,32 @@ class ResourceProfile:
     def uses_gpu(self) -> bool:
         return bool(self.gpu or self.min_gpu_memory_gb)
 
+    def runplz_options(self) -> dict[str, Any]:
+        """Share exactly the same placement inputs between estimation and execution."""
+        args: dict[str, Any] = {
+            "min_cpu": self.min_cpu, "min_memory": self.min_memory_gb, "timeout": self.timeout_seconds,
+        }
+        if self.min_disk_gb:
+            args["min_disk"] = self.min_disk_gb
+        if self.local_nvme_gb:
+            args["local_nvme_gb"] = self.local_nvme_gb
+        if self.gpu or not self.uses_gpu:
+            args["gpu"] = self.gpu
+        if self.min_gpu_memory_gb:
+            args["min_gpu_memory"] = self.min_gpu_memory_gb
+        if self.min_gpus > 1:
+            args["min_gpus"] = self.min_gpus
+        return args
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> ResourceProfile:
-        return cls(
-            min_cpu=int(payload.get("min_cpu", 8)),
-            min_memory_gb=int(payload.get("min_memory_gb", 16)),
-            min_gpu_memory_gb=(
-                int(payload["min_gpu_memory_gb"]) if payload.get("min_gpu_memory_gb") is not None else None
-            ),
-            gpu=payload.get("gpu"),
-            min_gpus=int(payload.get("min_gpus", 1)),
-            min_disk_gb=int(payload["min_disk_gb"]) if payload.get("min_disk_gb") is not None else None,
-            local_nvme_gb=int(payload["local_nvme_gb"]) if payload.get("local_nvme_gb") is not None else None,
-            timeout_seconds=int(payload.get("timeout_seconds", 7200)),
-        )
+        unknown = set(payload) - {f.name for f in fields(cls)}
+        if unknown:
+            raise ValueError(f"Unknown resource fields: {sorted(unknown)}")
+        return cls(**dict(payload))
 
 
 @dataclass(frozen=True)
@@ -148,11 +164,19 @@ class StageSpec:
             raise ValueError("StageSpec.tool must be non-empty")
         if not str(self.container_image or "").strip():
             raise ValueError(f"Stage {self.stage_id!r} requires a non-empty container_image.")
-        if isinstance(self.retries, bool) or self.retries < 0:
+        if type(self.retries) is not int or self.retries < 0:
             raise ValueError(f"Stage {self.stage_id!r} retries must be >= 0; got {self.retries!r}")
         object.__setattr__(self, "depends_on", tuple(_slug_id(d) for d in self.depends_on))
         object.__setattr__(self, "temp_outputs", tuple(str(x) for x in self.temp_outputs if str(x).strip()))
         object.__setattr__(self, "scatter_items", tuple(str(x) for x in self.scatter_items))
+        if len(set(self.depends_on)) != len(self.depends_on):
+            raise ValueError(f"{self.stage_id}: repeated dependency")
+        if bool(self.scatter_by) != bool(self.scatter_items) or len(set(self.scatter_items)) != len(self.scatter_items):
+            raise ValueError(f"{self.stage_id}: scatter requires a key and unique nonempty items")
+        if self.scatter_by and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", self.scatter_by):
+            raise ValueError("Invalid scatter variable")
+        if any(not item.strip() or "/" in item or item in {".", ".."} for item in self.scatter_items):
+            raise ValueError(f"{self.stage_id}: unsafe or empty shard")
         object.__setattr__(self, "command_template", tuple(str(x) for x in self.command_template))
         if self.shell is not None:
             cleaned_shell = textwrap.dedent(str(self.shell)).strip()
@@ -197,6 +221,8 @@ class StageSpec:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> StageSpec:
+        if "resources" in payload and not isinstance(payload["resources"], Mapping):
+            raise TypeError("Stage resources must be a mapping")
         res_raw = payload.get("resources")
         resources = ResourceProfile.from_dict(res_raw) if isinstance(res_raw, Mapping) else ResourceProfile()
         raw_fl = payload.get("file_lists")
@@ -217,7 +243,7 @@ class StageSpec:
             shell=payload.get("shell"),
             params=dict(payload.get("params") or {}),
             file_lists=fl_map,
-            retries=int(payload.get("retries", 0)),
+            retries=payload.get("retries", 0),
             notes=str(payload.get("notes") or ""),
         )
 
@@ -244,11 +270,40 @@ class BackendRuntimeConfig:
     use_gpu: bool = False
     gpu_model: str | None = None
     max_workers: int = 8
+    max_cpus: int | None = None
+    max_gpus: int | None = None
+    max_memory_gb: int | None = None
+    aws_region: str | None = None
+    aws_key_name: str | None = None
+    ssh_host: str | None = None
+    brev_instance: str | None = None
+    tool_checks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    stage_resources: dict[str, dict[str, Any]] = field(default_factory=dict)
     scratch_root: str | None = None
     handoff_root: str | None = None
     shared_cache_stages: tuple[str, ...] = ()
+    gcp_boot_disk_type: str | None = None
 
     def __post_init__(self) -> None:
+        if self.gcp_boot_disk_type is not None and (
+            not isinstance(self.gcp_boot_disk_type, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", self.gcp_boot_disk_type)
+        ):
+            raise ValueError("Invalid gcp_boot_disk_type")
+        if type(self.use_gpu) is not bool:
+            raise ValueError("use_gpu must be true or false")
+        if self.max_cpus is not None and (type(self.max_cpus) is not int or self.max_cpus < 1):
+            raise ValueError("max_cpus must be positive")
+        if self.max_gpus is not None and (type(self.max_gpus) is not int or self.max_gpus < 0):
+            raise ValueError("max_gpus must be nonnegative")
+        if self.max_memory_gb is not None and (type(self.max_memory_gb) is not int or self.max_memory_gb < 1):
+            raise ValueError("max_memory_gb must be a positive integer")
+        if not isinstance(self.tool_checks, dict) or not isinstance(self.stage_resources, dict):
+            raise TypeError("tool_checks and stage_resources must be mappings")
+        for tool, contract in self.tool_checks.items():
+            contracts.validate_contract(tool, contract)
+        for key, overrides in self.stage_resources.items():
+            if not isinstance(overrides, dict) or set(overrides) - {f.name for f in fields(ResourceProfile)}:
+                raise ValueError(f"{key}: invalid stage resource fields")
         if self.scratch_root is not None and not Path(self.scratch_root).is_absolute():
             raise ValueError("scratch_root must be an absolute worker filesystem path")
         stages = self.shared_cache_stages
@@ -274,32 +329,25 @@ class BackendRuntimeConfig:
         ep = str(self.s3_endpoint_url).strip() if self.s3_endpoint_url else None
         object.__setattr__(self, "s3_endpoint_url", ep or None)
 
+    def gcp_options(self) -> dict[str, str]:
+        fields = {"project": self.gcp_project, "zone": self.gcp_zone, "boot_disk_type": self.gcp_boot_disk_type}
+        return {name: value for name, value in fields.items() if value}
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> BackendRuntimeConfig:
-        raw_gm = payload.get("gpu_model")
-        raw_ep = payload.get("s3_endpoint_url") or payload.get("r2_endpoint_url")
-        return cls(
-            backend=str(payload.get("backend", "slurm")),
-            mirror=payload.get("mirror"),
-            slurm_partition=payload.get("slurm_partition"),
-            slurm_gpu_partition=payload.get("slurm_gpu_partition"),
-            slurm_host=payload.get("slurm_host"),
-            slurm_runtime=str(payload.get("slurm_runtime", "apptainer")),
-            gcp_project=payload.get("gcp_project"),
-            gcp_zone=payload.get("gcp_zone"),
-            modal_volume=payload.get("modal_volume"),
-            shared_fs_root=payload.get("shared_fs_root"),
-            s3_endpoint_url=str(raw_ep).strip() if raw_ep else None,
-            use_gpu=bool(payload.get("use_gpu", False)),
-            gpu_model=str(raw_gm).strip() if raw_gm else None,
-            max_workers=payload.get("max_workers", 8),
-            scratch_root=payload.get("scratch_root"),
-            handoff_root=payload.get("handoff_root"),
-            shared_cache_stages=payload.get("shared_cache_stages", ()),
-        )
+        options = dict(payload)
+        endpoint = options.pop("r2_endpoint_url", None)
+        if endpoint:
+            if options.get("s3_endpoint_url") and options["s3_endpoint_url"] != endpoint:
+                raise ValueError("Conflicting S3 and R2 endpoints")
+            options["s3_endpoint_url"] = endpoint
+        unknown = set(options) - {f.name for f in fields(cls)}
+        if unknown:
+            raise ValueError(f"Unknown runtime profile fields: {sorted(unknown)}")
+        return cls(**options)
 
 
 RuntimeProfile = BackendRuntimeConfig
@@ -336,7 +384,20 @@ class WorkflowSpec:
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        stages_tuple = tuple(self.stages)
+        configured = []
+        for stage in self.stages:
+            resources = replace(stage.resources, **self.runtime.stage_resources.get(stage.stage_id, {}))
+            contract = self.runtime.tool_checks.get(stage.tool, {})
+            image = contract.get("image", stage.container_image)
+            if self.runtime.max_cpus is not None and resources.min_cpu > self.runtime.max_cpus:
+                raise ValueError(f"{stage.stage_id} exceeds max_cpus")
+            if resources.uses_gpu and self.runtime.max_gpus is not None and resources.min_gpus > self.runtime.max_gpus:
+                raise ValueError(f"{stage.stage_id} exceeds max_gpus")
+            limit = self.runtime.max_memory_gb
+            if limit is not None and resources.min_memory_gb > (limit >> stage.retries):
+                raise ValueError(f"{stage.stage_id} exceeds max_memory_gb including retry escalation")
+            configured.append(replace(stage, resources=resources, container_image=image))
+        stages_tuple = tuple(configured)
         if not stages_tuple:
             raise ValueError("WorkflowSpec requires at least one StageSpec.")
         object.__setattr__(self, "stages", stages_tuple)
@@ -391,7 +452,8 @@ class WorkflowSpec:
             {
                 "stage_id": st.stage_id,
                 "tool": st.tool,
-                "target_version": st.target_version,
+                "target_version": self.runtime.tool_checks.get(st.tool, {}).get("version", st.target_version),
+                "worker_check": self.runtime.tool_checks.get(st.tool),
                 "container_image": st.container_image,
                 "command_template": list(st.command_template),
                 "shell": st.shell,
@@ -448,6 +510,12 @@ class WorkflowSpec:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> WorkflowSpec:
+        if payload.get("schema", WORKFLOW_SPEC_SCHEMA) != WORKFLOW_SPEC_SCHEMA or (
+            payload.get("schema_version", WORKFLOW_SPEC_SCHEMA_VERSION) != WORKFLOW_SPEC_SCHEMA_VERSION
+        ):
+            raise ValueError("Unsupported workflow schema or version")
+        if "runtime" in payload and not isinstance(payload["runtime"], Mapping):
+            raise TypeError("Workflow runtime must be a mapping")
         raw_stages = payload.get("stages")
         if not isinstance(raw_stages, Sequence) or isinstance(raw_stages, (str, bytes)):
             raise TypeError("WorkflowSpec 'stages' must be a list of stage mappings.")
@@ -1747,13 +1815,13 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     )
     if links and spec.output_uri.startswith(("gs://", "r2://", "s3://")):
         raise ValueError("Use a local plan directory when handoff_root is configured")
-    worker_code = inspect.getsource(stage_store)
+    worker_code = inspect.getsource(stage_store) + "\n" + inspect.getsource(contracts)
     if links:
         worker_code += "\n" + inspect.getsource(handoff)
     code_hash = hashlib.sha256((worker_code + inspect.getsource(render_multicontainer_runplz_script)).encode()).hexdigest()
     app_slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-") or "magnetar-workflow"
     spec_json = json.dumps(spec.to_dict(), indent=2, sort_keys=True)
-    target_versions = {st.stage_id: st.target_version for st in spec.stages}
+    target_versions = {st.stage_id: rt.tool_checks.get(st.tool, {}).get("version", st.target_version) for st in spec.stages}
 
     config_imports = ["App", "Image"]
     config_kwargs: list[str] = []
@@ -1767,12 +1835,11 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         config_kwargs.append(f"slurm_config=SlurmConfig({', '.join(sl_args)})")
     elif rt.backend == "gcp":
         config_imports.append("GcpConfig")
-        gcp_args: list[str] = []
-        if rt.gcp_project:
-            gcp_args.append(f"project={rt.gcp_project!r}")
-        if rt.gcp_zone:
-            gcp_args.append(f"zone={rt.gcp_zone!r}")
+        gcp_args = [f"{key}={value!r}" for key, value in rt.gcp_options().items()]
         config_kwargs.append(f"gcp_config=GcpConfig({', '.join(gcp_args)})")
+    elif rt.backend == "aws":
+        config_imports.append("AwsConfig")
+        config_kwargs.append(f"aws_config=AwsConfig(region={rt.aws_region!r}, key_name={rt.aws_key_name!r})")
     elif rt.backend == "modal":
         config_imports.append("ModalConfig")
         config_kwargs.append("modal_config=ModalConfig()")
@@ -1804,23 +1871,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     for st in spec.stages:
         dec_args = [
             f"image=Image.from_registry({st.container_image!r})",
-            f"min_cpu={st.resources.min_cpu!r}",
-            f"min_memory={st.resources.min_memory_gb!r}",
-            f"timeout={st.resources.timeout_seconds!r}",
+            *(f"{key}={value!r}" for key, value in st.resources.runplz_options().items()),
         ]
-        if st.resources.min_disk_gb:
-            dec_args.append(f"min_disk={st.resources.min_disk_gb!r}")
-        if st.resources.local_nvme_gb:
-            dec_args.append(f"local_nvme_gb={st.resources.local_nvme_gb!r}")
-        if st.resources.uses_gpu:
-            if st.resources.gpu:
-                dec_args.append(f"gpu={st.resources.gpu!r}")
-            if st.resources.min_gpu_memory_gb:
-                dec_args.append(f"min_gpu_memory={st.resources.min_gpu_memory_gb!r}")
-            if st.resources.min_gpus > 1:
-                dec_args.append(f"min_gpus={st.resources.min_gpus!r}")
-        else:
-            dec_args.append("gpu=None")
         if st.retries > 0:
             dec_args.append(f"retries=Retries({st.retries!r}, memory_multiplier=2.0, timeout_multiplier=1.5)")
         if rt.backend == "slurm" and st.resources.uses_gpu and rt.slurm_gpu_partition:
@@ -1880,7 +1932,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     out_dir = Path(os.environ.get("RUNPLZ_OUT", "./magnetar_out"))
     out_dir.mkdir(parents=True, exist_ok=True)
     base_ctx = {{
-        "cpus": str(os.cpu_count() or {st.resources.min_cpu}),
+        "cpus": str(min({st.resources.min_cpu}, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or {st.resources.min_cpu}))),
         "mem_gb": str({st.resources.min_memory_gb}),
         **(stage_meta.get("params") or {{}}),
     }}
@@ -1992,6 +2044,7 @@ def compute_stage_fingerprint(stage_id: str, cmd: list[str], shard: str, inputs=
         "tool": meta["tool"],
         "genome_build": WORKFLOW_SPEC["genome_build"],
         "code": WORKER_CODE_HASH,
+        "contract": WORKFLOW_SPEC["runtime"]["tool_checks"].get(meta["tool"]),
         "resources": meta["resources"],
         "outputs": meta["outputs"],
         "params": meta.get("params") or {{}},
@@ -2073,6 +2126,8 @@ def execute_stage_command(
         logical_cmd = ["bash", "-euo", "pipefail", "-c", logical_script]
 
     meta = STAGE_BY_ID[stage_id]
+    contract = WORKFLOW_SPEC["runtime"]["tool_checks"].get(meta["tool"])
+    verified_version = None if dry_run else check_binary(meta["tool"], contract)
     store = StageStore(out_dir, WORKFLOW_SPEC["runtime"], WORKFLOW_SPEC["metadata"].get("run_id"), meta, shard, exp)
     def resolve_input(value):
         if _is_uri_or_abs(value):
@@ -2086,11 +2141,11 @@ def execute_stage_command(
     # A DSL list also has a space-joined placeholder. Only its members are files.
     paths = [p for k, p in declared.items() if k not in lists]
     paths.extend(p for group in lists.values() for p in group)
-    files = [Path(resolve_input(p) if shell_template else p) for p in paths]
+    files = [Path(resolve_input(p)) for p in paths]
     inputs = None if dry_run or any("://" in p for p in paths) else input_hashes(files)
     fingerprint = compute_stage_fingerprint(stage_id, logical_cmd, shard, inputs, exp)
     reusable = inputs is not None and bool(exp)
-    store.share = store.share and bool(declared.get("reference") and inputs)
+    store.share = store.share and bool((declared.get("reference") or declared.get("ref")) and inputs)
     if not force and reusable and receipt_path.is_file():
         try:
             prev = json.loads(receipt_path.read_text(encoding="utf-8"))
@@ -2110,7 +2165,7 @@ def execute_stage_command(
     stage_scratch.mkdir(parents=True, exist_ok=False)
 
     run_cmd = list(logical_cmd)
-    if shell_template and not source:
+    if not source and (shell_template or (logical_ctx is not None and meta.get("command_template"))):
         exec_ctx = {{**dict(logical_ctx or {{}}), "scratch": str(stage_scratch)}}
 
         for k, v in (stage_inputs or {{}}).items():
@@ -2126,8 +2181,16 @@ def execute_stage_command(
             k: " ".join(shlex.quote(resolve_input(p)) for p in vals)
             for k, vals in (stage_file_lists or {{}}).items()
         }}
-        exec_script = _render_shell_script(shell_template, exec_ctx, raw_tokens=exec_raw)
-        run_cmd = ["bash", "-euo", "pipefail", "-c", exec_script]
+        if shell_template:
+            exec_script = _render_shell_script(shell_template, exec_ctx, raw_tokens=exec_raw)
+            run_cmd = ["bash", "-euo", "pipefail", "-c", exec_script]
+        else:
+            run_cmd = []
+            for token in meta["command_template"]:
+                if token.startswith("{{") and token.endswith("}}") and token[1:-1] in (stage_file_lists or {{}}):
+                    run_cmd.extend(resolve_input(p) for p in stage_file_lists[token[1:-1]])
+                else:
+                    run_cmd.append(_format_path_template(token, exec_ctx))
 
     print(f"[magnetar:{{stage_id}}:{{shard}}] {{'restoring' if source else 'executing'}}", flush=True)
     rc = 0
@@ -2177,6 +2240,7 @@ def execute_stage_command(
         "tool": STAGE_BY_ID[stage_id]["tool"],
         "container_image": STAGE_BY_ID[stage_id]["container_image"],
         "target_version": TARGET_VERSIONS[stage_id],
+        "verified_version": verified_version,
         "shard": shard,
         "fingerprint": fingerprint,
         "command": logical_cmd,
@@ -2196,15 +2260,23 @@ def execute_stage_command(
     return receipt
 {"".join(fn_blocks)}
 
+{inspect.getsource(next_ready)}
 {inspect.getsource(dispatch_ready)}
 {inspect.getsource(observe_run)}
 
 @app.local_entrypoint()
 def main() -> None:
     functions = {{{function_map}}}
+    # Validate every placement before the first spawn when runplz exposes its offline planner.
+    for key, fn in functions.items():
+        planner = getattr(fn, "worker_plan", None)
+        if callable(planner):
+            plan = planner({rt.backend!r})
+            if plan.get("error"):
+                raise ValueError(f"{{key}}: {{plan['error']}}")
     root = Path(os.environ.get("MAGNETAR_RUN_DIR", Path(__file__).resolve().parent))
     bindings = {f"ReceiptHandoff({links!r}, STAGE_BY_ID)" if links else "None"}
-    observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r}, root, WORKFLOW_SPEC["metadata"].get("run_id"), bindings)
+    observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r}, root, WORKFLOW_SPEC["metadata"].get("run_id"), bindings, {(rt.max_cpus, rt.max_gpus, rt.max_memory_gb)!r})
 '''
 
 

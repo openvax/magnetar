@@ -23,12 +23,37 @@ parameters and scatter items before placeholder expansion. Treat the report
 as sensitive because arguments can include identifiers, paths and credentials.
 
 A target version describes the release the wrapper expects. It is available
-only for a recognized tool and image pair in the current registry. A base
+for recognized tool and image pairs or an explicit site contract. A base
 image, an unrecognized override or a previously supported image can show
 `unknown` (`null` in JSON). The report does not inspect images or contact workers.
 Newly generated drivers include the tool, image and target version in stage
 receipts alongside the logical command. Existing receipts are unchanged.
 The separate `magnetar run` preset runner can install other versions.
+
+## Check a worker before it runs
+
+A trusted site profile can require a version and the specific options
+used by a command. For example, if a site has validated this binary,
+include the following section in the profile.
+
+```yaml
+tool_checks:
+  minimap2:
+    version: "2.31"
+    version_argv: [minimap2, --version]
+    help_argv: [minimap2, --help]
+    required_options: [--eqx]
+```
+
+Set `image` under the same key to override the container, preferably
+using a tested digest. The profile contains executable argument lists.
+Review it like source code. A worker probes the binary before cache
+lookup and fails on a missing option, version mismatch, timeout or
+nonzero exit. The contract is part of the cache key. Receipts distinguish
+`target_version` from `verified_version`. Unconfigured tools remain
+unverified. A successful probe does not establish output compatibility
+or cover other binaries in a shell pipeline. Use a small real fixture for
+that. Changing an image alone cannot adapt a command to a different CLI.
 
 ## What can I verify today?
 

@@ -29,6 +29,7 @@ import fnmatch
 import glob
 import gzip
 import io
+import json
 import re
 import shutil
 import struct
@@ -442,7 +443,11 @@ def parse_sam_header_text(header_text: str) -> AlignmentHeaderSummary:
 
 def read_bam_header_text(path: str | Path) -> str:
     """Read the SAM header text from a local BAM file using pure Python stdlib (zero samtools required)."""
-    with gzip.open(Path(path), "rb") as gz:
+    return _bam_text(Path(path), str(path))
+
+
+def _bam_text(source: Path | io.BytesIO, path: str) -> str:
+    with gzip.open(source, "rb") as gz:
         magic = gz.read(4)
         if magic != b"BAM\x01":
             raise ValueError(f"{path} is not a valid BAM file (missing BAM\\x01 magic; got {magic!r})")
@@ -467,12 +472,25 @@ def read_alignment_header(
     parsed = DataURI.parse(uri_or_path)
     if not parsed.is_remote and parsed.file_format == "bam":
         return parse_sam_header_text(read_bam_header_text(parsed.key))
+    if parsed.uri.startswith("gs://") and parsed.file_format == "bam" and shutil.which("gcloud"):
+        # A local samtools build may lack GCS support. Use the same credentials as the size check.
+        try:
+            result = subprocess.run(
+                ["gcloud", "storage", "cat", "-r", "0-4194303", parsed.uri],
+                capture_output=True, timeout=20, check=True,
+            )
+            return parse_sam_header_text(_bam_text(io.BytesIO(result.stdout), "GCS object"))
+        except (subprocess.SubprocessError, EOFError, OSError):
+            pass  # Very large headers may require the native reader.
     if shutil.which("samtools") and parsed.file_format in ("bam", "cram"):
         cmd = ["samtools", "view", "-H"]
         if parsed.is_cram and reference_fasta:
             cmd.extend(["-T", reference_fasta])
         cmd.append(parsed.uri if parsed.is_remote else parsed.key)
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=20)
+        except subprocess.TimeoutExpired:
+            return None
         if proc.returncode == 0 and proc.stdout.strip():
             return parse_sam_header_text(proc.stdout)
     return None
@@ -557,6 +575,9 @@ class PreflightReport:
     findings: tuple[PreflightFinding, ...] = field(default_factory=tuple)
     expanded_fields: dict[str, int] = field(default_factory=dict)
     checked_files: int = 0
+    remote_files_checked: int = 0
+    headers_checked: int = 0
+    skipped_checks: int = 0
 
     @property
     def errors(self) -> tuple[PreflightFinding, ...]:
@@ -577,6 +598,9 @@ class PreflightReport:
             "genome_build": self.genome_build,
             "ok": self.ok,
             "checked_files": self.checked_files,
+            "remote_files_checked": self.remote_files_checked,
+            "headers_checked": self.headers_checked,
+            "skipped_checks": self.skipped_checks,
             "expanded_fields": dict(self.expanded_fields),
             "error_count": len(self.errors),
             "warning_count": len(self.warnings),
@@ -589,7 +613,10 @@ class PreflightReport:
             f"# Magnetar Preflight Report: `{self.patient_id}` ({status})",
             "",
             f"- Target reference build: `{self.genome_build}`",
-            f"- Files checked: `{self.checked_files}`",
+            f"- Local file checks: `{self.checked_files}`",
+            f"- Remote objects verified: `{self.remote_files_checked}`",
+            f"- Headers read: `{self.headers_checked}`",
+            f"- Skipped checks: `{self.skipped_checks}`",
             f"- Errors: `{len(self.errors)}` | Warnings: `{len(self.warnings)}`",
         ]
         if self.expanded_fields:
@@ -604,12 +631,29 @@ class PreflightReport:
         return "\n".join(lines) + "\n"
 
 
+def _remote_size(uri: str) -> int | None:
+    # Isolate optional providers and impose a deadline even on credential discovery.
+    import sys
+
+    if uri.startswith("gs://") and shutil.which("gcloud"):
+        cmd = ["gcloud", "storage", "objects", "describe", uri, "--format=json(size)"]
+    else:
+        probe = ("import json,sys; from runplz import storage; "
+                 "print(json.dumps({'size':storage.ref(sys.stdin.read()).stat().size}))")
+        cmd = [sys.executable, "-c", probe]
+    result = subprocess.run(cmd, input=uri, capture_output=True, text=True, timeout=20, check=True)
+    size = json.loads(result.stdout).get("size")
+    return int(size) if size is not None else None
+
+
 def run_preflight_checks(
     manifest: PatientManifest,
     *,
     allow_realign: bool = False,
     check_local_files: bool = True,
     check_headers: bool = True,
+    strict: bool = False,
+    remote_size: Callable[[str], int | None] | None = None,
     resolve_patterns: bool = True,
     lister: UriLister | None = None,
     header_reader: Callable[[str], AlignmentHeaderSummary | None] | None = None,
@@ -662,17 +706,50 @@ def run_preflight_checks(
     ref_has_chr = (
         any(k.startswith("chr") for k in ref_fai) if ref_fai else None
     )
-    checked_files = 0
+    checked_files = remote_checked = headers_checked = skipped = 0
+    if strict and (not check_headers or not check_local_files):
+        raise ValueError("Strict preflight requires file and header checks")
 
-    def _inspect_header(uri: str) -> AlignmentHeaderSummary | None:
-        if header_reader is not None:
-            return header_reader(uri)
-        return read_alignment_header(uri, reference_fasta=manifest.reference_fasta)
+    def _remote(uri: str, assay_id: str | None) -> None:
+        nonlocal remote_checked, skipped
+        if not strict and remote_size is None:
+            skipped += 1
+            findings.append(PreflightFinding("info", "REMOTE_METADATA_SKIPPED", assay_id,
+                                              "Remote metadata was not requested. Use --strict to verify it."))
+            return
+        try:
+            size = (remote_size or _remote_size)(uri)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            size = None
+        if type(size) is not int or size < 1:
+            findings.append(PreflightFinding("error", "REMOTE_UNVERIFIED", assay_id,
+                                              "Remote file is missing, empty, inaccessible or timed out."))
+        else:
+            remote_checked += 1
 
-    # Check reference FASTA if local
-    if check_local_files and manifest.reference_fasta:
-        ref_uri = DataURI.parse(manifest.reference_fasta)
-        if not ref_uri.is_remote:
+    def _inspect_header(uri: str, assay_id: str) -> AlignmentHeaderSummary | None:
+        nonlocal headers_checked, skipped
+        if header_reader:
+            result = header_reader(uri)
+        elif DataURI.parse(uri).is_remote and not strict:
+            result = None
+        else:
+            result = read_alignment_header(uri, reference_fasta=manifest.reference_fasta)
+        if result is None:
+            skipped += 1
+            findings.append(PreflightFinding("error" if strict else "warning", "HEADER_UNVERIFIED", assay_id,
+                "No header read. Check samtools, file access and the alignment format."))
+        else:
+            headers_checked += 1
+        return result
+
+    for ref in (manifest.reference_fasta, manifest.annotation_gtf, manifest.transcriptome_fasta):
+        if not ref:
+            continue
+        ref_uri = DataURI.parse(ref)
+        if ref_uri.is_remote:
+            _remote(ref, None)
+        elif check_local_files:
             checked_files += 1
             err_code, err_msg = check_local_file_integrity(Path(ref_uri.key))
             if err_code and err_msg:
@@ -746,7 +823,9 @@ def run_preflight_checks(
         all_uris = (*a.all_fastq_1, *a.all_fastq_2, *a.all_bams, *a.all_ubams)
         for uri in all_uris:
             parsed = DataURI.parse(uri)
-            if check_local_files and not parsed.is_remote:
+            if parsed.is_remote:
+                _remote(uri, a.assay_id)
+            elif check_local_files:
                 checked_files += 1
                 p = Path(parsed.key)
                 err_code, err_msg = check_local_file_integrity(p)
@@ -777,10 +856,10 @@ def run_preflight_checks(
                 if not parsed.is_remote and not Path(parsed.key).is_file():
                     continue
                 try:
-                    hdr = _inspect_header(bam_uri)
-                except (OSError, ValueError) as exc:
+                    hdr = _inspect_header(bam_uri, a.assay_id)
+                except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError):
                     findings.append(
-                        PreflightFinding("error", "UNREADABLE_ALIGNMENT_HEADER", a.assay_id, str(exc))
+                        PreflightFinding("error", "UNREADABLE_ALIGNMENT_HEADER", a.assay_id, "Could not read the alignment header.")
                     )
                     continue
                 if hdr is None:
@@ -848,10 +927,10 @@ def run_preflight_checks(
                 if not parsed.is_remote and not Path(parsed.key).is_file():
                     continue
                 try:
-                    hdr = _inspect_header(ubam_uri)
-                except (OSError, ValueError) as exc:
+                    hdr = _inspect_header(ubam_uri, a.assay_id)
+                except (OSError, EOFError, ValueError, RuntimeError, subprocess.SubprocessError):
                     findings.append(
-                        PreflightFinding("error", "UNREADABLE_UBAM_HEADER", a.assay_id, str(exc))
+                        PreflightFinding("error", "UNREADABLE_UBAM_HEADER", a.assay_id, "Could not read the alignment header.")
                     )
                     continue
                 if hdr is None:
@@ -888,4 +967,7 @@ def run_preflight_checks(
         findings=tuple(findings),
         expanded_fields=expanded_fields,
         checked_files=checked_files,
+        remote_files_checked=remote_checked,
+        headers_checked=headers_checked,
+        skipped_checks=skipped,
     )

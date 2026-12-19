@@ -93,3 +93,36 @@ def test_simulation_never_claims_success(tmp_path, spec):
 
     observe_run(simulate, {}, {}, None, 1, tmp_path, spec.metadata["run_id"])
     assert read_status(spec, tmp_path / "events.jsonl")["state"] == "simulated"
+
+
+@pytest.mark.parametrize(("gpu", "count", "machine", "usd"), [
+    ("A100", 4, "a2-highgpu-4g", 5.97),
+    ("L4", 8, "g2-standard-96", 3.29),
+])
+def test_gcp_estimate_with_only_timings(spec, gpu, count, machine, usd, tmp_path, capsys):
+    prices = pytest.importorskip("runplz.prices")
+    rt = replace(spec.runtime, backend="gcp", gcp_project="demo",
+                 gcp_zone="us-east1-b", gcp_boot_disk_type="pd-ssd")
+    resources = replace(spec.stages[0].resources, gpu=gpu, min_gpus=count, min_disk_gb=1000)
+    stage = replace(spec.stages[0], resources=resources, scatter_by="chrom", scatter_items=("a", "b"))
+    wf = replace(spec, stages=(stage,), runtime=rt)
+    save_workflow_spec(wf, tmp_path / "workflow_spec.json")
+    assert "boot_disk_type='pd-ssd'" in wf.render_runplz()
+    timings = {"gpu": {"seconds": [25, 1440]}, "storage_usd": 1, "transfer_usd": 0}
+    path = tmp_path / "timings.json"
+    path.write_text(json.dumps(timings))
+    assert main(["estimate", str(tmp_path), "--rates", str(path), "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    q = result["runplz_per_call"]["first"]
+    assert q["machine"] == machine and q["as_of"] == prices.AS_OF
+    assert q["billable_seconds"] == [60, 1440]
+    assert result["total_usd"] == pytest.approx([2 * v + 1 for v in q["allocation_usd"]])
+    if prices.AS_OF == "2026-12-18":
+        assert round(q["allocation_usd"][1], 2) == usd
+    assert estimate(wf, {})["unknown"] == ["first.seconds", "storage_usd", "transfer_usd"]
+    for overrides in ({"gcp_boot_disk_type": None}, {"gcp_zone": "us-east4-a"}):
+        unpriced = replace(wf, runtime=replace(rt, **overrides))
+        assert estimate(unpriced, timings)["compute_usd"] is None
+    timings["gpu"]["hourly_usd"] = 10
+    overridden = estimate(wf, timings)
+    assert "runplz_per_call" not in overridden and overridden["compute_usd"][1] == 8
