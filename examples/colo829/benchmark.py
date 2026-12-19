@@ -19,6 +19,7 @@ from runplz import storage
 from runplz.storage import publication
 
 import magnetar
+from examples.colo829 import worker
 from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.handoff import ReceiptHandoff, plan_handoff
 from magnetar.io import named_run_metadata
@@ -38,6 +39,11 @@ SHAPES = {
     "a2-highgpu-4g": (48, 340, "A100", 4, 14.70),
     "g2-standard-96": (96, 384, "L4", 8, 8.01),
     "g2-standard-24": (24, 96, "L4", 2, 2.01),
+}
+# COLO829 Dec 19 cgroup memory.peak in GiB. Keep unmeasured combinations unknown.
+MEASURED_PEAK_GIB = {
+    ("nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1", "germline", "n1-highmem-96", 4): 318.93,
+    ("nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1", "somatic", "n1-highmem-64", 1): 236.13,
 }
 ALIGN = ("normal", "tumor", "rna")
 READS = {role: [role + ".bam", role + ".bam.bai"] for role in ALIGN}
@@ -212,6 +218,9 @@ def build(root, roles, args, metadata):
             min_disk_gb=1000,
             timeout_seconds=minutes * 60,
         )
+        params = {"shape": shape}
+        if role == "germline" and not local:
+            params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", 4))
         stages.append(
             StageSpec(
                 role,
@@ -222,7 +231,7 @@ def build(root, roles, args, metadata):
                 inputs={p: p for p in inputs},
                 outputs={p: p for p in required},
                 temp_outputs=tuple(required) if role in ALIGN else (),
-                params={"shape": shape},
+                params=params,
                 command_template=("python", "job.py", role),
             )
         )
@@ -311,6 +320,12 @@ def bind(folder, spec, stage, args, data, links):
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
     }
+    caller = None
+    if not local and role in ("germline", "somatic"):
+        tool = "deepvariant" if role == "germline" else "deepsomatic"
+        max_partitions = int(stage.params.get("max_partitions", "4"))
+        caller = worker.caller_plan(tool, stage.resources.min_gpus, stage.resources.min_memory_gb, max_partitions)
+        config["max_partitions"] = max_partitions
     # runplz loads decorated functions by file path on both sides.
     entry = folder / ("job_" + role + ".py")
     entry.write_text(f"""from runplz import App, GcpConfig, Image, storage
@@ -346,6 +361,9 @@ def execute(bindings):
             or any(c["machine"] != stage.params["shape"] or c["region"] != "us-east1" for c in plan["candidates"])
         ):
             raise ValueError(str(plan["worker"]))
+        if caller:
+            key = (worker.IMAGE, role, stage.params["shape"], caller["partitions"])
+            plan["caller"] = {**caller, "image": worker.IMAGE, "prior_peak_gib": MEASURED_PEAK_GIB.get(key)}
         (folder.parent / (role + ".plan.json")).write_text(json.dumps(plan, indent=2))
     return fn
 
@@ -397,6 +415,13 @@ def main():
     parser.add_argument("--subnet")
     parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
     parser.add_argument("--accelerator", choices=("L4", "A100", "T4"), default="A100")
+    parser.add_argument(
+        "--deepvariant-max-partitions",
+        type=int,
+        choices=(2, 4),
+        default=4,
+        help="Limit simultaneous DeepVariant processes while keeping all GPUs assigned.",
+    )
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
     parser.add_argument("--fixture-receipt", type=Path)

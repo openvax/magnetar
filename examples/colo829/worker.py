@@ -331,14 +331,47 @@ def fusions(out, cpus):
         raise RuntimeError("Missing pbfusion groups")
 
 
+HOST_RESERVE_GIB = 64
+PARTITION_BUDGET_GIB = 128
+
+
 def caller_memory_gib(tool, host_gib):
-    # Reserve space for the OS, Docker, runplz and the other worker processes.
-    if host_gib < 374:
-        raise ValueError("This COLO829 caller profile requires at least 374 GiB of host RAM")
-    return host_gib - 64 if tool == "deepvariant" else 310
+    """Reserve host RAM outside the shared container for this benchmark."""
+    available = host_gib - HOST_RESERVE_GIB
+    if tool == "deepvariant":
+        minimum = 2 * PARTITION_BUDGET_GIB
+    elif tool == "deepsomatic":
+        # The smallest supported worker is the 340 GiB A2. On T4 the
+        # single process peaked at 236.13 GiB including charged file cache.
+        minimum = 276
+    else:
+        raise ValueError(tool)
+    if available < minimum:
+        raise ValueError(f"{tool} requires at least {minimum + HOST_RESERVE_GIB} GiB of host RAM")
+    return available if tool == "deepvariant" else min(310, available)
 
 
-def pbrun(tool, n, tiny=False, *, host_gib=None):
+def caller_plan(tool, n, host_gib, max_partitions=4):
+    """Use the same memory and GPU allocation at plan time and on the worker."""
+    if n not in (4, 8) or max_partitions not in (2, 4):
+        raise ValueError("Unsupported COLO829 caller shape or partition count")
+    limit = caller_memory_gib(tool, host_gib)
+    partitions = 1
+    if tool == "deepvariant":
+        partitions = min(max_partitions, 4 if limit >= 4 * PARTITION_BUDGET_GIB else 2)
+    return {
+        "tool": tool,
+        "host_gib": host_gib,
+        "container_gib": limit,
+        "outside_container_gib": host_gib - limit,
+        "partitions": partitions,
+        "gpus_per_partition": n // partitions,
+        # Reservations, not predicted usage. Two partitions are uncalibrated.
+        "budget_gib": PARTITION_BUDGET_GIB * partitions if tool == "deepvariant" else limit,
+    }
+
+
+def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=4):
     cmd = [
         "pbrun",
         tool,
@@ -356,13 +389,10 @@ def pbrun(tool, n, tiny=False, *, host_gib=None):
     if tool == "deepvariant":
         cmd += ["--in-bam", "normal.bam", "--out-variants", "germline.vcf"]
         if not tiny:
-            if host_gib is None or n not in (4, 8):
-                raise ValueError("Missing or unsupported COLO829 DeepVariant worker shape")
-            limit = caller_memory_gib(tool, host_gib)
-            # The four partition processes share one cgroup. Budget 128 GiB
-            # per partition and keep every GPU assigned to exactly one.
-            partitions = 4 if limit >= 4 * 128 else 2
-            cmd += ["--run-partition", "--gpu-num-per-partition", str(n // partitions)]
+            if host_gib is None:
+                raise ValueError("Missing COLO829 DeepVariant worker shape")
+            plan = caller_plan(tool, n, host_gib, max_partitions)
+            cmd += ["--run-partition", "--gpu-num-per-partition", str(plan["gpus_per_partition"])]
     elif tool == "deepsomatic":
         cmd += ["--in-tumor-bam", "tumor.bam", "--in-normal-bam", "normal.bam", "--out-variants", "somatic.vcf.gz"]
         for chrom in ["1"] if tiny else [*range(1, 23), "X", "Y"]:
@@ -436,10 +466,11 @@ def run_caller(argv, out):
             raise subprocess.CalledProcessError(process.returncode, argv)
 
 
-def call(role, n, out, tiny, host_gib):
+def call(role, n, out, tiny, host_gib, max_partitions=4):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
-    cmd = pbrun(tool, n, tiny, host_gib=host_gib)
-    limit = caller_memory_gib(tool, host_gib)
+    plan = caller_plan(tool, n, host_gib, max_partitions)
+    cmd = pbrun(tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions)
+    limit = plan["container_gib"]
     docker = [
         "sudo",
         "docker",
@@ -456,7 +487,7 @@ def call(role, n, out, tiny, host_gib):
         IMAGE,
     ]
     (out / (tool + ".argv.json")).write_text(json.dumps(cmd))
-    (out / "caller-limits.json").write_text(json.dumps({"host_gib": host_gib, "container_gib": limit}))
+    (out / "caller-limits.json").write_text(json.dumps(plan))
     run_caller(docker + cmd, out)
     vcf = out / f"{role}.vcf.gz"
     opts = ["-f", "PASS"] if role == "somatic" else []
@@ -780,7 +811,7 @@ def execute(config, bindings):
             elif role == "phase":
                 count = phase(out, cpus)
             elif role in ("germline", "somatic"):
-                count = call(role, n, out, tiny, config["host_gib"])
+                count = call(role, n, out, tiny, config["host_gib"], config.get("max_partitions", 4))
             elif role == "rank":
                 count = rank(out)
             else:
