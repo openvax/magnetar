@@ -31,12 +31,13 @@ HERE = Path(__file__).resolve().parent
 SHAPES = {
     "c3-standard-176": (176, 704, None, 0, 8.88),
     # Include the four attached T4s ($0.35 per GPU-hour).
+    "n1-highmem-32": (32, 208, "T4", 2, 2.60),
     "n1-highmem-64": (64, 416, "T4", 4, 5.19),
     "n1-highmem-96": (96, 624, "T4", 4, 7.08),
     "n2-standard-64": (64, 256, None, 0, 3.11),
     "a2-highgpu-4g": (48, 340, "A100", 4, 14.70),
     "g2-standard-96": (96, 384, "L4", 8, 8.01),
-    "g2-standard-48": (48, 192, "L4", 4, 4.01),
+    "g2-standard-24": (24, 96, "L4", 2, 2.01),
 }
 ALIGN = ("normal", "tumor", "rna")
 READS = {role: [role + ".bam", role + ".bam.bai"] for role in ALIGN}
@@ -83,7 +84,8 @@ def allocations(accelerator):
         "germline": ("n1-highmem-96" if t4 else "g2-standard-96", 110),
         "somatic": (gpu, 240 if t4 else 210),
         "phase": (cpu, 110),
-        "rank": ("n1-highmem-64" if t4 else "g2-standard-48", 155),
+        # The two concurrent HLA conditions each use exactly one CUDA device.
+        "rank": ("n1-highmem-32" if t4 else "g2-standard-24", 155),
         "probe": (gpu, 25),
         "verify": ("n2-standard-64", 15),
     }

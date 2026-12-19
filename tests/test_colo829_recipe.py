@@ -81,8 +81,12 @@ def test_realization_without_submission(tmp_path):
             else:
                 assert target == f"gs://example/results/demo/{s.stage_id}"
             plan = json.loads((root / (s.stage_id + ".plan.json")).read_text())
+            if s.stage_id == "rank":
+                assert s.resources.min_gpus == 2
+                assert all(candidate["gpu_count"] == 2 for candidate in plan["candidates"])
             if gpu == "T4" and s.resources.gpu:
-                assert plan["candidates"][0]["accelerator"] == "type=nvidia-tesla-t4,count=4"
+                count = 2 if s.stage_id == "rank" else 4
+                assert plan["candidates"][0]["accelerator"] == f"type=nvidia-tesla-t4,count={count}"
             assert plan["worker"]["lifetime"]["termination_action"] == "DELETE"
             assert plan["candidates"][0]["machine"] == s.params["shape"]
 
