@@ -230,7 +230,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship only the package, the checked-in recipe and public fixture data.
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    for name in ("worker.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
+    for name in ("worker.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
     deps = ["runplz==5.6.0"]
     if stream_reads:

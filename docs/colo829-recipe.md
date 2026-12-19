@@ -123,3 +123,17 @@ worker has a four-hour limit including setup and delivery. The guard
 charges separately attached GPUs at [$0.35 per card-hour](https://cloud.google.com/compute/gpus-pricing?hl=en).
 Use this option to measure the workflow when A2 and G2 are unavailable.
 The v7 T4 somatic call alone exceeded the one-hour target.
+
+### Check fusion input separately
+
+Minimap2 can write compact CIGARs in supplementary alignment (SA) tags
+even with `--eqx`. During a COLO829 run, pbfusion 0.6.0 reported panics
+on these tags and still wrote a BED. The benchmark now checks for panics
+as well as the process exit status. For fusion detection only, it
+reconstructs each supplementary CIGAR from reciprocal records for that
+read and read group, checking reference, position, orientation, MAPQ and
+edit distance. A missing or ambiguous match excludes the whole group
+from the fusion copy. Review `fusion-input.json` for these exclusions.
+Ranking and expression still use the original alignment. Compare calls
+to [the upstream pbmm2 Iso-Seq workflow](https://github.com/PacificBiosciences/pbfusion)
+before interpreting a difference as biological.
