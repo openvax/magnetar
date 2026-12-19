@@ -14,6 +14,8 @@ Rather than dumping raw MultiQC HTML, `magnetar sleuth` produces a concise, high
    - `lcl` (e.g. `COLO829BL`): flags expected clonal B-cell IgH/IgK/IgL V(D)J deletions and EBV reads in the matched normal so they are not miscalled as somatic SVs.
    - `ffpe`: highlights expected C>T/G>A deamination and short-fragment bias.
 
+See [purity and clonality](clonality.md) for the limits of VCF sharing and the measurements needed to estimate cancer-cell fraction.
+
 ## Gene Lists via `pirlygenes`
 
 When [`pirlygenes`](https://github.com/pirl-unc/pirlygenes) is installed, `magnetar sleuth` dynamically loads all curated gene panels from `pirlygenes` (recording exact per-panel provenance in `gene_list_metadata.panel_sources`):

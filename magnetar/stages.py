@@ -379,7 +379,7 @@ class CopyNumberPurityPurple(Stage):
     stage_id: str = "cn_purity_purple"
     tool: str = "purple"
     category: str = "cn_purity"
-    summary: str = "Clinical-grade allele-specific copy number, tumor purity, ploidy, and clonality estimation feeding shared purity_evidence.v1 and Vaxrank."
+    summary: str = "Intended AMBER, COBALT and PURPLE analysis of matched DNA for allele-specific copy number, purity and ploidy. The generated workflow still needs per-specimen validation."
     modalities: tuple[str, ...] = ("illumina_wgs", "pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "Java"
     container: str = TOOL_CONTAINER_IMAGES["purple"]
@@ -678,7 +678,7 @@ class HolisticSleuth(Stage):
     stage_id: str = "holistic_sleuth"
     tool: str = "magnetar-sleuth+pirlygenes"
     category: str = "qc_sleuth"
-    summary: str = "Checks sample swaps across multiple normals/tumors, short-vs-long concordance, truncal vs branch multi-site/timepoint clonality, pirlygenes cancer-type priors, coding drivers/immune escape, and bulk TME deconvolution (with optional Trufflepig integration)."
+    summary: str = "Checks sample swaps across multiple normals/tumors, short-vs-long concordance, shared VCF detections across sites and timepoints, pirlygenes cancer-type priors, coding drivers/immune escape, and bulk TME deconvolution (with optional Trufflepig integration)."
     modalities: tuple[str, ...] = ("all",)
     implementation: str = "Python + pirlygenes"
     container: str = "python:3.12-slim"
