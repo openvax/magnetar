@@ -363,6 +363,10 @@ def test_cell_line_sleuth_and_truth_set_benchmarking_cli(tmp_path, capsys):
         gene_expression_tsv=expr_pure,
     )
     assert any(f.code == "CELL_LINE_PURE_PROFILE" for f in rep_cell.findings)
+    scores = rep_cell.rna_sleuthing["expression_sleuthing"]["microenvironment"]
+    assert scores["score_method"] == "mean_top_k_log2_tpm_plus_one"
+    assert scores["max_markers"] == 6 and scores["cell_line_warning_threshold"] == 2.5
+    assert "purity ~1.0" not in rep_cell.render_markdown()
     assert any(f.code == "CANCER_TYPE_CONFIRMED" for f in rep_cell.findings)
 
     # 2. SNV + SV truth-set benchmarking (with high-confidence BED filter)

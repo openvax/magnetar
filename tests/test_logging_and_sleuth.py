@@ -168,7 +168,8 @@ def test_multisite_clonal_sharing_drivers_and_immune_escape(tmp_path):
     assert summary["truncal_count"] == 2
     assert summary["private_count"] == 2
     assert any(d["gene"] == "BRAF" and d["clonality"] == "truncal" and d["hotspot"] == "BRAF p.V600E" for d in summary["drivers_detected"])
-    assert any(f.code == "TRUNCAL_CLONE_CONFIRMED" for f in findings)
+    assert summary["sharing_assessed"]
+    assert any(f.code == "SITE_CALL_OVERLAP" for f in findings)
     assert any(f.code == "EXPECTED_DRIVERS_PRESENT" and "BRAF" in f.summary for f in findings)
     assert any(f.code == "IMMUNE_ESCAPE_DRIVER_MUTATED" and "B2M" in f.summary for f in findings)
 
@@ -447,3 +448,26 @@ def test_sleuth_filters_intronic_ann_passengers_and_maps_ensg_tpm_and_lineage_fa
     assert not any(f.code == "IMMUNE_ESCAPE_DRIVER_MUTATED" for f in rep.findings)
     drv_genes = [d["gene"] for d in rep.multisite_clonality["drivers_detected"]]
     assert drv_genes == ["BRAF", "CDKN2A"]
+
+def test_sleuth_requires_multiple_sites_with_calls_for_overlap(tmp_path):
+    path = tmp_path / "one.vcf"
+    header = _lines("##fileformat=VCFv4.2", "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO")
+    path.write_text(header + "chr7\t140753336\t.\tA\tT\t.\tPASS\tGENE=BRAF\n")
+    for report in (
+        run_holistic_sleuth(site_vcfs={"first": path}),
+        run_holistic_sleuth(assay_somatic_vcfs={"short": path, "long": path}),
+    ):
+        assert report.to_dict()["schema"] == "magnetar.sleuth_report.v2"
+        summary = report.multisite_clonality
+        assert summary["total_unique_mutations"] == 1
+        assert not summary["sharing_assessed"]
+        for key in ("truncal_count", "branch_count", "private_count", "truncal_fraction"):
+            assert summary[key] is None
+        assert summary["drivers_detected"][0]["clonality"] == "detected"
+        md = report.render_markdown()
+        assert "Cross-site sharing was not assessed" in md
+        assert "BRAF" in md and "truncal" not in md.lower()
+    path.write_text(header)
+    summary, findings = analyze_multisite_clonality({"first": path, "second": path})
+    assert not summary["sharing_assessed"]
+    assert not any(f.code == "SITE_CALL_OVERLAP" for f in findings)
