@@ -1,10 +1,11 @@
 # COLO829 on separate runplz workers
 
-**4 h 42 min 06 s** elapsed between the first input fetch and the
-driver confirming verified delivery of both rankings. The complete
+The December 18 run took **4 h 42 min 06 s** from first fetch to
+verified delivery of both rankings. The complete
 local audit finished at 4 h 40 min 35 s and the final publication receipt
 was timestamped at 4 h 40 min 49 s. From submission through confirmation
-the run took 4 h 44 min 40 s. It missed the one-hour target.
+the run took 4 h 44 min 40 s. The [December 19 run](#second-run) took
+4 h 37 min 58 s from first fetch to delivery. Both missed the one-hour target.
 
 Both HLA conditions reproduced **all 209 candidate windows in order**
 from v7. The cell-line QC verdict changed to WARN. A column-specific
@@ -186,3 +187,67 @@ After checking all 109 object versions and sizes, we removed the
 temporary alignments and indexes, including the backup pair. We
 rechecked the remaining 101 objects and verified that no benchmark
 VM or disk remained. The result prefix contains 1.33 GB.
+
+## Second run
+
+On December 19 the same 34,450,560 primary reads took **4 h 37 min 58 s**
+from first fetch to driver confirmation, including capacity delays and a
+DeepVariant retry. The two dates used the same worker shapes. No A100 or
+L4 placement succeeded on either date.
+
+Work runs from worker readiness to local output, including postprocessing.
+Elapsed runs from successful submission to driver confirmation, including
+setup, staging, verification and teardown. Overlapping rows cannot be summed.
+All durations below use hours, minutes and seconds.
+
+| Stage | Machine | Dec 18 work | Dec 19 work | Dec 19 elapsed |
+|---|---|---:|---:|---:|
+| Normal alignment and QC | c3-standard-176 | 0:31:18 | 0:34:25 | 0:51:09 |
+| Tumor alignment and QC | c3-standard-176 | 0:29:59 | 0:32:04 | 0:48:40 |
+| Kinnex RNA, expression and fusions | n2-standard-64 | 1:23:11 | 1:22:29 | 1:29:53 |
+| DeepVariant and VCF checks | n1-highmem-96, 4 T4 | 0:33:40 | 0:32:46 | 0:43:41 |
+| DeepSomatic and VCF checks | n1-highmem-64, 4 T4 | 2:19:53 | 2:19:32 | 2:38:28 |
+| HiPhase and Severus | c3-standard-176 | 0:38:11 | 0:37:39 | 0:48:27 |
+| Both rankings and audit | n1-highmem-32, 2 T4 | 0:46:06 | 0:45:55 | 1:03:00 |
+
+The second run streamed inputs. The first needed a separate fusion correction.
+Differences in placement delays and recovery also affect these times.
+The full second run cost an estimated $54.04 for compute and disks, including
+the probe and the failed attempt. Both dates produced identical germline
+and somatic VCF records after headers and matched all 209 ranked candidates
+and scores in both conditions.
+
+The December 19 Parabricks 4.6.0-1 commands alone took 32 min 32 s
+for DeepVariant and 2 h 19 min 24 s for DeepSomatic. Container memory
+peaked at 318.93 GiB and 236.13 GiB respectively. On the first attempt
+three DeepVariant processes received SIGKILL under a 310 GiB cap. No
+kernel OOM record was available. The retry used the same alignment, image,
+arguments and machine type with a 560 GiB cap. It recorded no OOM kills.
+Sampled anonymous memory alone reached 316.94 GiB. See the
+[caller memory settings](colo829-recipe.md#inspect-caller-memory).
+
+### Timing across different machines
+
+The largest observed difference was in Kinnex RNA. The
+[v7 measurements](benchmarks.md)
+used a 176-vCPU C3 with local SSDs for all alignments. The December 19
+run used separate workers with persistent SSDs. Times below end with
+the indexed coordinate BAM, before QC and expression analysis.
+
+| Work | v7 machine | v7 time | December 19 machine | December 19 time |
+|---|---|---:|---|---:|
+| Normal WGS | c3-standard-176-lssd | 33m 15s | c3-standard-176 | 32m 43s |
+| Tumor WGS | c3-standard-176-lssd | 32m 10s | c3-standard-176 | 30m 27s |
+| Kinnex RNA | c3-standard-176-lssd | 24m 05s | n2-standard-64 | 1h 08m 25s |
+
+The v7 workers used local reads and prepared reference indexes. The
+December 19 intervals start at minimap2 index creation and include
+streaming the reads. The earlier RNA worker also collated reads while
+mapping. These are observations of two configurations. They cannot
+isolate CPU, disk or streaming effects.
+
+Ranking took 45m 50s for the slower of two concurrent v7 passes on
+n1-highmem-96 with four T4s, of which two were used for scoring. On
+n1-highmem-32 with two T4s, both passes and the audit took 45m 55s
+on December 19. Versions and audit scope differed. The smaller worker
+reproduced all 209 candidate windows in order in both conditions.

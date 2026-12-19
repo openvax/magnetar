@@ -159,13 +159,36 @@ before interpreting a difference as biological.
 
 ### Inspect caller memory
 
-The DeepVariant partitions share one Docker memory limit. On the 624 GiB
-four-T4 worker the benchmark reserves 64 GiB for the host and allocates
-560 GiB to the four partitions. A run with a fixed 310 GiB limit lost three
-partitions to SIGKILL. No kernel OOM record was available to establish why.
-On the 384 GiB eight-L4 worker the benchmark uses two partitions of four
-GPUs under a 320 GiB cap. This budgets at least 128 GiB per process as a
-planning assumption. DeepSomatic remains a single process with a 310 GiB cap.
+Read the `caller` object in `germline.plan.json` and `somatic.plan.json`
+before submission. Each plan leaves at least 64 GiB outside Docker.
+All caller processes share the same container limit. The DeepVariant
+planning budget is 128 GiB per concurrent process. DeepSomatic runs
+as one process with a cap of 310 GiB or the available memory, whichever
+is smaller. The 340 GiB A100 host therefore allows 276 GiB.
+
+| Tool | Machine | GPUs | Processes × GPUs each | Container limit | Observed peak |
+|---|---|---|---|---:|---:|
+| DeepVariant | n1-highmem-96 | T4 | 4 × 1 | 560 GiB | 318.93 GiB |
+| DeepVariant | g2-standard-96 | L4 | 2 × 4 | 320 GiB | Unknown |
+| DeepSomatic | n1-highmem-64 | T4 | 1 × 4 | 310 GiB | 236.13 GiB |
+| DeepSomatic | g2-standard-96 | L4 | 1 × 8 | 310 GiB | Unknown |
+| DeepSomatic | a2-highgpu-4g | A100 | 1 × 4 | 276 GiB | Unknown |
+
+The [December 19 measurements](colo829-rerun.md#second-run) apply to
+these PacBio inputs and Parabricks 4.6.0-1. The plan reports
+`prior_peak_gib` only for a measured image, stage, machine and partition
+count. A null value means the combination still needs measurement.
+`budget_gib` describes the planning allowance. It cannot predict peak RAM
+on another sample.
+
+For a lower-concurrency experiment add `--deepvariant-max-partitions 2`
+to both `plan` and `full`. On four T4s this changes
+[`--gpu-num-per-partition`](https://docs.nvidia.com/clara/parabricks/tool-reference/tools/deepvariant)
+from one to two. The two processes still share the 560 GiB limit. This
+preserves the GPU count, PacBio mode, read limits and reference. Measure
+time and memory and compare all VCF records after headers before adopting
+a new default. Neither memory savings nor speedup has been measured for
+that configuration.
 
 Check `caller-limits.json` for the configured limits and `caller-memory.jsonl`
 for cgroup v2 samples taken every two seconds. Memory values are bytes.

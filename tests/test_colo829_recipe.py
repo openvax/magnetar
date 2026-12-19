@@ -82,6 +82,21 @@ def test_realization_without_submission(tmp_path):
             else:
                 assert target == f"gs://example/results/demo/{s.stage_id}"
             plan = json.loads((root / (s.stage_id + ".plan.json")).read_text())
+            if s.stage_id in ("germline", "somatic"):
+                caller = plan["caller"]
+                assert caller["partitions"] * caller["gpus_per_partition"] == s.resources.min_gpus
+                assert caller["host_gib"] == s.resources.min_memory_gb
+                assert caller["container_gib"] + caller["outside_container_gib"] == caller["host_gib"]
+                assert caller["outside_container_gib"] >= 64
+                assert caller["budget_gib"] <= caller["container_gib"]
+                assert caller["image"] == worker.IMAGE
+                if gpu == "T4":
+                    assert caller["prior_peak_gib"] == (318.93 if s.stage_id == "germline" else 236.13)
+                else:
+                    assert caller["prior_peak_gib"] is None
+                if gpu == "A100" and s.stage_id == "somatic":
+                    assert caller["container_gib"] == 276
+                    assert caller["partitions"] == 1
             if s.stage_id == "rank":
                 assert s.resources.min_gpus == 2
                 assert all(candidate["gpu_count"] == 2 for candidate in plan["candidates"])
@@ -291,6 +306,41 @@ def test_caller_limits_and_partitions():
         worker.pbrun("deepvariant", 4, host_gib=192)
     with pytest.raises(ValueError, match="shape"):
         worker.pbrun("deepvariant", 4)
+
+
+def test_caller_memory_boundaries_and_concurrency():
+    for host, partitions in ((320, 2), (575, 2), (576, 4), (624, 4)):
+        assert worker.caller_plan("deepvariant", 4, host)["partitions"] == partitions
+    for tool, host in (("deepvariant", 319), ("deepsomatic", 339)):
+        with pytest.raises(ValueError, match="host RAM"):
+            worker.caller_plan(tool, 4, host)
+    for n, count in ((2, 2), (4, 3), (8, 0)):
+        with pytest.raises(ValueError, match="shape"):
+            worker.caller_plan("deepvariant", n, 624, count)
+    a = worker.pbrun("deepvariant", 4, host_gib=624)
+    b = worker.pbrun("deepvariant", 4, host_gib=624, max_partitions=2)
+    assert a[:-1] == b[:-1] and a[-2:] == ["--gpu-num-per-partition", "1"] and b[-1] == "2"
+    assert worker.caller_plan("deepvariant", 4, 624, 2)["budget_gib"] == 256
+
+
+def test_t4_lower_concurrency_plan(tmp_path):
+    pytest.importorskip("runplz", minversion="5.9.0")
+    from examples.colo829 import benchmark as b
+
+    args = Namespace(
+        mode="plan", project="example", subnet="example", storage="gs://example/results",
+        zone="us-east1-d", accelerator="T4", deepvariant_max_partitions=2,
+    )
+    spec = b.build(tmp_path, ("normal", "germline"), args, {"run_id": "demo"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    plans = b.handoffs(stages, spec, args)
+    b.prepare_code(tmp_path / "code")
+    data = {"ref": {"uri": "gs://example/data", "version": "123", "size": 19}}
+    b.bind(tmp_path / "code", spec, spec.stage_map()["germline"], args, data, plans)
+    caller = json.loads((tmp_path / "germline.plan.json").read_text())["caller"]
+    assert (caller["partitions"], caller["gpus_per_partition"]) == (2, 2)
+    assert caller["prior_peak_gib"] is None
+    assert "'max_partitions': 2" in (tmp_path / "code/job_germline.py").read_text()
 
 
 def test_container_memory_sample(tmp_path):
