@@ -68,7 +68,12 @@ each parent. Set `max_workers` in the site profile or pass `--max-workers`
 to `workflow build` to limit concurrent calls (default 8). This limit counts
 shards individually. Quotas and worker reuse are separate backend concerns.
 The displayed waves describe the graph, without imposing runtime barriers.
-After failure the driver drains outstanding calls and stops new submissions. The [COLO829 benchmark](benchmarks.md) used custom
+After a failure the driver stops submitting work and waits for outstanding
+calls. Each sibling still goes through its normal delivery checks before
+the dashboard shows it as completed. Failed workflows preserve temporary
+files for recovery. They never start a dependent job during this wait.
+
+The [COLO829 benchmark](benchmarks.md) used custom
 workers, so its allocation pattern does not describe the generated driver.
 
 A reusable [runtime profile](dsl.md#decoupled-cluster--cloud-runtimeprofile-yaml)

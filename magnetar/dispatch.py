@@ -119,11 +119,13 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
     waiting = set()
     stalled_since = None
 
-    def collect(handle, token):
+    def collect(key, shard, handle, token):
         # Keep an uncertain launch reserved for explicit reconciliation after failure.
         result = handle.result()
         if quota is not None and token is not None:
             quota.release(token)
+        if handoff:
+            handoff.commit(key, shard, handle)
         return result
 
     try:
@@ -185,9 +187,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                 key, shard, handle, token = item
                 active.remove(item)
                 try:
-                    receipt = collect(handle, token)
-                    if handoff:
-                        handoff.commit(key, shard, handle)
+                    receipt = collect(key, shard, handle, token)
                 except BaseException:
                     emit(key, shard, "failed", None)
                     raise
@@ -210,11 +210,21 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
             raise ValueError("Unresolved workflow dependencies")
     finally:
         # A failed branch must not leave billable sibling calls unobserved.
-        for key, shard, handle, token in active:
+        while active:
+            # Preserve verified deliveries in completion order, even if an earlier
+            # submission takes hours. A broken status poll must not mask the first error.
+            index = 0
+            if len(active) > 1:
+                with suppress(Exception):
+                    index = next((i for i, job in enumerate(active) if job[2].done()), None)
+                if index is None:
+                    time.sleep(0.05)
+                    continue
+            key, shard, handle, token = active.pop(index)
             receipt = None
             state = "failed"
             with suppress(Exception):
-                receipt = collect(handle, token)
+                receipt = collect(key, shard, handle, token)
                 state = "completed"
             with suppress(Exception):
                 emit(key, shard, state, receipt)
