@@ -17,8 +17,8 @@ def test_somatic_avoids_oom_partition_and_covers_whole_genome():
     assert [cmd[i + 1] for i, t in enumerate(cmd) if t == "-L"] == [f"chr{x}" for x in [*range(1, 23), "X", "Y"]]
     assert cmd[cmd.index("--in-tumor-bam") + 1] == "tumor.bam"
     assert cmd[cmd.index("--in-normal-bam") + 1] == "normal.bam"
-    normal = worker.pbrun("deepvariant", 8)
-    assert normal[normal.index("--gpu-num-per-partition") + 1] == "2"
+    normal = worker.pbrun("deepvariant", 8, host_gib=384)
+    assert normal[normal.index("--gpu-num-per-partition") + 1] == "4"
     assert "normal.bam" in normal and "tumor.bam" not in normal
 
 
@@ -278,3 +278,45 @@ def test_replaced_bam_during_preflight(monkeypatch):
     )
     with pytest.raises(ValueError, match="generation changed"):
         b.verify_sources("example", "gs://example/results")
+
+
+def test_caller_limits_and_partitions():
+    assert worker.caller_memory_gib("deepsomatic", 416) == 310
+    for devices, host, limit, per_partition in ((4, 624, 560, 1), (8, 384, 320, 4)):
+        assert worker.caller_memory_gib("deepvariant", host) == limit
+        cmd = worker.pbrun("deepvariant", devices, host_gib=host)
+        assert int(cmd[cmd.index("--gpu-num-per-partition") + 1]) == per_partition
+        assert devices % per_partition == 0 and devices // per_partition * 128 <= limit
+    with pytest.raises(ValueError, match="host RAM"):
+        worker.pbrun("deepvariant", 4, host_gib=192)
+    with pytest.raises(ValueError, match="shape"):
+        worker.pbrun("deepvariant", 4)
+
+
+def test_container_memory_sample(tmp_path):
+    assert worker.memory_sample(tmp_path) is None
+    for name, value in {
+        "current": "123", "peak": "500", "max": "512",
+        "stat": "anon 91\nfile 32\n", "events": "oom 3\noom_kill 2\n",
+    }.items():
+        (tmp_path / ("memory." + name)).write_text(value)
+    assert worker.memory_sample(tmp_path) == {
+        "current": 123, "peak": 500, "limit": 512, "anon": 91, "file": 32, "oom": 3, "oom_kill": 2,
+    }
+    (tmp_path / "memory.max").write_text("max")
+    assert worker.memory_sample(tmp_path) is None
+
+
+@pytest.mark.parametrize("code", [0, 9])
+def test_memory_monitor_preserves_caller_exit(tmp_path, monkeypatch, code):
+    import subprocess
+
+    monkeypatch.chdir(tmp_path)
+    command = ["bash", "-c", 'test "$0" = --cidfile && test "$1" = "$PWD/caller.cid" || exit 3\nexit ' + str(code)]
+    if code:
+        with pytest.raises(subprocess.CalledProcessError) as err:
+            worker.run_caller(command, tmp_path)
+        assert err.value.returncode == code
+    else:
+        worker.run_caller(command, tmp_path)
+    assert (tmp_path / "caller-memory.jsonl").is_file()
