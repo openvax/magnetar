@@ -17,7 +17,7 @@ high-signal scientific sanity checks across a patient's full sample set:
 
 1. **Sample-swap & tumor-in-normal (TiN) checks** across DNA/RNA/long/short-read VCFs.
 2. **Cross-platform & replicate somatic agreement** (short-read vs long-read, WES vs WGS).
-3. **Multi-site / multi-timepoint clonal sharing** (truncal vs branch/private variants,
+3. **Multi-site / multi-timepoint call sharing** (presence in submitted VCFs,
    canonical cancer drivers, and immune-escape ``B2M``/``JAK1``/``JAK2``/``HLA-*`` alerts).
 4. **Bulk RNA lineage sleuthing, organ contamination, MHC/APM health & Trufflepig
    deconvolution / cancer-type matching** (explicitly de-emphasizing therapy recommendations).
@@ -49,7 +49,9 @@ from .consensus import (
 logger = logging.getLogger(__name__)
 _PIRLYGENES_LOOKUP_ERRORS = (AttributeError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError)
 
-SLEUTH_REPORT_SCHEMA = "magnetar.sleuth_report.v1"
+SLEUTH_REPORT_SCHEMA = "magnetar.sleuth_report.v2"
+_PANEL_TOP_K = 6
+_CELL_LINE_CUTOFF = 2.5
 
 # Curated canonical cancer lineage expression marker panels (gene symbols)
 LINEAGE_MARKER_PANELS: dict[str, tuple[str, ...]] = {
@@ -774,7 +776,7 @@ def analyze_multisite_clonality(
     annotated_cancer_type: str | None = None,
     gene_panels: SleuthGenePanels | None = None,
 ) -> tuple[dict[str, Any], list[SleuthFinding]]:
-    """Identify truncal/shared clonal mutations, drivers, and immune-escape events across sites/timepoints."""
+    """Summarize observed call overlap, drivers, and immune-escape events across sites/timepoints."""
     panels = gene_panels or load_sleuth_gene_panels()
     by_site: dict[str, dict[tuple[str, int, str, str], dict[str, Any]]] = {}
     for label, path in site_vcfs.items():
@@ -794,6 +796,7 @@ def analyze_multisite_clonality(
             if k not in meta_by_key or (meta_by_key[k]["gene"] is None and meta["gene"] is not None):
                 meta_by_key[k] = meta
 
+    assessed = n_sites >= 2 and bool(presence)
     truncal_keys = [k for k, sl in presence.items() if len(sl) == n_sites]
     branch_keys = [k for k, sl in presence.items() if 1 < len(sl) < n_sites]
     private_keys = [k for k, sl in presence.items() if len(sl) == 1]
@@ -811,7 +814,11 @@ def analyze_multisite_clonality(
                 "gene": gene,
                 "hotspot": meta.get("hotspot"),
                 "variant": f"{k[0]}:{k[1]}:{k[2]}>{k[3]}",
-                "clonality": "truncal" if len(sl) == n_sites else ("shared_branch" if len(sl) > 1 else "private"),
+                "clonality": (
+                    "detected" if not assessed else
+                    "truncal" if len(sl) == n_sites else
+                    "shared_branch" if len(sl) > 1 else "private"
+                ),
                 "sites": sl,
                 "vafs": vafs,
             }
@@ -820,14 +827,14 @@ def analyze_multisite_clonality(
                 immune_escape_hits.append(entry)
 
     findings: list[SleuthFinding] = []
-    if n_sites >= 2:
+    if assessed:
         if truncal_frac < 0.15 and total_unique >= 5:
             findings.append(
                 SleuthFinding(
                     severity="ALERT",
                     category="multisite_clonality",
                     code="LOW_TRUNCAL_SHARING",
-                    summary=f"Very low truncal mutation sharing across {', '.join(sites)} ({len(truncal_keys)}/{total_unique}, {truncal_frac:.1%}).",
+                    summary=f"Very low call overlap across {', '.join(sites)} ({len(truncal_keys)}/{total_unique}, {truncal_frac:.1%}).",
                     detail="Samples may represent independent primaries, extreme purity/coverage dropout, or a mislabeled sample.",
                 )
             )
@@ -836,8 +843,8 @@ def analyze_multisite_clonality(
                 SleuthFinding(
                     severity="PASS",
                     category="multisite_clonality",
-                    code="TRUNCAL_CLONE_CONFIRMED",
-                    summary=f"Identified {len(truncal_keys)} truncal clonal mutation(s) shared across all {n_sites} sites/timepoints ({truncal_frac:.1%} of {total_unique} unique calls).",
+                    code="SITE_CALL_OVERLAP",
+                    summary=f"Observed {len(truncal_keys)} calls in all {n_sites} site or timepoint VCFs ({truncal_frac:.1%} of {total_unique} unique calls).",
                 )
             )
 
@@ -872,10 +879,11 @@ def analyze_multisite_clonality(
         "sites": sites,
         "per_site_counts": {s: len(by_site[s]) for s in sites},
         "total_unique_mutations": total_unique,
-        "truncal_count": len(truncal_keys),
-        "branch_count": len(branch_keys),
-        "private_count": len(private_keys),
-        "truncal_fraction": truncal_frac,
+        "sharing_assessed": assessed,
+        "truncal_count": len(truncal_keys) if assessed else None,
+        "branch_count": len(branch_keys) if assessed else None,
+        "private_count": len(private_keys) if assessed else None,
+        "truncal_fraction": truncal_frac if assessed else None,
         "drivers_detected": drivers_found,
         "immune_escape_hits": immune_escape_hits,
     }
@@ -1021,7 +1029,7 @@ def _panel_log2_score(sym_tpm: Mapping[str, float], markers: tuple[str, ...]) ->
         return 0.0, {}
     # Score top-min(6, len(markers)) expressed panel members so large pirlygenes panels (20-50 genes)
     # stay on the same log2(TPM+1) scale as focused 5-6 gene fallback panels.
-    k = min(len(markers), 6)
+    k = min(len(markers), _PANEL_TOP_K)
     top_vals = sorted(present.values(), reverse=True)[:k]
     score = sum(math.log2(max(0.0, v) + 1.0) for v in top_vals) / k
     return round(score, 3), present
@@ -1081,6 +1089,9 @@ def sleuth_bulk_rna(
                 for ct, info in ranked[:4]
             ],
             "microenvironment": {
+                "score_method": "mean_top_k_log2_tpm_plus_one",
+                "max_markers": _PANEL_TOP_K,
+                "cell_line_warning_threshold": _CELL_LINE_CUTOFF if spec_type == "cell_line" else None,
                 "immune_log2_score": imm_sc,
                 "immune_markers": imm_hits,
                 "stromal_log2_score": str_sc,
@@ -1119,17 +1130,17 @@ def sleuth_bulk_rna(
                 )
             )
 
-        # Cell-line TME expectation check (e.g. COLO829 purity ~1.0, near-zero immune/stroma expected)
+        # Expression is a specimen QC screen. It cannot determine tumor purity.
         if spec_type == "cell_line":
-            if imm_sc < 2.5 and str_sc < 2.5:
+            if imm_sc < _CELL_LINE_CUTOFF and str_sc < _CELL_LINE_CUTOFF:
                 findings.append(
                     SleuthFinding(
                         severity="PASS",
                         category="specimen_context",
                         code="CELL_LINE_PURE_PROFILE",
                         summary=(
-                            f"Near-zero immune ({imm_sc:.2f}) and stromal ({str_sc:.2f}) TME expression "
-                            "matches expected pure cell-line profile (purity ~1.0)."
+                            f"Immune ({imm_sc:.2f}) and stromal ({str_sc:.2f}) marker scores are both "
+                            f"below the cell-line warning threshold of {_CELL_LINE_CUTOFF}."
                         ),
                     )
                 )
@@ -1140,10 +1151,10 @@ def sleuth_bulk_rna(
                         category="specimen_context",
                         code="CELL_LINE_UNEXPECTED_TME",
                         summary=(
-                            f"Unexpected immune ({imm_sc:.2f}) or stromal ({str_sc:.2f}) TME signal "
-                            "in a sample annotated as cell_line."
+                            f"At least one marker score meets the cell-line warning threshold of {_CELL_LINE_CUTOFF} "
+                            f"(immune {imm_sc:.2f}, stromal {str_sc:.2f})."
                         ),
-                        detail="Verify sample label (possible tissue biopsy swapped with cell line or feeder contamination).",
+                        detail="Check marker expression, panel version and sample labels. These scores alone cannot establish contamination.",
                     )
                 )
 
@@ -1280,13 +1291,25 @@ class HolisticSleuthReport:
         if self.multisite_clonality:
             mc = self.multisite_clonality
             lines.extend([
-                "## Multi-Site / Multi-Timepoint Clonal Architecture",
-                f"- Sites: `{', '.join(mc['sites'])}`",
-                f"- Truncal clonal mutations: **{mc['truncal_count']}** / {mc['total_unique_mutations']} (**{mc['truncal_fraction']:.1%}**), branch: **{mc['branch_count']}**, private: **{mc['private_count']}**",
+                "## Somatic calls and drivers",
+                f"- The supplied callsets contain **{mc['total_unique_mutations']}** distinct calls.",
             ])
+            if mc.get("sharing_assessed"):
+                lines.extend([
+                    f"- The comparison covers {', '.join(mc['sites'])}.",
+                    f"- **{mc['truncal_count']}** ({mc['truncal_fraction']:.1%}) occur in every site or timepoint VCF.",
+                    f"- **{mc['branch_count']}** occur in several but not all, and **{mc['private_count']}** in one.",
+                    "- Call overlap alone cannot establish clone prevalence or ancestry.",
+                ])
+            else:
+                lines.append("- Cross-site sharing was not assessed. It requires multiple sites and observed calls.")
             if mc.get("drivers_detected"):
-                drv_s = ", ".join(f"{d['gene']} ({d['clonality']})" for d in mc["drivers_detected"])
-                lines.append(f"- Drivers detected: {drv_s}")
+                labels = {"truncal": "all sites", "shared_branch": "several sites", "private": "one site"}
+                drivers = [
+                    f"{d['gene']} ({labels[d['clonality']]})" if d["clonality"] in labels else d["gene"]
+                    for d in mc["drivers_detected"]
+                ]
+                lines.append(f"- Detected drivers include {', '.join(drivers)}.")
             lines.append("")
 
         if self.rna_sleuthing:
@@ -1302,7 +1325,7 @@ class HolisticSleuthReport:
             if expr:
                 me = expr["microenvironment"]
                 lines.append(
-                    f"- Marker scores (log2 TPM): immune={me['immune_log2_score']:.2f}, "
+                    f"- Mean log2(TPM + 1) over up to {_PANEL_TOP_K} top markers per panel gives immune={me['immune_log2_score']:.2f}, "
                     f"stromal={me['stromal_log2_score']:.2f}, MHC-I/APM={me['apm_class_i_log2_score']:.2f}"
                 )
             lines.append("")
@@ -1425,10 +1448,11 @@ def run_holistic_sleuth(
             "sites": ["primary"],
             "per_site_counts": {"primary": len(merged_meta)},
             "total_unique_mutations": len(merged_meta),
-            "truncal_count": len(merged_meta),
-            "branch_count": 0,
-            "private_count": 0,
-            "truncal_fraction": 1.0 if merged_meta else 0.0,
+            "sharing_assessed": False,
+            "truncal_count": None,
+            "branch_count": None,
+            "private_count": None,
+            "truncal_fraction": None,
             "drivers_detected": drivers_found,
             "immune_escape_hits": immune_escape_hits,
         }
