@@ -331,7 +331,14 @@ def fusions(out, cpus):
         raise RuntimeError("Missing pbfusion groups")
 
 
-def pbrun(tool, n, tiny=False):
+def caller_memory_gib(tool, host_gib):
+    # Reserve space for the OS, Docker, runplz and the other worker processes.
+    if host_gib < 374:
+        raise ValueError("This COLO829 caller profile requires at least 374 GiB of host RAM")
+    return host_gib - 64 if tool == "deepvariant" else 310
+
+
+def pbrun(tool, n, tiny=False, *, host_gib=None):
     cmd = [
         "pbrun",
         tool,
@@ -349,7 +356,13 @@ def pbrun(tool, n, tiny=False):
     if tool == "deepvariant":
         cmd += ["--in-bam", "normal.bam", "--out-variants", "germline.vcf"]
         if not tiny:
-            cmd += ["--run-partition", "--gpu-num-per-partition", str(max(1, n // 4))]
+            if host_gib is None or n not in (4, 8):
+                raise ValueError("Missing or unsupported COLO829 DeepVariant worker shape")
+            limit = caller_memory_gib(tool, host_gib)
+            # The four partition processes share one cgroup. Budget 128 GiB
+            # per partition and keep every GPU assigned to exactly one.
+            partitions = 4 if limit >= 4 * 128 else 2
+            cmd += ["--run-partition", "--gpu-num-per-partition", str(n // partitions)]
     elif tool == "deepsomatic":
         cmd += ["--in-tumor-bam", "tumor.bam", "--in-normal-bam", "normal.bam", "--out-variants", "somatic.vcf.gz"]
         for chrom in ["1"] if tiny else [*range(1, 23), "X", "Y"]:
@@ -371,9 +384,62 @@ def prepare_gpu(out, n, image):
         )
 
 
-def call(role, n, out, tiny):
+def memory_sample(group):
+    """Read cgroup v2 counters while the auto-removed container still exists."""
+    try:
+        events = dict(row.split() for row in (group / "memory.events").read_text().splitlines())
+        stats = dict(row.split() for row in (group / "memory.stat").read_text().splitlines())
+        return {
+            "current": int((group / "memory.current").read_text()),
+            "peak": int((group / "memory.peak").read_text()),
+            "limit": int((group / "memory.max").read_text()),
+            "anon": int(stats["anon"]),
+            "file": int(stats["file"]),
+            "oom": int(events["oom"]),
+            "oom_kill": int(events["oom_kill"]),
+        }
+    except (OSError, KeyError, ValueError):
+        return None
+
+
+def run_caller(argv, out):
+    cid = Path("caller.cid").resolve()
+    argv = [*argv[:3], "--cidfile", str(cid), *argv[3:]]
+    print(datetime.now(UTC).isoformat(), *argv[:3], flush=True)
+    group = None
+    last = None
+    with (out / "caller-memory.jsonl").open("w") as log, subprocess.Popen(argv) as process:
+        while process.poll() is None:
+            if group is None:
+                try:
+                    value = cid.read_text().strip()
+                except OSError:
+                    value = ""
+                if re.fullmatch("[0-9a-f]{64}", value):
+                    base = Path("/sys/fs/cgroup")
+                    for path in (base / "system.slice" / f"docker-{value}.scope", base / "docker" / value):
+                        if path.is_dir():
+                            group = path
+                            break
+            sample = memory_sample(group) if group else None
+            if sample:
+                last = {"at": datetime.now(UTC).isoformat(), **sample}
+                print(json.dumps(last), file=log, flush=True)
+                if sample["oom_kill"]:
+                    print("Caller cgroup OOM", last, flush=True)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                continue
+        print("Last caller memory sample", last, flush=True)
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, argv)
+
+
+def call(role, n, out, tiny, host_gib):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
-    cmd = pbrun(tool, n, tiny)
+    cmd = pbrun(tool, n, tiny, host_gib=host_gib)
+    limit = caller_memory_gib(tool, host_gib)
     docker = [
         "sudo",
         "docker",
@@ -382,7 +448,7 @@ def call(role, n, out, tiny):
         "--gpus",
         "all",
         "--ipc=host",
-        "--memory=310g",
+        f"--memory={limit}g",
         "-v",
         f"{Path.cwd()}:/work",
         "-w",
@@ -390,7 +456,8 @@ def call(role, n, out, tiny):
         IMAGE,
     ]
     (out / (tool + ".argv.json")).write_text(json.dumps(cmd))
-    run(*docker, *cmd)
+    (out / "caller-limits.json").write_text(json.dumps({"host_gib": host_gib, "container_gib": limit}))
+    run_caller(docker + cmd, out)
     vcf = out / f"{role}.vcf.gz"
     opts = ["-f", "PASS"] if role == "somatic" else []
     run(
@@ -713,7 +780,7 @@ def execute(config, bindings):
             elif role == "phase":
                 count = phase(out, cpus)
             elif role in ("germline", "somatic"):
-                count = call(role, n, out, tiny)
+                count = call(role, n, out, tiny, config["host_gib"])
             elif role == "rank":
                 count = rank(out)
             else:

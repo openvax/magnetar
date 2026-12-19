@@ -308,6 +308,7 @@ def bind(folder, spec, stage, args, data, links):
         "required": list(stage.outputs.values()),
         "devices": stage.resources.min_gpus if gpu else 0,
         "cpus": stage.resources.min_cpu,
+        "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
     }
     # runplz loads decorated functions by file path on both sides.

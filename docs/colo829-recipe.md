@@ -156,3 +156,21 @@ from the fusion copy. Review `fusion-input.json` for these exclusions.
 Ranking and expression still use the original alignment. Compare calls
 to [the upstream pbmm2 Iso-Seq workflow](https://github.com/PacificBiosciences/pbfusion)
 before interpreting a difference as biological.
+
+### Inspect caller memory
+
+The DeepVariant partitions share one Docker memory limit. On the 624 GiB
+four-T4 worker the benchmark reserves 64 GiB for the host and allocates
+560 GiB to the four partitions. A run with a fixed 310 GiB limit lost three
+partitions to SIGKILL. No kernel OOM record was available to establish why.
+On the 384 GiB eight-L4 worker the benchmark uses two partitions of four
+GPUs under a 320 GiB cap. This budgets at least 128 GiB per process as a
+planning assumption. DeepSomatic remains a single process with a 310 GiB cap.
+
+Check `caller-limits.json` for the configured limits and `caller-memory.jsonl`
+for cgroup v2 samples taken every two seconds. Memory values are bytes.
+The peak includes file cache. Compare anonymous memory and the OOM and
+OOM kill counters before attributing a signal to memory pressure. The
+worker prints the last observed sample to the log even on a caller error.
+Samples may be unavailable on a different cgroup layout or after Docker
+removes the container. An empty file means no observations.
