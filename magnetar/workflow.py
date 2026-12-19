@@ -38,6 +38,7 @@ from typing import Any
 
 from . import contracts, handoff, stage_store
 from .dispatch import GcpQuota, dispatch_ready, next_ready, observe_run
+from .execution import native_environment, thread_budget
 from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
 from .preflight import resolve_manifest_patterns
@@ -286,8 +287,11 @@ class BackendRuntimeConfig:
     gcp_quota_db: str | None = None
     gcp_quota_wait_seconds: int = 300
     handoff_grace_seconds: int | None = None
+    handoff_concurrency: int = 2
 
     def __post_init__(self) -> None:
+        if type(self.handoff_concurrency) is not int or self.handoff_concurrency < 1:
+            raise ValueError("handoff_concurrency must be a positive integer")
         if self.handoff_grace_seconds is not None and (
             type(self.handoff_grace_seconds) is not int or self.handoff_grace_seconds < 0 or not self.handoff_root
         ):
@@ -810,8 +814,8 @@ def _long_read_alignment(assay: AssayInput, stage_id: str, prefix: str, output: 
         file_lists={key: sources},
         outputs={bam_key: output, bam_key + "_index": output + ".bai"},
         shell=(
-            f"{source}minimap2 -y -Y --MD --eqx {flags} -R '{group}' -t {{cpus}} {{ref}} {reads} "
-            f"| samtools sort -l 1 -@ 6 -o {bam} -\nsamtools index -@ 2 {bam} {index}"
+            f"{source}minimap2 -y -Y --MD --eqx {flags} -R '{group}' -t {{map_threads}} {{ref}} {reads} "
+            f"| samtools sort -l 1 -@ {{sort_extra}} -o {bam} -\nsamtools index -@ {{extra_threads}} {bam} {index}"
         ),
         notes="Long-read alignment with sample read group, MM/ML forwarding and explicit BAM index.",
     )
@@ -970,8 +974,8 @@ def compile_manifest_to_workflow(
                                 file_lists={"tumor_in": tum_src_list, **({"normal_in": norm_src_list} if norm_src_list else {})},
                                 outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
                                 shell=(
-                                    f"{realign_pipe} | bwa-mem2 mem -Y -K 100000000 -p -C -t {{cpus}} {{ref}} - "
-                                    "| samtools sort -l 1 -@ 4 --write-index -o {tumor_bam} -"
+                                    f"{realign_pipe} | bwa-mem2 mem -Y -K 100000000 -p -C -t {{map_threads}} {{ref}} - "
+                                    "| samtools sort -l 1 -@ {sort_extra} --write-index -o {tumor_bam} -"
                                 ),
                                 notes=f"Streaming bwa-mem2 alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG (-T RG | -p -C){lane_note}.",
                             )
@@ -1383,7 +1387,7 @@ def compile_manifest_to_workflow(
                             inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "gtf": gtf},
                             outputs={"rna_bam": rna_bam_ref},
                             command_template=(
-                                "STAR", "--twopassMode", "Basic",
+                                "STAR", "--runThreadN", "{cpus}", "--twopassMode", "Basic",
                                 "--chimSegmentMin", "12",
                                 "--chimOutType", "WithinBAM", "SoftClip",
                                 "--chimJunctionOverhangMin", "10",
@@ -1480,7 +1484,7 @@ def compile_manifest_to_workflow(
                         },
                         outputs={"scrna_bam": solo_bam, "counts_dir": solo_mex},
                         command_template=(
-                            "STAR", "--soloType", "CB_UMI_Simple",
+                            "STAR", "--runThreadN", "{cpus}", "--soloType", "CB_UMI_Simple",
                             "--soloCBwhitelist", "{whitelist}",
                             "--readFilesIn", "{rna_r2}", "{rna_r1}",
                             "--outSAMtype", "BAM", "SortedByCoordinate",
@@ -1596,7 +1600,7 @@ def compile_manifest_to_workflow(
                         inputs={"in_cram": rna.bam, "ref": ref_fa},
                         outputs={"out_bam": lr_aligned_bam},
                         temp_outputs=(lr_aligned_bam,),
-                        shell="samtools view -@ {cpus} -1 -b -T {ref} -o {out_bam} {in_cram}\nsamtools index -@ {cpus} {out_bam}",
+                        shell="samtools view -@ {extra_threads} -1 -b -T {ref} -o {out_bam} {in_cram}\nsamtools index -@ {extra_threads} {out_bam}",
                         notes="Auto-inserted temporary CRAM->BAM conversion for BAM-only long-read RNA callers (pbfusion/longcallR).",
                     )
                 )
@@ -1829,7 +1833,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     )
     if links and spec.output_uri.startswith(("gs://", "r2://", "s3://")):
         raise ValueError("Use a local plan directory when handoff_root is configured")
-    worker_code = inspect.getsource(stage_store) + "\n" + inspect.getsource(contracts)
+    worker_code = "\n".join(inspect.getsource(part) for part in (stage_store, contracts, thread_budget, native_environment))
     if links:
         worker_code += "\n" + inspect.getsource(handoff)
     code_hash = hashlib.sha256((worker_code + inspect.getsource(render_multicontainer_runplz_script)).encode()).hexdigest()
@@ -1937,7 +1941,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         if links:
             setup = """    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNPLZ_SCRATCH")) as tmp:
         if handoff_files:
-            fetched = fetch_handoff(handoff_files, Path(tmp))
+            fetched = fetch_handoff(handoff_files, Path(tmp), min(int(base_ctx["cpus"]), WORKFLOW_SPEC["runtime"]["handoff_concurrency"]))
             stage_inputs = {k: fetched.get(v, v) for k, v in stage_inputs.items()}
             stage_lists = {k: [fetched.get(p, p) for p in vals] for k, vals in stage_lists.items()}
 """
@@ -1951,11 +1955,9 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     stage_meta = STAGE_BY_ID[{st.stage_id!r}]
     out_dir = Path(os.environ.get("RUNPLZ_OUT", "./magnetar_out"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    base_ctx = {{
-        "cpus": str(min({st.resources.min_cpu}, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or {st.resources.min_cpu}))),
-        "mem_gb": str({st.resources.min_memory_gb}),
-        **(stage_meta.get("params") or {{}}),
-    }}
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    budget = thread_budget(stage_meta["resources"], available, stage_meta.get("shell") or "")
+    base_ctx = {{**(stage_meta.get("params") or {{}}), **budget}}
 {shard_line}
     stage_inputs = {{k: _format_path_template(v, base_ctx) for k, v in (stage_meta.get("inputs") or {{}}).items()}}
     stage_outputs = {{k: _format_path_template(v, base_ctx) for k, v in (stage_meta.get("outputs") or {{}}).items()}}
@@ -2146,6 +2148,8 @@ def execute_stage_command(
         logical_cmd = ["bash", "-euo", "pipefail", "-c", logical_script]
 
     meta = STAGE_BY_ID[stage_id]
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    budget = thread_budget(meta["resources"], available, meta.get("shell") or "")
     contract = WORKFLOW_SPEC["runtime"]["tool_checks"].get(meta["tool"])
     verified_version = None if dry_run else check_binary(meta["tool"], contract)
     store = StageStore(out_dir, WORKFLOW_SPEC["runtime"], WORKFLOW_SPEC["metadata"].get("run_id"), meta, shard, exp)
@@ -2217,7 +2221,7 @@ def execute_stage_command(
     try:
         if not dry_run and not source and run_cmd:
             env = {{
-                **os.environ,
+                **native_environment(os.environ, budget),
                 "MAGNETAR_STAGE_TMP": str(stage_tmp),
                 "MAGNETAR_SCRATCH_DIR": str(stage_scratch),
                 "MAGNETAR_OUT_DIR": str(out_dir),
@@ -2261,6 +2265,7 @@ def execute_stage_command(
         "container_image": STAGE_BY_ID[stage_id]["container_image"],
         "target_version": TARGET_VERSIONS[stage_id],
         "verified_version": verified_version,
+        "resource_budget": budget,
         "shard": shard,
         "fingerprint": fingerprint,
         "command": logical_cmd,

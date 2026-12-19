@@ -94,6 +94,7 @@ def build_parser() -> argparse.ArgumentParser:
     view = p_tools.add_mutually_exclusive_group()
     view.add_argument("--versions", action="store_true", help="List workflow image references and target versions.")
     view.add_argument("--workflow", metavar="SPEC", help="Inspect images and command templates in a saved workflow spec.")
+    p_tools.add_argument("--execution", action="store_true", help="Inspect CPU, GPU and read access policies.")
     p_tools.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON.")
 
     # presets
@@ -481,6 +482,32 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 130
 
     if args.command == "tools":
+        if args.execution:
+            from .execution import ACCESS_BY_TOOL, stage_policy, tool_policy
+
+            if args.versions:
+                parser.error("--execution can be combined with --workflow instead of --versions")
+            try:
+                if args.workflow:
+                    rows = [stage_policy(s) for s in load_workflow_spec(args.workflow).stages]
+                else:
+                    rows = [tool_policy(name) for name in sorted(ACCESS_BY_TOOL)]
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                print(f"magnetar tools: cannot inspect execution: {exc}", file=sys.stderr)
+                return 2
+            if args.output_json:
+                print(json.dumps(rows, indent=2))
+            else:
+                for row in rows:
+                    name = row.get("stage_id", row["tool"])
+                    print(f"{name:<35} {row['profile']:<14} {row['read_access']}")
+                    if "resources" in row:
+                        res = row["resources"]
+                        print(f"  {res['min_cpu']} CPUs ({row['cpu_binding']}), {row['requested_gpus']} GPUs, "
+                              f"{res['min_memory_gb']} GB RAM, {row['scatter_tasks']} task(s)")
+                        for message in row["warnings"]:
+                            print(f"  Warning: {message}")
+            return 0
         if args.versions or args.workflow is not None:
             return _show_tool_targets(args.workflow, args.output_json)
         if args.output_json:
