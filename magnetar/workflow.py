@@ -283,8 +283,13 @@ class BackendRuntimeConfig:
     handoff_root: str | None = None
     shared_cache_stages: tuple[str, ...] = ()
     gcp_boot_disk_type: str | None = None
+    handoff_grace_seconds: int | None = None
 
     def __post_init__(self) -> None:
+        if self.handoff_grace_seconds is not None and (
+            type(self.handoff_grace_seconds) is not int or self.handoff_grace_seconds < 0 or not self.handoff_root
+        ):
+            raise ValueError("handoff_grace_seconds requires a nonnegative integer and handoff_root")
         if self.gcp_boot_disk_type is not None and (
             not isinstance(self.gcp_boot_disk_type, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", self.gcp_boot_disk_type)
         ):
@@ -1884,7 +1889,13 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         if st.stage_id in links:
             link = links[st.stage_id]
             include = sorted(link["publish"])
-            dec_args.append(f"outputs=runplz_storage.output({link['prefix']!r}, include={include!r})")
+            if rt.handoff_grace_seconds is not None and handoff.temporary_only(st.to_dict()):
+                rule = {"default": (link["prefix"], rt.handoff_grace_seconds)}
+                dec_args.append(
+                    f"outputs=runplz_storage.RetentionProfile('magnetar', {rule!r}).output('default', include={include!r})"
+                )
+            else:
+                dec_args.append(f"outputs=runplz_storage.output({link['prefix']!r}, include={include!r})")
         elif is_remote_output:
             stage_out_uri = f"{out_uri_clean}/{st.stage_id}"
             if is_s3_or_r2_output:
@@ -2277,6 +2288,8 @@ def main() -> None:
     root = Path(os.environ.get("MAGNETAR_RUN_DIR", Path(__file__).resolve().parent))
     bindings = {f"ReceiptHandoff({links!r}, STAGE_BY_ID)" if links else "None"}
     observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r}, root, WORKFLOW_SPEC["metadata"].get("run_id"), bindings, {(rt.max_cpus, rt.max_gpus, rt.max_memory_gb)!r})
+    if bindings and WORKFLOW_SPEC["runtime"].get("handoff_grace_seconds") is not None:
+        bindings.save(root, os.environ.get("MAGNETAR_INVOCATION"))
 '''
 
 

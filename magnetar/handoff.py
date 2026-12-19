@@ -1,6 +1,7 @@
 """Select declared files from completed runplz publications for dependent calls."""
 
 import hashlib
+import json
 import re
 from importlib import import_module
 from pathlib import Path
@@ -64,11 +65,23 @@ def plan_handoff(stages, root, run_id):
     return plans
 
 
+def temporary_only(stage):
+    return bool(stage["outputs"]) and set(stage["outputs"].values()) <= set(stage.get("temp_outputs", ()))
+
+
 class ReceiptHandoff:
     def __init__(self, plans, stages):
         self.plans = plans
         self.stages = stages
         self.artifacts = {}
+        self.receipts = []
+
+    def save(self, root, invocation):
+        if invocation and re.fullmatch("[a-f0-9]{32}", invocation) and self.receipts:
+            tmp = root / (".handoffs-" + invocation)
+            with tmp.open("x") as stream:
+                json.dump({"invocation": invocation, "publications": self.receipts}, stream)
+            tmp.replace(root / "handoffs.json")
 
     def inputs(self, key, shard):
         selected = {}
@@ -114,6 +127,8 @@ class ReceiptHandoff:
             self.artifacts[item.path] = item.to_dict()
         if expected - self.artifacts.keys():
             raise RuntimeError(f"Publication for {key} lacks required outputs")
+        if temporary_only(self.stages[key]) and getattr(dest, "retention", None) == "ephemeral":
+            self.receipts.append({"stage": key, "receipt": receipt.to_dict()})
 
 
 def fetch_handoff(bindings, directory):

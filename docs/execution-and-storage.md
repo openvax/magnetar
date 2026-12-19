@@ -395,3 +395,35 @@ The runplz issues cover [locality and byte accounting](https://github.com/pirl-u
 [bounded worker reuse](https://github.com/pirl-unc/runplz/issues/293).
 Track [failed required uploads on detached GCP workers](https://github.com/pirl-unc/runplz/issues/287)
 before depending on automatic teardown to preserve the only copy.
+
+## Release temporary publications
+
+An opt-in site profile can set `handoff_grace_seconds` alongside `handoff_root`.
+For example, 86400 gives a one-day recovery window starting after the last
+successful delivery, including host ranking. By default all publications
+are retained. Only producers whose entire declared output set appears in
+`temp_outputs` get an expiring destination. Mixed or final outputs stay
+retained. This requires [runplz 5.6 or newer](https://github.com/pirl-unc/runplz/blob/main/docs/reuse-and-retention.md)
+on driver and worker.
+
+Use a trusted, private directory per named `workflow build --submit` invocation.
+A successful driver records receipts in `handoffs.json`. The CLI requires
+matching driver and submission records and a completed consumer graph.
+An interrupted job, failed delivery or manual driver invocation cannot
+release work. This covers readers in the compiled DAG only. A publisher
+with consumers outside the run should leave retention enabled. Serialize
+administrative holds and cleanup with any external readers.
+
+```sh
+magnetar cleanup "$directory"
+magnetar cleanup "$directory" --hold align_normal_pacbio_hifi_wgs
+magnetar cleanup "$directory" --confirm "$run_id"
+```
+
+The first two calls preview eligibility. Create `HOLD` in the directory
+to protect the whole run or `HOLD-<stage_id>` to protect one producer.
+A `--hold` flag only applies to that invocation. The last command asks
+runplz to verify ownership, the committed manifest and exact object
+versions again. It never deletes by prefix. Generation changes, unknown
+providers or unsupported conditional deletion block removal. Soft delete
+and storage retention policies can continue billing after removal.

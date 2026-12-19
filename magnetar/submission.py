@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -84,11 +85,12 @@ def submit_workflow(
     command = submission_command(spec, script, lifetime)
     jobs.mkdir(exist_ok=False)
     started = time.monotonic()
-    result = {"started_at": datetime.now(UTC).isoformat(), "state": "failed", "jobs": str(jobs)}
+    invocation = uuid.uuid4().hex
+    result = {"invocation": invocation, "started_at": datetime.now(UTC).isoformat(), "state": "failed", "jobs": str(jobs)}
     try:
         _write_progress(root, {**result, "state": "running"})
         proc = subprocess.run(
-            command, env={**os.environ, "MAGNETAR_RUN_DIR": str(root)}, stdout=sys.stderr, check=False
+            command, env={**os.environ, "MAGNETAR_RUN_DIR": str(root), "MAGNETAR_INVOCATION": invocation}, stdout=sys.stderr, check=False
         )
         if proc.returncode:
             raise RuntimeError(f"runplz exited with code {proc.returncode}")
