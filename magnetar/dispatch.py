@@ -81,3 +81,41 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None):
                 state = "completed"
             with suppress(Exception):
                 emit(key, shard, state, receipt)
+
+
+def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id):
+    """Keep a driver-local, append-only history without arguments or worker logs."""
+    import json
+    import time
+    from datetime import UTC, datetime
+
+    ordinals = {k: {s: i for i, s in enumerate(v.get("scatter_items") or (), 1)} for k,v in stages.items()}
+    root.mkdir(parents=True, exist_ok=True)
+    start = time.monotonic()
+    with (root / "events.jsonl").open("a", encoding="utf-8") as stream:
+        def emit(key, shard, state, receipt):
+            event = {
+                "run_id": run_id,
+                "stage": key, "shard": ordinals.get(key, {}).get(shard), "state": state,
+                "at": datetime.now(UTC).isoformat(),
+                "elapsed_s": round(time.monotonic() - start, 3),
+            }
+            if isinstance(receipt, dict):
+                if receipt.get("cached"):
+                    event["state"] = "cached"
+                for field in ("peak_rss_mb", "elapsed_s"):
+                    if isinstance(receipt.get(field), (int, float)):
+                        event["worker_" + field] = receipt[field]
+            stream.write(json.dumps(event) + "\n")
+            stream.flush()
+
+        # A previous abrupt exit may have left an unterminated last record.
+        if stream.tell():
+            stream.write("\n")
+        emit(None, None, "started", None)
+        try:
+            dispatch(stages, functions, cleanup, max_workers, emit)
+        except BaseException:
+            emit(None, None, "failed", None)
+            raise
+        emit(None, None, "completed", None)

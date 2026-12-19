@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .dispatch import dispatch_ready
+from .dispatch import dispatch_ready, observe_run
 from .io import DataURI, named_run_metadata
 from .manifest import PatientManifest, load_patient_manifest
 from .preflight import resolve_manifest_patterns
@@ -2091,11 +2091,13 @@ def execute_stage_command(
 {"".join(fn_blocks)}
 
 {inspect.getsource(dispatch_ready)}
+{inspect.getsource(observe_run)}
 
 @app.local_entrypoint()
 def main() -> None:
     functions = {{{function_map}}}
-    dispatch_ready(STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r})
+    root = Path(os.environ.get("MAGNETAR_RUN_DIR", Path(__file__).resolve().parent))
+    observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r}, root, WORKFLOW_SPEC["metadata"].get("run_id"))
 '''
 
 

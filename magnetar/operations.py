@@ -1,0 +1,257 @@
+"""Offline workflow monitoring and what-if estimates using only the Python standard library."""
+
+from __future__ import annotations
+
+import heapq
+import html
+import json
+import math
+import os
+import time
+from collections import deque
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .workflow import WorkflowSpec, load_workflow_spec
+
+
+def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
+    """Replay the most recent invocation, ignoring a partial line during writes."""
+    run_id = spec.metadata.get("run_id")
+    rows: dict[str, dict[str, Any]] = {
+        s.stage_id: {
+            "stage": s.stage_id,
+            "total": len(s.scatter_items) if s.is_scattered else 1,
+            "done": 0,
+            "cached": 0,
+            "state": "waiting",
+            "start_s": None,
+            "end_s": None,
+        }
+        for s in spec.stages
+    }
+    history = []
+    if log.is_file():
+        for line in log.read_bytes().splitlines(keepends=True):
+            if not line.endswith(b"\n") or not line.strip():
+                continue
+            try:
+                event = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if (
+                not isinstance(event, dict)
+                or event.get("run_id") != run_id
+                or not {"at", "elapsed_s", "state", "stage"} <= event.keys()
+            ):
+                continue
+            if event["stage"] is not None and event["stage"] not in rows:
+                continue
+            if event["stage"] is None and event["state"] == "started":
+                history.clear()
+            if history or event["state"] == "started":
+                history.append(event)
+    state = "planned"
+    elapsed = 0.0
+    for event in history:
+        key = event["stage"]
+        elapsed = float(event["elapsed_s"])
+        status = event["state"]
+        if key is None:
+            state = "running" if status == "started" else status
+            continue
+        row = rows[key]
+        if row["start_s"] is None:
+            row["start_s"] = elapsed
+        if status in ("cached", "completed"):
+            row["done"] += 1
+            row["cached"] += int(status == "cached")
+        if "worker_peak_rss_mb" in event:
+            row["peak_rss_mb"] = max(row.get("peak_rss_mb", 0), event["worker_peak_rss_mb"])
+        if status == "failed":
+            row["state"] = "failed"
+            row["end_s"] = elapsed
+        elif row["done"] == row["total"]:
+            row["state"] = "cached" if row["cached"] == row["total"] else "completed"
+            row["end_s"] = elapsed
+        elif row["state"] != "failed":
+            row["state"] = "submitted"
+    if state == "running":
+        elapsed = max(elapsed, (datetime.now(UTC) - datetime.fromisoformat(history[0]["at"])).total_seconds())
+    for row in rows.values():
+        if state == "failed" and row["state"] in ("waiting", "submitted"):
+            row["state"] = "blocked"
+        if row["start_s"] is not None:
+            stop = row["end_s"] if row["end_s"] is not None else elapsed
+            row["elapsed_s"] = round(stop - row["start_s"], 3)
+    return {
+        "run_id": run_id,
+        "state": state,
+        "elapsed_s": round(elapsed, 3),
+        "last_event": history[-1]["at"] if history else None,
+        "stages": list(rows.values()),
+    }
+
+
+def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: bool = False) -> str:
+    heading = f"{data['run_id'] or 'Workflow'} • {data['state']} • {data['elapsed_s']:.1f}s"
+    last = f"Last event {data['last_event'] or 'pending'}"
+    rows = [("Stage", "Status", "Done", "Cached", "Elapsed")]
+    for row in data["stages"]:
+        duration = f"{row['elapsed_s']:.1f}s" if "elapsed_s" in row else "—"
+        rows.append((row["stage"], row["state"], f"{row['done']}/{row['total']}", str(row["cached"]), duration))
+    if not dashboard:
+        return "\n".join([heading, last] + ["{:<34} {:<12} {:<10} {:<8} {}".format(*r) for r in rows])
+    meta = '<meta http-equiv="refresh" content="3">' if refresh else ""
+    content = []
+    for idx, values in enumerate(rows):
+        tag = "th" if not idx else "td"
+        cells = "".join(f"<{tag}>{html.escape(v)}</{tag}>" for v in values)
+        if idx:
+            stage = data["stages"][idx - 1]
+            scale = 100 / max(data["elapsed_s"], 0.001)
+            left = (stage["start_s"] or 0) * scale
+            width = stage.get("elapsed_s", 0) * scale
+            cells += f'<td><span style="margin-left:{left:.2f}%;width:{width:.2f}%"></span></td>'
+        else:
+            cells += "<th>Run timeline</th>"
+        content.append("<tr>" + cells + "</tr>")
+    return f"""<!doctype html><html lang="en"><meta charset="utf-8">{meta}
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Magnetar status</title><style>
+body{{font:16px system-ui;margin:3%;color:#183c56}}h1{{font-size:1.4rem;overflow-wrap:anywhere}}
+table{{width:100%;border-collapse:collapse;text-align:left}}td,th{{padding:.6rem;border-bottom:1px solid #cadbe6}}
+td:last-child{{min-width:12rem;width:30%}}span{{display:block;height:.65rem;background:#147d76}}
+div{{overflow:auto}}</style><h1>{html.escape(heading)}</h1><p>{html.escape(last)}</p>
+<div><table>{"".join(content)}</table></div></html>"""
+
+
+def _bounds(value, field):
+    if value is None:
+        return None
+    pair = value if isinstance(value, list) else [value, value]
+    if (
+        len(pair) != 2
+        or any(type(v) not in (float, int) or not math.isfinite(v) or v < 0 for v in pair)
+        or pair[0] > pair[1]
+    ):
+        raise ValueError(f"{field} must be a nonnegative number or an ordered pair")
+    return pair
+
+
+def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
+    """Simulate bounded dispatch at the two endpoints of user-supplied duration and rate ranges."""
+    if not isinstance(rates, dict) or set(rates) - {"cpu", "gpu", "stages", "storage_usd", "transfer_usd"}:
+        raise ValueError("Expected a rate card with cpu, gpu, stages, storage_usd or transfer_usd")
+    if not all(isinstance(rates.get(k, {}), dict) for k in ("cpu", "gpu", "stages")):
+        raise ValueError("Expected JSON objects for cpu, gpu and stages")
+    unknown = set()
+    stages = spec.stage_map()
+    by_stage = rates.get("stages", {})
+    if set(by_stage) - set(stages):
+        raise ValueError("Unknown stage in rate card")
+    plans = {}
+    for key, stage in stages.items():
+        group = "gpu" if stage.resources.uses_gpu else "cpu"
+        params = {**rates.get(group, {}), **by_stage.get(key, {})}
+        if set(params) - {"seconds", "hourly_usd", "allocation"}:
+            raise ValueError(f"Unknown rate card field for {key}")
+        if "allocation" in params and (not isinstance(params["allocation"], str) or not params["allocation"].strip()):
+            raise ValueError("Expected a nonempty allocation name")
+        duration = _bounds(params.get("seconds"), "seconds")
+        price = _bounds(params.get("hourly_usd"), "hourly_usd")
+        if duration is None:
+            unknown.add(key + ".seconds")
+        if price is None:
+            unknown.add(key + ".hourly_usd")
+        plans[key] = (duration, price, params.get("allocation"))
+
+    def critical_path(side):
+        finish = {}
+        for wave in spec.execution_waves():
+            for stage in wave:
+                duration = plans[stage.stage_id][0]
+                finish[stage.stage_id] = (duration[side] if duration else 0) + max(
+                    (finish[p] for p in stage.depends_on), default=0
+                )
+        return max(finish.values())
+
+    def simulate(side):
+        ready = deque(key for key, stage in stages.items() if not stage.depends_on)
+        left = {key: len(stage.scatter_items) if stage.is_scattered else 1 for key, stage in stages.items()}
+        pending = dict(left)
+        active = []
+        complete = set()
+        windows = {}
+        now = 0.0
+        while ready or active:
+            while ready and len(active) < spec.runtime.max_workers:
+                key = ready.popleft()
+                duration, price, allocation = plans[key]
+                end = now + (duration[side] if duration else 0)
+                pending[key] -= 1
+                identity = ("shared", allocation) if allocation else (key, pending[key])
+                rate = price[side] if price else None
+                start, stop, previous = windows.get(identity, (now, end, rate))
+                if previous != rate:
+                    raise ValueError(f"Inconsistent hourly rates for allocation {allocation}")
+                windows[identity] = (start, max(stop, end), rate)
+                heapq.heappush(active, (end, key))
+                if pending[key]:
+                    ready.append(key)
+            now = active[0][0]
+            while active and active[0][0] == now:
+                _, key = heapq.heappop(active)
+                left[key] -= 1
+                if not left[key]:
+                    complete.add(key)
+                    for child, stage in stages.items():
+                        if key in stage.depends_on and complete.issuperset(stage.depends_on):
+                            ready.append(child)
+        dollars = sum((stop - start) * rate / 3600 for start, stop, rate in windows.values() if rate is not None)
+        return now, dollars
+
+    times, costs = zip(simulate(0), simulate(1), strict=True)
+    timed = not any(s.endswith(".seconds") for s in unknown)
+    result: dict[str, Any] = {
+        "seconds": sorted(times) if timed else None,
+        "compute_usd": sorted(costs) if not unknown else None,
+    }
+    result["critical_path_seconds"] = [critical_path(i) for i in (0, 1)] if timed else None
+    for field in ("storage_usd", "transfer_usd"):
+        result[field] = _bounds(rates.get(field), field)
+        if result[field] is None:
+            unknown.add(field)
+    total = (
+        None
+        if unknown
+        else [sum(result[key][i] for key in ("compute_usd", "storage_usd", "transfer_usd")) for i in (0, 1)]
+    )
+    return {**result, "total_usd": total, "unknown": sorted(unknown)}
+
+
+def inspect_workflow(args) -> int:
+    root = Path(args.directory)
+    spec = load_workflow_spec(root / "workflow_spec.json")
+    if args.command == "estimate":
+        rates = json.loads(Path(args.rates).read_text(encoding="utf-8")) if args.rates else {}
+        data = estimate(spec, rates)
+        if args.output_json:
+            print(json.dumps(data, indent=2))
+        else:
+            print("Offline estimate from supplied rates and durations")
+            for key, value in data.items():
+                print(key, value if value is not None else "unknown")
+        return 0
+    while True:
+        data = read_status(spec, root / "events.jsonl")
+        watch = args.watch and data["state"] in ("running", "planned")
+        if args.html:
+            tmp = root / f".status-{os.getpid()}.tmp"
+            tmp.write_text(render_status(data, dashboard=True, refresh=watch), encoding="utf-8")
+            tmp.replace(root / "status.html")
+        print(json.dumps(data) if args.output_json else render_status(data), flush=True)
+        if not watch:
+            return 0
+        time.sleep(2)

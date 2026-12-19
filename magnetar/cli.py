@@ -75,6 +75,15 @@ def build_parser() -> argparse.ArgumentParser:
         "The directory name includes the description and de-identified sample or patient ID."
     )
 
+    status = sub.add_parser("status", help="Inspect a generated workflow directory.")
+    status.add_argument("--html", action="store_true", help="Write a local status.html timeline.")
+    status.add_argument("--watch", action="store_true", help="Refresh until success or failure.")
+    estimate = sub.add_parser("estimate", help="Simulate a workflow using offline rates and timings.")
+    estimate.add_argument("--rates", help="Site rate card JSON.")
+    for command in (status, estimate):
+        command.add_argument("directory", help="Directory containing workflow_spec.json.")
+        command.add_argument("--json", dest="output_json", action="store_true")
+
     # tools
     p_tools = sub.add_parser("tools", help="List curated optional bioinformatics tools.")
     view = p_tools.add_mutually_exclusive_group()
@@ -436,6 +445,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.command:
         parser.print_help()
         return 0
+
+    if args.command in ("status", "estimate"):
+        from .operations import inspect_workflow
+
+        try:
+            return inspect_workflow(args)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            print(f"magnetar {args.command}: {exc}", file=sys.stderr)
+            return 2
+        except KeyboardInterrupt:
+            return 130
 
     if args.command == "tools":
         if args.versions or args.workflow is not None:

@@ -36,8 +36,7 @@ runplz tail -f --outputs-dir ./out
 
 Status is per job and depends on backend support. In runplz 5.3.0,
 `runplz plan` inspects declared storage transfers for one function. It
-cannot infer every file access inside a command. Magnetar has no built-in
-whole-run dashboard or pre-run price quote. Machine selection varies by
+cannot infer every file access inside a command. Machine selection varies by
 backend. For example, [GCP selection](https://github.com/pirl-unc/runplz/blob/4e51750/runplz/backends/provisioning.py#L689-L724)
 uses a catalog of eligible shapes.
 
@@ -48,6 +47,45 @@ consumer succeeds. It cannot reclaim published objects. A relative path on one
 worker isn't automatically available to the next worker. A workflow needs
 shared storage or a verified handoff. Magnetar's curated artifact filter is
 separate from runplz output publication.
+
+## Watch a driver or estimate a plan
+
+```sh
+magnetar status ./plan --watch --html
+magnetar status ./plan --json
+magnetar estimate ./plan --rates rates.json
+```
+
+The generated driver writes `events.jsonl` beside the script. Set
+`MAGNETAR_RUN_DIR` if the driver is launched from a relocated copy.
+Use one driver at a time per directory. Status replays the latest attempt.
+Open `status.html` locally for the timeline. With `--watch` it refreshes
+until completion or failure. Submitted time includes queueing. If the
+driver disappears, check the last event time and verify worker status in
+runplz. A missing terminal event leaves the last known state visible.
+Only use de-identified names in stage IDs and run IDs.
+
+For example, a hypothetical rate card for a site with one shared CPU
+allocation and independently billed GPU calls could look like this.
+
+```json
+{
+  "cpu": {"seconds": [120, 180], "hourly_usd": 2, "allocation": "host-a"},
+  "gpu": {"seconds": 900, "hourly_usd": [10, 12]},
+  "storage_usd": 0.5,
+  "transfer_usd": 0
+}
+```
+
+Supply representative seconds per shard, including expected startup or
+retry time. Override defaults with `"stages": {"align": {"seconds": 600}}`
+using stage IDs from the plan. A common allocation name charges the entire
+interval from first submission through last completion once, including
+idle gaps. It assumes enough capacity to run the scheduled calls. The
+critical path assumes unlimited concurrency. The wall time simulation
+obeys the plan's worker limit. The two endpoint scenarios are estimates,
+not guaranteed bounds. Unknown durations or charges suppress a total.
+Storage and transfer are whole-run amounts. No provider APIs are queried.
 
 ## Sortable run directories
 
