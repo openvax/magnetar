@@ -96,3 +96,49 @@ def test_isolated_workers(tmp_path, monkeypatch, mode):
         assert not (tmp_path / "two/copy.txt").exists()
         if mode in ("failed", "missing"):
             assert seen == ["one"]
+
+
+def test_handoff_cache_uses_content_and_sidecars(tmp_path, monkeypatch):
+    import hashlib
+
+    pytest.importorskip("runplz.storage")
+    wf = _plan(tmp_path)
+    reference = tmp_path / "ref.fa"
+    reference.write_text("ref")
+    first, second = wf.stages
+    first = replace(first, outputs={**first.outputs, "index": "example.txt.bai"})
+    second = replace(
+        second,
+        container_image="example/tool@sha256:" + "a" * 64,
+        inputs={**second.inputs, "ref": str(reference)},
+        shell="cat {data} {data}.bai > {out}",
+    )
+    wf = replace(
+        wf,
+        stages=(first, second),
+        runtime=replace(wf.runtime, scratch_root=str(tmp_path / "scratch"), shared_cache_stages=("two",)),
+    )
+
+    def invoke(run, index):
+        script = tmp_path / (run + ".py")
+        script.write_text(replace(wf, metadata={"run_id": run}).render_runplz())
+        driver = runpy.run_path(str(script))
+        out = tmp_path / run
+        monkeypatch.setenv("RUNPLZ_OUT", str(out))
+        bindings = {}
+        for name, value in (("example.txt", b"ready"), ("example.txt.bai", index)):
+            src = tmp_path / name
+            src.write_bytes(value)
+            bindings[name] = {
+                "uri": src.as_uri(), "size": len(value), "sha256": "sha256:" + hashlib.sha256(value).hexdigest()
+            }
+        receipt = driver["stage_two"].local(bindings)
+        assert (out / "copy.txt").read_bytes() == b"ready" + index
+        assert str(tmp_path) not in receipt["command"][-1]
+        return receipt
+
+    original = invoke("original", b"1")
+    repeated = invoke("repeated", b"1")
+    changed = invoke("changed", b"2")
+    assert repeated["cached"] and repeated["source_run_id"] == "original"
+    assert not changed["cached"] and original["fingerprint"] != changed["fingerprint"]

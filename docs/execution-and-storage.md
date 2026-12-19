@@ -331,10 +331,12 @@ the stage is deterministic and declares every file, reference, parameter
 and code dependency. Do not list a stage that depends on undeclared files,
 environment overrides or mutable services. Use the exact stage ID from the
 spec. A named run, a SHA-256 image digest and a regular file input named
-`reference` are required. Unverified URIs, missing inputs and directory
+`reference` or `ref` are required. Unverified URIs, missing inputs and directory
 outputs skip shared reuse. The default image tags cannot populate this cache.
 
-Generated workers hash declared local inputs and outputs. This adds read
+Generated workers hash declared local inputs and outputs, including indexes
+received from upstream workers. They use the logical file names in the
+cache key so a new temporary directory does not affect reuse. This adds read
 I/O. Restarts check the run, logical command, stage settings, code and
 checksums. Within one run a mutable image tag is assumed stable. Use
 `MAGNETAR_FORCE=1` on workers to bypass reuse. Shared hits copy verified

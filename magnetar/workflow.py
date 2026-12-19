@@ -1937,13 +1937,13 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         stage_inputs=stage_inputs,
         stage_outputs=stage_outputs,
         stage_file_lists=stage_lists,
+        handoff_paths={"fetched" if links else "None"},
     )'''
         if links:
             setup = """    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNPLZ_SCRATCH")) as tmp:
+        fetched = {}
         if handoff_files:
             fetched = fetch_handoff(handoff_files, Path(tmp), min(int(base_ctx["cpus"]), WORKFLOW_SPEC["runtime"]["handoff_concurrency"]))
-            stage_inputs = {k: fetched.get(v, v) for k, v in stage_inputs.items()}
-            stage_lists = {k: [fetched.get(p, p) for p in vals] for k, vals in stage_lists.items()}
 """
             execution = setup + textwrap.indent(execution, "    ")
         fn_blocks.append(f'''
@@ -2128,6 +2128,7 @@ def execute_stage_command(
     stage_inputs: dict[str, str] | None = None,
     stage_outputs: dict[str, str] | None = None,
     stage_file_lists: dict[str, list[str]] | None = None,
+    handoff_paths: dict[str, str] | None = None,
 ) -> dict:
     """Run one stage with content-hash caching, atomic staging, and peak RSS telemetry."""
     t0 = time.time()
@@ -2154,6 +2155,8 @@ def execute_stage_command(
     verified_version = None if dry_run else check_binary(meta["tool"], contract)
     store = StageStore(out_dir, WORKFLOW_SPEC["runtime"], WORKFLOW_SPEC["metadata"].get("run_id"), meta, shard, exp)
     def resolve_input(value):
+        if handoff_paths and value in handoff_paths:
+            return handoff_paths[value]
         if _is_uri_or_abs(value):
             return value
         if (out_dir / value).exists() or value in ALL_STAGE_OUTPUTS:
@@ -2165,7 +2168,10 @@ def execute_stage_command(
     # A DSL list also has a space-joined placeholder. Only its members are files.
     paths = [p for k, p in declared.items() if k not in lists]
     paths.extend(p for group in lists.values() for p in group)
-    files = [Path(resolve_input(p)) for p in paths]
+    # Hash implicit indexes too. Neither a receipt nor a cache key should
+    # depend on the randomly allocated worker staging directory.
+    paths.extend(handoff_paths or {{}})
+    files = {{p: Path(resolve_input(p)) for p in paths}}
     inputs = None if dry_run or any("://" in p for p in paths) else input_hashes(files)
     fingerprint = compute_stage_fingerprint(stage_id, logical_cmd, shard, inputs, exp)
     reusable = inputs is not None and bool(exp)

@@ -170,14 +170,22 @@ def pump_reads(item, sink):
         else:
             import google_crc32c
             from runplz import storage
+            from runplz.storage.errors import StorageTransientError
 
             if not item.get("version") or not item.get("crc32c"):
                 raise ValueError("Streaming requires a pinned object generation and CRC32C")
             ref = storage.ref(item["uri"], version=item["version"], kind="file")
 
             def read_at(offset, length):
-                with ref.open("rb", offset=offset, length=length) as src:
-                    return src.read(length + 1)
+                # Nothing has reached the consumer until the whole range returns.
+                for attempt in range(3):
+                    try:
+                        with ref.open("rb", offset=offset, length=length) as src:
+                            return src.read(length + 1)
+                    except (StorageTransientError, ConnectionError, TimeoutError):
+                        if attempt == 2:
+                            raise
+                        time.sleep(2**attempt)
 
             checksum = google_crc32c.Checksum()
             expected = base64.b64decode(item["crc32c"], validate=True).hex()
@@ -669,7 +677,7 @@ def execute(config, bindings):
                     )
                 os.environ["PATH"] = str(Path(root) / "tools" / "bin") + ":" + os.environ["PATH"]
             record["fetch_started"] = time.time()
-            calls = [lambda: fetch_handoff(bindings, Path(root))]
+            calls = [lambda: fetch_handoff(bindings, Path(root), workers=2)]
             if role not in ("verify", "probe"):
                 calls.append(lambda: reference(inputs, tiny))
             if "reads" in inputs and not stream:

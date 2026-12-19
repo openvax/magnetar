@@ -40,7 +40,7 @@ def _local_file(root, rel):
 
 def input_hashes(paths):
     try:
-        return {str(p): _digest(p) for p in paths}
+        return {name: _digest(path) for name, path in paths.items()}
     except (OSError, ValueError):
         return None
 
@@ -66,7 +66,7 @@ class StageStore:
             and run_id
             and meta["stage_id"] in runtime.get("shared_cache_stages", ())
             and re.fullmatch(r"[^@\s]+@sha256:[0-9a-f]{64}", meta["container_image"])
-            and meta.get("inputs", {}).get("reference")
+            and (meta.get("inputs", {}).get("reference") or meta.get("inputs", {}).get("ref"))
             and meta.get("tool")
         )
 

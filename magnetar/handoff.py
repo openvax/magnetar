@@ -149,13 +149,14 @@ def fetch_handoff(bindings, directory, workers=1):
         ref = storage.ref(
             item["uri"], kind="file", digest=item["sha256"], version=item.get("version"), profile=item.get("profile")
         )
-        ref.materialize(path, verify_digest=True)
-        with path.open("rb") as stream:
-            if (
-                path.stat().st_size != item["size"]
-                or "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]
-            ):
-                raise ValueError("Incorrect handoff checksum")
+        result = ref.materialize(path, verify_digest=True)
+        # Only verified_digest attests to actual bytes. A plain digest can be metadata.
+        digest = getattr(result, "verified_digest", None)
+        if digest is None:
+            with path.open("rb") as stream:
+                digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+        if path.stat().st_size != item["size"] or digest != item["sha256"]:
+            raise ValueError("Incorrect handoff checksum")
         return rel, str(path)
 
     if len(bindings) < 2 or workers == 1:
