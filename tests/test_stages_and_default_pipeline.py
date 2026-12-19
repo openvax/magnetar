@@ -5,6 +5,7 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
+from magnetar.registry import TOOL_CONTAINER_IMAGES
 from magnetar.stages import (
     ALL_STAGE_CLASSES,
     AlignAndQuantLongRNA,
@@ -79,6 +80,26 @@ class TestTypedStagesAndDefaultPipeline(unittest.TestCase):
         self.assertIn("reconcile_consensus", p3.stage_ids())
         self.assertIn("holistic_sleuth", p3.stage_ids())
         self.assertIn("run_openvax", p3.stage_ids())
+
+    def test_typed_stages_use_registry_versions_for_matching_tools(self) -> None:
+        for cls in ALL_STAGE_CLASSES:
+            stage = cls()
+            if stage.tool in TOOL_CONTAINER_IMAGES:
+                self.assertEqual(stage.container, TOOL_CONTAINER_IMAGES[stage.tool])
+        self.assertEqual(CallGermlineDeepVariant().target_version, "1.8.0")
+        self.assertEqual(CallSomaticDeepSomatic().target_version, "1.9.0")
+        self.assertIsNone(CallSomaticDeepSomatic(container="custom:latest").target_version)
+
+    def test_image_table_covers_registry_and_stage_defaults(self) -> None:
+        reference = render_stages_reference_markdown()
+        table = reference.split("## Image defaults", 1)[1].split("## Detailed Stage Specifications", 1)[0]
+        rows = {line.split("`")[1]: line for line in table.splitlines() if line.startswith("| `")}
+        for name, image in TOOL_CONTAINER_IMAGES.items():
+            self.assertIn(f"`{image}`", rows[name])
+        for cls in ALL_STAGE_CLASSES:
+            stage = cls()
+            if stage.container != TOOL_CONTAINER_IMAGES.get(stage.tool):
+                self.assertIn(f"`{stage.container}`", rows[stage.tool])
 
     def test_stages_reference_markdown_matches_generated_docs(self) -> None:
         rendered = render_stages_reference_markdown()

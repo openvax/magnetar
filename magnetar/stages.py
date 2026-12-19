@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from .manifest import PatientManifest, load_patient_manifest
-from .registry import TOOL_CONTAINER_IMAGES, TOOL_RESOURCE_URLS
+from .registry import STAGE_ONLY_TARGETS, TOOL_CONTAINER_IMAGES, TOOL_RESOURCE_URLS, tool_target
 
 
 @dataclass(frozen=True)
@@ -59,9 +59,14 @@ class Stage:
     paper_url: str = ""
     after: tuple[str, ...] = field(default_factory=tuple)
 
+    @property
+    def target_version(self) -> str | None:
+        """The primary tool release, when this exact tool and image are registered."""
+        return tool_target(self.tool, self.container).target_version
+
     def properties_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable property table for introspection and docs."""
-        return asdict(self)
+        return {**asdict(self), "target_version": self.target_version}
 
 
 # ---------------------------------------------------------------------------
@@ -100,7 +105,7 @@ class AlignShortReads(Stage):
     summary: str = "Align paired-end Illumina tumor/normal DNA via Clara Parabricks GPU fq2bam (~8-15 min) or streaming CPU bwa-mem2/minibwa."
     modalities: tuple[str, ...] = ("illumina_wgs", "illumina_wes")
     implementation: str = "CUDA/C++"
-    container: str = TOOL_CONTAINER_IMAGES.get("parabricks", "nvcr.io/nvidia/clara/clara-parabricks:4.4.0-1")
+    container: str = TOOL_CONTAINER_IMAGES["parabricks"]
     gpu_accelerated: bool = True
     min_gpu_vram_gb: int = 16
     gpu_speedup: str = "10-25x on L4/A100/H100"
@@ -127,7 +132,7 @@ class AlignLongReads(Stage):
     summary: str = "Stream PacBio HiFi or ONT FASTQ/uBAM from cloud directly through minimap2 (-y -K 2G against /dev/shm .mmi) + fast -l 1 sort, preserving MM/ML methylation tags."
     modalities: tuple[str, ...] = ("pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "C/SIMD"
-    container: str = TOOL_CONTAINER_IMAGES.get("minimap2", "quay.io/biocontainers/minimap2:2.28--he4a0461_3")
+    container: str = TOOL_CONTAINER_IMAGES["minimap2"]
     gpu_accelerated: bool = False
     gpu_speedup: str = "Optional Parabricks minimap2 (5-10x)"
     streaming_mode: str = "stream_fifo"
@@ -155,7 +160,7 @@ class LongReadQC(Stage):
     summary: str = "Instant Rust BAM/CRAM QC reporting yield, read-length N50, and mapping identity in seconds."
     modalities: tuple[str, ...] = ("pacbio_hifi_wgs", "ont_wgs", "pacbio_kinnex_rna", "ont_rna")
     implementation: str = "Rust"
-    container: str = TOOL_CONTAINER_IMAGES.get("cramino", "quay.io/biocontainers/cramino:0.14.5--h3ab6199_0")
+    container: str = TOOL_CONTAINER_IMAGES["cramino"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = True
     default_cpus: int = 8
@@ -180,7 +185,7 @@ class CallGermlineDeepVariant(Stage):
     summary: str = "Call matched-normal germline SNVs/indels with DeepVariant 1.8 (multi-GPU sharded call_variants) for phasing, sample-swap verification, and Isovar cis-phasing."
     modalities: tuple[str, ...] = ("illumina_wgs", "illumina_wes", "pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "C++/TF-GPU"
-    container: str = "google/deepvariant:1.8.0-gpu"
+    container: str = STAGE_ONLY_TARGETS["deepvariant"].container_image
     gpu_accelerated: bool = True
     min_gpu_vram_gb: int = 16
     gpu_speedup: str = "15-30x (multi-GPU sharded call_variants)"
@@ -208,7 +213,7 @@ class CallSomaticDeepSomatic(Stage):
     summary: str = "Unified CNN somatic SNV/indel caller for Illumina WES/WGS, PacBio HiFi, and ONT with multi-GPU sharded inference and primary-chromosome focus."
     modalities: tuple[str, ...] = ("illumina_wgs", "illumina_wes", "pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "C++/TF-GPU"
-    container: str = "google/deepsomatic:1.8.0-gpu"
+    container: str = TOOL_CONTAINER_IMAGES["deepsomatic"]
     gpu_accelerated: bool = True
     min_gpu_vram_gb: int = 16
     gpu_speedup: str = "15-30x (multi-GPU sharded call_variants)"
@@ -236,7 +241,7 @@ class CallSomaticClairS(Stage):
     summary: str = "Fast neural pileup + full-alignment somatic SNV/indel caller tuned for ONT R10.4.1 Dorado SUP and PacBio HiFi."
     modalities: tuple[str, ...] = ("ont_wgs", "pacbio_hifi_wgs")
     implementation: str = "Python/PyTorch-GPU"
-    container: str = TOOL_CONTAINER_IMAGES.get("clairs", "hkubal/clairs:v0.3.0")
+    container: str = TOOL_CONTAINER_IMAGES["clairs"]
     gpu_accelerated: bool = True
     min_gpu_vram_gb: int = 16
     gpu_speedup: str = "8-15x on L4/T4/A100"
@@ -262,7 +267,7 @@ class CallSomaticMutect2(Stage):
     summary: str = "Haplotype-reassembling somatic SNV/indel caller; scattered by chromosome on CPU or accelerated via Parabricks mutectcaller on GPU."
     modalities: tuple[str, ...] = ("illumina_wgs", "illumina_wes")
     implementation: str = "Java / CUDA"
-    container: str = TOOL_CONTAINER_IMAGES.get("mutect2", "broadinstitute/gatk:4.6.1.0")
+    container: str = TOOL_CONTAINER_IMAGES["mutect2"]
     gpu_accelerated: bool = True
     min_gpu_vram_gb: int = 16
     gpu_speedup: str = "25-50x via Parabricks mutectcaller"
@@ -288,7 +293,7 @@ class PhaseAndHaplotagHiPhase(Stage):
     summary: str = "Rust read-backed germline phasing and tumor/normal BAM haplotagging (HP/PS tags) for haplotype-resolved SV calling and cis-phasing."
     modalities: tuple[str, ...] = ("pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "Rust"
-    container: str = TOOL_CONTAINER_IMAGES.get("hiphase", "quay.io/biocontainers/hiphase:1.4.5--h9ee0642_0")
+    container: str = TOOL_CONTAINER_IMAGES["hiphase"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = False
     preserves_methylation: bool = True
@@ -311,7 +316,7 @@ class CallSomaticSVSeverus(Stage):
     summary: str = "Breakpoint-graph somatic structural variant caller (DEL/DUP/INV/INS/BND) on haplotagged PacBio HiFi or ONT tumor/normal BAMs."
     modalities: tuple[str, ...] = ("pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "Python/Cython"
-    container: str = TOOL_CONTAINER_IMAGES.get("severus", "quay.io/biocontainers/severus:1.1--pyhdfd78af_0")
+    container: str = TOOL_CONTAINER_IMAGES["severus"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = True
     default_cpus: int = 32
@@ -333,7 +338,7 @@ class CallSomaticSVManta(Stage):
     summary: str = "Fast paired-end/split-read somatic SV caller for Illumina WGS/WES; outputs wire directly into Arriba -d and Vaxrank/Isovar."
     modalities: tuple[str, ...] = ("illumina_wgs", "illumina_wes")
     implementation: str = "C++"
-    container: str = TOOL_CONTAINER_IMAGES.get("manta", "quay.io/biocontainers/manta:1.6.0--h9ee0642_2")
+    container: str = TOOL_CONTAINER_IMAGES["manta"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = False
     default_cpus: int = 16
@@ -355,7 +360,7 @@ class PersonalNormalAssembly(Stage):
     summary: str = "De novo diploid assembly of matched normal with hifiasm + lh3/minisv joint evaluation against GRCh38 and personal normal contigs to eliminate germline VNTR/polymorphic SV false positives."
     modalities: tuple[str, ...] = ("pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "C/C++"
-    container: str = TOOL_CONTAINER_IMAGES.get("hifiasm", "quay.io/biocontainers/hifiasm:0.24.0--h5ca1c30_0")
+    container: str = TOOL_CONTAINER_IMAGES["hifiasm"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = False
     default_cpus: int = 48
@@ -377,7 +382,7 @@ class CopyNumberPurityPurple(Stage):
     summary: str = "Clinical-grade allele-specific copy number, tumor purity, ploidy, and clonality estimation feeding shared purity_evidence.v1 and Vaxrank."
     modalities: tuple[str, ...] = ("illumina_wgs", "pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "Java"
-    container: str = TOOL_CONTAINER_IMAGES.get("purple", "quay.io/biocontainers/hmftools-purple:4.0.2--hdfd78af_0")
+    container: str = TOOL_CONTAINER_IMAGES["purple"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = False
     default_cpus: int = 16
@@ -399,7 +404,7 @@ class MethylationModkit(Stage):
     summary: str = "Compute CpG 5mC methylation across chr6 MHC-I/II and APM loci (B2M, NLRC5, CIITA, TAP1/2, JAK1/2) directly from preserved HiFi/ONT MM/ML tags to detect epigenetic immune escape."
     modalities: tuple[str, ...] = ("pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "Rust"
-    container: str = TOOL_CONTAINER_IMAGES.get("modkit", "quay.io/biocontainers/ont-modkit:0.4.1--h5ca1c30_0")
+    container: str = TOOL_CONTAINER_IMAGES["modkit"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = True
     preserves_methylation: bool = True
@@ -425,7 +430,7 @@ class AlignBulkShortRNA(Stage):
     summary: str = "Chimeric splice-aware alignment for Illumina bulk RNA via STAR 2-pass (Pass-1 FIFO tee-cached to NVMe) or optional Parabricks GPU rna_fq2bam."
     modalities: tuple[str, ...] = ("illumina_bulk_rna",)
     implementation: str = "C++ / CUDA"
-    container: str = TOOL_CONTAINER_IMAGES.get("star", "quay.io/biocontainers/star:2.7.11b--h43eeafb_2")
+    container: str = TOOL_CONTAINER_IMAGES["star"]
     gpu_accelerated: bool = True
     min_gpu_vram_gb: int = 24
     gpu_speedup: str = "5-10x with Parabricks 4.6 rna_fq2bam"
@@ -450,7 +455,7 @@ class QuantShortRNA(Stage):
     summary: str = "Rust streaming transcript quantification rolled up to PAR_Y-safe linear GENCODE gene TPM for pirlygenes sleuth and Vaxrank."
     modalities: tuple[str, ...] = ("illumina_bulk_rna",)
     implementation: str = "Rust"
-    container: str = TOOL_CONTAINER_IMAGES.get("piscem", "quay.io/biocontainers/piscem:0.10.2--h43eeafb_0")
+    container: str = TOOL_CONTAINER_IMAGES["piscem"]
     streaming_mode: str = "stream_fifo"
     cram_native: bool = True
     default_cpus: int = 8
@@ -472,7 +477,7 @@ class AlignAndQuantLongRNA(Stage):
     summary: str = "One GCS stream simultaneously aligns spliced full-length RNA to GRCh38 (minimap2 -ax splice:hq) and GENCODE transcripts for Rust oarfish coverage-aware EM gene TPM."
     modalities: tuple[str, ...] = ("pacbio_kinnex_rna", "ont_rna")
     implementation: str = "C/SIMD + Rust"
-    container: str = TOOL_CONTAINER_IMAGES.get("oarfish", "quay.io/biocontainers/oarfish:0.6.2--h43eeafb_0")
+    container: str = TOOL_CONTAINER_IMAGES["oarfish"]
     streaming_mode: str = "stream_tee"
     cram_native: bool = True
     default_cpus: int = 12
@@ -494,7 +499,7 @@ class DetectFusionsArriba(Stage):
     summary: str = "High-sensitivity clinical RNA fusion caller leveraging chimeric STAR alignments and matched DNA SV breakpoints (-d)."
     modalities: tuple[str, ...] = ("illumina_bulk_rna",)
     implementation: str = "C++"
-    container: str = TOOL_CONTAINER_IMAGES.get("arriba", "uhrigs/arriba:2.4.0")
+    container: str = TOOL_CONTAINER_IMAGES["arriba"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = False
     default_cpus: int = 4
@@ -516,7 +521,7 @@ class DetectFusionsPbfusion(Stage):
     summary: str = "Fast Rust long-read RNA fusion discovery producing breakpoint groups and reading-frame annotations directly from aligned Kinnex/Iso-Seq BAMs."
     modalities: tuple[str, ...] = ("pacbio_kinnex_rna", "pacbio_scrna")
     implementation: str = "Rust"
-    container: str = TOOL_CONTAINER_IMAGES.get("pbfusion", "quay.io/biocontainers/pbfusion:0.4.0--h9ee0642_0")
+    container: str = TOOL_CONTAINER_IMAGES["pbfusion"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = False
     default_cpus: int = 8
@@ -538,7 +543,7 @@ class QuantSingleCellShortRNA(Stage):
     summary: str = "Fast Rust 10x Illumina scRNA gene-by-cell counting (simpleaf/piscem+alevin-fry, ~4-8 GB RAM) with optional STARsolo + cellsnp-lite per-cell somatic genotyping."
     modalities: tuple[str, ...] = ("illumina_scrna",)
     implementation: str = "Rust"
-    container: str = TOOL_CONTAINER_IMAGES.get("simpleaf", "quay.io/biocontainers/simpleaf:0.17.1--h43eeafb_0")
+    container: str = TOOL_CONTAINER_IMAGES["simpleaf"]
     streaming_mode: str = "stream_fifo"
     cram_native: bool = True
     default_cpus: int = 16
@@ -561,7 +566,7 @@ class ProcessSingleCellLongRNA(Stage):
     summary: str = "Isolates high-RAM isoseq correct on its own memory-bounded step, then feeds Rust oarfish, pbfusion, and longcallR for phased single-cell mutant allele expression."
     modalities: tuple[str, ...] = ("pacbio_scrna",)
     implementation: str = "C++ / Rust"
-    container: str = TOOL_CONTAINER_IMAGES.get("isoseq", "quay.io/biocontainers/isoseq:4.2.0--h9ee0642_0")
+    container: str = TOOL_CONTAINER_IMAGES["isoseq"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = False
     default_cpus: int = 32
@@ -583,7 +588,7 @@ class RepertoireTcrSift(Stage):
     summary: str = "Assembles paired alpha/beta TCR clonotypes from 10x 5' TIL/Tc V(D)J + GEX data and ranks antigen-reactive candidate TCRs via tcrsift."
     modalities: tuple[str, ...] = ("illumina_vdj_tcr",)
     implementation: str = "C++ / Python"
-    container: str = TOOL_CONTAINER_IMAGES.get("tcrsift", "ghcr.io/openvax/tcrsift:latest")
+    container: str = TOOL_CONTAINER_IMAGES["tcrsift"]
     streaming_mode: str = "local_nvme"
     cram_native: bool = True
     default_cpus: int = 16
@@ -608,7 +613,7 @@ class TypeHLALilac(Stage):
     summary: str = "Slices only chr6 MHC reads (even from remote cloud BAM/CRAM) to call 4-digit HLA-I alleles, somatic HLA mutations, and allele-specific copy-number LOH."
     modalities: tuple[str, ...] = ("illumina_wgs", "illumina_wes")
     implementation: str = "Java"
-    container: str = TOOL_CONTAINER_IMAGES.get("lilac", "quay.io/biocontainers/hmftools-lilac:1.6--hdfd78af_0")
+    container: str = TOOL_CONTAINER_IMAGES["lilac"]
     streaming_mode: str = "stream_fifo"
     cram_native: bool = False
     default_cpus: int = 8
@@ -630,7 +635,7 @@ class TypeHLAT1K(Stage):
     summary: str = "Calls HLA-I/II genotypes and quantifies allele-specific RNA expression from short- or long-read RNA BAMs/FASTQs."
     modalities: tuple[str, ...] = ("illumina_bulk_rna", "pacbio_kinnex_rna", "ont_rna")
     implementation: str = "C++"
-    container: str = TOOL_CONTAINER_IMAGES.get("t1k", "quay.io/biocontainers/t1k:1.0.5--h43eeafb_0")
+    container: str = STAGE_ONLY_TARGETS["t1k"].container_image
     streaming_mode: str = "stream_fifo"
     cram_native: bool = True
     default_cpus: int = 8
@@ -907,6 +912,34 @@ def render_stages_reference_markdown() -> str:
         lines.append(
             f"| `{cls.__name__}` | `{s.tool}` | {s.category} | {s.implementation} | {gpu_s} | `{s.streaming_mode}` | {cram_s} | {meth_s} | {s.typical_runtime} | {link_s} |"
         )
+
+    lines.extend([
+        "",
+        "## Image defaults",
+        "",
+        (
+            "The registry supplies workflow defaults. Some images are specific to typed stages. "
+            "Rows match exact tool names, so a composite stage can have its own row. "
+            "A dash means there is no matching entry. Base images such as `ubuntu:22.04` "
+            "specify the OS only. See [tool versions and compatibility](compatibility.md) "
+            "before interpreting a tag as evidence of support."
+        ),
+        "",
+        "| Tool | Target version | Registry image | Typed stage image |",
+        "|---|---|---|---|",
+    ])
+    stage_images: dict[str, set[str]] = {}
+    for cls in ALL_STAGE_CLASSES:
+        stage = cls()
+        stage_images.setdefault(stage.tool, set()).add(stage.container)
+    for tool in sorted(TOOL_CONTAINER_IMAGES.keys() | stage_images.keys()):
+        image = TOOL_CONTAINER_IMAGES.get(tool)
+        default = f"`{image}`" if image else "—"
+        images = sorted(stage_images.get(tool, ()))
+        declared = "Same" if images == [image] else ", ".join(f"`{ref}`" for ref in images)
+        target_image = image or (images[0] if len(images) == 1 else "")
+        version = tool_target(tool, target_image).target_version
+        lines.append(f"| `{tool}` | {version or '—'} | {default} | {declared or '—'} |")
 
     lines.extend(["", "## Detailed Stage Specifications", ""])
     for cls in ALL_STAGE_CLASSES:

@@ -2,7 +2,7 @@
 
 `magnetar`'s explicit engineering goal is to take a full human tumor/normal WGS + RNA sample (short **or** long read) from cloud object storage (`gs://`, `s3://`, `r2://`) to verified germline + somatic SNVs/indels + somatic SVs + RNA quantification/fusions + holistic QC + **`isovar` / `topiary` / `vaxrank`** vaccine constructs in **under 1 hour on GPU** (and **under 30 minutes** on 4–8× modern GPUs with AVX-512 alignment and pre-baked images) — with **zero BAM / scratch bucket bloat**.
 
-This page records real measured wall-clock timings, RAM/VRAM peaks, truth-set accuracy, multi-modality consensus gains, and mass-spec neoantigen recovery from our live GCP benchmark (`colo829_3node_fast_v7` + `DONOR_COLO829` cohort) on **COLO829 / COLO829BL** (SKCM melanoma + matched EBV-LCL normal), along with every bottleneck separating our first 4× Tesla T4 run from the `< 60 min` / `< 30 min` target.
+The GCP benchmark covered `colo829_3node_fast_v7` and the `DONOR_COLO829` cohort. The [cost estimate](#estimated-gcp-cost) covers the time for which the three machines were allocated. The [stage timings](#stage-timings) measure individual tasks, some of which ran concurrently.
 
 ---
 
@@ -24,12 +24,45 @@ Cohort cross-modality validation additionally incorporated:
 
 ---
 
-## 2. Measured Stage-by-Stage Timings (`colo829_3node_fast_v7`)
+## 2. Hardware, cost and stage timings (`colo829_3node_fast_v7`)
 
-Hardware used in this baseline run (`us-east1`, zero-cost intra-VPC HTTP range mesh + local NVMe RAID0):
-- **`CPU-D`**: `c3-highcpu-176` (176 Sapphire Rapids vCPU, 352 GiB RAM) — deleted immediately after Wave 3.
+The three VMs in `us-east1` used eight T4 GPUs in total. They exchanged data over the VPC. CPU-D used local NVMe storage in RAID 0.
+
+- **`CPU-D`**: `c3-standard-176-lssd` (176 Sapphire Rapids vCPUs, 704 GiB RAM) — deleted immediately after Wave 3.
 - **`GPU-D`**: `n1-highmem-64` + **4× NVIDIA Tesla T4** (64 vCPU, 416 GiB RAM, Turing SM75) — deleted immediately after `DeepSomatic`.
 - **`GPU-C`**: `n1-highmem-96` + **4× NVIDIA Tesla T4** (96 vCPU, 624 GiB RAM) — deleted immediately after Wave 4.
+
+### Estimated GCP cost
+
+At on-demand list prices, we estimate **$97.61 for the v7 window** and
+**$123.40 for the full three-VM session**. The session includes $25.79 for
+setup and earlier attempts on these machines. Both estimates include retries, idle time and overlapping
+cohort work. Neither isolates the incremental cost of a single successful run.
+
+| VM | Create → delete request (EST) | USD/hour | Full session | From v7 launch |
+| --- | --- | ---: | ---: | ---: |
+| CPU-D | 20:48:13 → 00:07:58 | 10.2324 | $34.07 | $22.88 |
+| GPU-D | 20:46:10 → 03:02:01 | 5.4186 | $33.94 | $27.83 |
+| GPU-C | 20:44:10 → 04:18:44 | 7.3114 | $55.39 | $46.90 |
+| **Total** | | | **$123.40** | **$97.61** |
+
+Local `gcloud` logs place the first v7 worker launch at 21:53:50 EST on
+December 17, 2026. Each column uses the time from its own start (VM creation
+request or v7 launch) until that VM's deletion request on December 18.
+This avoids adding overlapping stage times. Request times approximate billed
+uptime. The earlier single-VM speed test is excluded.
+
+Rates use [Compute Engine machine prices](https://cloud.google.com/products/compute/pricing/general-purpose),
+[$0.35 per T4-hour](https://cloud.google.com/products/compute/gpus-pricing?hl=en)
+and [provisioned disk prices](https://cloud.google.com/compute/disks-image-pricing).
+CPU-D had a 200 GiB SSD boot disk and [32 × 375 GiB of local SSD](https://docs.cloud.google.com/compute/docs/general-purpose-machines#c3_machine_types).
+Each GPU VM had a 1,000 GiB SSD boot disk. The estimates exclude credits,
+discounts, taxes, object storage and network fees. In particular, traffic
+between zones `us-east1-d` and `us-east1-c` within the VPC can cost
+[$0.01 per GiB](https://cloud.google.com/vpc/network-pricing).
+The logs do not establish the billed transfer volume or final invoice.
+
+### Stage timings
 
 | Wave | Stage | Node | Tool / Key Flags | Measured Wall-Clock | Peak RAM / Notes |
 |---|---|---|---|---:|---|

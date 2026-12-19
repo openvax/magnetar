@@ -45,6 +45,8 @@ To sanity-check modern defaults against historical OpenVax runs, select the `ope
 ## Guides
 
 - [Live COLO829 Benchmarks & Speed Roadmap](benchmarks.md)
+- [Scheduling and storage](execution-and-storage.md)
+- [Tool versions and compatibility](compatibility.md)
 - [Typed Stage & Tool Reference](stages.md)
 - [Curated Tool Reference (Repos, Papers, Containers, GPU)](tools.md)
 - [Patient YAML Manifests, Mirrors & Preflight](manifests.md)

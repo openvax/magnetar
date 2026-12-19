@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -26,6 +28,29 @@ from urllib.parse import urlparse
 CLOUD_SCHEMES = frozenset({"s3", "r2", "gs", "az", "abfs", "abfss", "http", "https", "ftp"})
 SYNCABLE_OUTPUT_SCHEMES = frozenset({"local", "s3", "r2", "gs"})
 SRA_ACCESSION_RE = re.compile(r"^[SED]RR\d{5,}$")
+
+
+def named_run_metadata(description: str | None, *, sample: str | None = None) -> dict[str, str]:
+    """Derive a path-safe run ID and RFC 3339 creation time from one UTC instant."""
+    if description is None:
+        return {}
+    slug = re.sub(r"[^a-z0-9]+", "-", description.lower()).strip("-")[:40].rstrip("-")
+    if not slug:
+        raise ValueError("Run name must contain at least one ASCII letter or digit.")
+    label = re.sub(r"[^A-Za-z0-9]+", "-", sample or "").strip("-")[:48].rstrip("-")
+    if label and label != "patient":
+        slug = f"{slug}-{label}"
+    now = datetime.now(UTC)
+    timestamp = now.strftime("%Y-%m-%d-%Hh%Mm%Ss")
+    return {
+        "run_id": f"{timestamp}-{slug}-{secrets.token_hex(5)}",
+        "run_created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
+def new_run_id(description: str, *, sample: str | None = None) -> str:
+    """Make a sortable UTC run ID with a short description and optional de-identified sample."""
+    return named_run_metadata(description, sample=sample)["run_id"]
 
 
 def resolve_s3_endpoint_url(uri: str, *, env: Mapping[str, str] | None = None) -> str | None:

@@ -18,8 +18,11 @@ import ast
 import gzip
 import importlib.util
 import json
+import re
 import zlib
+from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -39,6 +42,7 @@ from magnetar import (
     intake_from_sources,
     list_presets,
     list_tools,
+    new_run_id,
     normalize_ensembl_id,
     render_runplz_script,
     repair_wrapped_uris,
@@ -88,6 +92,45 @@ def _make_minimal_pdf(lines: list[str], dest: Path) -> Path:
     )
     dest.write_bytes(bytes(buf))
     return dest
+
+
+def test_run_id_time_order_name_and_suffix():
+    with patch("magnetar.io.datetime") as clock:
+        clock.now.return_value = datetime(2026, 12, 31, 23, 59, 59, tzinfo=UTC)
+        first = new_run_id("../Zeta / test_V7")
+        second = new_run_id("../Zeta / test_V7")
+        clock.now.assert_called_with(UTC)
+        assert re.fullmatch("2026-12-31-23h59m59s-zeta-test-v7-[a-f0-9]{10}", first)
+        assert first != second
+        clock.now.return_value = datetime(2027, 1, 1, tzinfo=UTC)
+        assert first < new_run_id("alpha")
+        assert "-patient-" not in new_run_id("alpha", sample="patient")
+        assert "-alpha-PT01-T2-" in new_run_id("alpha", sample="../PT01/T2")
+        assert "-alpha-PT01-T2-" in new_run_id("alpha", sample="PT01_T2")
+        assert "-a-b-C-D-" in new_run_id("a_b", sample="C..._D")
+        assert new_run_id("x" * 120).startswith("2027-01-01-00h00m00s-" + "x" * 40 + "-")
+    with pytest.raises(ValueError, match="Run name"):
+        new_run_id("../...")
+
+
+def test_named_run_cli_cloud_staging(tmp_path, capsys):
+    root = "gs://example-outputs/cohort"
+    assert cli_main([
+        "run", "--output", root + "/", "--run-name", "Baseline v2",
+        "--sample", "SYNTHETIC", "--staging-dir", str(tmp_path),
+        "--rna-fastq-1", "/data/r1.fq.gz", "--tools", "piscem", "--dry-run", "--json",
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    run_id = result["run_id"]
+    assert "-baseline-v2-SYNTHETIC-" in run_id
+    assert result["output_uri"] == f"{root}/{run_id}"
+    assert result["staging_dir"] == str(tmp_path.resolve() / run_id)
+    plan = json.loads(Path(result["plan_path"]).read_text(encoding="utf-8"))
+    assert plan["run_id"] == run_id
+    created = datetime.fromisoformat(plan["run_created_at"])
+    assert created.tzinfo == UTC
+    assert run_id.startswith(created.strftime("%Y-%m-%d-%Hh%Mm%Ss-"))
+    assert plan["output"]["prefix"] == f"cohort/{run_id}"
 
 
 def test_data_uri_and_cloud_output_locations():
@@ -697,7 +740,8 @@ def test_intake_and_assembly_multi_assay_purity_cn_segments_and_existing_inputs(
     assert "--mhc-alleles-file" in flags
 
 
-def test_end_to_end_local_execution_resume_and_vaxrank_handoff(tmp_path, monkeypatch):
+@pytest.mark.parametrize("run_name", [None, "resume test"])
+def test_end_to_end_local_execution_resume_and_vaxrank_handoff(tmp_path, monkeypatch, run_name):
     """Execute a rendered magnetar pipeline end-to-end locally through piscem -> trufflepig -> assemble -> vaxrank."""
     bin_dir = tmp_path / "fake_bin"
     bin_dir.mkdir()
@@ -810,9 +854,13 @@ Path({str(vaxrank_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="
             cancer_type="SKCM",
         ),
         output=str(out_dir),
+        run_name=run_name,
         tools=("piscem", "trufflepig"),
         backend="local",
     )
+    if run_name:
+        assert plan.run_id and "-resume-test-" in plan.run_id
+        out_dir = out_dir / plan.run_id
 
     res1 = run_pipeline(
         plan,
@@ -851,6 +899,8 @@ Path({str(vaxrank_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="
     calls_after = len(call_log.read_text(encoding="utf-8").splitlines())
     assert calls_after == calls_before
     manifest2 = json.loads((out_dir / "magnetar_manifest.json").read_text(encoding="utf-8"))
+    assert manifest2.get("run_id") == plan.run_id
+    assert manifest2.get("run_created_at") == plan.run_created_at
     assert manifest2["stages"]["piscem"].get("resumed") is True
     assert manifest2["stages"]["trufflepig"].get("resumed") is True
 

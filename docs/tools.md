@@ -1,6 +1,6 @@
 # Curated Tool Reference
 
-Every tool wired into `magnetar` is chosen for production maturity, external adoption, predictable RAM/runtime bounds, and clean containerization (reusing pinned [`pirl-unc/nexus`](https://github.com/pirl-unc/nexus) `ajslee/*` images and official vendor containers).
+For the images configured in this checkout, see the generated [image defaults](stages.md#image-defaults). The [compatibility guide](compatibility.md) explains how these defaults relate to the versions used in benchmarks and what Magnetar checks at runtime.
 
 ## Orchestration & OpenVax / PIRL Ecosystem
 

@@ -656,7 +656,7 @@ def _resolve_gpu_requirements(
     """Resolve ``(min_gpu_memory_gb, pinned_gpu_sku)`` from capability hints + runtime profile.
 
     Declaring ``vram_gb=16`` or ``gpu=True`` / ``gpu="auto"`` avoids pinning a specific GPU SKU
-    so ``runplz`` can schedule the cheapest eligible GPU meeting ``min_gpu_memory``.
+    so ``runplz`` can schedule an eligible GPU meeting ``min_gpu_memory``.
     """
     if gpu_spec is False:
         return None, None
@@ -1010,9 +1010,8 @@ def task(
 
     Declare outputs cleanly via ``out="{sample}.bam"`` (single output -> ``{out}``) or
     ``outputs={"bam": "{sample}.bam", "metrics": "{sample}.txt"}`` (multi-output).
-    Wrap ephemeral outputs with ``temp(...)`` for automatic cleanup after downstream waves.
-    Declare GPU capability with ``vram_gb=16`` (or ``gpu=True``) rather than hardcoding
-    a GPU SKU so ``runplz`` can select the cheapest eligible GPU at runtime.
+    Wrap ephemeral outputs with ``temp(...)`` for local cleanup after downstream waves.
+    Use ``vram_gb=16`` (or ``gpu=True``) to let the backend select an eligible GPU.
     """
 
     def _wrap(func: Callable[..., Any]) -> Task:

@@ -35,6 +35,75 @@ Every step in Magnetar's default fast pipeline is an instantiatable, typed Pytho
 | `RunOpenVax` | `vaxrank+isovar+topiary` | openvax | Python + PyTorch-GPU | 5-15x on MHCflurry PyTorch CUDA | `local_nvme` | Yes | — | ~2-6 min (GPU) | [repo](https://github.com/openvax/vaxrank) · [paper](https://doi.org/10.1007/978-1-0716-0327-7_18) |
 | `StreamPublishArtifacts` | `magnetar-publish` | publish | Python stdlib | CPU | `stream_fifo` | Yes | — | Continuous background (~30s cadence) | [repo](https://github.com/openvax/magnetar) |
 
+## Image defaults
+
+The registry supplies workflow defaults. Some images are specific to typed stages. Rows match exact tool names, so a composite stage can have its own row. A dash means there is no matching entry. Base images such as `ubuntu:22.04` specify the OS only. See [tool versions and compatibility](compatibility.md) before interpreting a tag as evidence of support.
+
+| Tool | Target version | Registry image | Typed stage image |
+|---|---|---|---|
+| `arcashla` | 0.6.0 | `ajslee/arcashla:0.6.0` | — |
+| `arriba` | 2.4.0 | `ajslee/arriba:2.4.0` | Same |
+| `assemble` | — | `python:3.12-slim` | — |
+| `bcftools-germline` | — | `ajslee/samtools:1.18` | — |
+| `bwa-mem2` | 2.3 | `ajslee/bwamem2:2.3` | — |
+| `cellranger-vdj` | 8.0.1 | `cumulusprod/cellranger:8.0.1` | — |
+| `cellsnp-lite` | 1.2.3 | `quay.io/biocontainers/cellsnp-lite:1.2.3--h919a2d8_2` | — |
+| `chopper` | — | `ubuntu:22.04` | — |
+| `clairs` | 0.3.0 | `hkubal/clairs:v0.3.0` | Same |
+| `cramino` | — | `ubuntu:22.04` | Same |
+| `deepsomatic` | 1.9.0 | `google/deepsomatic:1.9.0` | Same |
+| `deepvariant` | 1.8.0 | — | `google/deepvariant:1.8.0-gpu` |
+| `delly` | 1.2.6 | `ajslee/delly2:1.2.6` | — |
+| `facets` | — | `ubuntu:22.04` | — |
+| `hifiasm` | 0.25.0-r726 | `ajslee/hifiasm:0.25.0-r726` | — |
+| `hifiasm+minisv` | — | — | `ajslee/hifiasm:0.25.0-r726` |
+| `hiphase` | 1.6.0 | `ajslee/hiphase:1.6.0` | Same |
+| `isoseq` | 4.0.0 | `ajslee/isoseq:4.0.0` | — |
+| `isoseq+oarfish+longcallr` | — | — | `ajslee/isoseq:4.0.0` |
+| `kallisto` | 0.51.1 | `ajslee/kallisto:0.51.1` | — |
+| `lilac` | — | `ubuntu:22.04` | Same |
+| `lohhla` | — | `ubuntu:22.04` | — |
+| `longcallr` | 2.0.0 | `ajslee/longcallr:2.0.0` | — |
+| `longphase` | 2.0.1 | `ajslee/longphase:2.0.1` | — |
+| `magnetar-consensus` | — | — | `python:3.12-slim` |
+| `magnetar-preflight` | — | — | `python:3.12-slim` |
+| `magnetar-publish` | — | — | `python:3.12-slim` |
+| `magnetar-sleuth+pirlygenes` | — | — | `python:3.12-slim` |
+| `manta` | 1.6.0 | `ajslee/manta:1.6.0` | Same |
+| `mhc-baf` | — | `ubuntu:22.04` | — |
+| `minibwa` | — | `ubuntu:22.04` | — |
+| `minimap2` | 2.31 | `ajslee/minimap2:2.31` | Same |
+| `minimap2+oarfish` | — | — | `ajslee/oarfish:0.6.2` |
+| `minisv` | — | `ubuntu:22.04` | — |
+| `modkit` | — | `ubuntu:22.04` | Same |
+| `mutect2` | 4.4.0.0 | `ajslee/gatk4:4.4.0.0` | Same |
+| `nanomonsv` | 0.8.0 | `friend1ws/nanomonsv:v0.8.0` | — |
+| `oarfish` | 0.6.2 | `ajslee/oarfish:0.6.2` | — |
+| `parabricks` | 4.6.0-1 | `nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1` | Same |
+| `pbfusion` | 0.5.1 | `ajslee/pbfusion:0.5.1` | Same |
+| `piscem` | — | `ubuntu:22.04` | Same |
+| `purple` | — | `ubuntu:22.04` | Same |
+| `salmon` | 1.10.3 | `ajslee/salmon:1.10.3` | — |
+| `samtools` | 1.18 | `ajslee/samtools:1.18` | — |
+| `savana` | 1.3.8 | `ajslee/savana:1.3.8` | — |
+| `sequenza` | 3.0.0 | `ajslee/sequenza:3.0.0` | — |
+| `severus` | 1.1 | `ajslee/severus:1.1` | Same |
+| `simpleaf` | 0.17.3 | `quay.io/biocontainers/simpleaf:0.17.3--ha6fb395_0` | Same |
+| `skera` | 1.4.0 | `quay.io/biocontainers/pbskera:1.4.0--h9ee0642_0` | — |
+| `sniffles2` | 2.3.3 | `ajslee/sniffles2:2.3.3` | — |
+| `star` | 2.7.11b | `ajslee/star:2.7.11b` | Same |
+| `star-fusion` | 1.15.1 | `trinityctat/starfusion:1.15.1` | — |
+| `starsolo` | 2.7.11b | `ajslee/star:2.7.11b` | — |
+| `strelka2` | 2.9.10 | `ajslee/strelka2:2.9.10` | — |
+| `t1k` | 1.0.5 | — | `quay.io/biocontainers/t1k:1.0.5--h43eeafb_0` |
+| `t1k-dna` | — | `ubuntu:22.04` | — |
+| `t1k-rna` | — | `ubuntu:22.04` | — |
+| `tcrsift` | — | `python:3.12-slim` | Same |
+| `trgt` | 4.0.0 | `ajslee/trgt:4.0.0` | — |
+| `trufflepig` | — | `python:3.12-slim` | — |
+| `trust4` | 1.1.5 | `quay.io/biocontainers/trust4:1.1.5--h5ca1c30_0` | — |
+| `vaxrank+isovar+topiary` | — | — | `ghcr.io/openvax/vaxrank:latest` |
+
 ## Detailed Stage Specifications
 
 ### `PreflightStage` (`preflight`)
@@ -91,7 +160,7 @@ Call matched-normal germline SNVs/indels with DeepVariant 1.8 (multi-GPU sharded
 
 Unified CNN somatic SNV/indel caller for Illumina WES/WGS, PacBio HiFi, and ONT with multi-GPU sharded inference and primary-chromosome focus.
 
-- **Tool / Container**: `deepsomatic` (`google/deepsomatic:1.8.0-gpu`)
+- **Tool / Container**: `deepsomatic` (`google/deepsomatic:1.9.0`)
 - **Modalities**: `illumina_wgs, illumina_wes, pacbio_hifi_wgs, ont_wgs`
 - **Compute defaults**: `32 vCPU`, `64 GB RAM`, GPU >= `16 GB VRAM` (15-30x (multi-GPU sharded call_variants))
 - **I/O properties**: streaming=`local_nvme`, CRAM-native=`True`, preserves 5mC MM/ML=`False`

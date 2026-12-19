@@ -62,6 +62,7 @@ class PipelineRunResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "plan": self.plan.to_dict(),
+            **({"run_id": self.plan.run_id} if self.plan.run_id else {}),
             "staging_dir": self.staging_dir,
             "output_uri": self.output_uri,
             "script_path": self.script_path,
@@ -235,7 +236,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 pbrun_bin = shutil.which("pbrun")
                 if pbrun_bin is None:
                     raise RuntimeError(
-                        "pbrun not found on PATH; run inside nvcr.io/nvidia/clara/clara-parabricks:4.4.0-1 with a GPU."
+                        "pbrun not found on PATH. Use an NVIDIA Parabricks environment with GPU access."
                     )
                 bam_dir = out_dir / "dna_bam"
                 bam_dir.mkdir(exist_ok=True)
@@ -601,7 +602,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     run_cmd(cmd)
                 else:
                     raise RuntimeError(
-                        "Neither run_deepsomatic nor pbrun found on PATH; run inside google/deepsomatic:1.8.0 or Parabricks container."
+                        "Neither run_deepsomatic nor pbrun found on PATH. Check the selected Google DeepSomatic or NVIDIA Parabricks environment."
                     )
                 if out_vcf.is_file() and not Path(str(out_vcf) + ".tbi").is_file() and shutil.which("tabix"):
                     run_cmd(["tabix", "-p", "vcf", str(out_vcf)])
@@ -3084,6 +3085,10 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         "ncpu": ncpu,
         "stages": {{}},
     }}
+
+    if PLAN.get("run_id"):
+        manifest["run_id"] = PLAN["run_id"]
+        manifest["run_created_at"] = PLAN["run_created_at"]
 
     def stage_already_done(stage_name: str) -> bool:
         if not resume:
