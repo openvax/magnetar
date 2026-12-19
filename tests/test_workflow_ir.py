@@ -260,11 +260,12 @@ def test_compile_seven_modalities_cpu_slurm_and_gpu_modal(tmp_path):
     assert reloaded.to_dict()["schema"] == WORKFLOW_SPEC_SCHEMA
     assert reloaded.stage_map().keys() == by_id.keys()
 
-    # Multi-container runplz script parses as valid Python & uses SlurmConfig + .map()
+    # Multi-container runplz script parses as valid Python & uses SlurmConfig and per-shard dispatch
     script_slurm = render_multicontainer_runplz_script(wf_slurm)
     ast.parse(script_slurm)
     assert "SlurmConfig(runtime='apptainer', partition='general')" in script_slurm
-    assert "stage_snv_illumina_wgs.map(['chr1', 'chr17', 'chr6'])" in script_slurm
+    assert "'snv_illumina_wgs': stage_snv_illumina_wgs" in script_slurm
+    assert by_id["snv_illumina_wgs"].scatter_items == ("chr1", "chr17", "chr6")
     assert "Image.from_registry('ajslee/severus:1.1')" in script_slurm
     assert "Image.from_registry('ajslee/hifiasm:0.25.0-r726')" in script_slurm
     assert "compute_stage_fingerprint" in script_slurm
@@ -318,7 +319,7 @@ def test_named_workflow_cli(tmp_path, capsys):
     manifest = save_patient_manifest(_igi_multimodal_manifest(), tmp_path / "manifest.json")
     assert cli_main([
         "workflow", "build", "--manifest", str(manifest),
-        "--run-name", "Smoke test", "--output", str(tmp_path), "--json",
+        "--run-name", "Smoke test", "--max-workers", "3", "--output", str(tmp_path), "--json",
     ]) == 0
     result = json.loads(capsys.readouterr().out)
     run_id = result["run_id"]
@@ -327,6 +328,7 @@ def test_named_workflow_cli(tmp_path, capsys):
     assert spec.metadata["run_id"] == run_id
     assert spec.metadata["run_created_at"].endswith("Z")
     assert spec.patient_id == "IGI_7MOD"
+    assert spec.runtime.max_workers == 3
     assert Path(spec.output_uri) == tmp_path.resolve() / run_id
     assert Path(result["workflow_spec_path"]).parent == Path(spec.output_uri)
     script = Path(result["runplz_script_path"])
@@ -400,8 +402,8 @@ def test_pipeline_dsl_atomic_caching_and_temp_cleanup(tmp_path):
     wf.metadata["run_id"] = "test-run"
     script = render_multicontainer_runplz_script(wf)
     ast.parse(script)
-    assert "stage_call_sv.map(['chr1', 'chr2'], retries=2)" in script
-    assert "cleanup_temp_outputs('align')" in script
+    assert "retries=Retries(2," in script
+    assert "dispatch_ready(STAGE_BY_ID, functions, cleanup_temp_outputs, 8" in script
 
     # Import the rendered workflow module cleanly via importlib (mocking runplz App)
     import importlib.util

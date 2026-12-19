@@ -14,7 +14,7 @@ magnetar preflight  (expand patterns, R1<->R2 lockstep, BGZF EOF, BAM/CRAM heade
 WorkflowSpec DAG    (@task / @workflow DSL or compile_manifest_to_workflow + RuntimeProfile YAML)
    │
    ▼
-runplz >= 5.0.0     (per-stage containers, .spawn()/gather(), Retries, local_nvme_gb/$RUNPLZ_SCRATCH, R2/GCS outputs)
+runplz >= 5.0.0     (per-stage containers, bounded .spawn() calls, Retries, local_nvme_gb/$RUNPLZ_SCRATCH, R2/GCS outputs)
    ├─ Short-read DNA (ILMN WES / WGS)  ─▶ align -> DeepSomatic / Mutect2 + Manta/DELLY + PURPLE + LILAC
    ├─ Long-read DNA (ONT / PacBio)     ─▶ align (uBAM MM/ML preserved) -> ClairS/DeepSomatic + Severus + hifiasm/minisv + modkit
    ├─ Bulk RNA (ILMN)                  ─▶ STAR (Pass-1 streaming) -> Arriba (-d SVs) + piscem -> Trufflepig + T1K

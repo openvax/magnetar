@@ -425,7 +425,7 @@ shared_fs_root: /work/users/igi
         "pt1_tum.mutect2.chr17.vcf.gz",
     )
 
-    # Rendered runplz 5.0 script uses min_gpu_memory, local_nvme_gb, Slurm GPU partition, Retries(...), and .spawn()/gather()
+    # Rendered runplz 5.0 script uses min_gpu_memory, local_nvme_gb, Slurm GPU partition, Retries(...), and bounded dispatch
     rendered_gpu = wf_gpu.render_runplz()
     ast.parse(rendered_gpu)
     assert "min_gpu_memory=16" in rendered_gpu
@@ -433,7 +433,7 @@ shared_fs_root: /work/users/igi
     assert 'backend_config={"slurm": {"partition": \'l40-gpu\'}}' in rendered_gpu
     assert "retries=Retries(2, memory_multiplier=2.0, timeout_multiplier=1.5)" in rendered_gpu
     assert "retry_memory_multiplier=" not in rendered_gpu
-    assert ".spawn()" in rendered_gpu and "gather(wave_1_futures)" in rendered_gpu
+    assert ".spawn(*args)" in rendered_gpu and "dispatch_ready(STAGE_BY_ID" in rendered_gpu
     assert "vram>=16G" in wf_gpu.render_summary()
 
     # Save & reload WorkflowSpec as YAML (with literal shell: |- blocks) with zero PyYAML
@@ -515,8 +515,7 @@ def test_friendly_dsl_executes_real_shell_dag_with_bash_vars_scatter_gather_and_
     wf = mini_pipe.compile(manifest, output=str(out_dir), backend="local")
     script = wf.render_runplz()
     ast.parse(script)
-    assert "cleanup_temp_outputs('prep_reads_colo_mini')" in script
-    assert "cleanup_temp_outputs('call_shard_colo_mini')" in script
+    assert "dispatch_ready(STAGE_BY_ID, functions, cleanup_temp_outputs" in script
 
     # Import generated workflow cleanly with a lightweight local runplz shim
     fake_runplz = types.ModuleType("runplz")
@@ -529,7 +528,10 @@ def test_friendly_dsl_executes_real_shell_dag_with_bash_vars_scatter_gather_and_
             return self._fn(*args, **kwargs)
 
         def spawn(self, *args, **kwargs):
-            return self._fn(*args, **kwargs)
+            from concurrent.futures import Future
+            future = Future()
+            future.set_result(self._fn(*args, **kwargs))
+            return future
 
         def map(self, items, **kwargs):
             return [self._fn(item) for item in items]
