@@ -201,3 +201,21 @@ def test_fusion_rejects_partial_bed_despite_success(tmp_path, monkeypatch):
     monkeypatch.setattr(worker, "run", fake_run)
     with pytest.raises(RuntimeError, match="panic"):
         worker.fusions(tmp_path, 8)
+
+
+def test_peptide_evidence_is_column_specific():
+    from io import StringIO
+
+    table = StringIO("#metadata=AELLLLHGGAQL\npeptide\tcontext\nXAEAATLYGI\tFIDSEPALV\nAELLLLHGGAQL\tFIDSEPALV\n")
+    result = worker.audit_table(table, "epitopes.tsv")
+    assert result == {"rows": 2, "peptides": ["AELLLLHGGAQL"], "column": "peptide"}
+    iso = StringIO("protein_sequence,predicted_effect_mutant_protein_sequence\nXAEAATLYGI,AELLLLHGGAQL\n")
+    result = worker.audit_table(iso, "isovar.csv")
+    assert result["peptides"] == ["AEAATLYGI"]
+    assert result["predicted_effect_peptides"] == ["AELLLLHGGA", "AELLLLHGGAQL"]
+    assert worker.audit_table(StringIO("gene,amino_acids\nFIDSEPALV,XAEAATLYGI\n"), "ranked.csv")["peptides"] == [
+        "AEAATLYGI"
+    ]
+    for bad in ("other\nFIDSEPALV\n", "peptide\n", "peptide\tpeptide\nX\tY\n", "peptide\nA\tB\n"):
+        with pytest.raises(ValueError):
+            worker.audit_table(StringIO(bad), "epitopes.tsv")

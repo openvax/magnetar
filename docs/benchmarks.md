@@ -2,7 +2,9 @@
 
 `magnetar`'s explicit engineering goal is to take a full human tumor/normal WGS + RNA sample (short **or** long read) from cloud object storage (`gs://`, `s3://`, `r2://`) to verified germline + somatic SNVs/indels + somatic SVs + RNA quantification/fusions + holistic QC + **`isovar` / `topiary` / `vaxrank`** vaccine constructs in **under 1 hour on GPU** (and **under 30 minutes** on 4–8× modern GPUs with AVX-512 alignment and pre-baked images) — with **zero BAM / scratch bucket bloat**.
 
-The GCP benchmark covered `colo829_3node_fast_v7` and the `DONOR_COLO829` cohort. The [cost estimate](#estimated-gcp-cost) covers the time for which the three machines were allocated. The [stage timings](#stage-timings) measure individual tasks, some of which ran concurrently.
+See the [paired PacBio rerun](colo829-rerun.md) for the runplz timeline, QC comparison and utilization on T4s.
+
+The earlier GCP benchmark covered `colo829_3node_fast_v7` and the `DONOR_COLO829` cohort. The [cost estimate](#estimated-gcp-cost) covers the time for which the three machines were allocated. The [stage timings](#stage-timings) measure individual tasks, some of which ran concurrently.
 
 ---
 
@@ -103,9 +105,9 @@ next experiment.
 | 1 | Kinnex RNA reset + 8-way splice align + FIFO TEE | `CPU-D` | `minimap2 -ax splice:hq -uf --junc-bed -G 500k` -> coord + collated BAM | **24.1 min** (`1,445.0 s`) | Zero-extra-pass TEE for `oarfish` + `pbfusion` + `isovar` |
 | 1 | RNA QC + Fusions + Transcript Quant | `CPU-D` | Rust `cramino` + Rust `pbfusion 0.6` + Rust `oarfish 0.14 --genome-alignments` | **5.4 min** (`12.2 s + 60.8 s + 253.7 s`) | `17.17M` FLNC reads quantified cleanly |
 | 2 | Early Holistic Sleuth QC (RNA) | `GPU-C` | `magnetar sleuth` + `pirlygenes 6.5.0` | **8.5 s** | **`PASS`** (`SKCM`, `CELL_LINE_PURE_PROFILE`: immune `0.69`, stromal `1.44`, MHC-I/APM `6.55`) |
-| 2 | Germline SNV/Indel Calling (42× Normal) | `GPU-C` | Clara Parabricks 4.6 `pbrun deepvariant --mode pacbio` (4× T4) | **33.9 min** (`2,031.9 s`) | `5,394,717` germline variants (`125 MB` `.vcf.gz`) |
+| 2 | Germline SNV/Indel Calling (42× Normal) | `GPU-C` | Clara Parabricks 4.6 `pbrun deepvariant --mode pacbio` (4× T4) | **33.9 min** (`2,031.9 s`) | `5,394,717` variants in the downstream HiPhase summary (`125 MB` `.vcf.gz`) |
 | 2 | **Somatic SNV/Indel Calling (41×/42× T/N)** | **`GPU-D`** | Clara Parabricks 4.6 `pbrun deepsomatic --mode pacbio --num-gpus 4` (single-proc, `-L chr1..chrY`) | **146.4 min** (`8,784 s`) | `42,410` WGS PASS calls; `104–217 GiB` RAM used (`187–300 GiB` free, zero OOM!) |
-| 3 | Joint Germline Phasing + T/N Haplotagging | `CPU-D` | Rust `hiphase --threads 160 --io-threads 32` | **22.8 min** (`1,370.3 s`) | **`97.82%` het variants phased** (`2.95M/3.02M`), **N50 `657.5 kb`**, max block `18.38 Mb` |
+| 3 | Joint Germline Phasing + T/N Haplotagging | `CPU-D` | Rust `hiphase --threads 160 --io-threads 32` | **22.8 min** (`1,370.3 s`) | **`97.82%` het variants phased** (`2.95M/3.02M`), **block NG50 `657.5 kb`**, max block `18.38 Mb` |
 | 3 | Haplotype-Resolved Somatic SV Calling | `CPU-D` | `Severus 1.7 --threads 160 --output-LOH` | **13.0 min** (`777.2 s`) | `164` PASS somatic SVs (`DEL/DUP/INV/INS/BND`) |
 | 4 | Coding Exon `±25 bp` & Germline `±10 kb` Prefilter | `GPU-C` | `bcftools` + `magnetar.postprocess` | **12.8 s** (`1.27 s + 11.54 s`) | `42,410 -> 480` coding somatic; `5.39M -> 1,132` phased germline (`1` somatic overlap dropped) |
 | 4 | **`vaxrank 3.134` + `isovar 2.8.1` + `topiary 6.18` + `mhcflurry 2.5.44`** | `GPU-C` | Dual-GPU parallel (`all5` on GPU0, `UNC HLA-LOH` on GPU1) | **45.8 min** (`2,750.1 s` `all5`; `2,563.8 s` LOH) | `209` ranked vaccine windows, `20` peptide + `2` mRNA constructs, tumor board dossier, PDF |
@@ -147,7 +149,12 @@ next experiment.
 
 ### Biognosys DIA-MS Immunopeptidomics Recovery & Stock-Specific HLA LOH
 
-Across **all** tumor conditions (`v7` fresh PacBio `DeepSomatic`, SMaHT Kinnex, Broad CCLE Illumina CRAM, and 2% purity `COLO829BLT50`), `isovar` + `topiary` recovered **5/5 Biognosys DIA-MS peptides** (`AEAATLYGI`, `FIDSEPALV`, `LLESGGREDLTY`, `AELLLLHGGA`, `AELLLLHGGAQL`).
+The historical whole-file search included metadata and predicted
+proteins. A [column-level recheck](colo829-rerun.md) of the archived
+v7 PacBio tables found three of the five benchmark peptides in the
+Isovar protein sequences and as exact Topiary peptides. All five
+appeared in predicted effects. The other cohort tables require separate
+checks before making a recovery claim.
 
 In `vaxrank 3.134.0`'s ranked vaccine windows (`ranked_candidates.csv`):
 

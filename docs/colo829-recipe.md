@@ -105,7 +105,13 @@ filtering precede concurrent Vaxrank passes on separate GPUs. The
 documents interval selection. Full run inputs are downloaded fresh.
 Each worker records its versions and GPU workers sample usage.
 
-The driver retains receipts and metrics. Inspect the individual destination
+The driver retains receipts and metrics. The benchmark audit checks
+the Topiary peptide column for exact targets, and scans only protein
+sequences in Isovar and amino acid windows in Vaxrank. Predicted effects
+are counted separately. A sequence match cannot establish presentation.
+See the [paired T4 measurements](colo829-rerun.md).
+
+Inspect the individual destination
 manifests for object names, versions, bytes and SHA-256. Only the three
 alignment handoffs are temporary. A separate retained destination holds
 diagnostics. After verification use [explicit cleanup](execution-and-storage.md#release-temporary-publications).
