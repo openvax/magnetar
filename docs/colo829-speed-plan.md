@@ -8,7 +8,9 @@ alone took 146.4 minutes. Scheduling alone cannot close the gap.
 
 ## What counts
 
-Repeat the same 125.1 GiB, 34.90 million reads. Reset both whole genomes
+Use the same three source BAMs. The [rerun](colo829-rerun.md) measured
+124.16 GiB in the pinned objects and 34,450,560 primary reads after reset.
+Track object sizes, alignments and reads separately. Reset both whole genomes
 and the Kinnex RNA, retain the same loci, filters, expression, HLA inputs
 and ranking settings. Keep both ranking passes and the independent RNA,
 phasing, structural variant and QC outputs. Never reuse a patient-derived
@@ -59,6 +61,14 @@ about 311 GiB across all processes. That leaves little headroom on a
 340 GiB host if reproduced. The samples do not measure kernel occupancy
 or isolate the caller's RSS. They say nothing about the successful
 DeepSomatic run on GPU-D or the later ranking step.
+
+The [T4 rerun](colo829-rerun.md) captured both callers at ten-second
+intervals. DeepSomatic averaged 27.9% across the four devices between
+the first and last GPU memory use. Run a matched interval comparison,
+including a slow region and its flanks, before spending on a faster GPU.
+Compare total reads processed, CPU time, peak host memory, device
+utilization, transfer time and calls near interval boundaries. Any
+partitioning strategy must also pass a complete whole-genome comparison.
 
 **Optimize verified output per minute and per dollar.** Aim for near-full
 GPU utilization during sustained GPU work. Record each device's utilization

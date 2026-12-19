@@ -473,6 +473,39 @@ def prepare_rank(out):
     )
 
 
+def audit_table(handle, name):
+    """Use the column that supports each claim. Metadata and predictions can contain unrelated matches."""
+    column = {"ranked.csv": "amino_acids", "isovar.csv": "protein_sequence", "epitopes.tsv": "peptide"}[name]
+    rows = csv.reader(
+        (line for line in handle if not line.startswith("#")), delimiter="\t" if name.endswith(".tsv") else ","
+    )
+    header = next(rows, [])
+    predicted_column = "predicted_effect_mutant_protein_sequence"
+    required = (column, predicted_column) if name == "isovar.csv" else (column,)
+    if any(header.count(key) != 1 for key in required):
+        raise ValueError(f"Missing or ambiguous sequence column in {name}")
+    index = header.index(column)
+    predicted = header.index(predicted_column) if name == "isovar.csv" else None
+    count, hits, effect_hits = 0, set(), set()
+    for row in rows:
+        if len(row) != len(header):
+            raise ValueError(f"Malformed table {name}")
+        count += 1
+        if name == "epitopes.tsv":
+            if row[index] in PEPTIDES:
+                hits.add(row[index])
+        else:
+            hits.update(p for p in PEPTIDES if p in row[index])
+        if predicted is not None:
+            effect_hits.update(p for p in PEPTIDES if p in row[predicted])
+    if not count:
+        raise ValueError(f"Empty table {name}")
+    result = {"rows": count, "peptides": sorted(hits), "column": column}
+    if predicted is not None:
+        result["predicted_effect_peptides"] = sorted(effect_hits)
+    return result
+
+
 def rank(out):
     from magnetar.postprocess import prefilter_germline_near_somatic
     from magnetar.sleuth import run_holistic_sleuth
@@ -553,22 +586,8 @@ def rank(out):
         "unc-loh/isovar.csv",
     ):
         table = out / name
-        with table.open() as handle:
-            rows = csv.reader(
-                (line for line in handle if not line.startswith("#")), delimiter="\t" if name.endswith(".tsv") else ","
-            )
-            header = next(rows)
-            count, hits = 0, set()
-            for row in rows:
-                if len(row) != len(header):
-                    raise ValueError(f"Malformed table {name}")
-                count += 1
-                if len(hits) < len(PEPTIDES):
-                    line = "\t".join(row)
-                    hits.update(p for p in PEPTIDES if p in line)
-            if not count:
-                raise ValueError(f"Empty table {name}")
-            audit[name] = {"rows": count, "peptides": sorted(hits)}
+        with table.open(newline="") as handle:
+            audit[name] = audit_table(handle, table.name)
         if name.endswith(".tsv"):
             with table.open("rb") as source, gzip.open(str(table) + ".gz", "wb", compresslevel=1) as compressed:
                 shutil.copyfileobj(source, compressed)

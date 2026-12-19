@@ -1,0 +1,188 @@
+# COLO829 on separate runplz workers
+
+**4 h 42 min 06 s** elapsed between the first input fetch and the
+driver confirming verified delivery of both rankings. The complete
+local audit finished at 4 h 40 min 35 s and the final publication receipt
+was timestamped at 4 h 40 min 49 s. From submission through confirmation
+the run took 4 h 44 min 40 s. It missed the one-hour target.
+
+Both HLA conditions reproduced **all 209 candidate windows in order**
+from v7. The cell-line QC verdict changed to WARN. A column-specific
+audit also corrects the earlier peptide recovery claim.
+
+## What ran
+
+The [paired benchmark](colo829-recipe.md) started on December 18, 2026.
+It used the same COLO829 tumor, COLO829BL normal and bulk Kinnex FLNC
+libraries as [v7](benchmarks.md). The three generation-pinned source
+objects totaled 133,317,801,883 bytes (124.16 GiB). After reset,
+the worker counted 8,123,376 tumor reads, 9,151,893 normal reads and
+17,175,291 RNA reads. All 34,450,560 reads had one primary output
+alignment record, including unmapped reads. The mapped fractions were
+99.99%, 99.85% and 100.00% respectively, rounded to two decimal places.
+
+A100 and L4 requests failed for lack of capacity in the attempted
+placements. The run used T4s and full downloads. The [streaming
+option](colo829-recipe.md#overlap-transfer-and-mapping) was tested on
+a small fixture. Its effect on full runtime remains unknown.
+
+The driver used runplz 5.7.0 sources and workers used 5.6.0. The
+[original submission](https://github.com/openvax/magnetar/pull/35)
+failed when all three permitted zones rejected the first DeepSomatic
+request. Other workers finished. The same shape became available after
+about 75 seconds. We continued the same named run from verified
+publications and kept the failed submission separately. No alignment
+or callset came from a previous run. This measured a recovered workflow
+with manual intervention. [Delivery handling](https://github.com/openvax/magnetar/pull/49)
+has since changed.
+
+## Where time went
+
+All times are UTC across midnight. The first and last columns of
+timestamps cover submission through driver confirmation, including
+provisioning, transfer, verification and teardown. Different rows
+overlap. The fusion check used a verified copy of the completed RNA
+alignment before the first worker finished publishing.
+
+| Stage | Submitted | Worker ready | Local output ready | Driver confirmed |
+|---|---|---|---|---|
+| Tumor alignment | 22:25:42 | 22:36:03 | 23:06:02 | 23:18:35 |
+| Normal alignment | 22:25:42 | 22:36:03 | 23:07:20 | 23:20:05 |
+| RNA alignment and expression | 22:25:42 | 22:30:27 | 23:53:38 | 23:57:46 |
+| DeepVariant | 23:20:05 | 23:33:59 | 00:07:40 | 00:10:34 |
+| DeepSomatic retry | 23:21:51 | 23:44:37 | 02:04:30 | 02:06:08 |
+| Corrected fusion analysis | 23:50:33 | 23:54:27 | 23:59:39 | 00:00:55 |
+| Joint HiPhase and Severus | 00:11:01 | 00:32:17 | 01:10:28 | 01:12:47 |
+| Ranking and audit | 02:06:23 | 02:22:46 | 03:08:52 | 03:10:23 |
+
+DeepVariant took 33 min 26 s and DeepSomatic took 2 h 19 min 46 s
+between invocation and the next command. HiPhase took 25 min 15 s
+including indexing. Severus took 12 min 56 s. Phasing and the RNA
+branch both finished before the somatic calls reached ranking.
+
+The two DNA alignments ran simultaneously on separate 176-vCPU C3
+machines. It took another 11–13 minutes per worker between local output
+and confirmation. Each consumer fetched a fresh copy of the required
+BAMs. The phase worker spent 17 min 46 s preparing inputs, including
+checksums. Keep random-access data close to the consumer and compare
+[parallel verified downloads](https://github.com/pirl-unc/runplz/issues/308)
+with reuse of the same worker. [Capacity handling](https://github.com/pirl-unc/runplz/issues/309)
+should distinguish a rejected request from a job that may have executed.
+
+## What matched
+
+| Measurement | v7 | Rerun |
+|---|---:|---:|
+| DeepSomatic PASS | 42,410 | 42,413 |
+| HiPhase summary variants | 5,394,717 | 5,394,577 |
+| Heterozygous variants phased | 97.82% | 97.83% |
+| Phase block NG50 | 657,516 bp | 657,516 bp |
+| Longest phase block | 18,378,835 bp | 18,378,835 bp |
+| Severus PASS records | 164 | 164 |
+| Coding somatic variants | 480 | 480 |
+| Nearby germline context | 1,132 | 1,132 |
+| Ranked windows per condition | 209 | 209 |
+| Cell-line QC verdict | PASS | WARN |
+
+Both runs used Vaxrank 3.134.0, Isovar 2.8.1 and Topiary 6.18.0.
+The rerun used MHCflurry 2.5.45, compared with 2.5.44 in the v7 report.
+This paired rerun did not repeat the wider ONT cohort or SMaHT truth
+comparisons.
+
+The first input fetch was at 22:28:16.909 UTC. The two ranking
+commands started together at 02:23:19. Each produced 20 peptide
+designs, two mRNA designs, a dossier and a PDF. Matching the source
+identifier and amino acid sequence at every rank gave 209/209 for
+each condition. The largest absolute difference in combined scores was
+below 0.0018. SF3B1 and NOMO2 ranked second and third with all five
+alleles and first and second with the UNC HLA loss settings.
+
+The rerun DeepVariant VCF contained 5,395,859 PASS and 2,745,533
+RefCall records. Compare the same processing step across runs. The
+historical germline figure comes from the HiPhase summary. HiPhase
+reported a switch to local realignment on 105 blocks. Severus emitted
+a NumPy empty-slice warning while clustering unmapped insertions.
+Counts alone cannot establish call identity or precision.
+
+Parabricks DeepSomatic 4.6.0-1 used both genomes. Its output had one
+sample column, with positive tumor depth and reference and alternate
+allele depths for every PASS record. There were no matched-normal
+sample counts in this VCF. Both rankings used fixed purity 1.0.
+This bulk comparison cannot test [single-cell expression or clone
+prevalence](clonality.md).
+
+The archived v7 pbfusion BED contained only a header. The original
+rerun also produced a BED despite worker panics. For the [corrected
+fusion analysis](https://github.com/openvax/magnetar/pull/48), the
+worker reconstructed 77,059 supplementary tags from observed partners.
+It accepted 38,031 split-read groups and excluded 144 groups (401
+records) solely from a fusion-specific copy. All 51 reported breakpoint
+groups had MEDIUM scores. They need independent confirmation. Ranking
+used the original BAM.
+
+## Two QC checks that changed the interpretation
+
+**Peptide evidence.** In both the archived v7 and new all-five files,
+three of the five Biognosys targets were present in the Isovar
+`protein_sequence` column and matched the Topiary `peptide` column
+exactly. These were AEAATLYGI, FIDSEPALV and LLESGGREDLTY. Each matched
+seven of the 248,710 prediction rows. The other two, AELLLLHGGA and
+AELLLLHGGAQL, appeared in CDKN2A predicted effects and Topiary metadata.
+Neither appeared as an exact prediction. A whole-file substring search
+conflates these types of evidence. The archived inputs and the new
+outputs were checked separately.
+
+**Cell-line marker warning.** Both runs confirmed SKCM and detected
+BRAF. We replayed both expression tables with the code immediately
+before [#20](https://github.com/openvax/magnetar/pull/20) and with the
+benchmark code. The old whole-panel average reproduced PASS on both
+tables (immune 0.69 and stromal 1.44). Averaging the strongest six
+markers gave WARN on both tables (1.27 and 3.00). The cell-line cutoff
+remained 2.5. The new result held with both pirlygenes 6.5.0 and 6.5.2.
+This isolates a scoring change. A marker score alone cannot diagnose
+contamination or measure purity.
+
+## Device use and cost
+
+Utilization is the mean of ten-second nvidia-smi samples across all
+devices, from first to last observed GPU memory use. The zero column
+counts samples with zero device utilization. These measurements do
+not show kernel occupancy, host RSS or the cause of idle time.
+
+| Stage | GPUs | Mean utilization | Zero | At least 90% | Peak per device |
+|---|---|---:|---:|---:|---:|
+| DeepVariant | 4 T4 | 44.3% | 28.0% | 6.6% | 2,643 MiB |
+| DeepSomatic | 4 T4 | 27.9% | 61.2% | 6.2% | 2,985 MiB |
+| Concurrent ranking | 2 T4 | 0.7% | 94.6% | 0.6% | 1,507 MiB |
+
+On one slow interval the somatic process averaged roughly 55 CPU
+cores since startup, with about 205 GiB RSS at the sample. Faster GPUs
+alone have no demonstrated path to the [one-hour target](colo829-speed-plan.md).
+Measure host preprocessing, device queues, transfers, and the long
+tail of genomic regions before selecting hardware.
+
+Ranking used [one GPU per condition](https://github.com/openvax/magnetar/pull/50).
+CUDA batch calibration first appeared 17 minutes after the commands
+started. After joining both Isovar tables by variant, only the ordering
+of IDs in two gene-list columns differed. [Test shared CPU extraction](https://github.com/openvax/magnetar/issues/51)
+and delayed accelerator allocation. Ten-second samples can miss short
+prediction bursts.
+
+The estimated **$56.11** covers the sum of nine VM lifetimes, using
+GCE insert start through deletion completion and rounded on-demand
+prices in us-east1, including a 1,000 GB SSD per machine. It includes
+the probe ($0.77), three alignment workers ($21.39), germline and
+somatic callers ($21.01), corrected fusion run ($0.58), phasing and
+Severus ($9.34), and ranking ($3.03). Line items are rounded. Nine
+other attempted placements never allocated machines. This estimate
+excludes object storage, network fees, credits, taxes and discounts.
+The [v7 estimate](benchmarks.md#estimated-gcp-cost) has a different
+billing window and includes other cohort work.
+
+Sources for the rates include [machine prices](https://cloud.google.com/products/compute/pricing/general-purpose),
+[T4 pricing](https://cloud.google.com/compute/gpus-pricing?hl=en) and
+[disk pricing](https://cloud.google.com/compute/disks-image-pricing).
+After checking all 109 object versions and sizes, we removed the
+temporary alignments and indexes, including the backup pair. We
+rechecked the remaining 101 objects and verified that no benchmark
+VM or disk remained. The result prefix contains 1.33 GB.

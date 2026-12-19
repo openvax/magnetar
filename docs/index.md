@@ -2,7 +2,7 @@
 
 `magnetar` is the heavy multi-modality cancer NGS pipeline for the [OpenVax](https://github.com/openvax) ecosystem. It turns raw or partially processed sequencing inputs across up to seven modalities (plus TIL scRNA VDJ/GEX) into reconciled, quality-checked inputs for [`vaxrank`](https://github.com/openvax/vaxrank), [`isovar`](https://github.com/openvax/isovar), and [`topiary`](https://github.com/openvax/topiary).
 
-See the [COLO829 under-one-hour plan](colo829-speed-plan.md) and [measured v7 timeline](benchmarks.md#elapsed-time).
+See the [COLO829 under-one-hour plan](colo829-speed-plan.md), [measured v7 timeline](benchmarks.md#elapsed-time) and [runplz rerun](colo829-rerun.md).
 
 See [live local integration checks](local-smoke-tests.md) for the paired read test and the small COLO829 ranking fixture.
 
