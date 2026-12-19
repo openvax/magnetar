@@ -42,7 +42,7 @@ def test_gencode_windows_and_junctions(tmp_path, monkeypatch):
 
 
 def test_realization_without_submission(tmp_path):
-    pytest.importorskip("runplz.storage.retention")
+    pytest.importorskip("runplz", minversion="5.9.0")
     from examples.colo829 import benchmark as b
 
     roles = (*b.ALIGN, "germline", "somatic", "phase", "rank")
@@ -70,6 +70,7 @@ def test_realization_without_submission(tmp_path):
         assert "rna.bam.bai" in plans["rna"]["files"]["rank"]["None"]
         data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*b.ALIGN, "ref", "gtf")}
         b.prepare_code(root / "code")
+        assert "runplz==5.9.0" in (root / "code/pyproject.toml").read_text()
         for s in spec.stages:
             b.bind(root / "code", spec, s, args, data, plans)
             outputs = runpy.run_path(str(root / "code" / f"job_{s.stage_id}.py"))["outputs"]
@@ -87,6 +88,7 @@ def test_realization_without_submission(tmp_path):
             if gpu == "T4" and s.resources.gpu:
                 count = 2 if s.stage_id == "rank" else 4
                 assert plan["candidates"][0]["accelerator"] == f"type=nvidia-tesla-t4,count={count}"
+            assert plan["worker"]["capacity_wait_seconds"] == (120 if s.resources.gpu else 0)
             assert plan["worker"]["lifetime"]["termination_action"] == "DELETE"
             assert plan["candidates"][0]["machine"] == s.params["shape"]
 
@@ -219,3 +221,60 @@ def test_peptide_evidence_is_column_specific():
     for bad in ("other\nFIDSEPALV\n", "peptide\n", "peptide\tpeptide\nX\tY\n", "peptide\nA\tB\n"):
         with pytest.raises(ValueError):
             worker.audit_table(StringIO(bad), "epitopes.tsv")
+
+
+def test_retry_before_emitting_range(tmp_path, monkeypatch):
+    import io
+
+    pytest.importorskip("google_crc32c")
+    storage = pytest.importorskip("runplz.storage")
+    from runplz.storage.errors import StorageIntegrityError, StorageTransientError
+
+    failures = [StorageTransientError, TimeoutError]
+    reads = []
+
+    class Ref:
+        def open(self, mode, *, offset, length):
+            reads.append((offset, length))
+            if failures:
+                raise failures.pop(0)()
+            return io.BytesIO(b"123456789")
+
+    monkeypatch.setattr(storage, "ref", lambda *a, **kw: Ref())
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    item = {"uri": "gs://example/x", "version": "123", "size": 9, "crc32c": "4waSgw=="}
+    dest = tmp_path / "out"
+    worker.pump_reads(item, dest.open("wb"))
+    assert reads == [(0, 9)] * 3
+    assert dest.read_bytes() == b"123456789"
+    for failure, count in ((StorageIntegrityError, 1), (StorageTransientError, 3)):
+        reads.clear()
+        failures[:] = [failure] * 4
+        with pytest.raises(failure):
+            worker.pump_reads(item, dest.open("wb"))
+        assert reads == [(0, 9)] * count
+        assert not dest.read_bytes()
+
+
+def test_replaced_bam_during_preflight(monkeypatch):
+    from types import SimpleNamespace
+
+    pytest.importorskip("runplz.storage")
+    from examples.colo829 import benchmark as b
+
+    assays = [
+        SimpleNamespace(assay_type=kind, role=role, bam=f"gs://example/{role}", realign=True)
+        for kind, role in (("wgs", "normal"), ("wgs", "tumor"), ("bulk_rna", "rna"))
+    ]
+    manifest = SimpleNamespace(
+        patient_id="COLO829", assays=assays, reference_fasta="gs://example/ref", annotation_gtf="gs://example/gtf"
+    )
+    monkeypatch.setattr(b, "load_patient_manifest", lambda _: manifest)
+    monkeypatch.setattr(b.subprocess, "check_output", lambda *a, **kw: "us-east1")
+    versions = iter(["old", "new"])
+    monkeypatch.setattr(b, "source", lambda uri: {"version": next(versions) if uri.endswith("rna") else "same"})
+    monkeypatch.setattr(
+        b, "run_preflight_checks", lambda *a, **kw: SimpleNamespace(ok=True, headers_checked=3, skipped_checks=[])
+    )
+    with pytest.raises(ValueError, match="generation changed"):
+        b.verify_sources("example", "gs://example/results")

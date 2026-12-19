@@ -73,7 +73,7 @@ FILES = {
 
 
 def allocations(accelerator):
-    # No VM reuse, retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
+    # No VM reuse, job retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
     cpu = "c3-standard-176"
     gpu = {"A100": "a2-highgpu-4g", "L4": "g2-standard-96", "T4": "n1-highmem-64"}[accelerator]
     t4 = accelerator == "T4"
@@ -174,10 +174,14 @@ def verify_sources(path, dest):
         )
         if location != "us-east1":
             raise ValueError("All source and destination buckets must be in us-east1")
+    checked = {name: source(uri) for name, uri in reads.items()}
     report = run_preflight_checks(manifest, strict=True, allow_realign=True)
     if not report.ok or report.headers_checked != 3 or report.skipped_checks:
         raise ValueError("Incomplete input verification")
-    return {name: source(uri) for name, uri in data.items()}
+    pinned = {name: source(uri) for name, uri in data.items()}
+    if any(pinned[name] != item for name, item in checked.items()):
+        raise ValueError("BAM generation changed during preflight")
+    return pinned
 
 
 def build(root, roles, args, metadata):
@@ -234,7 +238,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.6.0"]
+    deps = ["runplz==5.9.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -276,6 +280,8 @@ def bind(folder, spec, stage, args, data, links):
         "use_docker": False,
         "boot_disk_type": "pd-ssd",
         "boot_disk_gb": 1000,
+        # Retry confirmed placement shortages only, never a started job.
+        "capacity_wait_seconds": 120 if gpu and role != "probe" else 0,
         "fallback_zones": tuple(
             z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != args.zone and gpu != "A100"
         ),

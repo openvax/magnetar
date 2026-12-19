@@ -99,3 +99,25 @@ def test_concurrent_verified_handoffs(monkeypatch, tmp_path):
     bindings["b"]["sha256"] = "sha256:" + "0" * 64
     with pytest.raises(ValueError, match="checksum"):
         fetch_handoff(bindings, tmp_path / "other", workers=2)
+
+
+def test_transfer_verification_record(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    storage = pytest.importorskip("runplz.storage")
+    digest = "sha256:" + hashlib.sha256(b"data").hexdigest()
+    item = {"uri": "gs://example/f", "sha256": digest, "size": 4}
+    result = SimpleNamespace(verified_digest=digest)
+
+    class Source:
+        def materialize(self, path, verify_digest):
+            assert verify_digest
+            path.write_bytes(b"data")
+            return result
+
+    monkeypatch.setattr(storage, "ref", lambda *args, **kwargs: Source())
+    monkeypatch.setattr(hashlib, "file_digest", lambda *_: pytest.fail("rehashed verified content"))
+    assert fetch_handoff({"f": item}, tmp_path) == {"f": str(tmp_path / "f")}
+    for incorrect in (dict(item, size=5), dict(item, sha256="sha256:" + "0" * 64)):
+        with pytest.raises(ValueError, match="checksum"):
+            fetch_handoff({"f": incorrect}, tmp_path)

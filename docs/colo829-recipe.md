@@ -9,13 +9,17 @@ and both ranking passes. The goal and baseline are in the
 
 ## Verify the environment
 
-Use Python 3.12, an editable Magnetar checkout and runplz 5.7 or newer.
-The benchmark worker bundle pins 5.6.0 for reproducibility. The dedicated
-benchmark driver allows zonal fallback and uses its own static cost guard.
+Use Python 3.12, an editable Magnetar checkout and runplz 5.9.0,
+matching the benchmark workers and CI. The driver uses a static cost guard.
+GPU placement can wait up to 120 seconds for confirmed capacity shortages
+across eligible zones. Probes return immediately on exhaustion. Jobs that
+have already started are never resubmitted by this policy. Consumers can
+fetch two files concurrently. They check the size and verified SHA-256
+from runplz, hashing locally if the transfer lacks a verification record.
 The optional shared quota database applies to generated drivers.
 Run from the repository root. Supply a private output directory outside
 the checkout. Build a [small local Docker image](local-smoke-tests.md)
-with samtools, minimap2 and runplz 5.6 or newer for the paired test.
+with samtools, minimap2 and runplz 5.9.0 for the paired test.
 
 ```sh
 python -m examples.colo829.benchmark fixture --directory "$directory" --image magnetar-smoke:local
@@ -38,7 +42,9 @@ the returned bytes and writes them to samtools reset with backpressure.
 The BAM must have a CRC32C in its GCS metadata. The worker compares it
 with a checksum computed over the entire stream before accepting output.
 This mode adds google-crc32c 1.9.1 to the worker bundle. A local fixture
-uses SHA-256. Missing generations, read failures, truncation or a checksum
+uses SHA-256. A transient transport error gets up to two retries of the
+same range before any of its bytes are forwarded. Missing generations,
+persistent read failures, truncation or a checksum
 mismatch invalidate the stage. Restart from the beginning on failure.
 
 The reference and GTF remain local files. Downstream random-access

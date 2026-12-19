@@ -20,7 +20,7 @@ jobs:
       - uses: actions/setup-python@v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
-      - run: python -m pip install -e ".[dev,runplz]" "runplz==5.7.0" "google-crc32c==1.9.1"
+      - run: python -m pip install -e ".[dev,runplz]" "runplz==5.9.0" "google-crc32c==1.9.1"
       - run: ruff check magnetar tests
       - run: ty check --error-on-warning magnetar
       - run: pytest -v tests/
