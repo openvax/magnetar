@@ -118,6 +118,42 @@ Both commands include the ID in `--json` output for named runs.
 Python callers can use `run_name=` on `build_plan` or
 `compile_manifest_to_workflow`, or call `magnetar.new_run_id(description, sample=sample)`.
 
+## Worker scratch and reuse on a filesystem
+
+Put an absolute worker-visible path in the site profile, or pass
+`--scratch-root /shared/project-scratch` to `workflow build`. Workers must
+already have access to that directory. For example, a site can explicitly
+allow one reviewed stage to publish and consume shared entries.
+
+```yaml
+scratch_root: /shared/project-scratch
+shared_cache_stages: [align_dna]
+```
+
+Use one trusted sharing group per root. The allowlist is an assertion that
+the stage is deterministic and declares every file, reference, parameter
+and code dependency. Do not list a stage that depends on undeclared files,
+environment overrides or mutable services. Use the exact stage ID from the
+spec. A named run, a SHA-256 image digest and a regular file input named
+`reference` are required. Unverified URIs, missing inputs and directory
+outputs skip shared reuse. The default image tags cannot populate this cache.
+
+Generated workers hash declared local inputs and outputs. This adds read
+I/O. Restarts check the run, logical command, stage settings, code and
+checksums. Within one run a mutable image tag is assumed stable. Use
+`MAGNETAR_FORCE=1` on workers to bypass reuse. Shared hits copy verified
+files into the destination and record `source_run_id`. Publication uses
+private staging and an atomic directory rename. The filesystem must
+support these semantics. A failed publication leaves the run output intact.
+
+Work and small status records live under `runs/<run-id>/{work,debug}/`
+by stage, shard and unique attempt. Unnamed attempts use `unnamed`.
+Successful attempts release their temporary work. Failed ones remain for
+recovery. The worker leaves shared entries and diagnostics for the site's
+retention policy. This feature does not mount storage, relay outputs
+between isolated workers, or delete remote objects. Remote publication
+and cleanup follow [runplz #290](https://github.com/pirl-unc/runplz/issues/290).
+
 ## Proposed storage layout
 
 Use two roots in the same region, one for retained results and one for

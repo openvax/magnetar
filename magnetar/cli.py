@@ -298,6 +298,7 @@ def build_parser() -> argparse.ArgumentParser:
     wf_sub = p_wf.add_subparsers(dest="workflow_command", metavar="ACTION")
     p_wf_build = wf_sub.add_parser("build", help="Compile a PatientManifest into workflow_spec.json and a multi-container runplz script.")
     p_wf_build.add_argument("--manifest", required=True, help="Path to a PatientManifest YAML/JSON file.")
+    p_wf_build.add_argument("--scratch-root", help="Absolute scratch directory accessible on workers.")
     p_wf_build.add_argument("--max-workers", type=int, help="Maximum concurrent runplz calls, including shards (default 8).")
     p_wf_build.add_argument("--profile", default=None, help="Path to a reusable cluster/cloud RuntimeProfile YAML/JSON file (e.g. unc-slurm.yaml).")
     p_wf_build.add_argument("--mirror", default=None, help="Named storage mirror defined in manifest (e.g. 'r2' for Cloudflare R2 or 'gcp' for GCS).")
@@ -664,6 +665,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rt = replace(
                     base_rt,
                     backend=args.backend or base_rt.backend,
+                    scratch_root=args.scratch_root or base_rt.scratch_root,
                     max_workers=args.max_workers if args.max_workers is not None else base_rt.max_workers,
                     mirror=args.mirror if args.mirror is not None else base_rt.mirror,
                     slurm_partition=args.slurm_partition or base_rt.slurm_partition,
