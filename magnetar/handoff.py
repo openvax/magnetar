@@ -1,0 +1,140 @@
+"""Select declared files from completed runplz publications for dependent calls."""
+
+import hashlib
+import re
+from importlib import import_module
+from pathlib import Path
+
+
+def _expand(stage, shard, paths):
+    key = stage.get("scatter_by")
+    for rel in paths:
+        if key and shard is not None:
+            rel = rel.replace("{" + key + "}", str(shard))
+        yield rel
+
+
+def plan_handoff(stages, root, run_id):
+    """Map explicit producer/consumer file edges to run-scoped publication roots."""
+    if not root:
+        return {}
+    if not run_id or not re.fullmatch(r"[a-zA-Z0-9-]+", run_id):
+        raise ValueError("handoff_root requires a named workflow")
+    if not (Path(root).is_absolute() or re.fullmatch(r"(?:gs|s3)://[A-Za-z0-9._-]+(?:/[A-Za-z0-9_./-]*)?", root)):
+        raise ValueError("handoff_root must be a worker-visible absolute path, gs:// or s3:// prefix")
+    if ".." in Path(root).parts:
+        raise ValueError("Unsafe handoff_root")
+    available = {}
+    for key, stage in stages.items():
+        for shard in stage.get("scatter_items") or [None]:
+            for rel in _expand(stage, shard, stage["outputs"].values()):
+                if rel in available:
+                    raise ValueError(f"Multiple producers for {rel}")
+                available[rel] = key
+    plans = {}
+    for child, stage in stages.items():
+        for shard in stage.get("scatter_items") or [None]:
+            paths = list(stage["inputs"].values())
+            paths.extend(p for group in stage.get("file_lists", {}).values() for p in group)
+            for rel in _expand(stage, shard, paths):
+                if rel not in available:
+                    continue
+                parent = available[rel]
+                if parent not in stage["depends_on"]:
+                    raise ValueError(f"{child} consumes {rel} without a dependency on {parent}")
+                prefix = root.rstrip("/") + "/runs/" + run_id + "/work/" + parent.replace("_", "-")
+                plan = plans.setdefault(parent, {"prefix": prefix, "files": {}})
+                names = plan["files"].setdefault(child, {})
+                needed = names.setdefault(str(shard), [])
+                for path in (rel, rel + ".bai", rel + ".csi", rel + ".tbi", rel + ".crai"):
+                    if available.get(path) == parent and path not in needed:
+                        needed.append(path)
+    for rel, producer in available.items():
+        if producer not in plans:
+            continue
+        if (
+            not rel
+            or Path(rel).is_absolute()
+            or ".." in Path(rel).parts
+            or str(Path(rel)) != rel
+            or any(c in rel for c in "*?[]{}\\")
+        ):
+            raise ValueError("Handoff requires concrete relative output file paths")
+        plans[producer].setdefault("publish", []).append(rel)
+    return plans
+
+
+class ReceiptHandoff:
+    def __init__(self, plans, stages):
+        self.plans = plans
+        self.stages = stages
+        self.artifacts = {}
+
+    def inputs(self, key, shard):
+        selected = {}
+        for parent in self.stages[key]["depends_on"]:
+            files = self.plans.get(parent, {}).get("files", {})
+            for rel in files.get(key, {}).get(str(shard), ()):
+                selected[rel] = self.artifacts[rel]
+        return selected
+
+    def commit(self, key, shard, future):
+        if key not in self.plans:
+            return
+        publication = import_module("runplz.storage.publication")
+        path = Path(future.outputs_dir) / publication.PUBLICATION_RECEIPT_RELPATH
+        receipt = publication.read_publication_receipt(path)
+        dest = receipt.destination("default")
+        if (
+            receipt.compute_status != "succeeded"
+            or not receipt.delivery_ok
+            or dest.status != "published"
+            or not dest.manifest_uri
+        ):
+            raise RuntimeError(f"No committed publication for {key}")
+        plan = self.plans[key]
+        prefix = plan["prefix"]
+        if Path(prefix).is_absolute():
+            prefix = Path(prefix).resolve().as_uri()
+        if not dest.manifest_uri.startswith(prefix + "/"):
+            raise ValueError("Publication belongs to another workflow or stage")
+        base = dest.manifest_uri.rsplit("/", 1)[0] + "/"
+        expected = set(_expand(self.stages[key], shard, self.stages[key]["outputs"].values()))
+        for item in dest.files:
+            if item.path not in expected:
+                continue
+            if (
+                not item.verified
+                or not re.fullmatch("sha256:[0-9a-f]{64}", item.sha256)
+                or not item.uri.startswith(base)
+                or ".." in Path(item.uri).parts
+                or item.path in self.artifacts
+            ):
+                raise ValueError("Unverified or ambiguous handoff artifact")
+            self.artifacts[item.path] = item.to_dict()
+        if expected - self.artifacts.keys():
+            raise RuntimeError(f"Publication for {key} lacks required outputs")
+
+
+def fetch_handoff(bindings, directory):
+    """Download at the consumer. Never trust a preexisting file in the work directory."""
+    storage = import_module("runplz.storage")
+
+    paths = {}
+    for rel, item in bindings.items():
+        path = directory / rel
+        if path.resolve() != directory.resolve() / rel or Path(rel).is_absolute() or ".." in Path(rel).parts:
+            raise ValueError("Invalid handoff path")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        ref = storage.ref(
+            item["uri"], kind="file", digest=item["sha256"], version=item.get("version"), profile=item.get("profile")
+        )
+        ref.materialize(path, verify_digest=True)
+        with path.open("rb") as stream:
+            if (
+                path.stat().st_size != item["size"]
+                or "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]
+            ):
+                raise ValueError("Incorrect handoff checksum")
+        paths[rel] = str(path)
+    return paths

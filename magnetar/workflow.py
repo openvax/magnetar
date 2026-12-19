@@ -36,7 +36,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import stage_store
+from . import handoff, stage_store
 from .dispatch import dispatch_ready, observe_run
 from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
@@ -245,6 +245,7 @@ class BackendRuntimeConfig:
     gpu_model: str | None = None
     max_workers: int = 8
     scratch_root: str | None = None
+    handoff_root: str | None = None
     shared_cache_stages: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
@@ -296,6 +297,7 @@ class BackendRuntimeConfig:
             gpu_model=str(raw_gm).strip() if raw_gm else None,
             max_workers=payload.get("max_workers", 8),
             scratch_root=payload.get("scratch_root"),
+            handoff_root=payload.get("handoff_root"),
             shared_cache_stages=payload.get("shared_cache_stages", ()),
         )
 
@@ -1740,7 +1742,14 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     content-hash stage caching, atomic output staging, ``temp_outputs`` cleanup,
     peak RSS telemetry, and bounded ready-stage dispatch."""
     rt = spec.runtime
+    links = handoff.plan_handoff(
+        {s.stage_id: s.to_dict() for s in spec.stages}, rt.handoff_root, spec.metadata.get("run_id")
+    )
+    if links and spec.output_uri.startswith(("gs://", "r2://", "s3://")):
+        raise ValueError("Use a local plan directory when handoff_root is configured")
     worker_code = inspect.getsource(stage_store)
+    if links:
+        worker_code += "\n" + inspect.getsource(handoff)
     code_hash = hashlib.sha256((worker_code + inspect.getsource(render_multicontainer_runplz_script)).encode()).hexdigest()
     app_slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-") or "magnetar-workflow"
     spec_json = json.dumps(spec.to_dict(), indent=2, sort_keys=True)
@@ -1781,7 +1790,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     out_uri_clean = str(spec.output_uri or "").strip().rstrip("/")
     is_remote_output = out_uri_clean.startswith(("gs://", "s3://", "r2://"))
     is_s3_or_r2_output = out_uri_clean.startswith(("s3://", "r2://"))
-    storage_import_line = "from runplz import storage as runplz_storage\n" if is_remote_output else ""
+    storage_import_line = "from runplz import storage as runplz_storage\n" if is_remote_output or links else ""
     if is_s3_or_r2_output:
         ep_expr = (
             f"{rt.s3_endpoint_url!r}"
@@ -1820,21 +1829,47 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
             dec_args.append(f'volumes={{"/out": {rt.modal_volume!r}}}')
         elif rt.backend == "slurm" and rt.shared_fs_root:
             dec_args.append(f'volumes={{"/shared": {rt.shared_fs_root!r}}}')
-        if is_remote_output:
+        if st.stage_id in links:
+            link = links[st.stage_id]
+            include = sorted(link["publish"])
+            dec_args.append(f"outputs=runplz_storage.output({link['prefix']!r}, include={include!r})")
+        elif is_remote_output:
             stage_out_uri = f"{out_uri_clean}/{st.stage_id}"
             if is_s3_or_r2_output:
                 dec_args.append(f"outputs=runplz_storage.output({stage_out_uri!r}, endpoint_url=_OUTPUT_ENDPOINT_URL)")
             else:
                 dec_args.append(f"outputs=runplz_storage.output({stage_out_uri!r})")
 
-        if st.is_scattered:
-            sig = f"def stage_{st.stage_id}(shard: str) -> dict:"
-            shard_line = f'    base_ctx["{st.scatter_by}"] = shard'
-        else:
-            sig = f"def stage_{st.stage_id}() -> dict:"
-            shard_line = '    shard = "all"'
-
+        parameters = ["shard: str"] if st.is_scattered else []
+        if links:
+            parameters.append("handoff_files=None")
+        sig = f"def stage_{st.stage_id}({', '.join(parameters)}) -> dict:"
+        shard_line = f'    base_ctx["{st.scatter_by}"] = shard' if st.is_scattered else '    shard = "all"'
         dec_block = ",\n    ".join(dec_args)
+        execution = f'''    ctx = {{**base_ctx, **stage_inputs, **stage_outputs}}
+    expected_outputs = list(stage_outputs.values())
+    shell_tpl = stage_meta.get("shell")
+    cmd = [] if shell_tpl else [_format_path_template(tok, ctx) for tok in stage_meta.get("command_template") or ()]
+    return execute_stage_command(
+        {st.stage_id!r},
+        cmd,
+        out_dir=out_dir,
+        shard=shard,
+        expected_outputs=expected_outputs,
+        shell_template=shell_tpl,
+        logical_ctx=ctx,
+        stage_inputs=stage_inputs,
+        stage_outputs=stage_outputs,
+        stage_file_lists=stage_lists,
+    )'''
+        if links:
+            setup = """    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNPLZ_SCRATCH")) as tmp:
+        if handoff_files:
+            fetched = fetch_handoff(handoff_files, Path(tmp))
+            stage_inputs = {k: fetched.get(v, v) for k, v in stage_inputs.items()}
+            stage_lists = {k: [fetched.get(p, p) for p in vals] for k, vals in stage_lists.items()}
+"""
+            execution = setup + textwrap.indent(execution, "    ")
         fn_blocks.append(f'''
 @app.function(
     {dec_block},
@@ -1856,22 +1891,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         k: [_format_path_template(p, base_ctx) for p in vals]
         for k, vals in (stage_meta.get("file_lists") or {{}}).items()
     }}
-    ctx = {{**base_ctx, **stage_inputs, **stage_outputs}}
-    expected_outputs = list(stage_outputs.values())
-    shell_tpl = stage_meta.get("shell")
-    cmd = [] if shell_tpl else [_format_path_template(tok, ctx) for tok in stage_meta.get("command_template") or ()]
-    return execute_stage_command(
-        {st.stage_id!r},
-        cmd,
-        out_dir=out_dir,
-        shard=shard,
-        expected_outputs=expected_outputs,
-        shell_template=shell_tpl,
-        logical_ctx=ctx,
-        stage_inputs=stage_inputs,
-        stage_outputs=stage_outputs,
-        stage_file_lists=stage_lists,
-    )
+{execution}
 ''')
 
     function_map = ", ".join(f"{st.stage_id!r}: stage_{st.stage_id}" for st in spec.stages)
@@ -2183,7 +2203,8 @@ def execute_stage_command(
 def main() -> None:
     functions = {{{function_map}}}
     root = Path(os.environ.get("MAGNETAR_RUN_DIR", Path(__file__).resolve().parent))
-    observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r}, root, WORKFLOW_SPEC["metadata"].get("run_id"))
+    bindings = {f"ReceiptHandoff({links!r}, STAGE_BY_ID)" if links else "None"}
+    observe_run(dispatch_ready, STAGE_BY_ID, functions, cleanup_temp_outputs, {rt.max_workers!r}, root, WORKFLOW_SPEC["metadata"].get("run_id"), bindings)
 '''
 
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None):
+def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff=None):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
     import time
     from collections import deque
@@ -38,6 +38,8 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None):
                     ready.append(key)
                 args = () if shard is None else (shard,)
                 try:
+                    if handoff:
+                        args = (*args, handoff.inputs(key, shard))
                     handle = functions[key].spawn(*args)
                 except BaseException:
                     emit(key, shard, "failed", None)
@@ -54,6 +56,8 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None):
                 active.remove(item)
                 try:
                     receipt = handle.result()
+                    if handoff:
+                        handoff.commit(key, shard, handle)
                 except BaseException:
                     emit(key, shard, "failed", None)
                     raise
@@ -67,7 +71,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None):
                     if not deps[child]:
                         ready.append(child)
                 for producer in (*stages[key].get("depends_on", ()), key):
-                    if stages[producer].get("temp_outputs") and completed.issuperset(consumers[producer]):
+                    if not handoff and stages[producer].get("temp_outputs") and completed.issuperset(consumers[producer]):
                         cleanup(producer)
         if len(completed) != len(stages):
             raise ValueError("Unresolved workflow dependencies")
@@ -83,7 +87,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None):
                 emit(key, shard, state, receipt)
 
 
-def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id):
+def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id, handoff=None):
     """Keep a driver-local, append-only history without arguments or worker logs."""
     import json
     import time
@@ -120,7 +124,10 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id)
             stream.write("\n")
         emit(None, None, "started", None)
         try:
-            dispatch(stages, functions, cleanup, max_workers, emit)
+            if handoff:
+                dispatch(stages, functions, cleanup, max_workers, emit, handoff)
+            else:
+                dispatch(stages, functions, cleanup, max_workers, emit)
         except BaseException:
             emit(None, None, "failed", None)
             raise
