@@ -60,6 +60,36 @@ def produce(path, key, results):
             raise ValueError("Evidence exceeds workspace limit")
 
 
+class _ScoringGenome:
+    """Varcode 14.11 archives the producer's absolute path in Genome.from_dict."""
+
+    @staticmethod
+    def from_dict(state):
+        from varcode.genome import Genome
+
+        # The driver has checked reference identity and the worker has
+        # materialized and verified it before opening this payload. Never
+        # follow a path from a different worker, even if it still exists.
+        fasta = state.get("fasta")
+        if fasta is not None:
+            if not isinstance(fasta, str) or Path(fasta).name != "ref.fa":
+                raise ValueError("Unexpected evidence reference")
+            local = Path.cwd() / "ref.fa"
+            if not local.is_file() or not local.with_suffix(".fa.fai").is_file():
+                raise ValueError("Missing local indexed reference")
+            state = {**state, "fasta": str(local)}
+        return Genome.from_dict(state)
+
+
+class _EvidenceReader(pickle.Unpickler):
+    """Rebind only the pinned Genome constructor in this verified stream."""
+
+    def find_class(self, module, name):
+        if (module, name) == ("varcode.genome", "Genome"):
+            return _ScoringGenome
+        return super().find_class(module, name)
+
+
 def consume(path, key, expected):
     # expected must arrive via the CPU job's authenticated result, independently
     # of the versioned object. Hash and load the same private file descriptor.
@@ -70,7 +100,7 @@ def consume(path, key, expected):
         if stream.readline(66) != (key + "\n").encode():
             raise ValueError("Evidence inputs or versions changed")
         with gzip.GzipFile(fileobj=stream) as compressed:
-            return pickle.load(compressed)
+            return _EvidenceReader(compressed).load()
 
 
 def cli(args, *, mode, folder, expected, sources, metrics):

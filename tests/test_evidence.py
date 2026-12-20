@@ -20,7 +20,7 @@ def test_opaque_results_preserve_negative_evidence_and_read_provenance(tmp_path,
     first = evidence.consume(path, key, expected)
     first[0].proteins.clear()
     assert evidence.consume(path, key, expected) == results
-    monkeypatch.setattr(evidence.pickle, "load", lambda _: pytest.fail("decoded before verification"))
+    monkeypatch.setattr(evidence, "_EvidenceReader", lambda _: pytest.fail("decoded before verification"))
     with pytest.raises(ValueError, match="changed"):
         evidence.consume(path, evidence.identity(["changed"]), expected)
     for bad in ("", "sha256:" + "0" * 64):
@@ -67,3 +67,52 @@ def test_driver_requires_producer_digest_independent_of_bucket(tmp_path):
     driver.artifacts[evidence.PAYLOAD]["sha256"] = "cpu"
     assert driver.inputs("rank", None)[evidence.PAYLOAD]["transport"] == {"sha256": "cpu"}
     assert "transport" not in driver.artifacts[evidence.PAYLOAD]
+
+
+def test_replay_rebinds_only_archived_genome_to_local_index(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+
+    # Use the pinned Genome reduction without importing the optional stack.
+    module = ModuleType("varcode.genome")
+    package = ModuleType("varcode")
+    monkeypatch.setitem(sys.modules, "varcode", package)
+    monkeypatch.setitem(sys.modules, "varcode.genome", module)
+    package.genome = module
+
+    class Genome:
+        def __init__(self, state):
+            self.state = state
+
+        @classmethod
+        def from_dict(cls, state):
+            return cls(state)
+
+        def __reduce__(self):
+            return type(self).from_dict, (self.state,)
+
+    Genome.__module__ = module.__name__
+    Genome.__qualname__ = "Genome"
+    module.Genome = Genome
+    path = tmp_path / evidence.PAYLOAD
+    first = tmp_path / "producer"
+    first.mkdir()
+    old = str(first / "ref.fa")
+    state = {"fasta": old, "ensembl_release": 115, "verify": False}
+    g = Genome(state)
+    evidence.produce(path, "key", [g, g, Genome({"fasta": None}), old])
+    expected = "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+    second = tmp_path / "scorer"
+    second.mkdir()
+    monkeypatch.chdir(second)
+    (second / "ref.fa").write_text(">chr1\nCC\n")
+    with pytest.raises(ValueError, match="Missing local indexed"):
+        evidence.consume(path, "key", expected)
+    (second / "ref.fa.fai").touch()
+    a, b, implicit, other = evidence.consume(path, "key", expected)
+    assert type(a) is Genome and a is b
+    assert a.state == {**state, "fasta": str(second.resolve() / "ref.fa")}
+    assert implicit.state == {"fasta": None}
+    assert other == old and state["fasta"] == old
+    with pytest.raises(ValueError, match="Unexpected evidence reference"):
+        evidence._ScoringGenome.from_dict({"fasta": "/unrelated/other.fa"})
