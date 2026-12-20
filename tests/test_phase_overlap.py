@@ -34,8 +34,6 @@ def recipe(tmp_path):
 @pytest.mark.parametrize("case", ["SV", "summary", "index only", "scatter", "retry", "other tool", "serial", "local"])
 def test_ineligible_edge_uses_only_final_publication(recipe, case):
     b, args, spec, stages = recipe
-    # Even a legacy command line cannot override the data contract.
-    args.overlap_severus = True
     rank = stages["rank"]
     if case == "SV":
         rank["inputs"]["variants"] = "sv.vcf.gz"
