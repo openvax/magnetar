@@ -17,9 +17,11 @@ later. Rounding accounts for the one-second difference from the total.
 
 The joint phase and SV stage finished 34 min 23 s before somatic delivery.
 Germline acceleration alone cannot shorten that run. Counting only worker
-computation on the longest chain still gives 3 h 39 min 52 s. The current
-recipe waits for the entire joint phase and SV stage before ranking. The
-earlier proposal below assumes the two tools can finish independently.
+computation on the longest chain still gives 3 h 39 min 52 s. The default
+recipe waits for the entire joint phase and SV stage before ranking.
+[Optional overlap](colo829-recipe.md#overlap-ranking-with-severus) lets
+ranking consume the indexed HiPhase checkpoint while Severus runs.
+Both results remain mandatory. A full run with this option is still needed.
 
 One possible **unverified budget** for the current dependencies follows.
 Each interval includes data movement and verification. It assumes enough

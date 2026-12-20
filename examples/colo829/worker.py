@@ -513,7 +513,34 @@ def call(role, n, out, tiny, host_gib, max_partitions=DEFAULT_DV_PARTITIONS):
     return int(subprocess.check_output(["bcftools", "index", "-n", vcf]))
 
 
-def phase(out, cpus):
+PHASE_INPUTS = ("phased.vcf.gz", "phased.vcf.gz.tbi")
+
+
+def phase_destination(prefix):
+    from runplz import storage
+
+    rules = storage.RetentionProfile("magnetar", {"default": (prefix, 0)})
+    return rules.output("default", include=PHASE_INPUTS)
+
+
+def publish_phase(out, checkpoint):
+    """Expose only the closed, indexed VCF. Keep both haplotagged BAMs on this worker."""
+    from runplz.storage import publication
+
+    if any(not (out / name).stat().st_size for name in PHASE_INPUTS):
+        raise ValueError("Empty phased VCF or index")
+    receipt = publication.publish_outputs(
+        out,
+        [phase_destination(checkpoint["prefix"])],
+        run_id=checkpoint["run_id"],
+        attempt_id=checkpoint["attempt_id"],
+    )
+    if not receipt.delivery_ok:
+        raise RuntimeError("Failed to publish phased VCF checkpoint")
+    (out / "phase-checkpoint.json").write_text(receipt.to_json())
+
+
+def phase(out, cpus, checkpoint=None):
     phased = out / "phased.vcf.gz"
     run(
         "hiphase",
@@ -544,6 +571,15 @@ def phase(out, cpus):
             run("samtools", "index", "-@", 16, path)
     if not Path(str(phased) + ".tbi").exists():
         run("tabix", "-p", "vcf", phased)
+    if checkpoint:
+        if not int(subprocess.check_output(["bcftools", "index", "-n", phased])):
+            raise ValueError("Empty phased callset")
+        # Overlap the small publication with SV calling on the local BAMs.
+        return parallel(lambda: severus(out, cpus, phased), lambda: publish_phase(out, checkpoint))[0]
+    return severus(out, cpus, phased)
+
+
+def severus(out, cpus, phased):
     run(
         "severus",
         "--target-bam",
@@ -816,7 +852,7 @@ def execute(config, bindings):
             elif role == "verify":
                 count = verify(out)
             elif role == "phase":
-                count = phase(out, cpus)
+                count = phase(out, cpus, config.get("phase_checkpoint"))
             elif role in ("germline", "somatic"):
                 count = call(role, n, out, tiny, config["host_gib"], config.get("max_partitions", DEFAULT_DV_PARTITIONS))
             elif role == "rank":

@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import runpy
 import shutil
 import subprocess
@@ -216,7 +217,12 @@ def build(root, roles, args, metadata):
         cpu, memory, model, n, _ = SHAPES[shape]
         deps = DEPS[role]
         required = READS[role] if local and role in ALIGN else FILES[role]
-        inputs = [name for parent in deps for name in (READS[parent] if local else FILES[parent])]
+        inputs = []
+        for parent in deps:
+            if role == "rank" and parent == "phase":
+                inputs.extend(worker.PHASE_INPUTS)
+            else:
+                inputs.extend(READS[parent] if local else FILES[parent])
         resources = ResourceProfile(
             min_cpu=2 if local else cpu,
             min_memory_gb=2 if local else memory,
@@ -226,6 +232,8 @@ def build(root, roles, args, metadata):
             timeout_seconds=minutes * 60,
         )
         params = {"shape": shape}
+        if role == "phase" and getattr(args, "overlap_severus", False):
+            params["overlap_severus"] = "true"
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
         stages.append(
@@ -275,6 +283,12 @@ def handoffs(stages, spec, args):
         # Callsets feed downstream stages directly from their retained publication.
         if role not in ALIGN:
             plan["prefix"] = result_prefix(spec, args, role)
+    if "phase" in plans and stages["phase"]["params"].get("overlap_severus") == "true":
+        plans["phase"]["checkpoint"] = {
+            "prefix": spec.runtime.handoff_root.rstrip("/") + "/phase",
+            "run_id": spec.metadata["run_id"],
+            "attempt_id": uuid.uuid4().hex,
+        }
     return plans
 
 
@@ -327,6 +341,8 @@ def bind(folder, spec, stage, args, data, links):
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
     }
+    if role == "phase" and links.get(role, {}).get("checkpoint"):
+        config["phase_checkpoint"] = links[role]["checkpoint"]
     caller = None
     if not local and role in ("germline", "somatic"):
         tool = "deepvariant" if role == "germline" else "deepsomatic"
@@ -376,15 +392,90 @@ def execute(bindings):
     return fn
 
 
+def read_phase_manifest(marker):
+    # The GCP driver authenticates with gcloud for preflight. It may have no
+    # application-default credentials. Never forward its token to the worker.
+    if marker.uri.startswith("gs://"):
+        try:
+            result = subprocess.run(
+                ["gcloud", "storage", "cat", marker.uri], capture_output=True, timeout=15, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+        # Missing or unreadable checkpoint: wait for the ordinary stage receipt.
+        if result.returncode:
+            return None
+        return json.loads(result.stdout)
+    try:
+        with marker.open() as stream:
+            return json.load(stream)
+    except storage.StorageNotFoundError:
+        return None
+
+
 class Delivery(ReceiptHandoff):
     def __init__(self, root, plans, stages, local):
         super().__init__(plans, stages)
         self.root = root
         self.local = local
         self.metrics = {}
+        self.early_phase = {}
+
+    def try_early_handoff(self, parent, child):
+        if (parent, child) != ("phase", "rank"):
+            return False
+        checkpoint = self.plans.get(parent, {}).get("checkpoint")
+        if not checkpoint:
+            return False
+        dest = worker.phase_destination(checkpoint["prefix"])
+        root = dest.attempt_root(checkpoint["run_id"], checkpoint["attempt_id"])
+        marker = root.join(publication.MANIFEST_FILENAME, kind="file")
+        manifest = read_phase_manifest(marker)
+        if manifest is None:
+            return False
+        if (
+            manifest.get("schema_version") != 1
+            or manifest.get("run_id") != checkpoint["run_id"]
+            or manifest.get("attempt_id") != checkpoint["attempt_id"]
+            or manifest.get("destination") != dest.name
+            or manifest.get("complete") is not True
+            or manifest.get("compute_status") != "succeeded"
+        ):
+            raise ValueError("Invalid phased VCF checkpoint")
+        files = {}
+        for item in manifest["files"]:
+            name = item["path"]
+            if (
+                name not in worker.PHASE_INPUTS
+                or name in files
+                or item["uri"] != root.join(name, kind="file").uri
+                or item.get("profile") is not None
+                or item.get("verified") is not True
+                or not item.get("version")
+                or not re.fullmatch(r"sha256:[0-9a-f]{64}", item["sha256"])
+                or item["size"] <= 0
+            ):
+                raise ValueError("Invalid phased VCF checkpoint file")
+            files[name] = item
+        needed = self.plans[parent]["files"][child]["None"]
+        if set(files) != set(needed) or set(files) != set(worker.PHASE_INPUTS):
+            raise ValueError("Incomplete phased VCF checkpoint")
+        (self.root / "phase-early.json").write_text(json.dumps(manifest, indent=2))
+        self.early_phase = files
+        self.artifacts.update(files)
+        return True
 
     def commit(self, key, shard, future):
+        if key == "phase":
+            for name in self.early_phase:
+                self.artifacts.pop(name)
         super().commit(key, shard, future)
+        if key == "phase" and any(
+            self.artifacts[name][field] != item[field]
+            for name, item in self.early_phase.items()
+            for field in ("size", "sha256")
+        ):
+            raise ValueError("Final phased callset differs from the ranking checkpoint")
         receipt = publication.read_publication_receipt(
             Path(future.outputs_dir) / publication.PUBLICATION_RECEIPT_RELPATH
         )
@@ -435,6 +526,11 @@ def main():
         type=int,
         choices=(64, 96),
         help="Select the four-T4 germline worker (default 96 vCPUs). The 64-vCPU host fits two processes.",
+    )
+    parser.add_argument(
+        "--overlap-severus",
+        action="store_true",
+        help="Allow ranking on the verified HiPhase VCF while Severus completes on the same phasing worker.",
     )
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)

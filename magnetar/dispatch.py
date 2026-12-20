@@ -118,6 +118,8 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
     deferred = {}
     waiting = set()
     stalled_since = None
+    early = getattr(handoff, "try_early_handoff", None)
+    next_poll = 0.0
 
     def collect(key, shard, handle, token):
         # Keep an uncertain launch reserved for explicit reconciliation after failure.
@@ -180,6 +182,18 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
             else:
                 stalled_since = None
             finished = [item for item in active if item[2].done()]
+            # Only consider a single, unsharded producer when all other inputs
+            # are ready. Keep the producer active and account for its resources
+            # and final delivery even if a child can already consume its files.
+            if early and not finished and len(active) < max_workers and now >= next_poll:
+                next_poll = now + 5
+                for parent, shard, _, _ in active:
+                    if shard is not None or stages[parent].get("scatter_by"):
+                        continue
+                    for child in consumers[parent]:
+                        if deps[child] == {parent} and early(parent, child):
+                            deps[child].remove(parent)
+                            ready.append(child)
             if not finished:
                 time.sleep(0.05)
                 continue
@@ -200,6 +214,8 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                     continue
                 completed.add(key)
                 for child in consumers[key]:
+                    if key not in deps[child]:
+                        continue  # Already released by a verified handoff.
                     deps[child].remove(key)
                     if not deps[child]:
                         ready.append(child)
