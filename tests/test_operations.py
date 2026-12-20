@@ -315,3 +315,65 @@ def test_worker_transfer_trace_uses_verified_size_and_one_clock(tmp_path, spec):
         view = render_status(data, dashboard=html)
         assert "128.0 MiB/s effective" in view and "1.00 GiB verified" in view
         assert "1,073,741,841 bytes transferred" in view
+
+
+def test_dispatch_replay_at_time(tmp_path, spec, capsys):
+    run = spec.metadata["run_id"]
+
+    def write(path, records):
+        with (tmp_path / path).open("w") as stream:
+            for seconds, fields in records:
+                stamp = f"2026-01-01T00:00:{seconds:02d}Z"
+                print(json.dumps({"run_id": run, "at": stamp, **fields}), file=stream)
+
+    write("events.jsonl", [
+        (0, {"stage": None, "state": "started", "elapsed_s": 0}),
+        (1, {"stage": "first", "state": "submitted", "elapsed_s": 1}),
+        (8, {"stage": "first", "state": "failed", "elapsed_s": 8}),
+        (9, {"stage": None, "state": "failed", "elapsed_s": 9}),
+        (12, {"stage": None, "state": "started", "elapsed_s": 0}),
+    ])
+    write("decisions.jsonl", [
+        (0, {"decision": "start"}),
+        (1, {"stage": "first", "decision": "admitted", "reason": "ready"}),
+        (2, {"stage": "join", "decision": "waiting", "reason": "dependencies"}),
+        (8, {"stage": "first", "decision": "rejected", "reason": "capacity"}),
+        (3, {"stage": "first", "decision": "allocated", "reason": "delayed worker event"}),
+        (12, {"decision": "start"}),
+        (2, {"stage": "second", "decision": "eligible", "reason": "buffered on restart"}),
+    ])
+    (tmp_path / "submission.json").write_text(json.dumps({
+        "state": "completed", "ended_at": "2026-01-01T00:01:00Z", "elapsed_seconds": 48,
+    }))
+    (tmp_path / "status.html").write_text("live")
+    cmd = ["status", str(tmp_path), "--json", "--at"]
+    assert main([*cmd, "2025-12-31T19:00:03-05:00", "--html"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["as_of"] == "2026-01-01T00:00:03+00:00"
+    assert data["state"] == "running" and data["elapsed_s"] == 3
+    assert data["stages"][0]["elapsed_s"] == 2
+    assert data["stages"][2]["waiting_for"] == ["first", "second"]
+    assert [row["decision"] for row in data["decisions"]] == ["admitted", "waiting", "allocated"]
+    assert (tmp_path / "status.html").read_text() == "live"
+    page = (tmp_path / "status-at.html").read_text()
+    assert "Dispatch replay at " + data["as_of"] in page
+    assert "delayed worker event" in page and "capacity" not in page and "refresh" not in page
+    assert main([*cmd, "2026-01-01T00:00:11Z", "--stage", "first"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["state"] == "failed" and data["elapsed_s"] == 9
+    assert [row["decision"] for row in data["decisions"]] == ["admitted", "allocated", "rejected"]
+    assert main([*cmd, "2026-01-01T00:00:13Z"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["state"] == "running" and data["elapsed_s"] == 1
+    assert [row["decision"] for row in data["decisions"]] == ["eligible"]
+    assert main([*cmd, "2025-01-01T00:00:00Z"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["state"] == "planned" and data["decisions"] == []
+
+
+def test_dispatch_replay_needs_one_explicit_clock(tmp_path, spec, capsys):
+    args = ["status", str(tmp_path), "--at"]
+    assert main([*args, "2026-01-01T00:00:00"]) == 2
+    assert "--at requires" in capsys.readouterr().err
+    with pytest.raises(SystemExit, match="2"):
+        main([*args, "2026-01-01T00:00:00Z", "--watch"])

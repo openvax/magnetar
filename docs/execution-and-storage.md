@@ -526,8 +526,24 @@ Use `magnetar status DIRECTORY --stage somatic --watch` to follow one
 stage in a terminal. The overall state and clock still cover the whole
 run. Use `magnetar status DIRECTORY --json` for structured replay after
 a run. A stage filter also applies to JSON and the generated HTML.
-The append-only `decisions.jsonl` retains past invocations. The views use
-the latest invocation and ignore unfinished records.
+The append-only `decisions.jsonl` retains past invocations. By default the
+views use the latest invocation and ignore unfinished records.
+
+To investigate a placement or idle period, choose a time with a UTC suffix
+or explicit offset. These commands also work after a retry.
+
+```sh
+magnetar status DIRECTORY --at 2026-12-20T15:44:00Z --html
+magnetar status DIRECTORY --at 2026-12-20T15:44:00Z --stage germline --json
+```
+
+The replay stops the dispatch clock at that time or the end of that
+invocation, whichever came first. It includes decisions up to and including
+the timestamp. Worker records arriving later can fill gaps at their original
+event times. Replay reflects the recorded events and depends on clock
+synchronization. It ignores the mutable submission summary, so later host
+collection and ranking outside dispatch are excluded. The snapshot goes to
+`status-at.html` and leaves the live `status.html` alone.
 
 Read the decision and reason together. A stage might wait for a dependency,
 a worker slot, quota or CPU, GPU or RAM headroom. Admission records the

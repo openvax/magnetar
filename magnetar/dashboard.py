@@ -157,6 +157,8 @@ def _history(rows, index):
 def status_page(data, decisions, refresh):
     meta = '<meta http-equiv="refresh" content="3">' if refresh else ""
     run = escape(data["run_id"] or "Workflow")
+    if data.get("as_of"):
+        run = f"Dispatch replay at {escape(data['as_of'])} · {run}"
     stages = {row[1] for row in decisions}
     index = {s["stage"]: i for i, s in enumerate(data["stages"]) if s["stage"] in stages}
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">{meta}

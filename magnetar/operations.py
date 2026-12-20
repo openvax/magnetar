@@ -18,7 +18,7 @@ from .dispatch import next_ready
 from .workflow import WorkflowSpec, load_workflow_spec
 
 
-def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
+def read_status(spec: WorkflowSpec, log: Path, *, at: datetime | None = None) -> dict[str, Any]:
     """Replay the most recent invocation, ignoring a partial line during writes."""
     run_id = spec.metadata.get("run_id")
     rows: dict[str, dict[str, Any]] = {
@@ -56,6 +56,10 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
             if timestamp.tzinfo is None or not math.isfinite(elapsed) or elapsed < 0:
                 continue
             key = event["stage"]
+            if at is not None and timestamp > at:
+                if key is None and event["state"] == "started":
+                    break
+                continue
             if key is not None:
                 if not isinstance(key, str) or key not in rows:
                     continue
@@ -107,7 +111,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
     if state == "completed" and any(r["state"] not in ("completed", "cached") for r in rows.values()):
         state = "incomplete"
     if state == "running":
-        elapsed = max(elapsed, (datetime.now(UTC) - datetime.fromisoformat(history[0]["at"])).total_seconds())
+        elapsed = max(elapsed, ((at or datetime.now(UTC)) - datetime.fromisoformat(history[0]["at"])).total_seconds())
     for row in rows.values():
         if state == "failed" and row["state"] in ("waiting", "submitted", "quota_wait", "placement_wait"):
             row["state"] = "blocked"
@@ -123,7 +127,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
     }
 
 
-def read_decisions(path, run_id, stages):
+def read_decisions(path, run_id, stages, *, at=None):
     """Read only complete events and the public scheduling fields."""
     records = []
     if not path.is_file():
@@ -134,15 +138,21 @@ def read_decisions(path, run_id, stages):
                 continue
             try:
                 row = json.loads(line)
-                if isinstance(row, dict) and row.get("run_id") == run_id and row.get("decision") == "start":
-                    if datetime.fromisoformat(row["at"]).tzinfo is not None:
-                        records.clear()
+                if not isinstance(row, dict) or row.get("run_id") != run_id:
+                    continue
+                timestamp = datetime.fromisoformat(row["at"])
+                if timestamp.tzinfo is None:
+                    continue
+                if row.get("decision") == "start":
+                    # A newer invocation may include older, buffered placement observations.
+                    if at is not None and timestamp > at:
+                        break
+                    records.clear()
                     continue
                 if (
-                    not isinstance(row, dict) or row.get("run_id") != run_id
+                    (at is not None and timestamp > at)
                     or not isinstance(row.get("stage"), str) or row["stage"] not in stages
-                    or not all(isinstance(row.get(k), str) for k in ("at", "decision", "reason"))
-                    or datetime.fromisoformat(row["at"]).tzinfo is None
+                    or not all(isinstance(row.get(k), str) for k in ("decision", "reason"))
                 ):
                     continue
             except (KeyError, ValueError, TypeError, UnicodeError):
@@ -232,6 +242,8 @@ def decision_rows(data):
 
 def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: bool = False) -> str:
     heading = f"{data['run_id'] or 'Workflow'} • {data['state']} • {data['elapsed_s']:.1f}s"
+    if data.get("as_of"):
+        heading = f"Dispatch replay at {data['as_of']} • {heading}"
     last = f"Last event {data['last_event'] or 'pending'}"
     rows = [("Stage", "Status", "Done", "Cached", "Elapsed")]
     for row in data["stages"]:
@@ -408,11 +420,13 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
     return {**result, "total_usd": total, "unknown": sorted(unknown)}
 
 
-def submission_status(spec: WorkflowSpec, root: Path) -> dict[str, Any]:
+def submission_status(spec: WorkflowSpec, root: Path, *, at: datetime | None = None) -> dict[str, Any]:
     """Include collection and optional host-side ranking when monitoring explicit submission."""
-    data = read_status(spec, root / "events.jsonl")
+    if at is not None and at.tzinfo is None:
+        raise ValueError("--at requires a UTC or offset timestamp, for example 2026-12-20T16:00:00Z")
+    data = read_status(spec, root / "events.jsonl", at=at)
     data["decisions"] = read_decisions(
-        root / "decisions.jsonl", data["run_id"], {stage.stage_id for stage in spec.stages},
+        root / "decisions.jsonl", data["run_id"], {stage.stage_id for stage in spec.stages}, at=at,
     )
     stage_map = {s.stage_id: s for s in spec.stages}
     waiting = {r["stage"] for r in data["stages"] if r["state"] not in ("completed", "cached", "simulated")}
@@ -421,6 +435,10 @@ def submission_status(spec: WorkflowSpec, root: Path) -> dict[str, Any]:
         name = row["stage"]
         if row["state"] == "waiting" and reasons.get(name) == "dependencies":
             row["waiting_for"] = [parent for parent in stage_map[name].depends_on if parent in waiting]
+    if at is not None:
+        # submission.json is a mutable snapshot and may belong to a later attempt.
+        data["as_of"] = at.astimezone(UTC).isoformat()
+        return data
     path = root / "submission.json"
     if not path.exists():
         return data
@@ -454,8 +472,9 @@ def inspect_workflow(args) -> int:
     stage = getattr(args, "stage", None)
     if stage is not None and stage not in spec.stage_map():
         raise ValueError(f"Unknown stage {stage}")
+    at = datetime.fromisoformat(args.at) if getattr(args, "at", None) is not None else None
     while True:
-        data = submission_status(spec, root)
+        data = submission_status(spec, root, at=at)
         if stage is not None:
             for key in ("decisions", "stages"):
                 data[key] = [row for row in data[key] if row["stage"] == stage]
@@ -463,7 +482,7 @@ def inspect_workflow(args) -> int:
         if args.html:
             tmp = root / f".status-{os.getpid()}.tmp"
             tmp.write_text(render_status(data, dashboard=True, refresh=watch), encoding="utf-8")
-            tmp.replace(root / "status.html")
+            tmp.replace(root / ("status-at.html" if at is not None else "status.html"))
         print(json.dumps(data) if args.output_json else render_status(data), flush=True)
         if not watch:
             return 0
