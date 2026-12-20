@@ -181,8 +181,8 @@ Use `auto` for a run that can finish on another available machine.
 | DeepVariant | 4 T4, 8 L4 |
 | Two ranking passes | 2 T4, 2 L4 |
 
-Each stage checks current quota through runplz when ready. All placements
-stay on the configured private subnet in us-east1. A100 uses us-east1-b.
+Each stage checks current quota through runplz when ready. By default,
+placements stay on the configured private subnet in us-east1. A100 uses us-east1-b.
 For L4 and T4, runplz tries the preferred zone and then the remaining
 zones. Only a confirmed stockout before worker creation permits another
 machine. Timeouts, worker errors and delivery failures stop the run. If
@@ -199,21 +199,23 @@ and verify the exact GPU on the worker before comparing performance.
 
 [Google capacity advice](https://docs.cloud.google.com/compute/docs/instances/view-vm-availability)
 reports Spot obtainability and estimated uptime, or Flex-start wait
-categories. Neither provides an on-demand queue forecast. Auto mode uses
+categories. Neither provides an on-demand queue forecast. The default policy uses
 on-demand placements only. Expanding to a new GPU requires a checked
 machine shape, tool and driver compatibility, a memory budget and pricing.
 
 ## Restrict a remote GPU to DeepSomatic
 
-The two-H100 trial requires both `--accelerator H100` and
-`--h100-spot-subnet NAME`. The subnet must already provide private
+Use `--accelerator H100 --h100-spot-subnet NAME` to pin two H100s.
+With `--accelerator auto`, adding the same subnet option authorizes a
+final two-H100 fallback after local choices run out of quota or return
+confirmed stockouts. The subnet must already provide private
 egress and IAP in us-central1. This opts into interruptible Spot capacity
 and cross-region input reads. The ordinary `--subnet` and `--zone` stay
 in us-east1. Automatic placement stays in the data region unless a
 different site is explicitly authorized. Never interpret the H100 probe
 as a reservation for the full job.
 
-Only the somatic stage uses the remote worker in a full run. Its handoff
+Only the somatic stage may use the remote worker in a full run. Its handoff
 requires the two verified, generation-pinned DNA BAMs and their indexes.
 The pinned reference is the fifth file. Before submitting the caller,
 the driver checks this exact set against a 256 GiB total limit and writes
@@ -223,6 +225,19 @@ a single read of the set costs up to $5.12 from the $25 reserve.
 Retries, retrieval, [NAT](https://cloud.google.com/nat/pricing) and result
 delivery are separate. There is no replica bucket. RNA and downstream
 processing stay in us-east1.
+
+Auto evaluates the whole runplz zone group before submission. It uses
+actual input sizes and reserves up to 10 GiB for returned outputs at the
+same conservative transfer allowance. The combined estimate is bounded
+at $5.32. A missing or ambiguous route excludes the group. The driver
+checks quota separately in each region. Watch `magnetar status DIRECTORY
+--html --watch` to see candidate zones, transfer bounds and exclusions.
+Use the same directory after completion to review the decisions.
+
+Network readiness is a separate check. Validate DNS, package downloads
+and authenticated storage access in the actual subnet before paying for
+a GPU. Scope these checks to the worker image and identity. A successful
+allocation alone cannot establish readiness.
 
 The a3-highgpu-2g worker has 52 vCPUs and 468 GiB RAM. A single caller
 uses two streams per device, ten CPU threads per stream and a 384 GiB
@@ -284,7 +299,7 @@ comparison from past L4 placement failures. The caller keeps the PacBio
 model and 24 intervals, with ten CPU threads per GPU and one stream per
 GPU. The eight-H100 worker profile uses two streams and eight CPU threads
 per stream on a 208-CPU, 1,872 GiB host. It is tested offline only. The
-regional recipe has no H100 placement or price. See the
+regional recipe has no eight-H100 placement or price. See the
 [Parabricks performance options](https://docs.nvidia.com/clara/parabricks/4.6.0/documentation/tooldocs/man_deepsomatic.html).
 
 Bootstrap overlaps verified transfers and GPU setup. Both callers use the
