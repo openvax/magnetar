@@ -251,3 +251,46 @@ n1-highmem-96 with four T4s, of which two were used for scoring. On
 n1-highmem-32 with two T4s, both passes and the audit took 45m 55s
 on December 19. Versions and audit scope differed. The smaller worker
 reproduced all 209 candidate windows in order in both conditions.
+
+## Matched DeepVariant comparison
+
+On December 20 UTC we regenerated the COLO829BL normal alignment from
+the same source generation, verified 9,151,893 primary records and shared
+that one indexed BAM among four workers in us-east1-d. The alignment
+took 51 min 10 s through verified delivery. All alignment QC metrics
+matched the previous run, although the compressed BAM checksum changed.
+This comparison isolates germline calling. It does not change the
+end-to-end record.
+
+Every worker used four T4s, one stream per GPU, the same reference and
+the same Parabricks 4.6.0-1 image digest. Each configuration ran once.
+Setup includes placement, boot, downloads and verification. Caller time
+runs from Docker invocation to the next command. Elapsed includes
+indexing, publication and teardown. Peak RAM comes from cgroup v2
+`memory.peak`. GPU utilization uses the same sampling method as above.
+
+| n1-highmem vCPUs | Processes | Threads per stream | Setup | Caller | Elapsed | Peak RAM | Mean GPU | VM + disk |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 96 | 4 | 8 | 10m 51s | 32m 25s | 44m 57s | 306.06 GiB | 44.5% | $5.48 |
+| 96 | 2 | 8 | 15m 18s | 28m 02s | 45m 01s | 300.93 GiB | 52.2% | $5.49 |
+| 64 | 2 | 8 | 10m 50s | 33m 40s | 46m 15s | 273.84 GiB | 42.1% | $4.18 |
+| 96 | 4 | 4 | 9m 53s | 46m 32s | 58m 05s | 312.93 GiB | 31.9% | $7.08 |
+
+Two processes on 96 vCPUs cut caller time by 4 min 24 s (13.6%).
+Setup took 4 min 27 s longer, leaving elapsed times within four
+seconds. The 5.13 GiB difference in peak RAM is smaller than the
+variation between this control and the previous four-process peak of
+318.93 GiB. Halving CPU threads increased runtime without lowering peak
+RAM in this trial. The 64-vCPU worker cost about 24% less than the control,
+used 32.22 GiB less peak RAM and took 1 min 17 s longer overall.
+
+All four VCFs matched all 8,141,392 records after headers in the previous
+run. We also compared the ordered chromosome, position, reference and
+alternate allele fields for all 5,395,859 PASS calls. All matched. The
+workers reported zero cgroup OOM events and kills. These checks measure
+reproducibility against the prior callset.
+
+Estimated compute and disk charges totaled $30.00, including $7.77
+for fresh alignment. GCE rejected 11 A100 and 24 L4 requests because
+of capacity. Neither GPU family has a timing here. See the
+[worker settings and memory limits](colo829-recipe.md#inspect-caller-memory).
