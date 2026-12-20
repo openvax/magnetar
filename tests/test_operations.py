@@ -292,3 +292,26 @@ def test_drain_poll_errors_preserve_first_failure(tmp_path):
         observe_run(dispatch_ready, {"a": {}, "b": {}}, {"a": a, "b": b}, None, 2, tmp_path, "test")
     data = (tmp_path / "decisions.jsonl").read_text()
     assert "worker teardown released" in data and "secret" not in data and "hidden" not in data
+
+
+def test_worker_transfer_trace_uses_verified_size_and_one_clock(tmp_path, spec):
+    from magnetar.operations import render_status, submission_status
+
+    def dispatch(stages, functions, cleanup, max_workers, emit):
+        emit("first", None, "submitted", None)
+        emit("first", None, "completed", {"handoff_metrics": {
+            "files": 4, "verified_bytes": 2**30, "bytes_transferred": 2**30 + 17,
+            "elapsed_s": 8, "at": 999, "uri": "gs://secret", "version": "123",
+            "retries": 1, "peak_concurrency": 3,
+        }})
+
+    observe_run(dispatch, {"first": {}}, {}, None, 1, tmp_path, spec.metadata["run_id"])
+    data = submission_status(spec, tmp_path)
+    event, = data["decisions"]
+    assert event["at"].startswith("1970-01-01") and event["bytes_transferred"] == 2**30 + 17
+    assert event["retries"] == 1 and event["peak_concurrency"] == 3
+    assert "secret" not in (tmp_path / "decisions.jsonl").read_text()
+    for html in (True, False):
+        view = render_status(data, dashboard=html)
+        assert "128.0 MiB/s effective" in view and "1.00 GiB verified" in view
+        assert "1,073,741,841 bytes transferred" in view

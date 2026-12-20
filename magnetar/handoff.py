@@ -136,14 +136,17 @@ class ReceiptHandoff:
             self.receipts.append({"stage": key, "receipt": receipt.to_dict()})
 
 
-def fetch_handoff(bindings, directory, workers=1):
+def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
     """Download at the consumer. Never trust a preexisting file in the work directory."""
     storage = import_module("runplz.storage")
 
+    import time
     from concurrent.futures import ThreadPoolExecutor
 
     if type(workers) is not int or workers < 1:
         raise ValueError("Invalid handoff concurrency")
+
+    started = time.monotonic()
 
     def fetch(rel):
         item = bindings[rel]
@@ -162,11 +165,25 @@ def fetch_handoff(bindings, directory, workers=1):
                 digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
         if path.stat().st_size != item["size"] or digest != item["sha256"]:
             raise ValueError("Incorrect handoff checksum")
-        return rel, str(path)
+        return rel, str(path), result
 
     if len(bindings) < 2 or workers == 1:
-        return dict(map(fetch, bindings))
-    # Largest transfers first. Nothing is handed to the command until all hashes match.
-    ordered = sorted(bindings, key=lambda name: -bindings[name]["size"])
-    with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
-        return dict(pool.map(fetch, ordered))
+        results = list(map(fetch, bindings))
+    else:
+        # Largest transfers first. Record wall time once, including verification.
+        ordered = sorted(bindings, key=lambda name: -bindings[name]["size"])
+        with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
+            results = list(pool.map(fetch, ordered))
+    if metrics is not None and results:
+        metrics.update(
+            at=time.time(), elapsed_s=round(time.monotonic() - started, 6),
+            files=len(results), verified_bytes=sum(item["size"] for item in bindings.values()),
+            transfers=min(workers, len(results)),
+        )
+        # Preserve unknowns, especially local disk reads with no network counters.
+        for name in ("bytes_transferred", "retries", "peak_concurrency"):
+            values = [getattr(result, name, None) for _, _, result in results]
+            counts = [v for v in values if type(v) is int and v >= 0]
+            if len(counts) == len(results) and (name != "peak_concurrency" or max(counts) > 0):
+                metrics[name] = max(counts) if name == "peak_concurrency" else sum(counts)
+    return {rel: path for rel, path, _ in results}

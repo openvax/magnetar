@@ -94,11 +94,16 @@ def test_concurrent_verified_handoffs(monkeypatch, tmp_path):
 
     monkeypatch.setattr(storage, "ref", lambda *args, **kwargs: Source())
     bindings = {name: {"uri": "gs://example/" + name, "size": len(data), "sha256": digest} for name in ("a", "b")}
-    paths = fetch_handoff(bindings, tmp_path, workers=2)
+    stats = {}
+    paths = fetch_handoff(bindings, tmp_path, workers=2, metrics=stats)
+    assert stats["files"] == stats["transfers"] == 2 and stats["verified_bytes"] == 2 * len(data)
+    assert "bytes_transferred" not in stats and "retries" not in stats
     assert all(Path(p).read_bytes() == data for p in paths.values())
     bindings["b"]["sha256"] = "sha256:" + "0" * 64
+    failed = {}
     with pytest.raises(ValueError, match="checksum"):
-        fetch_handoff(bindings, tmp_path / "other", workers=2)
+        fetch_handoff(bindings, tmp_path / "other", workers=2, metrics=failed)
+    assert not failed
 
 
 def test_transfer_verification_record(monkeypatch, tmp_path):
@@ -107,7 +112,7 @@ def test_transfer_verification_record(monkeypatch, tmp_path):
     storage = pytest.importorskip("runplz.storage")
     digest = "sha256:" + hashlib.sha256(b"data").hexdigest()
     item = {"uri": "gs://example/f", "sha256": digest, "size": 4}
-    result = SimpleNamespace(verified_digest=digest)
+    result = SimpleNamespace(verified_digest=digest, bytes_transferred=6, retries=1, peak_concurrency=2)
 
     class Source:
         def materialize(self, path, verify_digest):
@@ -117,7 +122,10 @@ def test_transfer_verification_record(monkeypatch, tmp_path):
 
     monkeypatch.setattr(storage, "ref", lambda *args, **kwargs: Source())
     monkeypatch.setattr(hashlib, "file_digest", lambda *_: pytest.fail("rehashed verified content"))
-    assert fetch_handoff({"f": item}, tmp_path) == {"f": str(tmp_path / "f")}
+    stats = {}
+    assert fetch_handoff({"f": item}, tmp_path, metrics=stats) == {"f": str(tmp_path / "f")}
+    assert stats["verified_bytes"] == 4 and stats["bytes_transferred"] == 6
+    assert (stats["retries"], stats["peak_concurrency"]) == (1, 2)
     for incorrect in (dict(item, size=5), dict(item, sha256="sha256:" + "0" * 64)):
         with pytest.raises(ValueError, match="checksum"):
             fetch_handoff({"f": incorrect}, tmp_path)

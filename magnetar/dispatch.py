@@ -425,6 +425,23 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id,
     with (root / "events.jsonl").open("a", encoding="utf-8") as stream:
         simulated = False
 
+        def transfer_event(key, shard, metrics):
+            if not isinstance(metrics, dict):
+                return
+            safe = {k: metrics[k] for k in (
+                "files", "transfers", "verified_bytes", "elapsed_s", "bytes_transferred", "retries", "peak_concurrency",
+            ) if type(metrics.get(k)) in (int, float) and 0 <= metrics[k] < 1e25}
+            stamp = metrics.get("at")
+            if (
+                not {"files", "verified_bytes", "elapsed_s"} <= safe.keys()
+                or type(stamp) not in (int, float) or not 0 <= stamp < 253402300799
+            ):
+                return
+            decision(
+                key, "verified", "worker inputs verified", at=datetime.fromtimestamp(stamp, UTC).isoformat(),
+                shard=ordinals.get(key, {}).get(shard), **safe,
+            )
+
         def emit(key, shard, state, receipt):
             nonlocal simulated
             event = {
@@ -434,6 +451,8 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id,
                 "elapsed_s": round(time.monotonic() - start, 3),
             }
             if isinstance(receipt, dict):
+                if state == "completed" and not receipt.get("dry_run"):
+                    transfer_event(key, shard, receipt.get("handoff_metrics"))
                 if receipt.get("dry_run"):
                     event["state"] = "simulated"
                     simulated = True
