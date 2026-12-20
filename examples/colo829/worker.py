@@ -1013,6 +1013,10 @@ def execute(config, bindings):
                     raise RuntimeError(f"Missing or empty {name}")
             record.update(elapsed_s=round(time.monotonic() - started, 3), count=count, ended=time.time())
             (out / "metrics.json").write_text(json.dumps(record, indent=2))
+            # runplz can publish the full trace remotely without copying it
+            # to the driver. Return just this bounded batch's scheduling events.
+            if (out / "admission.jsonl").is_file():
+                record["admission"] = [json.loads(line) for line in (out / "admission.jsonl").read_text().splitlines()]
             if role == "phase" and config.get("phase_checkpoint"):
                 record["checkpoint_receipt"] = json.loads((out / "phase-checkpoint.json").read_text())
             return record

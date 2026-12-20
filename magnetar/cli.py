@@ -77,6 +77,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     status = sub.add_parser("status", help="Inspect a generated workflow directory.")
     status.add_argument("--html", action="store_true", help="Write a local status.html timeline.")
+    status.add_argument("--stage", help="Show one stage and its decisions, keeping the overall run state.")
     status.add_argument("--watch", action="store_true", help="Refresh until success or failure.")
     estimate = sub.add_parser("estimate", help="Simulate a workflow using offline rates and timings.")
     estimate.add_argument("--rates", help="Site rate card JSON.")

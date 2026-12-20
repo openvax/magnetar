@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import heapq
-import html
 import importlib
 import json
 import math
@@ -14,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .dashboard import status_page
 from .dispatch import next_ready
 from .workflow import WorkflowSpec, load_workflow_spec
 
@@ -154,12 +154,42 @@ def read_decisions(path, run_id, stages):
             for k in (
                 "gpus", "cpu", "ram_gib", "limit_usd", "transfer_usd", "input_bytes", "output_bytes", "elapsed_s",
                 "depth", "active", "alternatives", "bypasses", "parents", "cpu_free", "gpu_free", "ram_free",
+                "device", "vram", "scratch", "transfers",
             ):
                 v = row.get(k)
                 if type(v) in (int, float) and 0 <= v < 1e25:
                     visible[k] = v
             records.append(visible)
+    # Worker events can arrive with a verified delivery, after later
+    # driver decisions. Keep the original append order for equal times.
+    records.sort(key=lambda row: datetime.fromisoformat(row["at"]))
     return records
+
+
+def worker_decision(run_id, stage, row):
+    """Project a worker admission event onto the same public trace as driver decisions."""
+    task = row["task"]
+    if not isinstance(task, str) or not task or len(task) > 80 or not all(
+        c.isascii() and (c.isalnum() or c in "-_.") for c in task
+    ):
+        raise ValueError("Invalid task name")
+    action = {"wait": "waiting", "start": "started", "released": "released", "failed": "failed"}[row["event"]]
+    blocked = [key for key in ("cpu", "ram", "scratch", "gpu", "transfers") if key in row.get("blocked", [])]
+    request = row.get("request", {})
+    free = row.get("available", row.get("observed", {}))
+    result = {
+        "run_id": run_id, "stage": stage, "decision": "task " + action,
+        "at": datetime.fromtimestamp(row["at"], UTC).isoformat(),
+        "reason": task + (" needs " + ", ".join(blocked) if blocked else ""),
+    }
+    for target, value in (
+        ("device", row.get("device")), ("vram", row.get("vram")), ("cpu", request.get("cpu")),
+        ("ram_gib", request.get("ram")), ("scratch", request.get("scratch")),
+        ("transfers", request.get("transfers")), ("cpu_free", free.get("cpu")), ("ram_free", free.get("ram")),
+    ):
+        if type(value) is int and value >= 0 and (value or target not in ("scratch", "transfers", "vram")):
+            result[target] = value
+    return result
 
 
 def decision_rows(data):
@@ -170,6 +200,8 @@ def decision_rows(data):
         for k, unit in (
             ("cpu", "CPU"), ("ram_gib", "GiB RAM"), ("gpus", event.get("gpu") or "GPU"),
             ("depth", "chain depth"), ("active", "active"), ("parents", "dependencies"),
+            ("device", "device index"), ("vram", "GiB VRAM"), ("scratch", "GiB scratch"),
+            ("transfers", "transfer slot" if event.get("transfers") == 1 else "transfer slots"),
             ("cpu_free", "CPU free"), ("gpu_free", "GPU free"), ("ram_free", "GiB free"),
             ("alternatives", "other ready"), ("bypasses", "bypasses"), ("elapsed_s", "s"),
         ):
@@ -191,6 +223,8 @@ def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: boo
     rows = [("Stage", "Status", "Done", "Cached", "Elapsed")]
     for row in data["stages"]:
         duration = f"{row['elapsed_s']:.1f}s" if "elapsed_s" in row else "—"
+        if row.get("waiting_for"):
+            duration = "Needs " + ", ".join(row["waiting_for"])
         rows.append((row["stage"], row["state"], f"{row['done']}/{row['total']}", str(row["cached"]), duration))
     decisions = list(decision_rows(data))
     if not dashboard:
@@ -199,35 +233,7 @@ def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: boo
             lines.append("Scheduling decisions (UTC, latest first)")
             lines.extend(" | ".join(v for v in row if v) for row in reversed(decisions))
         return "\n".join(lines)
-    meta = '<meta http-equiv="refresh" content="3">' if refresh else ""
-    content = []
-    for idx, values in enumerate(rows):
-        tag = "th" if not idx else "td"
-        cells = "".join(f"<{tag}>{html.escape(v)}</{tag}>" for v in values)
-        if idx:
-            stage = data["stages"][idx - 1]
-            scale = 100 / max(data["elapsed_s"], 0.001)
-            left = (stage["start_s"] or 0) * scale
-            width = stage.get("elapsed_s", 0) * scale
-            cells += f'<td><span style="margin-left:{left:.2f}%;width:{width:.2f}%"></span></td>'
-        else:
-            cells += "<th>Run timeline</th>"
-        content.append("<tr>" + cells + "</tr>")
-    trace = ""
-    if decisions:
-        header = ("Time UTC", "Stage", "Decision", "Worker", "Reason", "Details")
-        items = ["<tr>" + "".join(f"<th>{v}</th>" for v in header) + "</tr>"]
-        for row in reversed(decisions):
-            items.append("<tr>" + "".join(f"<td>{html.escape(v)}</td>" for v in row) + "</tr>")
-        trace = "<h2>Scheduling decisions</h2><div><table>" + "".join(items) + "</table></div>"
-    return f"""<!doctype html><html lang="en"><meta charset="utf-8">{meta}
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Magnetar status</title><style>
-body{{font:16px system-ui;margin:3%;color:#183c56}}h1{{font-size:1.4rem;overflow-wrap:anywhere}}
-table{{width:100%;border-collapse:collapse;text-align:left}}td,th{{padding:.6rem;border-bottom:1px solid #cadbe6}}
-td:last-child{{min-width:12rem;width:30%}}span{{display:block;height:.65rem;background:#147d76}}
-div{{overflow:auto}}</style><h1>{html.escape(heading)}</h1><p>{html.escape(last)}</p>
-<div><table>{"".join(content)}</table></div>{trace}</html>"""
+    return status_page(data, decisions, refresh)
 
 
 def _bounds(value, field):
@@ -395,6 +401,13 @@ def submission_status(spec: WorkflowSpec, root: Path) -> dict[str, Any]:
     data["decisions"] = read_decisions(
         root / "decisions.jsonl", data["run_id"], {stage.stage_id for stage in spec.stages},
     )
+    stage_map = {s.stage_id: s for s in spec.stages}
+    waiting = {r["stage"] for r in data["stages"] if r["state"] not in ("completed", "cached", "simulated")}
+    reasons = {d["stage"]: d["reason"] for d in data["decisions"]}
+    for row in data["stages"]:
+        name = row["stage"]
+        if row["state"] == "waiting" and reasons.get(name) == "dependencies":
+            row["waiting_for"] = [parent for parent in stage_map[name].depends_on if parent in waiting]
     path = root / "submission.json"
     if not path.exists():
         return data
@@ -425,8 +438,14 @@ def inspect_workflow(args) -> int:
             for key, value in data.items():
                 print(key, value if value is not None else "unknown")
         return 0
+    stage = getattr(args, "stage", None)
+    if stage is not None and stage not in spec.stage_map():
+        raise ValueError(f"Unknown stage {stage}")
     while True:
         data = submission_status(spec, root)
+        if stage is not None:
+            for key in ("decisions", "stages"):
+                data[key] = [row for row in data[key] if row["stage"] == stage]
         watch = args.watch and data["state"] in ("running", "planned", "finalizing")
         if args.html:
             tmp = root / f".status-{os.getpid()}.tmp"

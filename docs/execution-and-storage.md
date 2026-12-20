@@ -517,7 +517,15 @@ and storage retention policies can continue billing after removal.
 
 Use `magnetar status DIRECTORY --watch --html` during execution. The command
 refreshes the terminal and writes `status.html` in the run directory.
-Use `magnetar status DIRECTORY --json` for structured replay after a run.
+Select a stage in the timeline to filter the decision history. Select
+**All stages** to restore it. The URL fragment records that choice.
+The bars show elapsed time from submission, including placement waits
+and delivery. They do not estimate percentage complete.
+
+Use `magnetar status DIRECTORY --stage somatic --watch` to follow one
+stage in a terminal. The overall state and clock still cover the whole
+run. Use `magnetar status DIRECTORY --json` for structured replay after
+a run. A stage filter also applies to JSON and the generated HTML.
 The append-only `decisions.jsonl` retains past invocations. The views use
 the latest invocation and ignore unfinished records.
 
@@ -526,6 +534,14 @@ a worker slot, quota or CPU, GPU or RAM headroom. Admission records the
 remaining chain depth, bypass count and other ready stages. A backfill
 uses resources that the current preferred stage cannot use yet. A verified
 early checkpoint can release a consumer before its producer finishes.
+
+Worker task events explain how a single machine assigns CPU, RAM,
+transfer slots, scratch space and individual GPUs. A device index of
+zero means the first GPU. Requests describe reserved resources. Utilization requires
+separate samples. The COLO829 example returns worker events with verified results.
+Providers with live events can use `worker_decision` to project the same
+fields into the trace while work is active. Replay sorts by event time
+so a delayed delivery appears at its original timestamp.
 
 The optional GPU pool records quota decisions, confirmed stockouts and
 requeueing. An admitted request is distinct from a provider-confirmed

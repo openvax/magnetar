@@ -27,6 +27,7 @@ from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
 from magnetar.locality import Flow, Locality, Route, Site
 from magnetar.manifest import load_patient_manifest
+from magnetar.operations import worker_decision
 from magnetar.placement import PlacementPool
 from magnetar.preflight import run_preflight_checks
 from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
@@ -719,6 +720,11 @@ class Delivery(ReceiptHandoff):
                 self.receipts.append({"stage": key, "checkpoint_for": "evidence", "receipt": checkpoint})
         if self.metrics[key]["count"] <= 0:
             raise ValueError("No verified records")
+        admission = self.metrics[key].pop("admission", [])
+        if admission:
+            with (self.root / "decisions.jsonl").open("a", encoding="utf-8") as trace:
+                for entry in admission:
+                    print(json.dumps(worker_decision(self.root.name, key, entry)), file=trace)
         print("VERIFIED", key, self.metrics[key], flush=True)
 
 
