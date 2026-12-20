@@ -2,7 +2,7 @@
 
 `magnetar`'s explicit engineering goal is to take a full human tumor/normal WGS + RNA sample (short **or** long read) from cloud object storage (`gs://`, `s3://`, `r2://`) to verified germline + somatic SNVs/indels + somatic SVs + RNA quantification/fusions + holistic QC + **`isovar` / `topiary` / `vaxrank`** vaccine constructs in **under 1 hour on GPU** (and **under 30 minutes** on 4–8× modern GPUs with AVX-512 alignment and pre-baked images) — with **zero BAM / scratch bucket bloat**.
 
-See the [paired PacBio rerun](colo829-rerun.md) for the runplz timeline, QC comparison and utilization on T4s.
+Compare the [paired T4 runs](colo829-rerun.md) with the [two-H100 DeepSomatic run](colo829-h100.md) for measured timing, utilization, cost and output parity.
 
 The earlier GCP benchmark covered `colo829_3node_fast_v7` and the `DONOR_COLO829` cohort. The [cost estimate](#estimated-gcp-cost) covers the time for which the three machines were allocated. The [stage timings](#stage-timings) measure individual tasks, some of which ran concurrently.
 
