@@ -148,13 +148,13 @@ def read_decisions(path, run_id, stages):
             except (KeyError, ValueError, TypeError, UnicodeError):
                 continue
             visible = {
-                k: row[k] for k in ("at", "stage", "decision", "reason", "machine", "zone", "provisioning", "gpu")
+                k: row[k] for k in ("at", "stage", "decision", "reason", "machine", "zone", "provisioning", "gpu", "region", "backend")
                 if isinstance(row.get(k), str)
             }
             for k in (
                 "gpus", "cpu", "ram_gib", "limit_usd", "transfer_usd", "input_bytes", "output_bytes", "elapsed_s",
                 "depth", "active", "alternatives", "bypasses", "parents", "cpu_free", "gpu_free", "ram_free",
-                "device", "vram", "scratch", "transfers",
+                "device", "vram", "scratch", "transfers", "attempt", "placement_attempt", "queue_limit_s", "shard", "preference",
             ):
                 v = row.get(k)
                 if type(v) in (int, float) and 0 <= v < 1e25:
@@ -195,9 +195,13 @@ def worker_decision(run_id, stage, row):
 def decision_rows(data):
     for event in data.get("decisions", ()):
         stamp = datetime.fromisoformat(event["at"]).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
-        site = " ".join(str(event[k]) for k in ("machine", "zone", "provisioning") if k in event)
-        detail = []
+        location = "zone" if "zone" in event else "region"
+        site = " ".join(str(event[k]) for k in ("machine", location, "provisioning") if k in event)
+        detail = [f"{label} {event[k]}" for k, label in (
+            ("preference", "preference"), ("shard", "shard"), ("attempt", "attempt"), ("placement_attempt", "placement"),
+        ) if k in event]
         for k, unit in (
+            ("queue_limit_s", "s queue limit"),
             ("cpu", "CPU"), ("ram_gib", "GiB RAM"), ("gpus", event.get("gpu") or "GPU"),
             ("depth", "chain depth"), ("active", "active"), ("parents", "dependencies"),
             ("device", "device index"), ("vram", "GiB VRAM"), ("scratch", "GiB scratch"),

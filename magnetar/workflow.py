@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Any
 
 from . import contracts, handoff, stage_store
-from .dispatch import GcpQuota, dispatch_ready, next_ready, observe_run
+from .dispatch import GcpQuota, PlacementTrace, dispatch_ready, next_ready, observe_run
 from .execution import native_environment, thread_budget
 from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
@@ -2293,6 +2293,7 @@ def execute_stage_command(
 
 {inspect.getsource(GcpQuota)}
 {inspect.getsource(next_ready)}
+{inspect.getsource(PlacementTrace)}
 {inspect.getsource(dispatch_ready)}
 {inspect.getsource(observe_run)}
 

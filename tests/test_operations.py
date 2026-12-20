@@ -232,3 +232,63 @@ def test_stage_filter_reports_dependency_names(tmp_path, spec, capsys):
     assert "Needs first, second" in render_status(data, dashboard=True)
     assert main(["status", str(tmp_path), "--stage", "join"]) == 0
     assert "Needs first, second" in capsys.readouterr().out
+
+
+def test_live_provider_events_then_replay(tmp_path, spec):
+    from types import SimpleNamespace
+
+    from magnetar.dispatch import dispatch_ready
+    from magnetar.operations import submission_status
+
+    seen = []
+    start = {"timestamp": 101.0, "placement_started_at": 101, "allocation": "requested",
+             "machine": "a3-highgpu-2g", "zone": "us-central1-a", "provisioning": "flex_start",
+             "attempt": 1, "capacity_attempts": 1, "gpu_count": 2, "gpu": "H100",
+             "request_valid_for_seconds": 660, "worker_id": "secret", "backend": "gcp"}
+    events = [start, {**start, "timestamp": 102.0, "allocation": "pending"}]
+
+    def done():
+        if not seen:
+            seen.extend(submission_status(spec, tmp_path)["decisions"])
+        return True
+
+    def finish():
+        events.append({**start, "timestamp": 103.0, "allocation": "rejected", "reason": "capacity"})
+        retry = {**start, "zone": "us-central1-b", "timestamp": 104, "placement_started_at": 104, "capacity_attempts": 2}
+        alloc = {**retry, "timestamp": 107, "allocation": "allocated"}
+        events.extend([retry, alloc, {**alloc, "timestamp": 108}, {**alloc, "timestamp": 109, "teardown": "released"}])
+        return {}
+
+    handle = SimpleNamespace(done=done, result=finish, events=lambda *, redact: list(events) if redact else [])
+    job = SimpleNamespace(spawn=lambda: handle)
+    observe_run(dispatch_ready, {"first": {}}, {"first": job}, None, 1, tmp_path, spec.metadata["run_id"])
+    assert any(d["decision"] == "pending" for d in seen)
+    replay = submission_status(spec, tmp_path)
+    records = [d for d in replay["decisions"] if "machine" in d]
+    assert [r["decision"] for r in records] == ["request", "pending", "rejected", "request", "allocated", "teardown"]
+    assert records[2]["reason"] == "capacity"
+    assert records[4]["elapsed_s"] == 3 and records[4]["placement_attempt"] == 2
+    assert records[4]["zone"] == "us-central1-b" and records[4]["queue_limit_s"] == 660
+    assert "secret" not in (tmp_path / "decisions.jsonl").read_text()
+
+
+def test_drain_poll_errors_preserve_first_failure(tmp_path):
+    from types import SimpleNamespace
+
+    from magnetar.dispatch import dispatch_ready
+
+    def fail():
+        raise ValueError("caller failed")
+
+    def broken(**kw):
+        raise RuntimeError("unavailable telemetry")
+
+    def sibling(**kw):
+        return [{"timestamp": 101, "teardown": "released", "machine": "gs://hidden", "worker_id": "secret"}]
+
+    a = SimpleNamespace(spawn=lambda: SimpleNamespace(done=lambda: True, events=broken, result=fail))
+    b = SimpleNamespace(spawn=lambda: SimpleNamespace(done=lambda: True, events=sibling, result=dict))
+    with pytest.raises(ValueError, match="caller failed"):
+        observe_run(dispatch_ready, {"a": {}, "b": {}}, {"a": a, "b": b}, None, 2, tmp_path, "test")
+    data = (tmp_path / "decisions.jsonl").read_text()
+    assert "worker teardown released" in data and "secret" not in data and "hidden" not in data

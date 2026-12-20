@@ -11,7 +11,7 @@ from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.operations import read_status
 from magnetar.placement import PlacementPool
 
-rp = pytest.importorskip("runplz", minversion="5.9.0")
+rp = pytest.importorskip("runplz", minversion="5.10.0")
 quota = pytest.importorskip("runplz.quota")
 
 
@@ -21,7 +21,7 @@ def recipe(tmp_path, *, remote=None):
     roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     args = Namespace(
         mode="plan", project="project", subnet="private", storage="gs://example/test",
-        zone="us-east1-c", accelerator="auto", h100_spot_subnet=remote,
+        zone="us-east1-c", accelerator="auto", h100_subnet=remote,
     )
     spec = b.build(tmp_path, roles, args, {"run_id": "demo"})
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
@@ -151,7 +151,8 @@ def test_no_relocation_when_draining_after_a_sibling_failure(tmp_path, monkeypat
     assert pool.selected == "a2-highgpu-4g"
 
 
-def test_remote_caller_only_and_offline_transfer_plan(tmp_path):
+@pytest.mark.parametrize("model", ("flex_start", "spot"))
+def test_remote_caller_only_and_offline_transfer_plan(tmp_path, model):
     from examples.colo829 import benchmark as b
 
     args = Namespace(
@@ -161,7 +162,8 @@ def test_remote_caller_only_and_offline_transfer_plan(tmp_path):
     roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     with pytest.raises(ValueError, match="approved"):
         b.build(tmp_path, roles, args, {"run_id": "sample"})
-    args.h100_spot_subnet = "remote"
+    args.h100_subnet = "remote"
+    args.h100_provisioning = model
     spec = b.build(tmp_path, roles, args, {"run_id": "sample"})
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
     plans = b.handoffs(stages, spec, args)
@@ -177,7 +179,10 @@ def test_remote_caller_only_and_offline_transfer_plan(tmp_path):
             assert {c["region"] for c in plan["candidates"]} == {"us-east1"}
             assert "regional_transfer" not in plan
             continue
-        assert cfg.subnet == "remote" and cfg.spot
+        assert cfg.subnet == "remote" and cfg.provisioning == model
+        if model == "flex_start":
+            assert cfg.flex_start == rp.FlexStart(660, stage.resources.timeout_seconds)
+        assert {c["provisioning"] for c in plan["candidates"]} == {model}
         assert {c["region"] for c in plan["candidates"]} == {"us-central1"}
         assert all(c["gpu_count"] == 2 and c["gpu"] == "H100" for c in plan["candidates"])
         assert plan["caller"]["producer_threads"] == 40
@@ -250,3 +255,46 @@ def test_auto_refuses_oversize_remote_before_quota_or_allocating(tmp_path, monke
     assert visits == ["us-east1"]
     assert "transfer byte limit" in pool.log.read_text()
     assert not (tmp_path / "regional-transfer.json").exists()
+
+
+def test_zone_order_applies_to_the_actual_job(tmp_path, monkeypatch):
+    from runplz import inventory
+
+    _, jobs = recipe(tmp_path, remote="approved")
+    pool = jobs["somatic"]
+    fn, plan = pool.remaining[-1]
+    candidate = plan["candidates"][0]
+    assert candidate["gpu"] == "H100"
+    pool.selected = candidate["machine"]
+    original = plan["candidates"]
+
+    def snapshot(scope, machines):
+        return {**scope.observation("catalog", 300), "status": "observed", "offerings": original}
+
+    def forecast(scope, c):
+        return {**scope.observation("GCE", 60), "status": "observed",
+                "wait_category": "within_30_minutes" if c["zone"].endswith("b") else "over_30_minutes_or_unknown"}
+
+    monkeypatch.setattr(inventory, "snapshot", snapshot)
+    monkeypatch.setattr(inventory, "forecast", forecast)
+    actual = pool.arrange(fn, plan, ({},))
+    expected = [original[1], original[0], original[2]]
+    assert actual["candidates"] == expected
+    assert fn.app.gcp_config.zone == "us-central1-b"
+    assert fn.plan("gcp", worker_lifetime_seconds=candidate["worker_lifetime_seconds"])["candidates"] == expected
+    assert "Flex-start within 30 min" in pool.log.read_text()
+
+
+def test_unknown_local_quota_never_escalates_to_paid_data_transfer(tmp_path, monkeypatch):
+    _, jobs = recipe(tmp_path, remote="approved")
+    pool = jobs["somatic"]
+    visits = []
+    monkeypatch.setattr(quota, "snapshot", lambda c: visits.append(c["region"]))
+    monkeypatch.setattr(quota, "assess", lambda *a, **kw: {
+        "status": "unknown", "checks": [{"metric": "CPUS", "headroom": None, "requested": 96}],
+    })
+    with pytest.raises(RuntimeError, match="headroom"):
+        pool.spawn({})
+    assert visits == ["us-east1"]
+    assert "quota CPUS, unknown headroom" in pool.log.read_text()
+    assert "cheaper placement quota unknown" in pool.log.read_text()
