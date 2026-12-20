@@ -1,0 +1,151 @@
+"""Use real placement plans and simulated workers. Never contact a cloud in CI."""
+
+import json
+from argparse import Namespace
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import pytest
+
+from magnetar.dispatch import dispatch_ready, observe_run
+from magnetar.operations import read_status
+from magnetar.placement import PlacementPool
+
+rp = pytest.importorskip("runplz", minversion="5.9.0")
+quota = pytest.importorskip("runplz.quota")
+
+
+def recipe(tmp_path):
+    from examples.colo829 import benchmark as b
+
+    roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
+    args = Namespace(
+        mode="plan", project="project", subnet="private", storage="gs://example/test",
+        zone="us-east1-c", accelerator="auto",
+    )
+    spec = b.build(tmp_path, roles, args, {"run_id": "demo"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    plans = b.handoffs(stages, spec, args)
+    data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*b.ALIGN, "ref", "gtf")}
+    tmp_path.mkdir(exist_ok=True)
+    b.prepare_code(tmp_path / "code")
+    jobs = {
+        s.stage_id: b.bind_stage(tmp_path / "code", spec, s, args, data, plans, stages)
+        for s in spec.stages if s.stage_id in b.PROFILES
+    }
+    return stages, jobs
+
+
+def test_hardware_plan_and_budget(tmp_path):
+    from examples.colo829 import benchmark as b
+
+    stages, jobs = recipe(tmp_path)
+    caps = b.budget(stages, "auto", 0, 200)
+    for role, job in jobs.items():
+        for (fn, plan), gpu in zip(job.remaining, b.PROFILES[role], strict=True):
+            shape, minutes = b.allocations(gpu)[role]
+            for c in plan["candidates"]:
+                assert c["machine"] == shape and c["region"] == "us-east1"
+                assert c["gpu_count"] <= stages[role]["resources"]["min_gpus"]
+                assert c["memory_gb"] <= stages[role]["resources"]["min_memory_gb"]
+                assert c["vcpus"] <= stages[role]["resources"]["min_cpu"]
+                if gpu == "A100":
+                    assert c["zone"] == "us-east1-b"
+            assert plan["worker"]["lifetime"]["worker_lifetime_seconds"] == minutes * 60
+            assert plan["worker"]["capacity_wait_seconds"] == 0
+            assert caps["workers_usd"][role] >= b.budget([role], gpu, 0, 200)["workers_usd"][role]
+            assert (tmp_path / f"{role}_{gpu}.plan.json").is_file()
+            if role == "somatic":
+                assert plan["caller"]["gpu_model"] == gpu
+                assert plan["caller"]["gpus_per_partition"] == plan["candidates"][0]["gpu_count"]
+    with pytest.raises(ValueError, match="exceeds"):
+        b.budget(stages, "auto", 100, 200)
+
+
+def stockout():
+    return rp.CapacityExhausted("no worker", attempts=1, waited_seconds=0)
+
+
+def simulate(tmp_path, monkeypatch, outcomes, statuses):
+    _, jobs = recipe(tmp_path)
+    launched = []
+    monkeypatch.setattr(quota, "snapshot", lambda candidate: {})
+    monkeypatch.setattr(quota, "assess", lambda *args, **kwargs: {"status": next(statuses)})
+    pool = jobs["somatic"]
+
+    def start(gpu, bindings, *, retries):
+        assert retries == 0 and bindings == {"pinned": "data"}
+        launched.append(gpu)
+        f = Future()
+        value = next(outcomes)
+        if isinstance(value, Exception):
+            f.set_exception(value)
+        else:
+            f.set_result(value)
+        return f
+
+    for i, (_, plan) in enumerate(pool.remaining):
+        model = plan["caller"]["gpu_model"]
+        pool.remaining[i] = (SimpleNamespace(spawn=lambda *a, m=model, **kw: start(m, *a, **kw)), plan)
+    return pool, launched
+
+
+def test_verified_stockout_requeues_and_skips_exhausted_quota(tmp_path, monkeypatch):
+    pool, launched = simulate(tmp_path, monkeypatch, iter([stockout(), {"ok": 1}]), iter(["fits", "exhausted", "fits"]))
+    delivered = []
+    handoff = SimpleNamespace(inputs=lambda *_: {"pinned": "data"}, commit=lambda k, _, f: delivered.append(f.result()))
+    stages = {"somatic": {"stage_id": "somatic"}}
+    observe_run(dispatch_ready, stages, {"somatic": pool}, None, 1, tmp_path, "demo", handoff)
+    assert launched == ["A100", "T4"]
+    assert delivered == [{"ok": 1}]
+    assert [json.loads(line)["event"] for line in pool.log.read_text().splitlines()] == [
+        "fits", "stockout", "exhausted", "fits",
+    ]
+    assert "placement_wait" in (tmp_path / "events.jsonl").read_text()
+    spec = SimpleNamespace(metadata={"run_id": "demo"}, stages=[SimpleNamespace(stage_id="somatic", is_scattered=False)])
+    assert read_status(spec, tmp_path / "events.jsonl")["state"] == "completed"
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), RuntimeError("stockout"), OSError()])
+def test_ambiguous_or_started_failure_never_replays(error, tmp_path, monkeypatch):
+    pool, launched = simulate(tmp_path, monkeypatch, iter([error]), iter(["fits"]))
+    handoff = SimpleNamespace(inputs=lambda *_: {"pinned": "data"})
+    with pytest.raises(type(error)):
+        dispatch_ready({"job": {}}, {"job": pool}, None, handoff=handoff)
+    assert launched == ["A100"]
+
+
+def test_no_known_quota_and_cross_region_fail_closed(tmp_path, monkeypatch):
+    pool, launched = simulate(tmp_path, monkeypatch, iter([]), iter(["unknown"] * 3))
+    with pytest.raises(RuntimeError, match="headroom"):
+        pool.spawn()
+    assert not launched
+    _, jobs = recipe(tmp_path / "other")
+    choices = jobs["somatic"].remaining
+    choices[-1][1]["candidates"][0]["region"] = "us-west1"
+    with pytest.raises(ValueError, match="one project and region"):
+        PlacementPool(choices, pool.log)
+
+
+def test_delivery_failure_cannot_trigger_new_placement(tmp_path, monkeypatch):
+    pool, launched = simulate(tmp_path, monkeypatch, iter([{}]), iter(["fits"]))
+
+    def failed(*args):
+        raise stockout()
+
+    handoff = SimpleNamespace(inputs=lambda *_: {"pinned": "data"}, commit=failed)
+    with pytest.raises(rp.CapacityExhausted):
+        dispatch_ready({"job": {}}, {"job": pool}, None, handoff=handoff)
+    assert launched == ["A100"]
+
+
+def test_no_relocation_when_draining_after_a_sibling_failure(tmp_path, monkeypatch):
+    pool, launched = simulate(tmp_path, monkeypatch, iter([stockout()]), iter(["fits"]))
+    failed = Future()
+    failed.set_exception(ValueError("sibling"))
+    jobs = {"other": SimpleNamespace(spawn=lambda *_: failed), "job": pool}
+    handoff = SimpleNamespace(inputs=lambda *_: {"pinned": "data"})
+    with pytest.raises(ValueError, match="sibling"):
+        dispatch_ready({"other": {}, "job": {}}, jobs, None, handoff=handoff)
+    assert launched == ["A100"]
+    assert pool.selected == "a2-highgpu-4g"

@@ -64,7 +64,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
                     continue
                 if rows[key]["total"] > 1 and shard is None:
                     continue
-                if event["state"] not in ("quota_wait", "submitted", "failed", "completed", "simulated", "cached"):
+                if event["state"] not in ("quota_wait", "placement_wait", "submitted", "failed", "completed", "simulated", "cached"):
                     continue
             elif event["state"] not in ("started", "failed", "completed", "simulated"):
                 continue
@@ -94,7 +94,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
             row["cached"] += int(status == "cached")
         if type(event.get("worker_peak_rss_mb")) in (float, int):
             row["peak_rss_mb"] = max(row.get("peak_rss_mb", 0), event["worker_peak_rss_mb"])
-        if status == "quota_wait" and row["state"] != "failed":
+        if status in ("quota_wait", "placement_wait") and row["state"] != "failed":
             row["state"] = status
         elif status == "failed" or row["state"] == "failed":
             row["state"] = "failed"
@@ -109,7 +109,7 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
     if state == "running":
         elapsed = max(elapsed, (datetime.now(UTC) - datetime.fromisoformat(history[0]["at"])).total_seconds())
     for row in rows.values():
-        if state == "failed" and row["state"] in ("waiting", "submitted", "quota_wait"):
+        if state == "failed" and row["state"] in ("waiting", "submitted", "quota_wait", "placement_wait"):
             row["state"] = "blocked"
         if row["start_s"] is not None:
             stop = row["end_s"] if row["end_s"] is not None else elapsed
