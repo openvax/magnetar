@@ -228,8 +228,8 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                             continue
                     try:
                         if decide and hasattr(functions[key], "placement_observer"):
-                            functions[key].placement_observer = lambda event, machine, k=key: decide(
-                                k, "placement", event, machine=machine,
+                            functions[key].placement_observer = lambda event, machine, k=key, **data: decide(
+                                k, "placement" if data.pop("eligible", True) else "excluded", event, machine=machine, **data,
                             )
                         handle = functions[key].spawn(*args)
                     except Exception:

@@ -15,13 +15,13 @@ rp = pytest.importorskip("runplz", minversion="5.9.0")
 quota = pytest.importorskip("runplz.quota")
 
 
-def recipe(tmp_path):
+def recipe(tmp_path, *, remote=None):
     from examples.colo829 import benchmark as b
 
     roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     args = Namespace(
         mode="plan", project="project", subnet="private", storage="gs://example/test",
-        zone="us-east1-c", accelerator="auto",
+        zone="us-east1-c", accelerator="auto", h100_spot_subnet=remote,
     )
     spec = b.build(tmp_path, roles, args, {"run_id": "demo"})
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
@@ -199,3 +199,54 @@ def test_remote_transfer_requires_complete_pinned_inputs_within_budget(tmp_path)
         b.remote_bytes({**files, "rna.bam": item}, item)
     with pytest.raises(ValueError):
         b.remote_bytes(files, {**item, "version": None})
+
+
+def test_auto_only_uses_approved_remote_after_local_options(tmp_path, monkeypatch):
+    from examples.colo829 import benchmark as b
+
+    stages, jobs = recipe(tmp_path, remote="temporary")
+    limits = b.budget(stages, "auto", 0, 200, allow_remote=True)
+    assert limits["workers_usd"]["somatic"] >= b.budget(["somatic"], "H100", 0, 200)["workers_usd"]["somatic"]
+    pool = jobs["somatic"]
+    assert all(job.locality is None for role, job in jobs.items() if role != "somatic")
+    # Ensure ordering comes from actual locality even if the remote job was compiled first.
+    pool.remaining.insert(0, pool.remaining.pop())
+    visits = []
+    launches = []
+    details = []
+    pool.placement_observer = lambda event, machine, **kw: details.append((event, machine, kw))
+
+    def snapshot(c):
+        visits.append(c["region"])
+        return c["region"]
+
+    def assess(c, data, **kw):
+        assert data == c["region"]
+        return {"status": "fits" if data == "us-central1" else "exhausted"}
+
+    monkeypatch.setattr(quota, "snapshot", snapshot)
+    monkeypatch.setattr(quota, "assess", assess)
+    for i, (_, plan) in enumerate(pool.remaining):
+        gpu = plan["caller"]["gpu_model"]
+        pool.remaining[i] = (SimpleNamespace(spawn=lambda a, retries, name=gpu: launches.append(name)), plan)
+    item = {"uri": "gs://x/file", "version": "123", "verified": True, "size": 1 << 30, "sha256": "sha256:" + "a" * 64}
+    files = dict.fromkeys(b.READS["tumor"] + b.READS["normal"], item)
+    pool.spawn(files)
+    assert visits == ["us-east1", "us-central1"]
+    assert launches == ["H100"]
+    transfer = json.loads((tmp_path / "regional-transfer.json").read_text())
+    assert transfer["input_bytes"] == (4 << 30) + 19
+    assert any(d[0] == "approved paid transfer" and d[2]["output_bytes"] == 10 << 30 for d in details)
+
+
+def test_auto_refuses_oversize_remote_before_quota_or_allocating(tmp_path, monkeypatch):
+    _, jobs = recipe(tmp_path, remote="temporary")
+    pool = jobs["somatic"]
+    visits = []
+    monkeypatch.setattr(quota, "snapshot", lambda c: visits.append(c["region"]))
+    monkeypatch.setattr(quota, "assess", lambda *a, **kw: {"status": "exhausted"})
+    with pytest.raises(RuntimeError, match="headroom"):
+        pool.spawn({"too-large": {"size": 256 << 30}})
+    assert visits == ["us-east1"]
+    assert "transfer byte limit" in pool.log.read_text()
+    assert not (tmp_path / "regional-transfer.json").exists()

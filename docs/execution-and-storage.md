@@ -533,3 +533,22 @@ allocation. Drivers can also record candidate zones, purchase model,
 projected read bytes and cost, and actual placement times. Missing fields
 mean the driver did not report them. The trace excludes worker arguments,
 raw storage URIs, credentials and provider error text.
+
+## Compare data movement across sites
+
+`magnetar.locality` compares already compatible runplz candidate groups
+offline. A site identifies a provider and region. Supply a zone for
+zonal storage, including worker disks. Model every read and return write
+separately. A regional bucket in the worker region is local. Cross-zone,
+cross-region and cross-provider flows require an approved directional
+rate, an authorized destination and explicit byte and cost bounds.
+A known zero rate can tie a local option. Paid options sort by cost,
+then transferred bytes. Compute preference breaks ties. Any disallowed
+zone excludes its entire group because runplz can try fallback zones.
+
+The COLO829 driver uses this policy with live GCE quota checks. It only
+considers machines it can configure, validate, budget and delete. Other
+providers can be compared from supplied plans and prices. Automatic
+cross-provider discovery and execution still need runplz support for
+[inventory and allocation events](https://github.com/pirl-unc/runplz/issues/316)
+and [network readiness](https://github.com/pirl-unc/runplz/issues/318).

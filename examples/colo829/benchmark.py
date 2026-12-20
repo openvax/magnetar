@@ -25,6 +25,7 @@ from examples.colo829 import evidence, worker
 from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
+from magnetar.locality import Flow, Locality, Route, Site
 from magnetar.manifest import load_patient_manifest
 from magnetar.placement import PlacementPool
 from magnetar.preflight import run_preflight_checks
@@ -99,6 +100,12 @@ PROFILES = {
 }
 
 
+def profiles(role, allow_remote):
+    if allow_remote and role in ("somatic", "probe"):
+        return (*PROFILES[role], "H100")
+    return PROFILES[role]
+
+
 def allocations(accelerator, *, deepvariant_t4_cpus=None):
     if deepvariant_t4_cpus is not None and (accelerator != "T4" or deepvariant_t4_cpus not in (64, 96)):
         raise ValueError("DeepVariant T4 CPU selection requires --accelerator T4 and 64 or 96 vCPUs")
@@ -126,7 +133,7 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None):
     }
 
 
-def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None):
+def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_remote=False):
     if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
         raise ValueError("Invalid spending limit")
     sizes = allocations(accelerator, deepvariant_t4_cpus=deepvariant_t4_cpus)
@@ -136,7 +143,7 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None):
 
     # A fallback is allowed only when no worker was created.
     costs = {
-        k: max(upper(*allocations(gpu)[k]) for gpu in PROFILES[k])
+        k: max(upper(*allocations(gpu)[k]) for gpu in profiles(k, allow_remote))
         if accelerator == "auto" and k in PROFILES else upper(*sizes[k])
         for k in roles
     }
@@ -270,7 +277,8 @@ def build(root, roles, args, metadata):
         if model == "H100" and not local:
             params["compute_region"] = "us-central1"
         if args.accelerator == "auto" and not local and role in PROFILES:
-            params["placement_shapes"] = ",".join(allocations(g)[role][0] for g in PROFILES[role])
+            options = profiles(role, bool(getattr(args, "h100_spot_subnet", None)))
+            params["placement_shapes"] = ",".join(allocations(g)[role][0] for g in options)
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
         stages.append(
@@ -351,11 +359,15 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
     role = stage.stage_id
     choices = []
     request = stages[role]["resources"]
-    for gpu in PROFILES[role]:
+    options = profiles(role, bool(getattr(args, "h100_spot_subnet", None)))
+    for gpu in options:
         shape, minutes = allocations(gpu)[role]
         cpu, ram, model, n, _ = SHAPES[shape]
+        params = {**stage.params, "shape": shape}
+        if gpu == "H100":
+            params["compute_region"] = "us-central1"
         variant = replace(
-            stage, params={**stage.params, "shape": shape},
+            stage, params=params,
             resources=replace(stage.resources, min_cpu=cpu, min_memory_gb=ram, gpu=model,
                               min_gpus=n, timeout_seconds=minutes * 60),
         )
@@ -366,7 +378,34 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
         # between configurations. The concrete jobs keep their exact sizes.
         for key in ("min_cpu", "min_memory_gb", "min_gpus"):
             request[key] = max(request[key], getattr(variant.resources, key))
-    return PlacementPool(choices, folder.parent / f"{role}.placements.jsonl")
+    path = folder.parent / f"{role}.placements.jsonl"
+    if "H100" not in options:
+        return PlacementPool(choices, path)
+    home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
+    # Bound return traffic using the worker's publication ceiling. Reserve
+    # the same conservative per-GiB allowance in both directions.
+    output_limit = 10 << 30
+    policy = Locality(
+        (home, remote), (Route(home, remote, 0.02), Route(remote, home, 0.02)),
+        REMOTE_LIMIT + output_limit, 5.32,
+    )
+
+    def inventory(bindings):
+        yield Flow(home, data["ref"]["size"])
+        for item in bindings.values():
+            yield Flow(home, item["size"])
+        yield Flow(home, output_limit, "write")
+
+    def authorize(plan, bindings):
+        if plan["candidates"][0]["region"] == "us-central1":
+            if "regional_transfer" not in plan:
+                raise ValueError("Missing remote data contract")
+            if role == "somatic":
+                record_transfer(folder.parent, bindings, data["ref"])
+            elif bindings or not data["ref"].get("version"):
+                raise ValueError("Unexpected probe inputs")
+
+    return PlacementPool(choices, path, locality=policy, flows=inventory, before_submit=authorize)
 
 
 def bind(folder, spec, stage, args, data, links, *, suffix=""):
@@ -560,6 +599,15 @@ def remote_bytes(selected, reference):
     return size
 
 
+def record_transfer(root, selected, reference):
+    size = remote_bytes(selected, reference)
+    (root / "regional-transfer.json").write_text(json.dumps({
+        "stage": "somatic", "source": "us-east1", "destination": "us-central1",
+        "input_bytes": size, "max_bytes": REMOTE_LIMIT, "files": [*sorted(selected), "ref"],
+        "estimated_read_transfer_usd": round(size / (1 << 30) * 0.02, 4),
+    }, indent=2))
+
+
 class Delivery(ReceiptHandoff):
     def __init__(self, root, plans, stages, local):
         super().__init__(plans, stages)
@@ -572,12 +620,7 @@ class Delivery(ReceiptHandoff):
         selected = super().inputs(key, shard)
         if key == "somatic" and self.stages[key].get("params", {}).get("compute_region"):
             reference = json.loads((self.root / "inputs.json").read_text())["ref"]
-            size = remote_bytes(selected, reference)
-            (self.root / "regional-transfer.json").write_text(json.dumps({
-                "stage": key, "source": "us-east1", "destination": "us-central1",
-                "input_bytes": size, "max_bytes": REMOTE_LIMIT, "files": [*sorted(selected), "ref"],
-                "estimated_read_transfer_usd": round(size / (1 << 30) * 0.02, 4),
-            }, indent=2))
+            record_transfer(self.root, selected, reference)
         if key == "rank":
             # Only this invocation's successful CPU result can authorize
             # transport. Never derive the digest from a bucket or a cache.
@@ -705,7 +748,7 @@ def main():
     )
     parser.add_argument(
         "--h100-spot-subnet",
-        help="Authorize us-central1 Spot for H100 only, with up to 256 GiB of remote caller inputs.",
+        help="Authorize us-central1 H100 Spot for a pinned job or as a final auto fallback. Max 256 GiB of inputs.",
     )
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
@@ -716,7 +759,10 @@ def main():
         help="Read generation-pinned ranges into samtools reset with whole-object verification.",
     )
     args = parser.parse_args()
-    if bool(args.h100_spot_subnet) != (args.accelerator == "H100") or (args.h100_spot_subnet and args.mode == "fixture"):
+    if (
+        (args.accelerator == "H100" and not args.h100_spot_subnet)
+        or (args.h100_spot_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
+    ):
         parser.error("The H100 profile requires --h100-spot-subnet and a cloud mode")
     if args.deepvariant_t4_cpus and args.accelerator != "T4":
         parser.error("--deepvariant-t4-cpus requires --accelerator T4")
@@ -740,7 +786,8 @@ def main():
         if args.accelerator == "A100" and args.zone != "us-east1-b":
             parser.error("A100 requires us-east1-b")
         cap = budget(
-            roles, args.accelerator, args.prior_usd, args.limit_usd, deepvariant_t4_cpus=args.deepvariant_t4_cpus
+            roles, args.accelerator, args.prior_usd, args.limit_usd, deepvariant_t4_cpus=args.deepvariant_t4_cpus,
+            allow_remote=bool(args.h100_spot_subnet),
         )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))

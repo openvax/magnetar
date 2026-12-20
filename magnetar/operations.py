@@ -152,7 +152,7 @@ def read_decisions(path, run_id, stages):
                 if isinstance(row.get(k), str)
             }
             for k in (
-                "gpus", "cpu", "ram_gib", "limit_usd", "transfer_usd", "input_bytes", "elapsed_s",
+                "gpus", "cpu", "ram_gib", "limit_usd", "transfer_usd", "input_bytes", "output_bytes", "elapsed_s",
                 "depth", "active", "alternatives", "bypasses", "parents", "cpu_free", "gpu_free", "ram_free",
             ):
                 v = row.get(k)
@@ -177,7 +177,9 @@ def decision_rows(data):
                 detail.append(f"{event[k]} {unit}")
         if "input_bytes" in event:
             detail.append(f"{event['input_bytes'] / (1 << 30):.2f} GiB read")
-        for field, label in (("transfer_usd", "read estimate"), ("limit_usd", "worker budget")):
+        if "output_bytes" in event:
+            detail.append(f"{event['output_bytes'] / (1 << 30):.2f} GiB write bound")
+        for field, label in (("transfer_usd", "transfer estimate"), ("limit_usd", "worker budget")):
             if field in event:
                 detail.append(f"${event[field]:.2f} {label}")
         yield (stamp, event["stage"], event["decision"], site, event["reason"], " · ".join(detail))
