@@ -283,7 +283,7 @@ The driver retains receipts and metrics. The benchmark audit checks
 the Topiary peptide column for exact targets, and scans only protein
 sequences in Isovar and amino acid windows in Vaxrank. Predicted effects
 are counted separately. A sequence match cannot establish presentation.
-See the [paired T4 measurements](colo829-rerun.md).
+See the [paired T4 measurements](colo829-rerun.md) and the [two-H100 comparison](colo829-h100.md), including a ranking retry after the evidence moved between machines.
 
 Inspect the individual destination
 manifests for object names, versions, bytes and SHA-256. The three

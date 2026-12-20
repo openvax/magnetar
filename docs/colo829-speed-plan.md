@@ -8,21 +8,31 @@ alone took 146.4 minutes. Scheduling alone cannot close the gap.
 
 ## Gap on the current graph
 
-The [fastest verified run](colo829-rerun.md#second-run) took **4 h 37 min 58 s**.
-It needs a 4.63× speedup to finish within one hour. From first fetch,
-normal alignment took 48 min 55 s through delivery. Placement and recovery
-added another 7 min 34 s before the successful DeepSomatic submission.
-DeepSomatic then took 2 h 38 min 28 s and ranking finished 1 h 03 min 02 s
-later. Rounding accounts for the one-second difference from the total.
+The [December 20 run](colo829-h100.md) took **4 h 07 min 57 s** from first
+fetch through verified delivery, including one ranking failure and
+recovery. That leaves **3 h 07 min 57 s** to remove. The [December 19 run](colo829-rerun.md#second-run)
+took 4 h 37 min 58 s.
 
-The joint phase and SV stage finished 34 min 23 s before somatic delivery.
-Germline acceleration alone cannot shorten that run. Counting only worker
-computation on the longest chain still gives 3 h 39 min 52 s. The GCP
-recipe now [overlaps ranking with Severus](colo829-recipe.md#overlap-ranking-with-severus)
-automatically when RNA, somatic calls and the verified HiPhase checkpoint
-are available and resources permit. Both results remain mandatory. This
-would have saved zero time on December 19. Its effect with a faster
-somatic caller still needs a full run.
+The next experiment should address three delays.
+
+1. **Profile DeepSomatic.** Two H100s brought DeepSomatic down to 1 h 20 min
+   14 s of command time and 1 h 39 min 19 s through delivery. Profile
+   CPU preparation, queue depth and transfer stalls before scaling to
+   more devices. Benchmark the same pinned intervals, then check all
+   calls and downstream rankings on the full dataset.
+2. **Speed up alignment and publication.** From first fetch, normal alignment
+   through delivery took 46 min 40 s. The indexed normal BAM alone spent
+   about ten minutes in publication. Measure faster upload and local
+   scratch alongside a larger RNA worker. Even instant somatic calling
+   would leave RNA at 83 min 25 s and full phase delivery at 132 min 45 s.
+   An early HiPhase checkpoint can release scoring when all its other
+   inputs are ready. Severus remains mandatory for the final result.
+3. **Prepare references before allocating ranking GPUs.** Use verified
+   prebuilt reference indexes and models. The CPU evidence job spent
+   12 min 46 s preparing its software and models, and the successful
+   ranking worker spent 11 min 12 s on setup and inputs. One Isovar
+   extraction took 11 min 40 s. Measure scoring and report generation
+   separately and verify both HLA conditions after every change.
 
 One possible **unverified budget** for the current dependencies follows.
 Each interval includes data movement and verification. It assumes enough

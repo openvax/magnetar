@@ -1,5 +1,7 @@
 # COLO829 on separate runplz workers
 
+For the next experiment, see [COLO829 with two H100s and one Isovar extraction](colo829-h100.md).
+
 The December 18 run took **4 h 42 min 06 s** from first fetch to
 verified delivery of both rankings. The complete
 local audit finished at 4 h 40 min 35 s and the final publication receipt
