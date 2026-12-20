@@ -104,6 +104,77 @@ class GcpQuota:
         self.ledger.release(token)
 
 
+class PlacementTrace:
+    """Poll local runplz snapshots. Keep provider time and omit arguments, IDs and raw errors."""
+
+    def __init__(self, decide, stages):
+        self.decide = decide
+        self.cursors = {}
+        self.ordinals = {
+            k: {s: i for i, s in enumerate(v.get("scatter_items") or (), 1)} for k, v in stages.items()
+        }
+
+    def poll(self, key, shard, handle, *, final=False):
+        import time
+        from contextlib import suppress
+
+        if not self.decide or not callable(getattr(handle, "events", None)):
+            return
+        cursor = self.cursors.setdefault(id(handle), [0, 0.0])
+        if not final and time.monotonic() < cursor[1]:
+            return
+        cursor[1] = time.monotonic() + 1
+        # Monitoring must never replay a job, hide its failure or prevent cleanup.
+        with suppress(Exception):
+            events = handle.events(redact=True)
+            while cursor[0] < len(events):
+                i = cursor[0]
+                cursor[0] += 1
+                with suppress(Exception):
+                    self.transition(key, shard, events[i], events[i - 1] if i else {})
+        if final:
+            self.cursors.pop(id(handle), None)
+
+    def transition(self, key, shard, row, prev):
+        import re
+        from datetime import UTC, datetime
+
+        fields = {"at": datetime.fromtimestamp(row["timestamp"], UTC).isoformat()}
+        if shard is not None:
+            fields["shard"] = self.ordinals[key][shard]
+        for k in ("machine", "zone", "region", "gpu", "backend"):
+            value = row.get(k)
+            if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}", value):
+                fields[k] = value
+        if row.get("provisioning") in ("spot", "flex_start", "on_demand"):
+            fields["provisioning"] = row["provisioning"]
+        for src, dest in (
+            ("attempt", "attempt"), ("gpu_count", "gpus"), ("capacity_attempts", "placement_attempt"),
+            ("request_valid_for_seconds", "queue_limit_s"), ("vcpus", "cpu"),
+        ):
+            value = row.get(src)
+            if type(value) is int and 0 <= value < 10**9:
+                fields[dest] = value
+        state = row.get("allocation")
+        start = row.get("placement_started_at")
+        if state != prev.get("allocation") or start != prev.get("placement_started_at"):
+            reason = row.get("reason")
+            if reason not in ("capacity", "quota", "validation", "expired", "cancelled", "transport"):
+                reason = "provider reason unknown"
+            reasons = {
+                "requested": "provider request", "pending": "provider queue",
+                "allocated": "worker allocated", "reused": "existing worker",
+                "rejected": reason, "uncertain": reason,
+            }
+            if state in reasons:
+                if type(start) in (float, int) and 0 <= start <= row["timestamp"]:
+                    fields["elapsed_s"] = round(row["timestamp"] - start, 3)
+                self.decide(key, "request" if state == "requested" else state, reasons[state], **fields)
+        teardown = row.get("teardown")
+        if teardown != prev.get("teardown") and teardown in ("requested", "released", "failed", "retained", "unknown"):
+            self.decide(key, "teardown", "worker teardown " + teardown, **fields)
+
+
 def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff=None, limits=None, quota=None):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
     import time
@@ -151,6 +222,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
     # No extra status transitions. Observers can attach a separate trace.
     decide = getattr(emit, "decision", None)
     blocked = {}
+    trace = PlacementTrace(decide, stages)
 
     def explain(key, action, reason, **fields):
         if not decide:
@@ -174,7 +246,10 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
         # Only a typed pre-allocation failure may choose a different job.
         # Keep delivery errors, quota reservations and failure drains outside it.
         try:
-            result = handle.result()
+            try:
+                result = handle.result()
+            finally:
+                trace.poll(key, shard, handle, final=True)
         except Exception as exc:
             retry = getattr(functions[key], "retry_placement", None)
             if (
@@ -261,6 +336,8 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                     raise TimeoutError(f"{key}: GCE quota exhausted, check usage and pending reservations")
             else:
                 stalled_since = None
+            for key, shard, handle, _ in active:
+                trace.poll(key, shard, handle)
             finished = [item for item in active if item[2].done()]
             # Only consider a single, unsharded producer when all other inputs
             # are ready. Keep the producer active and account for its resources
@@ -318,7 +395,9 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
             # Preserve verified deliveries in completion order, even if an earlier
             # submission takes hours. A broken status poll must not mask the first error.
             index = 0
-            if len(active) > 1:
+            for key, shard, handle, _ in active:
+                trace.poll(key, shard, handle)
+            if len(active) > 1 or decide:
                 with suppress(Exception):
                     index = next((i for i, job in enumerate(active) if job[2].done()), None)
                 if index is None:

@@ -42,7 +42,7 @@ def test_gencode_windows_and_junctions(tmp_path, monkeypatch):
 
 
 def test_realization_without_submission(tmp_path):
-    pytest.importorskip("runplz", minversion="5.9.0")
+    pytest.importorskip("runplz", minversion="5.10.0")
     from examples.colo829 import benchmark as b
 
     roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
@@ -70,7 +70,7 @@ def test_realization_without_submission(tmp_path):
         assert "rna.bam.bai" in plans["rna"]["files"]["rank"]["None"]
         data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*b.ALIGN, "ref", "gtf")}
         b.prepare_code(root / "code")
-        assert "runplz==5.9.0" in (root / "code/pyproject.toml").read_text()
+        assert "runplz==5.10.0" in (root / "code/pyproject.toml").read_text()
         for s in spec.stages:
             b.bind(root / "code", spec, s, args, data, plans)
             outputs = runpy.run_path(str(root / "code" / f"job_{s.stage_id}.py"))["outputs"]
@@ -328,7 +328,7 @@ def test_caller_memory_boundaries_and_concurrency():
     [(96, 2, 2, 300.93), (96, 4, 4, 318.93), (64, 2, 2, 273.84), (64, 4, 2, 273.84)],
 )
 def test_t4_caller_profiles(tmp_path, cpus, maximum, partitions, peak):
-    pytest.importorskip("runplz", minversion="5.9.0")
+    pytest.importorskip("runplz", minversion="5.10.0")
     from examples.colo829 import benchmark as b
 
     args = Namespace(
@@ -354,7 +354,7 @@ def test_t4_caller_profiles(tmp_path, cpus, maximum, partitions, peak):
 
 
 def test_t4_cpu_selection_rejects_unknown_or_unrelated_shapes():
-    pytest.importorskip("runplz", minversion="5.9.0")
+    pytest.importorskip("runplz", minversion="5.10.0")
     from examples.colo829 import benchmark as b
 
     for gpu, cpus in (("T4", 32), ("L4", 64), ("A100", 96)):

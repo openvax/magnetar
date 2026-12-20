@@ -75,6 +75,10 @@ def build_parser() -> argparse.ArgumentParser:
         "The directory name includes the description and de-identified sample or patient ID."
     )
 
+    from pathlib import Path
+
+    inventory = sub.add_parser("inventory", help="Read approved GCE and EC2 machine catalogs without launching workers.")
+    inventory.add_argument("sites", type=Path, help="JSON list of runplz scopes and allowed machines.")
     status = sub.add_parser("status", help="Inspect a generated workflow directory.")
     status.add_argument("--html", action="store_true", help="Write a local status.html timeline.")
     status.add_argument("--stage", help="Show one stage and its decisions, keeping the overall run state.")
@@ -459,6 +463,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.command:
         parser.print_help()
         return 0
+
+    if args.command == "inventory":
+        from .providers import inspect_sites
+
+        try:
+            print(json.dumps(inspect_sites(json.loads(args.sites.read_text())), indent=2))
+            return 0
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as exc:
+            print(f"magnetar inventory: {exc}", file=sys.stderr)
+            return 2
 
     if args.command == "cleanup":
         from .expiry import expire

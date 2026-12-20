@@ -9,7 +9,7 @@ and both ranking passes. The goal and baseline are in the
 
 ## Verify the environment
 
-Use Python 3.12, an editable Magnetar checkout and runplz 5.9.0,
+Use Python 3.12, an editable Magnetar checkout and runplz 5.10.0,
 matching the benchmark workers and CI. The driver uses a static cost guard.
 GPU placement can wait up to 120 seconds for confirmed capacity shortages
 across eligible zones. Probes return immediately on exhaustion. Jobs that
@@ -19,7 +19,7 @@ from runplz, hashing locally if the transfer lacks a verification record.
 The optional shared quota database applies to generated drivers.
 Run from the repository root. Supply a private output directory outside
 the checkout. Build a [small local Docker image](local-smoke-tests.md)
-with samtools, minimap2 and runplz 5.9.0 for the paired test.
+with samtools, minimap2 and runplz 5.10.0 for the paired test.
 
 ```sh
 python -m examples.colo829.benchmark fixture --directory "$directory" --image magnetar-smoke:local
@@ -148,8 +148,8 @@ needs private egress, OS Login/IAP access and a worker identity with
 read access to the inputs and read/write access to the destination.
 Planning verifies five nonempty object generations, three headers
 and bucket locations. It writes jobs and offline placement plans.
-Workers request a 1,000 GiB pd-ssd, private networking, no spot or
-automatic workflow retries and provider-enforced deletion.
+Workers default to a 1,000 GiB pd-ssd, private networking, on-demand
+capacity, zero automatic workflow retries and provider-enforced deletion.
 
 ```sh
 options=(--directory "$directory" --project "$project" --subnet "$subnet"
@@ -183,8 +183,12 @@ Use `auto` for a run that can finish on another available machine.
 
 Each stage checks current quota through runplz when ready. By default,
 placements stay on the configured private subnet in us-east1. A100 uses us-east1-b.
-For L4 and T4, runplz tries the preferred zone and then the remaining
-zones. Only a confirmed stockout before worker creation permits another
+Automatic placement checks [catalogs and forecasts](execution-and-storage.md#compare-approved-sites)
+inside the approved group. Lower transfer cost wins, then listed machines,
+then favorable fresh advice for the same purchase model. Ties preserve
+zone order. Missing offers remain uncertain. The driver rechecks quota
+before submitting and records the chosen order. Unknown quota at a
+cheaper site blocks a paid transfer to a more expensive site. Only a confirmed stockout before worker creation permits another
 machine. Timeouts, worker errors and delivery failures stop the run. If
 quota cannot be verified, that candidate is skipped. Quota checks do not
 reserve capacity or coordinate independent drivers.
@@ -205,12 +209,14 @@ machine shape, tool and driver compatibility, a memory budget and pricing.
 
 ## Restrict a remote GPU to DeepSomatic
 
-Use `--accelerator H100 --h100-spot-subnet NAME` to pin two H100s.
+Use `--accelerator H100 --h100-subnet NAME` to pin two H100s.
 With `--accelerator auto`, adding the same subnet option authorizes a
 final two-H100 fallback after local choices run out of quota or return
 confirmed stockouts. The subnet must already provide private
-egress and IAP in us-central1. This opts into interruptible Spot capacity
-and cross-region input reads. The ordinary `--subnet` and `--zone` stay
+egress and IAP in us-central1. The subnet option authorizes cross-region
+input reads and Flex-start with a 660-second queue per zone. The three
+zones can add up to 33 minutes of queueing plus control-plane overhead.
+Use `--h100-provisioning spot` to opt into interruptible Spot instead. The ordinary `--subnet` and `--zone` stay
 in us-east1. Automatic placement stays in the data region unless a
 different site is explicitly authorized. Never interpret the H100 probe
 as a reservation for the full job.
@@ -241,7 +247,8 @@ allocation alone cannot establish readiness.
 
 The a3-highgpu-2g worker has 52 vCPUs and 468 GiB RAM. A single caller
 uses two streams per device, ten CPU threads per stream and a 384 GiB
-container cap. Confirm current [Spot rates](https://cloud.google.com/spot-vms/pricing)
+container cap. Confirm current [Flex-start](https://cloud.google.com/products/dws/pricing)
+or [Spot rates](https://cloud.google.com/spot-vms/pricing)
 against the $14 per hour planning allowance before launching. Preemption
 ends the attempt. A one-H100 host falls below the current RAM requirement.
 

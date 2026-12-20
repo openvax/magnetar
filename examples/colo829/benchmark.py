@@ -17,7 +17,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from runplz import storage
+from runplz import FlexStart, storage
 from runplz.storage import publication
 
 import magnetar
@@ -263,7 +263,7 @@ def build(root, roles, args, metadata):
             else:
                 inputs.extend(READS[parent] if local else FILES[parent])
         if model == "H100" and not local and (
-            role not in ("somatic", "probe") or not getattr(args, "h100_spot_subnet", None)
+            role not in ("somatic", "probe") or not getattr(args, "h100_subnet", None)
         ):
             raise ValueError("A remote H100 needs an approved private subnet")
         resources = ResourceProfile(
@@ -278,7 +278,7 @@ def build(root, roles, args, metadata):
         if model == "H100" and not local:
             params["compute_region"] = "us-central1"
         if args.accelerator == "auto" and not local and role in PROFILES:
-            options = profiles(role, bool(getattr(args, "h100_spot_subnet", None)))
+            options = profiles(role, bool(getattr(args, "h100_subnet", None)))
             params["placement_shapes"] = ",".join(allocations(g)[role][0] for g in options)
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
@@ -308,7 +308,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.9.0"]
+    deps = ["runplz==5.10.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -360,7 +360,7 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
     role = stage.stage_id
     choices = []
     request = stages[role]["resources"]
-    options = profiles(role, bool(getattr(args, "h100_spot_subnet", None)))
+    options = profiles(role, bool(getattr(args, "h100_subnet", None)))
     for gpu in options:
         shape, minutes = allocations(gpu)[role]
         cpu, ram, model, n, _ = SHAPES[shape]
@@ -380,8 +380,9 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
         for key in ("min_cpu", "min_memory_gb", "min_gpus"):
             request[key] = max(request[key], getattr(variant.resources, key))
     path = folder.parent / f"{role}.placements.jsonl"
+    discover = args.mode in ("probe", "full")
     if "H100" not in options:
-        return PlacementPool(choices, path)
+        return PlacementPool(choices, path, discover=discover)
     home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
     # Bound return traffic using the worker's publication ceiling. Reserve
     # the same conservative per-GiB allowance in both directions.
@@ -406,7 +407,7 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
             elif bindings or not data["ref"].get("version"):
                 raise ValueError("Unexpected probe inputs")
 
-    return PlacementPool(choices, path, locality=policy, flows=inventory, before_submit=authorize)
+    return PlacementPool(choices, path, locality=policy, flows=inventory, before_submit=authorize, discover=discover)
 
 
 def bind(folder, spec, stage, args, data, links, *, suffix=""):
@@ -437,12 +438,16 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
     if remote:
         if (
             local or remote != "us-central1" or gpu != "H100"
-            or role not in ("somatic", "probe") or not args.h100_spot_subnet
+            or role not in ("somatic", "probe") or not args.h100_subnet
         ):
             raise ValueError("Unapproved regional worker")
+        provision = getattr(args, "h100_provisioning", "flex_start")
+        if provision not in ("spot", "flex_start"):
+            raise ValueError("Unsupported H100 provisioning")
         gcp.update(
             zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
-            subnet=args.h100_spot_subnet, spot=True, capacity_wait_seconds=0,
+            subnet=args.h100_subnet, spot=provision == "spot", capacity_wait_seconds=0,
+            flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
         )
     results = result_prefix(spec, args, role)
     primary = links[role]["prefix"] if role in links else results
@@ -488,7 +493,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         config["max_partitions"] = max_partitions
     # runplz loads decorated functions by file path on both sides.
     entry = folder / ("job_" + role + suffix + ".py")
-    entry.write_text(f"""from runplz import App, GcpConfig, Image, storage
+    entry.write_text(f"""from runplz import App, FlexStart, GcpConfig, Image, storage
 app = App("magnetar-{role}",gcp_config={("GcpConfig(**" + repr(gcp) + ")") if not local else "None"})
 outputs = [storage.OutputDestination.from_dict(d) for d in {[d.to_dict() for d in outputs]!r}]
 @app.function(image=Image.from_registry({stage.container_image!r}), stage={role!r}, outputs=outputs,
@@ -511,15 +516,12 @@ def execute(bindings):
         plan = fn.plan("gcp", worker_lifetime_seconds=lifetime)
         bound = plan["worker"]["lifetime"]
         if remote:
-            # runplz 5.9 recognizes only the 8-GPU A3. Resolve only this
-            # exact pinned shape. The guest checks the device count and model.
             for c in plan["candidates"]:
                 if (
-                    c["machine"] != "a3-highgpu-2g" or c["gpu"] not in (None, "H100")
-                    or c["gpu_count"] not in (None, 2) or c["provisioning"] != "spot"
+                    c["machine"] != "a3-highgpu-2g" or c["gpu"] != "H100" or c["gpu_count"] != 2
+                    or c["provisioning"] != provision
                 ):
                     raise ValueError("Unexpected remote GPU placement")
-                c.update(gpu="H100", gpu_count=2, gpu_bundled=True)
             expected = sorted(READS["normal"] + READS["tumor"]) if role == "somatic" else []
             if sorted(stage.inputs) != expected or set(inputs) != {"ref"}:
                 raise ValueError("Unexpected remote inputs")
@@ -538,7 +540,7 @@ def execute(bindings):
             or any(c["machine"] != stage.params["shape"] or c["region"] != (remote or "us-east1") for c in plan["candidates"])
         ):
             raise ValueError(str(plan["worker"]))
-        # runplz 5.9 leaves CPU and RAM unknown for pinned N1 highmem.
+        # runplz may leave CPU and RAM unknown for pinned N1 highmem.
         # Fill only from the exact shape after confirming the machine ID.
         cpu, ram, _, _, _ = SHAPES[stage.params["shape"]]
         for c in plan["candidates"]:
@@ -753,8 +755,12 @@ def main():
         help="Select the four-T4 germline worker (default 96 vCPUs). The 64-vCPU host fits two processes.",
     )
     parser.add_argument(
-        "--h100-spot-subnet",
-        help="Authorize us-central1 H100 Spot for a pinned job or as a final auto fallback. Max 256 GiB of inputs.",
+        "--h100-subnet",
+        help="Authorize us-central1 H100 for a pinned job or as a final auto fallback. Max 256 GiB of inputs.",
+    )
+    parser.add_argument(
+        "--h100-provisioning", choices=("flex_start", "spot"), default="flex_start",
+        help="Use bounded Flex-start queues (660 seconds per zone), or explicitly allow interruptible Spot.",
     )
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
@@ -766,10 +772,10 @@ def main():
     )
     args = parser.parse_args()
     if (
-        (args.accelerator == "H100" and not args.h100_spot_subnet)
-        or (args.h100_spot_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
+        (args.accelerator == "H100" and not args.h100_subnet)
+        or (args.h100_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
     ):
-        parser.error("The H100 profile requires --h100-spot-subnet and a cloud mode")
+        parser.error("The H100 profile requires --h100-subnet and a cloud mode")
     if args.deepvariant_t4_cpus and args.accelerator != "T4":
         parser.error("--deepvariant-t4-cpus requires --accelerator T4")
     local = args.mode == "fixture"
@@ -793,7 +799,7 @@ def main():
             parser.error("A100 requires us-east1-b")
         cap = budget(
             roles, args.accelerator, args.prior_usd, args.limit_usd, deepvariant_t4_cpus=args.deepvariant_t4_cpus,
-            allow_remote=bool(args.h100_spot_subnet),
+            allow_remote=bool(args.h100_subnet),
         )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))

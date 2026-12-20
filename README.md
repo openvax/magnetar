@@ -167,7 +167,7 @@ Power-user standalone subcommands (`magnetar preflight`, `magnetar finalize`, `m
 
 ```bash
 pip install magnetar                  # zero core dependencies (pure Python stdlib)
-pip install "magnetar[runplz]"        # adds runplz>=5.7.0 cloud/HPC execution
+pip install "magnetar[runplz]"        # adds runplz>=5.10.0 cloud/HPC execution
 pip install "magnetar[sleuth]"        # adds pirlygenes biological gene panels
 ```
 

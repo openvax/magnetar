@@ -55,7 +55,7 @@ def test_contract_keys_all_extraction_inputs(monkeypatch):
 
 
 def test_driver_requires_producer_digest_independent_of_bucket(tmp_path):
-    pytest.importorskip("runplz", minversion="5.9.0")
+    pytest.importorskip("runplz", minversion="5.10.0")
     from examples.colo829.benchmark import Delivery
 
     plans = {"evidence": {"files": {"rank": {"None": [evidence.PAYLOAD]}}}}

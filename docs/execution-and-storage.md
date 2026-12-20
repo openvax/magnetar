@@ -568,3 +568,57 @@ providers can be compared from supplied plans and prices. Automatic
 cross-provider discovery and execution still need runplz support for
 [inventory and allocation events](https://github.com/pirl-unc/runplz/issues/316)
 and [network readiness](https://github.com/pirl-unc/runplz/issues/318).
+
+With [runplz 5.10](https://github.com/pirl-unc/runplz/pull/317), the driver
+samples the redacted event history on active futures. Requests, pending
+allocations, refusals, allocations and teardown appear as separate entries.
+When available, the view shows the shard ordinal, job attempt, placement
+attempt, zone, queue deadline and actual elapsed seconds from the request.
+A last read on success or failure includes events between polls, even for
+siblings finishing after another job failed. An unavailable observer can
+leave gaps. Use the provider console to resolve uncertain teardown.
+
+## Compare approved sites
+
+Install the optional `magnetar[runplz]` extra. Save the sites you want
+to check in `sites.json`. Replace the sample account identifiers and
+use the appropriate CLI credentials for each account.
+
+```json
+[
+  {
+    "scope": {"provider": "gcp", "account": "example", "region": "us-central1",
+              "zones": ["us-central1-a", "us-central1-b"]},
+    "machines": ["a3-highgpu-2g"],
+    "provisioning": "flex_start",
+    "worker_lifetime_seconds": 12600
+  },
+  {
+    "scope": {"provider": "aws", "account": "123456789012",
+              "region": "us-east-1", "zones": ["us-east-1a"]},
+    "machines": ["g5.12xlarge"],
+    "provisioning": "spot"
+  }
+]
+```
+
+```sh
+magnetar inventory sites.json > inventory.json
+```
+
+This command explicitly reads the named catalogs with runplz. It reserves
+nothing and moves no data. Treat the report as private since it identifies
+cloud accounts. Inspect `status`, `observed_at` and `ttl_seconds` on both
+the catalog and any individual forecast. An unavailable or partial result
+can omit machines. An empty attachment list can also mean incomplete device
+coverage. Check [runplz #320](https://github.com/pirl-unc/runplz/issues/320)
+for N1 highmem. The CLI omits N1 forecasts without an exact attachment.
+
+GCE Flex-start reports a wait category. GCE Spot reports obtainability
+and estimated uptime. EC2 Spot uses placement scores. None promises a
+start time. On-demand requests have no forecast. The AWS integration here
+is read-only. The [COLO829 recipe](colo829-recipe.md#choose-an-available-gpu)
+uses GCE for live automatic placement. It limits zone changes to a single
+approved job and compares the rebound plan against the original before
+submission. It never changes cloud accounts or buys a different class of
+service in response to an inventory result.
