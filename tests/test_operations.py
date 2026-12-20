@@ -189,3 +189,46 @@ def test_actual_scheduler_trace_explains_packing_and_waits(tmp_path, spec):
     assert data["state"] == "completed"
     assert any(r["reason"] == "backfilled available resources" and r["stage"] == "join" for r in data["decisions"])
     assert any(r["reason"] == "worker limit" for r in data["decisions"])
+
+
+def test_worker_history_and_stage_focus(tmp_path, spec, capsys):
+    from magnetar.operations import worker_decision
+
+    run_id = spec.metadata["run_id"]
+    record = {
+        "task": "unc-loh", "event": "start", "request": {"cpu": 8, "ram": 32, "transfers": 1},
+        "observed": {"ram": 90, "devices": {0: 16}}, "device": 0, "vram": 8, "at": 100,
+        "arguments": ["secret"],
+    }
+    row = worker_decision(run_id, "first", record)
+    wait = worker_decision(run_id, "first", dict(record, event="wait", at=95, blocked=["gpu", "secret"]))
+    other = worker_decision(run_id, "second", dict(record, at=96, task="other-job"))
+    bad = dict(record, task="gs://secret")
+    with pytest.raises(ValueError):
+        worker_decision(run_id, "first", bad)
+    trace = tmp_path / "decisions.jsonl"
+    trace.write_text("".join(json.dumps(r) + "\n" for r in [row, other, wait]))
+    assert "secret" not in trace.read_text()
+    assert main(["status", str(tmp_path), "--json", "--html", "--stage", "first"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["state"] == "planned" and len(status["stages"]) == 1
+    assert [d["reason"] for d in status["decisions"]] == ["unc-loh needs gpu", "unc-loh"]
+    assert status["decisions"][1]["device"] == 0
+    page = (tmp_path / "status.html").read_text()
+    assert 'href="#s0"' in page and "other-job" not in page
+    assert "8 GiB VRAM" in page and "90 GiB free" in page
+    assert main(["status", str(tmp_path), "--stage", "typo"]) != 0
+
+
+def test_stage_filter_reports_dependency_names(tmp_path, spec, capsys):
+    from magnetar.operations import render_status, submission_status
+
+    row = {
+        "run_id": spec.metadata["run_id"], "stage": "join", "at": "2026-10-05T12:00:00Z",
+        "decision": "waiting", "reason": "dependencies",
+    }
+    (tmp_path / "decisions.jsonl").write_text(json.dumps(row) + "\n")
+    data = submission_status(spec, tmp_path)
+    assert "Needs first, second" in render_status(data, dashboard=True)
+    assert main(["status", str(tmp_path), "--stage", "join"]) == 0
+    assert "Needs first, second" in capsys.readouterr().out
