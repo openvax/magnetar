@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 
-def next_ready(ready, active_keys, resources, limits):
-    """Prefer a fitting GPU job under an explicit GPU budget, then backfill with CPU work."""
-    if not limits or all(limit is None for limit in limits):
-        return ready.popleft()
-    cpu_limit, gpu_limit, *memory = limits
+def next_ready(ready, active_keys, resources, limits, *, depth=None, bypasses=None):
+    """Prefer long dependent chains. Limit bypasses so a large job can drain the pool."""
+    cpu_limit, gpu_limit, *memory = limits or (None, None, None)
     memory_limit = memory[0] if memory else None
 
     def request(key):
@@ -26,16 +24,19 @@ def next_ready(ready, active_keys, resources, limits):
         None if limit is None else limit - sum(row[i] for row in used)
         for i, limit in enumerate((cpu_limit, gpu_limit, memory_limit))
     ]
+    def priority(key):
+        # FIFO breaks ties, preserving round-robin scheduling of shards.
+        age = (bypasses or {}).get(key, 0)
+        return age >= 4, age if age >= 4 else 0, (depth or {}).get(key, 0), bool(gpu_limit and request(key)[1])
+
     candidate = None
-    for key in ready:
-        need = request(key)
-        if any(free is not None and count > free for free, count in zip(available, need, strict=True)):
-            continue
-        if gpu_limit is not None and need[1]:
+    reserved = max(ready, key=priority)
+    for key in sorted(ready, key=priority, reverse=True):
+        if all(free is None or count <= free for free, count in zip(available, request(key), strict=True)):
             candidate = key
             break
-        if candidate is None:
-            candidate = key
+        if key == reserved and (bypasses or {}).get(key, 0) >= 4:
+            break
     if candidate is not None:
         ready.remove(candidate)
     elif not used:
@@ -113,6 +114,19 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
     }
     remaining = {key: len(items) for key, items in shards.items()}
     ready = deque(key for key in stages if not deps[key])
+    # Compute the longest remaining chain once, in reverse topological order.
+    # A worker timeout is a safety limit, not a duration estimate.
+    depth = {key: 1 for key in stages}
+    degree = {key: len(children) for key, children in consumers.items()}
+    leaves = [key for key in stages if not degree[key]]
+    while leaves:
+        child = leaves.pop()
+        for parent in deps[child]:
+            depth[parent] = max(depth[parent], depth[child] + 1)
+            degree[parent] -= 1
+            if not degree[parent]:
+                leaves.append(parent)
+    bypasses = {}
     active = []
     completed = set()
     deferred = {}
@@ -139,7 +153,12 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                     del deferred[pending_key]
             # Round-robin ready stages so a scatter cannot monopolize every slot.
             while ready and len(active) < max_workers:
-                key = next_ready(ready, (job[0] for job in active), stages, limits)
+                if len(ready) <= max_workers - len(active) and not any(x is not None for x in limits or ()):
+                    key = ready.popleft()
+                else:
+                    key = next_ready(
+                        ready, (job[0] for job in active), stages, limits, depth=depth, bypasses=bypasses,
+                    )
                 if key is None:
                     break
                 shard = shards[key][0]
@@ -165,6 +184,9 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                 except BaseException:
                     emit(key, shard, "failed", None)
                     raise
+                for pending in ready:
+                    bypasses[pending] = bypasses.get(pending, 0) + 1
+                bypasses.pop(key, None)
                 active.append((key, shard, handle, token))
                 waiting.discard((key, shard))
                 shards[key].popleft()

@@ -63,11 +63,20 @@ not set aggregate CPU or host RAM limits across VMs. Each stage requests
 its own machine. runplz launches the jobs, monitors them and verifies
 delivery. The same Magnetar dispatcher runs the local fixture.
 
-Inside a worker, the recipe uses bounded read buffers, pipes and subprocesses
-to feed minimap2. It can prepare a reference, materialize handoffs and
-configure a GPU at the same time. The tools manage their own CPU threads
-and CUDA streams. This is static resource planning. GPU utilization is
-telemetry, and the dispatcher does not automatically resize a running job.
+When ready jobs compete for slots, the dispatcher favors the longest
+remaining chain of dependencies. It can backfill with smaller jobs while
+a large one waits. After four bypasses the pool drains enough to admit
+the waiting job. The count measures dependency depth, not predicted time.
+
+Each worker separately schedules setup and scoring subprocesses. It
+reserves two CPUs and 20% of host and device memory for headroom, with
+eight transfer slots and an 800 GiB scratch budget on the 1,000 GiB disk.
+Live memory, scratch and device observations can reduce those budgets.
+Missing observations leave the declared caps in force. The worker records
+starts, waits, observed capacity and releases in `admission.jsonl`.
+A scoring process keeps its device until it exits, including the CPU-only
+part of a call. GPUs are never pooled between VMs. The tools manage
+their own threads and CUDA streams.
 
 ### Overlap ranking with Severus
 
@@ -75,9 +84,7 @@ The GCP recipe enables overlap automatically when the only phase outputs
 ranking needs are `phased.vcf.gz` and its index. Check `phase.plan.json`
 for the eligible files and consumer. Adding an SV or summary input makes
 ranking wait for the full phase delivery. The same applies to a single
-worker slot, scattered stages, retries or an unrecognized tool. The old
-`--overlap-severus` argument is accepted for compatibility and cannot
-override these checks.
+worker slot, scattered stages, retries or an unrecognized tool.
 
 HiPhase must close the VCF and the worker must check its index before
 publishing the pair. Ranking uses indexed region queries. Severus can

@@ -21,6 +21,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
+from magnetar.admission import Task, schedule
 from magnetar.handoff import fetch_handoff
 
 IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1"
@@ -657,7 +658,7 @@ def audit_table(handle, name):
     return result
 
 
-def rank(out):
+def rank(out, config):
     from magnetar.postprocess import prefilter_germline_near_somatic
     from magnetar.sleuth import run_holistic_sleuth
 
@@ -671,7 +672,7 @@ def rank(out):
     if not int(subprocess.check_output(["bcftools", "index", "-n", coding])):
         raise RuntimeError("No coding somatic variants")
 
-    def score(loh):
+    def score(loh, device):
         folder = out / ("unc-loh" if loh else "all-five")
         folder.mkdir()
         args = [
@@ -725,9 +726,13 @@ def rank(out):
                 "--output-json-file",
                 folder / "report.json",
             ]
-        run(*args, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(int(loh)), "OMP_NUM_THREADS": "4"})
+        run(*args, env={**os.environ, "CUDA_VISIBLE_DEVICES": str(device), "OMP_NUM_THREADS": "4"})
 
-    parallel(lambda: score(False), lambda: score(True))
+    tasks = {
+        name: Task(lambda gpu, loh=loh: score(loh, gpu), cpu=8, ram=32, scratch=12, vram=8)
+        for name, loh in (("all-five", False), ("unc-loh", True))
+    }
+    run_batch(out, config, tasks, gpu=True)
     audit = {}
     for name in (
         "all-five/ranked.csv",
@@ -770,6 +775,17 @@ def verify(out):
         raise RuntimeError("Incorrect read identity")
     (out / "verified.txt").write_text("\n".join(names) + "\n")
     return len(names)
+
+
+def run_batch(out, config, tasks, *, gpu=False):
+    # Each runplz call owns its VM. Keep headroom for the OS, caches and
+    # monitoring. A device remains leased for the full scoring subprocess.
+    devices = {i: config["gpu_gib"] * 4 // 5 for i in range(config["devices"])} if gpu else {}
+    with (out / "admission.jsonl").open("a") as log:
+        return schedule(
+            tasks, cpu=config["cpus"] - 2, ram=config["host_gib"] * 4 // 5,
+            scratch=800, transfers=8, devices=devices, log=log,
+        )
 
 
 def execute(config, bindings):
@@ -820,18 +836,30 @@ def execute(config, bindings):
                     )
                 os.environ["PATH"] = str(Path(root) / "tools" / "bin") + ":" + os.environ["PATH"]
             record["fetch_started"] = time.time()
-            calls = [lambda: fetch_handoff(bindings, Path(root), workers=2)]
+            tasks = {}
+            if bindings:
+                total = sum(item["size"] for item in bindings.values())
+                tasks["handoff"] = Task(
+                    lambda _: fetch_handoff(bindings, Path(root), workers=2), 4, 8,
+                    scratch=(total >> 30) + 1, transfers=2, priority=3,
+                )
             if role not in ("verify", "probe"):
-                calls.append(lambda: reference(inputs, tiny))
+                tasks["reference"] = Task(lambda _: reference(inputs, tiny), 4, 12, 16, 1)
             if "reads" in inputs and not stream:
-                calls.append(lambda: checked_fetch(inputs["reads"], "input.bam"))
+                tasks["reads"] = Task(
+                    lambda _: checked_fetch(inputs["reads"], "input.bam"), 2, 4, (inputs["reads"].get("size", 0) >> 30) + 1, 1,
+                )
             if "gtf" in inputs and role != "probe":
-                calls.append(lambda: checked_fetch(inputs["gtf"], "genes.gtf"))
+                tasks["annotation"] = Task(lambda _: checked_fetch(inputs["gtf"], "genes.gtf"), 1, 2, 2, 1)
             if n:
-                calls.append(lambda: prepare_gpu(out, n, role != "rank" and IMAGE))
+                tasks["gpu-setup"] = Task(lambda _: prepare_gpu(out, n, role != "rank" and IMAGE), 4, 8, 60, 1, priority=2)
             if role == "rank":
-                calls.append(lambda: prepare_rank(out))
-            parallel(*calls)
+                tasks["models"] = Task(lambda _: prepare_rank(out), 6, 28, 80, 2, priority=2)
+            if tiny:
+                for task in tasks.values():
+                    task.run(None)
+            else:
+                run_batch(out, config, tasks)
             record["ready"] = time.time()
             if role in ("normal", "tumor", "rna"):
                 genes = annotation() if role == "rna" and not tiny else {}
@@ -858,7 +886,7 @@ def execute(config, bindings):
             elif role in ("germline", "somatic"):
                 count = call(role, n, out, tiny, config["host_gib"], config.get("max_partitions", DEFAULT_DV_PARTITIONS))
             elif role == "rank":
-                count = rank(out)
+                count = rank(out, config)
             else:
                 raise ValueError("Unknown benchmark role")
             if not count:

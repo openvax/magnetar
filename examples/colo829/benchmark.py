@@ -350,6 +350,7 @@ def bind(folder, spec, stage, args, data, links):
         "inputs": inputs,
         "required": list(stage.outputs.values()),
         "devices": stage.resources.min_gpus if gpu else 0,
+        "gpu_gib": {"T4": 15, "L4": 22, "A100": 40, "H100": 80, None: 0}[gpu],
         "cpus": stage.resources.min_cpu,
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
@@ -551,8 +552,6 @@ def main():
         choices=(64, 96),
         help="Select the four-T4 germline worker (default 96 vCPUs). The 64-vCPU host fits two processes.",
     )
-    # Accept old benchmark scripts. Eligibility comes exclusively from the file edges.
-    parser.add_argument("--overlap-severus", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
     parser.add_argument("--fixture-receipt", type=Path)
