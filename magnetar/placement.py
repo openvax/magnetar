@@ -18,6 +18,7 @@ class PlacementPool:
         self.log = log
         self.remaining = list(choices)
         self.selected = None
+        self.placement_observer = None
         scopes = set()
         if not self.remaining:
             raise ValueError("No placement choices")
@@ -41,6 +42,8 @@ class PlacementPool:
             raise ValueError("All placements must stay in one project and region")
 
     def record(self, event):
+        if self.placement_observer:
+            self.placement_observer(event, self.selected)
         with self.log.open("a") as out:
             print(json.dumps({"at": time.time(), "machine": self.selected, "event": event}), file=out)
 

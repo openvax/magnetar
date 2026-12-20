@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 
-def next_ready(ready, active_keys, resources, limits, *, depth=None, bypasses=None):
+def next_ready(ready, active_keys, resources, limits, *, depth=None, bypasses=None, explain=None):
     """Prefer long dependent chains. Limit bypasses so a large job can drain the pool."""
     cpu_limit, gpu_limit, *memory = limits or (None, None, None)
     memory_limit = memory[0] if memory else None
@@ -32,10 +32,23 @@ def next_ready(ready, active_keys, resources, limits, *, depth=None, bypasses=No
     candidate = None
     reserved = max(ready, key=priority)
     for key in sorted(ready, key=priority, reverse=True):
-        if all(free is None or count <= free for free, count in zip(available, request(key), strict=True)):
+        short = [
+            label for label, free, count in zip(("CPU", "GPU", "RAM"), available, request(key), strict=True)
+            if free is not None and count > free
+        ]
+        if not short:
             candidate = key
+            if explain:
+                reason = "priority within limits" if key == reserved else "backfilled available resources"
+                if (bypasses or {}).get(key, 0) >= 4:
+                    reason = "bounded bypass priority"
+                explain(key, "admitted", reason, alternatives=len(ready) - 1)
             break
-        if key == reserved and (bypasses or {}).get(key, 0) >= 4:
+        draining = key == reserved and (bypasses or {}).get(key, 0) >= 4
+        if explain:
+            reason = ("draining for " if draining else "insufficient ") + ", ".join(short)
+            explain(key, "waiting", reason, cpu_free=available[0], gpu_free=available[1], ram_free=available[2])
+        if draining:
             break
     if candidate is not None:
         ready.remove(candidate)
@@ -135,6 +148,26 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
     early = getattr(handoff, "try_early_handoff", None)
     next_poll = 0.0
 
+    # No extra status transitions. Observers can attach a separate trace.
+    decide = getattr(emit, "decision", None)
+    blocked = {}
+
+    def explain(key, action, reason, **fields):
+        if not decide:
+            return
+        if action == "waiting":
+            if blocked.get(key) == (reason, fields):
+                return
+            blocked[key] = (reason, fields)
+        else:
+            blocked.pop(key, None)
+        spec = stages[key].get("resources", {})
+        decide(
+            key, action, reason, cpu=spec.get("min_cpu", 1), ram_gib=spec.get("min_memory_gb", 1),
+            gpus=spec.get("min_gpus", 1) if spec.get("gpu") or spec.get("min_gpu_memory_gb") else 0,
+            active=len(active), depth=depth[key], bypasses=bypasses.get(key, 0), **fields,
+        )
+
     relocate = object()
 
     def collect(key, shard, handle, token, *, draining=False):
@@ -157,6 +190,9 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
         return result
 
     try:
+        for key, parents in deps.items():
+            if parents:
+                explain(key, "waiting", "dependencies", parents=len(parents))
         while ready or active or deferred:
             now = time.monotonic()
             for pending_key, retry_at in list(deferred.items()):
@@ -167,9 +203,11 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
             while ready and len(active) < max_workers:
                 if len(ready) <= max_workers - len(active) and not any(x is not None for x in limits or ()):
                     key = ready.popleft()
+                    explain(key, "admitted", "available worker slot", alternatives=len(ready))
                 else:
                     key = next_ready(
                         ready, (job[0] for job in active), stages, limits, depth=depth, bypasses=bypasses,
+                        explain=explain if decide else None,
                     )
                 if key is None:
                     break
@@ -183,11 +221,16 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                         token = quota.claim(key)
                         if token is None:
                             if (key, shard) not in waiting:
+                                explain(key, "waiting", "quota exhausted")
                                 emit(key, shard, "quota_wait", None)
                                 waiting.add((key, shard))
                             deferred[key] = time.monotonic() + 5
                             continue
                     try:
+                        if decide and hasattr(functions[key], "placement_observer"):
+                            functions[key].placement_observer = lambda event, machine, k=key: decide(
+                                k, "placement", event, machine=machine,
+                            )
                         handle = functions[key].spawn(*args)
                     except Exception:
                         if quota is not None and token is not None:
@@ -206,6 +249,9 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                     ready.append(key)
                 emit(key, shard, "submitted", None)
 
+            if decide and len(active) >= max_workers:
+                for pending in ready:
+                    explain(pending, "waiting", "worker limit")
             if quota is not None and deferred and not active:
                 if stalled_since is None:
                     stalled_since = time.monotonic()
@@ -227,6 +273,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                     for child in consumers[parent]:
                         if deps[child] == {parent} and early(parent, child):
                             deps[child].remove(parent)
+                            explain(child, "released", "verified checkpoint")
                             ready.append(child)
             if not finished:
                 time.sleep(0.05)
@@ -242,6 +289,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                 if receipt is relocate:
                     shards[key].appendleft(shard)
                     ready.append(key)
+                    explain(key, "requeued", "no worker created")
                     emit(key, shard, "placement_wait", None)
                     continue
                 emit(key, shard, "completed", receipt)
@@ -257,6 +305,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                         continue  # Already released by a verified handoff.
                     deps[child].remove(key)
                     if not deps[child]:
+                        explain(child, "released", "dependencies complete")
                         ready.append(child)
                 for producer in (*stages[key].get("depends_on", ()), key):
                     if not handoff and stages[producer].get("temp_outputs") and completed.issuperset(consumers[producer]):
@@ -317,6 +366,21 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id,
             stream.write(json.dumps(event) + "\n")
             stream.flush()
 
+        def decision(key, action, reason, **fields):
+            entry = {
+                "at": datetime.now(UTC).isoformat(), "run_id": run_id, "stage": key,
+                "decision": action, "reason": reason, **fields,
+            }
+            # One record per write. No worker arguments, URIs, keys or logs.
+            with (root / "decisions.jsonl").open("a", encoding="utf-8") as trace:
+                trace.write(json.dumps(entry) + "\n")
+
+        vars(emit)["decision"] = decision
+        # Preserve historical invocations, even after a truncated final line.
+        with (root / "decisions.jsonl").open("a", encoding="utf-8") as trace:
+            if trace.tell():
+                trace.write("\n")
+            trace.write(json.dumps({"run_id": run_id, "decision": "start", "at": datetime.now(UTC).isoformat()}) + "\n")
         # A previous abrupt exit may have left an unterminated last record.
         if stream.tell():
             stream.write("\n")
