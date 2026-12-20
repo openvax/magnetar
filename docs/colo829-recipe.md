@@ -71,19 +71,25 @@ telemetry, and the dispatcher does not automatically resize a running job.
 
 ### Overlap ranking with Severus
 
-Pass `--overlap-severus` to both `plan` and `full` for this benchmark.
-By default the phase stage must complete before ranking. With overlap on,
-the phase worker indexes and checks the HiPhase VCF, starts Severus on
-the two worker-local haplotagged BAMs and publishes a checkpoint concurrently.
-Only `phased.vcf.gz` and its index are copied. Ranking uses indexed region
-queries, which require a complete indexed file.
+The GCP recipe enables overlap automatically when the only phase outputs
+ranking needs are `phased.vcf.gz` and its index. Check `phase.plan.json`
+for the eligible files and consumer. Adding an SV or summary input makes
+ranking wait for the full phase delivery. The same applies to a single
+worker slot, scattered stages, retries or an unrecognized tool. The old
+`--overlap-severus` argument is accepted for compatibility and cannot
+override these checks.
+
+HiPhase must close the VCF and the worker must check its index before
+publishing the pair. Ranking uses indexed region queries. Severus can
+run on the two worker-local haplotagged BAMs during publication. The
+scheduler never infers readiness from the existence of a partial VCF.
 
 The driver checks for a run- and attempt-specific manifest when both RNA
 and somatic calling have finished. A committed pair can release ranking
 about five seconds after it becomes visible, subject to resource limits.
 The ranking worker fetches the exact generations and verifies checksums.
-A missing or unreadable marker leaves the ordinary dependency in place.
-A malformed manifest fails validation.
+If scratch publication fails or the marker is missing or unreadable,
+ranking waits for final delivery. A malformed manifest fails validation.
 
 The phase worker retains its resources until it finishes. Its final
 publication must agree with the early file sizes and checksums. A late
@@ -148,8 +154,8 @@ magnetar status "$directory/$run_id" --watch --html
 Three alignment workers run concurrently. Normal completion releases
 DeepVariant. Both DNA alignments release single-process DeepSomatic across
 chr1 through chrY. Joint HiPhase consumes the normal callset and both
-BAMs. Severus consumes both haplotagged BAMs on the same worker. This
-first implementation waits for Severus before ranking. RNA processing
+BAMs. Severus consumes both haplotagged BAMs on the same worker and
+can [overlap ranking](#overlap-ranking-with-severus). RNA processing
 uses name collation, oarfish genome projection and pbfusion, in parallel
 with DNA processing. Coding ±25 and nearby phased germline ±10 kb
 filtering precede concurrent Vaxrank passes on separate GPUs. The
@@ -164,9 +170,12 @@ are counted separately. A sequence match cannot establish presentation.
 See the [paired T4 measurements](colo829-rerun.md).
 
 Inspect the individual destination
-manifests for object names, versions, bytes and SHA-256. Only the three
-alignment handoffs are temporary. A separate retained destination holds
-diagnostics. After verification use [explicit cleanup](execution-and-storage.md#release-temporary-publications).
+manifests for object names, versions, bytes and SHA-256. The three
+alignment handoffs and the early HiPhase copy are temporary. The driver
+tracks each successfully published checkpoint even if ranking waited
+for final delivery. After verification use [explicit cleanup](execution-and-storage.md#release-temporary-publications).
+A hold on `phase` protects its checkpoint. The final callsets and
+diagnostics remain in the retained destination.
 Compare counts, normalized calls, phasing, candidate order, peptides,
 constructs and PDF to v7 before drawing a speed conclusion. Worker
 timestamps use UTC and depend on synchronized clocks. Driver elapsed time

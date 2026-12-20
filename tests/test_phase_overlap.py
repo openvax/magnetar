@@ -5,26 +5,62 @@ import time
 import uuid
 from argparse import Namespace
 from concurrent.futures import Future
+from dataclasses import replace
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
-from magnetar.dispatch import dispatch_ready
+from magnetar.dispatch import dispatch_ready, observe_run
+from magnetar.expiry import expire
 from magnetar.handoff import fetch_handoff
 
 
 @pytest.fixture
-def checkpoint(tmp_path):
+def recipe(tmp_path):
     pytest.importorskip("runplz", minversion="5.9.0")
     from examples.colo829 import benchmark as b
 
     args = Namespace(
         mode="plan", project="example", subnet="example", storage="gs://example/data",
-        zone="us-east1-d", accelerator="T4", overlap_severus=True,
+        zone="us-east1-d", accelerator="T4",
     )
     roles = (*b.ALIGN, "germline", "somatic", "phase", "rank")
     spec = b.build(tmp_path, roles, args, {"run_id": "example"})
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    return b, args, spec, stages
+
+
+@pytest.mark.parametrize("case", ["SV", "summary", "index only", "scatter", "retry", "other tool", "serial", "local"])
+def test_ineligible_edge_uses_only_final_publication(recipe, case):
+    b, args, spec, stages = recipe
+    # Even a legacy command line cannot override the data contract.
+    args.overlap_severus = True
+    rank = stages["rank"]
+    if case == "SV":
+        rank["inputs"]["variants"] = "sv.vcf.gz"
+    elif case == "summary":
+        rank["file_lists"]["stats"] = ["phase.tsv"]
+    elif case == "index only":
+        del rank["inputs"]["phased.vcf.gz"]
+    elif case == "scatter":
+        rank.update(scatter_by="sample", scatter_items=["case"])
+    elif case == "retry":
+        stages["phase"]["retries"] = 1
+    elif case == "other tool":
+        rank["tool"] = "unknown"
+    elif case == "serial":
+        spec = replace(spec, runtime=replace(spec.runtime, max_workers=1))
+    else:
+        spec = replace(spec, runtime=replace(spec.runtime, backend="local"))
+    plans = b.handoffs(stages, spec, args)
+    assert "checkpoint" not in plans["phase"]
+    assert "rank" in plans["phase"]["files"]
+
+
+@pytest.fixture
+def checkpoint(recipe, tmp_path):
+    b, args, spec, stages = recipe
     plans = b.handoffs(stages, spec, args)
     phase = plans["phase"]
     assert phase["files"]["rank"]["None"] == list(b.worker.PHASE_INPUTS)
@@ -35,6 +71,9 @@ def checkpoint(tmp_path):
     data = {"ref": {"uri": "gs://example/ref", "version": "12", "size": 16}}
     b.bind(tmp_path / "code", spec, spec.stage_map()["phase"], args, data, plans)
     assert phase["checkpoint"]["attempt_id"] in (tmp_path / "code/job_phase.py").read_text()
+    assert json.loads((tmp_path / "phase.plan.json").read_text())["checkpoint"] == {
+        "consumer": "rank", "files": list(b.worker.PHASE_INPUTS),
+    }
     # Use runplz's versioned in-memory provider for all storage calls.
     phase["prefix"] = "memory://example/result/" + uuid.uuid4().hex
     phase["checkpoint"]["prefix"] = "memory://example/scratch"
@@ -45,6 +84,73 @@ def checkpoint(tmp_path):
     (root / "phase.tsv").write_text("summary")
     driver = b.Delivery(tmp_path, plans, stages, False)
     return b, root, phase, driver
+
+
+def test_unavailable_scratch_keeps_ordinary_phase_delivery(checkpoint, monkeypatch):
+    b, root, phase, driver = checkpoint
+    failed = SimpleNamespace(delivery_ok=False, to_json=lambda: '{"delivery_ok":false}')
+    with monkeypatch.context() as patch:
+        patch.setattr(b.publication, "publish_outputs", lambda *args, **kwargs: failed)
+        b.worker.publish_phase(root, phase["checkpoint"])
+    assert not driver.try_early_handoff("phase", "rank")
+    assert not driver.artifacts
+    assert not json.loads((root / "phase-checkpoint.json").read_text())["delivery_ok"]
+    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.json"):
+        (root / name).write_text(name)
+    receipt = b.publication.publish_outputs(root, [b.storage.output(phase["prefix"])])
+    b.publication.write_publication_receipt(root / b.publication.PUBLICATION_RECEIPT_RELPATH, receipt)
+    driver.commit("phase", None, SimpleNamespace(outputs_dir=root, result=lambda: {"count": 1}))
+    assert set(driver.artifacts) == set(b.FILES["phase"])
+
+
+@pytest.mark.parametrize("used", [False, True])
+def test_cleanup_protects_permanent_phase_results(checkpoint, recipe, tmp_path, monkeypatch, used):
+    b, root, phase, driver = checkpoint
+    _, _, spec, stages = recipe
+    cp = phase["checkpoint"]
+    assert b.checkpoint_prefix(spec.runtime.handoff_root, "phase") == "gs://example/data/scratch/phase"
+    monkeypatch.setattr("magnetar.expiry.checkpoint_prefix", lambda base, key: cp["prefix"])
+    b.worker.publish_phase(root, cp)
+    if used:
+        assert driver.try_early_handoff("phase", "rank")
+    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.json"):
+        (root / name).write_text(name)
+    receipt = b.publication.publish_outputs(root, [b.storage.output(phase["prefix"])])
+    b.publication.write_publication_receipt(root / b.publication.PUBLICATION_RECEIPT_RELPATH, receipt)
+    result = {"count": 1, "checkpoint_receipt": json.loads((root / "phase-checkpoint.json").read_text())}
+    driver.commit("phase", None, SimpleNamespace(outputs_dir=root, result=lambda: result))
+    assert driver.metrics["phase"] == {"count": 1}
+    b.save_workflow_spec(spec, tmp_path / "workflow_spec.json")
+    nonce = uuid.uuid4().hex
+    driver.save(tmp_path, nonce)
+
+    def complete(*args):
+        for key in stages:
+            args[-1](key, None, "completed", {})
+
+    observe_run(complete, stages, {}, None, 4, tmp_path, "example")
+    progress = {
+        "invocation": nonce, "state": "completed", "elapsed_seconds": 1, "ended_at": datetime.now(UTC).isoformat(),
+    }
+    (tmp_path / "submission.json").write_text(json.dumps(progress))
+    size = sum((root / name).stat().st_size for name in b.worker.PHASE_INPUTS)
+    assert expire(tmp_path)[0]["eligible_bytes"] == size
+    assert expire(tmp_path, holds=["phase"], confirm="example")[0]["reason"] == "held"
+    # A substituted retained receipt or mismatched consumer must fail before deleting anything.
+    path = tmp_path / "handoffs.json"
+    saved = path.read_text()
+    for change in ({"receipt": receipt.to_dict()}, {"checkpoint_for": "somatic"}):
+        data = json.loads(saved)
+        data["publications"][0].update(change)
+        path.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="Unexpected checkpoint"):
+            expire(tmp_path, confirm="example")
+    path.write_text(saved)
+    assert expire(tmp_path, confirm="example")[0]["deleted_bytes"] == size
+    assert expire(tmp_path, confirm="example")[0]["status"] == "absent"
+    fetch_handoff(driver.artifacts, tmp_path, workers=2)
+    assert (tmp_path / "phased.vcf.gz").read_bytes() == (root / "phased.vcf.gz").read_bytes()
+    assert (tmp_path / "sv.vcf.gz").read_bytes() == (root / "sv.vcf.gz").read_bytes()
 
 
 def test_early_publication_and_reconciliation(checkpoint, tmp_path):
