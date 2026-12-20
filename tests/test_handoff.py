@@ -1,5 +1,6 @@
 """Tiny worker-to-worker fixture with real runplz publish and materialize operations."""
 
+import json
 import runpy
 from concurrent.futures import Future
 from dataclasses import replace
@@ -84,6 +85,11 @@ def test_isolated_workers(tmp_path, monkeypatch, mode):
         monkeypatch.setattr(fn, "spawn", simulated_worker(fn, key))
     if mode == "ok":
         driver["main"]()
+        trace = (tmp_path / "decisions.jsonl").read_text()
+        transfers = [d for d in map(json.loads, trace.splitlines()) if d.get("reason") == "worker inputs verified"]
+        assert len(transfers) == 1 and transfers[0]["stage"] == "two"
+        assert transfers[0]["verified_bytes"] == 5 and transfers[0]["files"] == 1
+        assert transfers[0]["elapsed_s"] >= 0 and "example.txt" not in trace
         assert (tmp_path / "two/copy.txt").read_text() == "ready"
         assert not (tmp_path / "two/example.txt").exists()
         assert next((tmp_path / "published").rglob("report.txt")).read_text() == "keep"

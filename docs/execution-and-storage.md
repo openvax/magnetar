@@ -578,6 +578,26 @@ A last read on success or failure includes events between polls, even for
 siblings finishing after another job failed. An unavailable observer can
 leave gaps. Use the provider console to resolve uncertain teardown.
 
+### Interpret a verified handoff
+
+After a worker returns successfully, its receipt adds a **worker inputs
+verified** entry at the original verification time. This covers declared
+intermediate files fetched from other stages. It excludes independent
+source reads, streamed inputs and output publication.
+
+* **Verified bytes** counts the materialized files once. Effective MiB/s
+  divides that total by wall time from the first fetch through the last
+  integrity check. Concurrent downloads share one clock.
+* **Bytes transferred** and **retries** use runplz counters where every
+  file has a reading. Transfer bytes can exceed verified bytes. A missing
+  counter stays unknown. Use provider billing records for actual egress.
+* **Transfer slots** is the maximum number of concurrent files. **Peak
+  requests per file** is the largest request concurrency reported for a
+  single file. A large file can use multiple parallel ranges.
+
+These counters omit paths and object names. A failed checksum stops the
+consumer before execution and cannot produce a successful transfer event.
+
 ## Compare approved sites
 
 Install the optional `magnetar[runplz]` extra. Save the sites you want

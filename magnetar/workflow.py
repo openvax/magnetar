@@ -1938,12 +1938,15 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         stage_outputs=stage_outputs,
         stage_file_lists=stage_lists,
         handoff_paths={"fetched" if links else "None"},
+        handoff_metrics={"transfer" if links else "None"},
     )'''
         if links:
             setup = """    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNPLZ_SCRATCH")) as tmp:
         fetched = {}
+        transfer = {}
         if handoff_files:
-            fetched = fetch_handoff(handoff_files, Path(tmp), min(int(base_ctx["cpus"]), WORKFLOW_SPEC["runtime"]["handoff_concurrency"]))
+            slots = min(int(base_ctx["cpus"]), WORKFLOW_SPEC["runtime"]["handoff_concurrency"])
+            fetched = fetch_handoff(handoff_files, Path(tmp), slots, metrics=transfer)
 """
             execution = setup + textwrap.indent(execution, "    ")
         fn_blocks.append(f'''
@@ -2129,6 +2132,7 @@ def execute_stage_command(
     stage_outputs: dict[str, str] | None = None,
     stage_file_lists: dict[str, list[str]] | None = None,
     handoff_paths: dict[str, str] | None = None,
+    handoff_metrics: dict | None = None,
 ) -> dict:
     """Run one stage with content-hash caching, atomic staging, and peak RSS telemetry."""
     t0 = time.time()
@@ -2283,6 +2287,8 @@ def execute_stage_command(
         "elapsed_s": round(time.time() - t0, 2),
         "peak_rss_mb": _peak_rss_mb(),
     }}
+    if handoff_metrics:
+        receipt["handoff_metrics"] = handoff_metrics
     if dry_run:
         return receipt
     tmp_receipt = receipt_path.with_suffix("." + store.attempt + ".tmp")

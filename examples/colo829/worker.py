@@ -946,8 +946,9 @@ def execute(config, bindings):
             tasks = {}
             if bindings:
                 total = sum(item["size"] for item in bindings.values())
+                record["handoff_metrics"] = {}
                 tasks["handoff"] = Task(
-                    lambda _: fetch_handoff(bindings, Path(root), workers=2), 4, 8,
+                    lambda _: fetch_handoff(bindings, Path(root), workers=2, metrics=record["handoff_metrics"]), 4, 8,
                     scratch=(total >> 30) + 1, transfers=2, priority=3,
                 )
             tasks["tools-reference"] = Task(prepare_reference, 6, 12, 32, 1, priority=2)
