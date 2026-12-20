@@ -45,7 +45,7 @@ def test_realization_without_submission(tmp_path):
     pytest.importorskip("runplz", minversion="5.9.0")
     from examples.colo829 import benchmark as b
 
-    roles = (*b.ALIGN, "germline", "somatic", "phase", "rank")
+    roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     for bad in (math.nan, -1, 190):
         with pytest.raises(ValueError):
             b.budget(roles, "L4", bad, 200)
@@ -77,7 +77,7 @@ def test_realization_without_submission(tmp_path):
             target = outputs[0].target.uri.rstrip("/")
             if s.stage_id in plans:
                 assert target == plans[s.stage_id]["prefix"]
-            if s.stage_id in b.ALIGN:
+            if s.stage_id in b.TEMP:
                 assert target == f"gs://example/results/scratch/runs/demo/work/{s.stage_id}"
             else:
                 assert target == f"gs://example/results/demo/{s.stage_id}"

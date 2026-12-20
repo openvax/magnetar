@@ -1,0 +1,124 @@
+"""Exact-release Isovar fan-out for the trusted COLO829 workers.
+
+This is an internal transport between jobs from one invocation. Never
+deserialize a user-supplied input, a cache hit or a bucket-provided digest.
+"""
+
+import gzip
+import hashlib
+import json
+import pickle
+import resource
+import sys
+import time
+from importlib.metadata import version
+from pathlib import Path
+
+PAYLOAD = "rna-evidence.bin"
+PINS = {
+    "vaxrank": "3.134.0", "isovar": "2.8.1", "topiary": "6.18.0", "varcode": "14.11.0",
+    "pyensembl": "2.47.0", "mhcflurry": "2.5.45", "mhctools": "4.31.0", "orfdata": "0.70.0",
+}
+MAX_BYTES = 8 << 30
+
+
+class Extracted(Exception):
+    """Stop the CPU-only invocation before prediction."""
+
+
+def identity(values):
+    return hashlib.sha256(json.dumps(values, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def ordered_variants(collection):
+    return [(v.contig, v.start, v.ref, v.alt) for v in collection] if collection is not None else []
+
+
+def contract(kwargs, sources):
+    versions = {name: version(name) for name in PINS}
+    if versions != PINS:
+        raise ValueError("Unexpected evidence producer or scoring version")
+    return identity({
+        "schema": 1, "versions": versions, "sources": sources,
+        "variants": ordered_variants(kwargs["variants"]),
+        "germline": ordered_variants(kwargs["germline_variants"]),
+        "catalog": kwargs["nc_orf_catalog"], "thresholds": kwargs["filter_thresholds"],
+    })
+
+
+def digest(stream):
+    stream.seek(0)
+    return "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def produce(path, key, results):
+    with path.open("xb") as stream:
+        stream.write((key + "\n").encode())
+        with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=1) as compressed:
+            pickle.dump(results, compressed, protocol=5)
+        if stream.tell() > MAX_BYTES:
+            raise ValueError("Evidence exceeds workspace limit")
+
+
+def consume(path, key, expected):
+    # expected must arrive via the CPU job's authenticated result, independently
+    # of the versioned object. Hash and load the same private file descriptor.
+    with path.open("rb") as stream:
+        if not 0 < path.stat().st_size <= MAX_BYTES or not expected or digest(stream) != expected:
+            raise ValueError("Untrusted evidence payload")
+        stream.seek(0)
+        if stream.readline(66) != (key + "\n").encode():
+            raise ValueError("Evidence inputs or versions changed")
+        with gzip.GzipFile(fileobj=stream) as compressed:
+            return pickle.load(compressed)
+
+
+def cli(args, *, mode, folder, expected, sources, metrics):
+    from vaxrank.cli import entry_point
+
+    if mode not in ("extract", "score"):
+        raise ValueError("Invalid evidence role")
+    original = entry_point.run_isovar
+    path = folder / PAYLOAD
+    called = False
+
+    def exchange(**kwargs):
+        nonlocal called
+        if called:
+            raise RuntimeError("Unexpected second Isovar call")
+        called = True
+        started = time.monotonic()
+        key = contract(kwargs, sources)
+        if mode == "extract":
+            results = original(**kwargs)
+            produce(path, key, results)
+        else:
+            results = consume(path, key, expected)
+        if ordered_variants([r.variant for r in results]) != ordered_variants(kwargs["variants"]):
+            raise ValueError("Variant identity or order changed during RNA reconstruction")
+        metrics.write_text(json.dumps({
+            "action": mode, "key": key, "count": len(results), "bytes": path.stat().st_size,
+            "elapsed_s": time.monotonic() - started,
+            "maxrss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss // (1024 if sys.platform == "darwin" else 1),
+        }))
+        if mode == "extract":
+            raise Extracted
+        return results
+
+    # The pinned native entry point resolves this symbol once per process.
+    # Preserve its variant loading, all negative evidence and report writers.
+    entry_point.run_isovar = exchange
+    try:
+        entry_point.main(args)
+        if not called or mode == "extract":
+            raise RuntimeError("Vaxrank did not reach the expected Isovar boundary")
+    except Extracted:
+        if mode != "extract":
+            raise
+    finally:
+        entry_point.run_isovar = original
+
+
+if __name__ == "__main__":
+    mode, folder, expected, sources, metrics, *args = sys.argv[1:]
+    cli(args, mode=mode, folder=Path(folder), expected=expected, sources=sources, metrics=Path(metrics))

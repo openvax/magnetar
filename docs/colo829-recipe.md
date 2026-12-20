@@ -81,7 +81,7 @@ their own threads and CUDA streams.
 ### Overlap ranking with Severus
 
 The GCP recipe enables overlap automatically when the only phase outputs
-ranking needs are `phased.vcf.gz` and its index. Check `phase.plan.json`
+the CPU evidence stage needs are `phased.vcf.gz` and its index. Check `phase.plan.json`
 for the eligible files and consumer. Adding an SV or summary input makes
 ranking wait for the full phase delivery. The same applies to a single
 worker slot, scattered stages, retries or an unrecognized tool.
@@ -111,6 +111,32 @@ The [December 19 timing](colo829-rerun.md#second-run) left more than
 34 minutes between phase completion and somatic delivery. Overlap would
 have saved no time in that run. It helps when somatic and RNA results
 are ready while Severus is still running.
+
+### Extract RNA evidence once
+
+After the verified phase, somatic and RNA inputs arrive, an N2 CPU worker
+prepares the coding and nearby germline VCFs and runs the pinned Vaxrank
+entry point through Isovar. The scoring VM is requested only after the
+CPU result is verified. Both scoring processes replay the complete native
+Isovar results. They separately apply the HLA policies, write reports
+and record their evidence keys. The native CLI still opens the BAM on
+the scoring VM, so this saves the second assembly but still transfers
+the alignment. Model setup takes place on both workers.
+
+This transport is private to a single trusted invocation. It uses
+Python pickle for the complete object graph, including negative evidence,
+read names and phasing. Never load a supplied or cached pickle. The
+driver requires the SHA-256 from the trusted CPU job result to match
+the versioned publication. Each scorer independently checks the file
+against that digest and checks versions, input identity, ordered variants
+and filter settings before decoding. Treat the worker, result channel
+and local driver directory as trusted. The snapshot is limited to 8 GiB
+and goes to temporary storage. A version mismatch stops the benchmark.
+
+An eight-variant COLO829 fixture produced identical Isovar and ranked
+CSVs in both policies with and without reuse. All eight rows and 105
+evidence columns matched. Each ranking contained seven rows and 40
+columns. A complete PacBio run is required to determine elapsed savings.
 
 ## Plan without launching
 
@@ -178,7 +204,7 @@ See the [paired T4 measurements](colo829-rerun.md).
 
 Inspect the individual destination
 manifests for object names, versions, bytes and SHA-256. The three
-alignment handoffs and the early HiPhase copy are temporary. The driver
+alignment handoffs, evidence handoff and early HiPhase copy are temporary. The driver
 tracks each successfully published checkpoint even if ranking waited
 for final delivery. After verification use [explicit cleanup](execution-and-storage.md#release-temporary-publications).
 A hold on `phase` protects its checkpoint. The final callsets and

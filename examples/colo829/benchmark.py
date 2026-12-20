@@ -20,7 +20,7 @@ from runplz import storage
 from runplz.storage import publication
 
 import magnetar
-from examples.colo829 import worker
+from examples.colo829 import evidence, worker
 from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
@@ -51,6 +51,7 @@ MEASURED_PEAK_GIB = {
     ("somatic", "n1-highmem-64", 1, 8): 236.13,
 }
 ALIGN = ("normal", "tumor", "rna")
+TEMP = (*ALIGN, "evidence")
 READS = {role: [role + ".bam", role + ".bam.bai"] for role in ALIGN}
 DEPS = {
     "normal": (),
@@ -59,7 +60,8 @@ DEPS = {
     "germline": ("normal",),
     "somatic": ("normal", "tumor"),
     "phase": ("normal", "tumor", "germline"),
-    "rank": ("somatic", "phase", "rna"),
+    "evidence": ("somatic", "phase", "rna"),
+    "rank": ("evidence", "rna"),
     "verify": ALIGN,
     "probe": (),
 }
@@ -69,6 +71,7 @@ FILES = {
     "germline": ["germline.vcf.gz", "germline.vcf.gz.tbi"],
     "somatic": ["somatic.vcf.gz", "somatic.vcf.gz.tbi"],
     "phase": ["phased.vcf.gz", "phased.vcf.gz.tbi", "sv.vcf.gz", "sv.vcf.gz.tbi", "phase.tsv"],
+    "evidence": ["rna-evidence.bin", "coding.vcf.gz", "coding.vcf.gz.tbi", "germline-context.vcf"],
     "rank": [
         "all-five/ranked.csv",
         "all-five/epitopes.tsv.gz",
@@ -97,6 +100,7 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None):
         "germline": (f"n1-highmem-{deepvariant_t4_cpus or 96}" if accelerator != "L4" else "g2-standard-96", 110),
         "somatic": (gpu, 240 if t4 else 210),
         "phase": (cpu, 110),
+        "evidence": ("n2-standard-64", 100),
         # The two concurrent HLA conditions each use exactly one CUDA device.
         "rank": ("n1-highmem-32" if accelerator != "L4" else "g2-standard-24", 155),
         "probe": (gpu, 25),
@@ -219,7 +223,7 @@ def build(root, roles, args, metadata):
         required = READS[role] if local and role in ALIGN else FILES[role]
         inputs = []
         for parent in deps:
-            if role == "rank" and parent == "phase":
+            if role == "evidence" and parent == "phase":
                 inputs.extend(worker.PHASE_INPUTS)
             else:
                 inputs.extend(READS[parent] if local else FILES[parent])
@@ -243,7 +247,7 @@ def build(root, roles, args, metadata):
                 depends_on=deps,
                 inputs={p: p for p in inputs},
                 outputs={p: p for p in required},
-                temp_outputs=tuple(required) if role in ALIGN else (),
+                temp_outputs=tuple(required) if role in TEMP else (),
                 params=params,
                 command_template=("python", "job.py", role),
             )
@@ -258,7 +262,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship only the package, the checked-in recipe and public fixture data.
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    for name in ("worker.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
+    for name in ("worker.py", "evidence.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
     deps = ["runplz==5.9.0"]
     if stream_reads:
@@ -279,11 +283,11 @@ def handoffs(stages, spec, args):
     plans = plan_handoff(stages, spec.runtime.handoff_root, spec.metadata["run_id"])
     for role, plan in plans.items():
         # Callsets feed downstream stages directly from their retained publication.
-        if role not in ALIGN:
+        if role not in TEMP:
             plan["prefix"] = result_prefix(spec, args, role)
     # Only this worker publishes an immutable subset before the rest of its
     # outputs. A scatter or a retry would need a distinct marker per attempt.
-    needed = plans.get("phase", {}).get("files", {}).get("rank", {})
+    needed = plans.get("phase", {}).get("files", {}).get("evidence", {})
     if (
         spec.runtime.backend == "gcp"
         and spec.runtime.max_workers > 1
@@ -294,7 +298,7 @@ def handoffs(stages, spec, args):
             and not stages[key].get("scatter_by")
             and not stages[key].get("scatter_items")
             and not stages[key].get("retries")
-            for key in ("phase", "rank")
+            for key in ("phase", "evidence")
         )
     ):
         plans["phase"]["checkpoint"] = {
@@ -331,7 +335,7 @@ def bind(folder, spec, stage, args, data, links):
     }
     results = result_prefix(spec, args, role)
     primary = links[role]["prefix"] if role in links else results
-    if role in ALIGN:
+    if role in TEMP:
         rules = storage.RetentionProfile("magnetar", {"default": (primary, 0), "reports": (results, None)})
         names = tuple(stage.outputs.values())
         outputs = [rules.output("default", include=names), rules.output("reports", exclude=names)]
@@ -342,7 +346,7 @@ def bind(folder, spec, stage, args, data, links):
         inputs["reads"] = data[role]
     if role not in ("verify", "probe"):
         inputs["ref"] = data["ref"]
-    if not local and role in ("rna", "rank"):
+    if not local and role in ("rna", "evidence"):
         inputs["gtf"] = data["gtf"]
     config = {
         "role": role,
@@ -356,6 +360,8 @@ def bind(folder, spec, stage, args, data, links):
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
     }
+    if role in ("rank", "evidence"):
+        config["pins"] = evidence.PINS
     if role == "phase" and links.get(role, {}).get("checkpoint"):
         config["phase_checkpoint"] = links[role]["checkpoint"]
     caller = None
@@ -403,7 +409,7 @@ def execute(bindings):
         ):
             raise ValueError(str(plan["worker"]))
         if "phase_checkpoint" in config:
-            plan["checkpoint"] = {"consumer": "rank", "files": list(worker.PHASE_INPUTS)}
+            plan["checkpoint"] = {"consumer": "evidence", "files": list(worker.PHASE_INPUTS)}
         if caller:
             key = (role, stage.params["shape"], caller["partitions"], caller["cpu_threads_per_stream"])
             peak = MEASURED_PEAK_GIB.get(key) if worker.IMAGE == MEASURED_IMAGE else None
@@ -441,8 +447,20 @@ class Delivery(ReceiptHandoff):
         self.metrics = {}
         self.early_phase = {}
 
+    def inputs(self, key, shard):
+        selected = super().inputs(key, shard)
+        if key == "rank":
+            # Only this invocation's successful CPU result can authorize
+            # transport. Never derive the digest from a bucket or a cache.
+            trusted = self.metrics["evidence"]["transport"]
+            item = selected["rna-evidence.bin"]
+            if item["sha256"] != trusted["sha256"] or not item.get("version"):
+                raise ValueError("Unexpected evidence publication")
+            selected["rna-evidence.bin"] = {**item, "transport": trusted}
+        return selected
+
     def try_early_handoff(self, parent, child):
-        if (parent, child) != ("phase", "rank"):
+        if (parent, child) != ("phase", "evidence"):
             return False
         checkpoint = self.plans.get(parent, {}).get("checkpoint")
         if not checkpoint:
@@ -526,7 +544,7 @@ class Delivery(ReceiptHandoff):
                 expected_id = self.plans[key]["checkpoint"]
                 if any(checkpoint[k] != expected_id[k] for k in ("run_id", "attempt_id")):
                     raise ValueError("Unexpected phase checkpoint identity")
-                self.receipts.append({"stage": key, "checkpoint_for": "rank", "receipt": checkpoint})
+                self.receipts.append({"stage": key, "checkpoint_for": "evidence", "receipt": checkpoint})
         if self.metrics[key]["count"] <= 0:
             raise ValueError("No verified records")
         print("VERIFIED", key, self.metrics[key], flush=True)
@@ -571,7 +589,7 @@ def main():
     roles = (
         (*ALIGN, "verify")
         if local
-        else (("probe",) if args.mode == "probe" else (*ALIGN, "germline", "somatic", "phase", "rank"))
+        else (("probe",) if args.mode == "probe" else (*ALIGN, "germline", "somatic", "phase", "evidence", "rank"))
     )
     meta = named_run_metadata("pacbio-" + args.mode, sample="colo829")
     root = args.directory.resolve() / meta["run_id"]
