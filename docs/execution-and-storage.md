@@ -642,3 +642,65 @@ uses GCE for live automatic placement. It limits zone changes to a single
 approved job and compares the rebound plan against the original before
 submission. It never changes cloud accounts or buys a different class of
 service in response to an inventory result.
+
+### Compare the stages in a workflow
+
+To check compatibility against a generated workflow, use a site policy
+in place of the bare list of sites.
+
+```sh
+magnetar inventory policy.json --workflow ./plan > matches.json
+```
+
+For local matches only, set `home` and `sites`. The site describes where
+the stage data resides. Use `provider/region` for regional storage and
+`provider/region/zone` for a zonal disk or scratch location. A remote
+worker requires an explicit policy for that stage. For example, this
+illustrative policy compares the same two-H100 profile in two zones.
+It allows up to 120 GiB in and 10 GiB back at caller-supplied rates.
+
+```json
+{
+  "home": "gcp/us-east1",
+  "sites": [
+    {
+      "scope": {"provider": "gcp", "account": "example", "region": "us-central1",
+                "zones": ["us-central1-a", "us-central1-b"]},
+      "machines": ["a3-highgpu-2g"],
+      "provisioning": "flex_start",
+      "worker_lifetime_seconds": 12600
+    }
+  ],
+  "stages": {
+    "somatic": {
+      "flows": [
+        {"direction": "read", "size": 128849018880},
+        {"direction": "write", "size": 10737418240}
+      ],
+      "routes": [
+        {"source": "gcp/us-east1", "destination": "gcp/us-central1", "usd_per_gib": 0.02},
+        {"source": "gcp/us-central1", "destination": "gcp/us-east1", "usd_per_gib": 0.02}
+      ],
+      "max_bytes": 139586437120,
+      "max_usd": 2.60
+    }
+  }
+}
+```
+
+Add `storage` to a flow when its location differs from `home`. Include all
+input and output locations. Sizes are in bytes. Use the applicable total
+directional rates including network, NAT and retrieval charges. Explicit
+zero means a confirmed free route. Unknown or overlapping prices block
+a remote match. A missing direction requires an explicit zero-byte bound.
+
+Each stage lists matches in order of transfer cost and chargeable bytes,
+with reasons for exclusions. This is a hardware and data movement check.
+It uses the declared stage profile, including CPU, host RAM, GPU count,
+model, per-device VRAM and any pinned shape or compute region. For the
+automatic benchmark the declared shape represents the primary profile.
+Inspect each compiled alternative separately. Unknown GPU attachments
+remain unverified. Provisionable disk space, driver compatibility, quota,
+actual capacity and compute charges still need checking. A saved report
+records what the catalog showed at the time of the query. Running the
+command again obtains a new observation and leaves the workflow unchanged.

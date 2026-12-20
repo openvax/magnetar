@@ -79,6 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     inventory = sub.add_parser("inventory", help="Read approved GCE and EC2 machine catalogs without launching workers.")
     inventory.add_argument("sites", type=Path, help="JSON list of runplz scopes and allowed machines.")
+    inventory.add_argument("--workflow", type=Path, help="Compare an existing workflow directory using a site policy.")
     status = sub.add_parser("status", help="Inspect a generated workflow directory.")
     status.add_argument("--html", action="store_true", help="Write a local status.html timeline.")
     status.add_argument("--stage", help="Show one stage and its decisions, keeping the overall run state.")
@@ -468,7 +469,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .providers import inspect_sites
 
         try:
-            print(json.dumps(inspect_sites(json.loads(args.sites.read_text())), indent=2))
+            config = json.loads(args.sites.read_text())
+            if args.workflow:
+                from .matching import match_workflow
+
+                if not isinstance(config, dict) or set(config) - {"home", "sites", "stages"}:
+                    raise ValueError("Expected home, sites and optional stage policies")
+                spec = load_workflow_spec(args.workflow / "workflow_spec.json")
+                catalogs = inspect_sites(config["sites"])
+                matches = match_workflow(spec, catalogs, home=config["home"], stages=config.get("stages"))
+                print(json.dumps({"catalogs": catalogs, "stages": matches}, indent=2))
+            else:
+                print(json.dumps(inspect_sites(config), indent=2))
             return 0
         except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as exc:
             print(f"magnetar inventory: {exc}", file=sys.stderr)

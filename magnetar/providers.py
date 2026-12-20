@@ -111,6 +111,8 @@ def inspect_sites(sites):
         if not isinstance(machines, list) or not machines or not all(isinstance(m, str) for m in machines):
             raise ValueError("Expected a list of machine types")
         lifetime = site.get("worker_lifetime_seconds")
+        if model != "flex_start" and lifetime is not None:
+            raise ValueError("Only specify worker_lifetime_seconds for Flex-start advice")
         if model == "flex_start" and (
             scope.provider != "gcp" or type(lifetime) is not int or not 600 <= lifetime <= 604800
         ):
@@ -126,5 +128,6 @@ def inspect_sites(sites):
             row = rows.get((c["machine"], c["zone"]))
             if row and signal:
                 row["forecast"] = signal
+        catalog.update(provisioning=model, worker_lifetime_seconds=lifetime)
         result.append(catalog)
     return result
