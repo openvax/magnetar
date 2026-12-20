@@ -9,15 +9,17 @@ import hashlib
 import itertools
 import json
 import os
+import queue
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -29,6 +31,14 @@ IMAGE_DIGEST = "sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb573
 ALLELES = "HLA-A*01:01,HLA-B*08:01,HLA-B*40:02,HLA-C*03:04,HLA-C*07:06"
 PEPTIDES = ("AELLLLHGGAQL", "AEAATLYGI", "FIDSEPALV", "AELLLLHGGA", "LLESGGREDLTY")
 BASE = Path(__file__).resolve().parent
+
+
+def emit_telemetry(kind, task, *, observed=None, requested=None, reason=None):
+    """Best-effort live runplz 5.13+ worker telemetry emission."""
+    with suppress(Exception):
+        from runplz import telemetry
+
+        telemetry.emit(kind, task, observed=observed, requested=requested, reason=reason)
 
 
 def run(*argv, **options):
@@ -61,6 +71,14 @@ def checked_fetch(item, target):
 
 
 def reference(inputs, tiny):
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    if not tiny and prebaked:
+        baked_fa = Path(prebaked) / "ref.fa"
+        baked_fai = Path(prebaked) / "ref.fa.fai"
+        if baked_fa.is_file() and baked_fai.is_file():
+            os.symlink(baked_fa, "ref.fa")
+            os.symlink(baked_fai, "ref.fa.fai")
+            return
     checked_fetch(inputs["ref"], "source.fa")
     if tiny:
         Path("source.fa").rename("ref.fa")
@@ -204,26 +222,56 @@ def align(role, out, cpus, tiny, stream=None):
     sample = "COLO829BL" if role == "normal" else "COLO829"
     group = "COLO829_RNA" if role == "rna" else sample
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
-    pieces = 2 if tiny else min(8, max(1, cpus // 12))
-    threads = max(1, cpus // pieces - 3)
+    pieces = 2 if tiny else min(12, max(1, cpus // 12))
+    threads = max(1, cpus // pieces - 2)
     rna = role == "rna"
     preset = "splice:hq" if rna else "map-hifi"
-    run("minimap2", "-t", min(48, cpus), "-x", preset, "-d", "ref.mmi", "ref.fa")
-    # A bounded byte stream to each minimap2 subprocess. Drain and check every pipeline.
+    minimap2_bin = os.environ.get("MAGNETAR_MINIMAP2_BIN", "minimap2")
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    baked_mmi = Path(prebaked) / f"ref.{preset.replace(':', '-')}.mmi" if (prebaked and not tiny) else None
+    if baked_mmi and baked_mmi.is_file():
+        os.symlink(baked_mmi, "ref.mmi")
+    else:
+        run(minimap2_bin, "-t", min(48, cpus), "-x", preset, "-d", "ref.mmi", "ref.fa")
+    # Asynchronous bounded per-partition byte queues prevent a slow minimap2
+    # worker from stalling the shared FASTQ demuxer across the other pipelines.
     options = "-uf -G 500k -K 500M" if rna else "-r 500,500 -z 400,50 -K 1G"
     if rna and not tiny:
         options += " --junc-bed junctions.bed"
     children = []
+    queues = [queue.Queue(maxsize=16) for _ in range(pieces)]
+    writer_errors: list[BaseException] = []
+
+    def feed_child(index, child):
+        q = queues[index]
+        try:
+            assert child.stdin is not None
+            while True:
+                chunk = q.get()
+                if chunk is None:
+                    break
+                child.stdin.write(chunk)
+            child.stdin.close()
+        except OSError as exc:
+            writer_errors.append(exc)
+            with suppress(OSError):
+                if child.stdin:
+                    child.stdin.close()
+
+    feeders: list[threading.Thread] = []
     try:
         for i in range(pieces):
             command = (
-                f"minimap2 -y -Y --MD --eqx --secondary=no {options} -t {threads} "
+                f"{minimap2_bin} -y -Y --MD --eqx --secondary=no {options} -t {threads} "
                 f'-ax {preset} -R "$1" ref.mmi - | samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -'
             )
-            children.append(
-                subprocess.Popen(["bash", "-euo", "pipefail", "-c", command, "align", rg], stdin=subprocess.PIPE)
-            )
+            child = subprocess.Popen(["bash", "-euo", "pipefail", "-c", command, "align", rg], stdin=subprocess.PIPE)
+            children.append(child)
+            t = threading.Thread(target=feed_child, args=(i, child), daemon=True)
+            t.start()
+            feeders.append(t)
         reads = "-" if stream else "input.bam"
+        batch_records = 1 if tiny else 500
         with (
             ThreadPoolExecutor(max_workers=1) as writer,
             subprocess.Popen(
@@ -232,36 +280,64 @@ def align(role, out, cpus, tiny, stream=None):
                     "-euo",
                     "pipefail",
                     "-c",
-                    f"samtools reset -@ 4 -O bam,level=0 --no-PG {reads} | samtools fastq -@ 4 -T MM,ML,Mm,Ml -",
+                    f"samtools reset -@ 6 -O bam,level=0 --no-PG {reads} | samtools fastq -@ 6 -T MM,ML,Mm,Ml -",
                 ],
                 stdin=subprocess.PIPE if stream else None,
                 stdout=subprocess.PIPE,
+                bufsize=1 << 20,
             ) as source,
         ):
+            assert source.stdout is not None
             feeding = writer.submit(pump_reads, stream, source.stdin) if stream else None
             count = 0
-            for name in source.stdout:
-                batch = [name, source.stdout.readline(), source.stdout.readline(), source.stdout.readline()]
-                if not name.startswith(b"@") or not batch[-1]:
+            buf = bytearray()
+            part_idx = 0
+            in_batch = 0
+            readline = source.stdout.readline
+            while True:
+                name = readline()
+                if not name:
+                    break
+                seq = readline()
+                plus = readline()
+                qual = readline()
+                if not name.startswith(b"@") or not qual:
                     raise ValueError("Partial FASTQ record")
-                children[(count // (1 if tiny else 500)) % pieces].stdin.writelines(batch)
+                buf.extend(name)
+                buf.extend(seq)
+                buf.extend(plus)
+                buf.extend(qual)
                 count += 1
+                in_batch += 1
+                if in_batch >= batch_records:
+                    queues[part_idx].put(bytes(buf))
+                    buf.clear()
+                    in_batch = 0
+                    part_idx = (part_idx + 1) % pieces
+            if buf:
+                queues[part_idx].put(bytes(buf))
+                buf.clear()
             if feeding:
                 feeding.result()
             if not count or source.wait():
                 raise RuntimeError("Read reset or conversion failed")
     finally:
-        for child in children:
-            if child.stdin:
-                child.stdin.close()
+        for q in queues:
+            q.put(None)
+        for t in feeders:
+            t.join()
         codes = [child.wait() for child in children]
+    if writer_errors:
+        raise writer_errors[0]
     if any(codes):
         raise RuntimeError(f"One or more alignment partitions failed {codes}")
     bam = out / (role + ".bam")
     run("samtools", "merge", "-@", min(cpus, 32), "-l", 1, "-o", bam, *[f"part{i}.bam" for i in range(pieces)])
     run("samtools", "index", "-@", min(cpus, 32), bam)
-    run("samtools", "quickcheck", "-v", bam)
-    primary = int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 16)), "-c", "-F", "0x900", bam]))
+    _, primary = parallel(
+        lambda: run("samtools", "quickcheck", "-v", bam),
+        lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 16)), "-c", "-F", "0x900", bam])),
+    )
     if count != primary:
         raise ValueError("Alignment lost primary reads")
     return count
@@ -363,12 +439,13 @@ def cpu_threads_per_stream(n):
 def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=None, cpus=None):
     """Use the same memory and GPU allocation at plan time and on the worker."""
     dual_h100 = tool == "deepsomatic" and gpu == "H100" and n == 2
-    if (not dual_h100 and n not in (4, 8)) or max_partitions not in (2, 4):
+    g4_shape = gpu in ("G4", "RTX PRO 6000") and n in (1, 2, 4)
+    if (not dual_h100 and not g4_shape and n not in (4, 8)) or max_partitions not in (2, 4):
         raise ValueError("Unsupported COLO829 caller shape or partition count")
     limit = caller_memory_gib(tool, host_gib)
     partitions = streams = 1
     threads = cpu_threads_per_stream(n)
-    if tool == "deepsomatic" and gpu in ("A100", "H100"):
+    if tool == "deepsomatic" and gpu in ("A100", "H100", "G4", "RTX PRO 6000"):
         # Keep one native caller. Extra streams multiply host-side buffers.
         # Bound CPU and RAM separately for each tested machine layout.
         if gpu == "A100":
@@ -379,12 +456,25 @@ def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=
             if not cpus or cpus < 52 or host_gib < 468:
                 raise ValueError("Two H100s require at least 52 CPUs and 468 GiB RAM")
             streams, threads, limit = 2, 10, 384
+        elif gpu in ("G4", "RTX PRO 6000"):
+            if not cpus or cpus < 48 * n or host_gib < 180 * n:
+                raise ValueError("G4 profile requires at least 48 Turin vCPUs and 180 GiB RAM per GPU")
+            streams = 2
+            threads = min(16, max(8, (cpus - 8) // (n * streams)))
+            limit = min(560, host_gib - HOST_RESERVE_GIB)
         else:
             if n != 8 or not cpus or cpus < 208 or host_gib < 1872:
                 raise ValueError("H100 profile requires the full eight-device A3 allocation")
             streams, threads, limit = 2, 8, 1024
     if tool == "deepvariant":
-        partitions = min(max_partitions, 4 if limit >= DEEPVARIANT_BUDGET_GIB[4] else 2)
+        if gpu in ("G4", "RTX PRO 6000"):
+            if not cpus or cpus < 48 * n:
+                raise ValueError("G4 DeepVariant requires at least 48 vCPUs per GPU")
+            partitions = min(max_partitions, n)
+            streams = 2
+            threads = min(12, max(6, (cpus - 8) // (n * streams)))
+        else:
+            partitions = min(max_partitions, 4 if limit >= DEEPVARIANT_BUDGET_GIB[4] else 2)
     return {
         "tool": tool,
         "host_gib": host_gib,
@@ -396,11 +486,13 @@ def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=
         "streams_per_gpu": streams,
         "producer_threads": threads * streams * n,
         "gpu_model": gpu,
-        "budget_gib": DEEPVARIANT_BUDGET_GIB[partitions] if tool == "deepvariant" else limit,
+        "budget_gib": DEEPVARIANT_BUDGET_GIB.get(partitions, limit) if tool == "deepvariant" else limit,
     }
 
 
-def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS, gpu=None, cpus=None):
+def pbrun(
+    tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS, gpu=None, cpus=None, interval_bed=None,
+):
     if host_gib is None and (gpu is not None or (tool == "deepvariant" and not tiny)):
         raise ValueError("Missing COLO829 DeepVariant or DeepSomatic worker shape")
     plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus) if host_gib is not None else None
@@ -424,8 +516,11 @@ def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTI
             cmd += ["--run-partition", "--gpu-num-per-partition", str(plan["gpus_per_partition"])]
     elif tool == "deepsomatic":
         cmd += ["--in-tumor-bam", "tumor.bam", "--in-normal-bam", "normal.bam", "--out-variants", "somatic.vcf.gz"]
-        for chrom in ["1"] if tiny else [*range(1, 23), "X", "Y"]:
-            cmd.extend(["-L", f"chr{chrom}"])
+        if interval_bed is not None:
+            cmd.extend(["-L", str(interval_bed)])
+        else:
+            for chrom in ["1"] if tiny else [*range(1, 23), "X", "Y"]:
+                cmd.extend(["-L", f"chr{chrom}"])
     else:
         raise ValueError(tool)
     return cmd
@@ -515,10 +610,12 @@ def somatic_fingerprint(vcf, count):
     return {"count": seen, "records_sha256": records.hexdigest(), "alleles_sha256": alleles.hexdigest()}
 
 
-def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus):
+def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus, interval_bed=None):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
     plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus)
-    cmd = pbrun(tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions, gpu=gpu, cpus=cpus)
+    cmd = pbrun(
+        tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions, gpu=gpu, cpus=cpus, interval_bed=interval_bed,
+    )
     limit = plan["container_gib"]
     docker = [
         "sudo",
@@ -537,12 +634,15 @@ def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus):
     ]
     (out / (tool + ".argv.json")).write_text(json.dumps(cmd))
     (out / "caller-limits.json").write_text(json.dumps(plan))
+    emit_telemetry("admit", role, requested={"cpu": cpus, "ram_bytes": limit << 30})
     start = time.monotonic()
     run_caller(docker + cmd, out)
     elapsed = time.monotonic() - start
+    emit_telemetry("release", role)
     (out / "caller-timing.json").write_text(json.dumps({"elapsed_s": elapsed, "plan": plan}))
-    vcf = out / f"{role}.vcf.gz"
-    opts = ["-f", "PASS"] if role == "somatic" else []
+    out_name = "somatic.vcf.gz" if role in ("somatic", "somatic_shard") else f"{role}.vcf.gz"
+    vcf = out / out_name
+    opts = ["-f", "PASS"] if role in ("somatic", "somatic_shard") else []
     run(
         "bcftools",
         "view",
@@ -552,7 +652,7 @@ def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus):
         "-Oz",
         "-o",
         vcf,
-        "somatic.vcf.gz" if role == "somatic" else "germline.vcf",
+        "somatic.vcf.gz" if role in ("somatic", "somatic_shard") else "germline.vcf",
     )
     run("tabix", "-p", "vcf", vcf)
     count = int(subprocess.check_output(["bcftools", "index", "-n", vcf]))
@@ -561,6 +661,23 @@ def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus):
         (out / "somatic-fingerprint.json").write_text(json.dumps(fingerprint))
         # Force an indexed lookup in addition to the full sequential scan.
         run("bcftools", "view", "-r", "chr1", "-H", vcf, stdout=subprocess.DEVNULL)
+    return count
+
+
+def gather_somatic_shards(shard_vcfs, out, cpus):
+    """Concatenate disjoint sub-chromosome DeepSomatic VCFs in canonical coordinate order."""
+    if not shard_vcfs:
+        raise ValueError("No somatic shard VCFs to gather")
+    vcf = out / "somatic.vcf.gz"
+    threads = min(max(1, cpus), 8)
+    run("bcftools", "concat", "--threads", threads, "-a", "-Oz", "-o", "merged.vcf.gz", *shard_vcfs)
+    run("bcftools", "sort", "-Oz", "-o", "sorted.vcf.gz", "merged.vcf.gz")
+    run("bcftools", "view", "--threads", threads, "-f", "PASS", "-Oz", "-o", vcf, "sorted.vcf.gz")
+    run("tabix", "-p", "vcf", vcf)
+    count = int(subprocess.check_output(["bcftools", "index", "-n", vcf]))
+    fingerprint = somatic_fingerprint(vcf, count)
+    (out / "somatic-fingerprint.json").write_text(json.dumps(fingerprint))
+    run("bcftools", "view", "-r", "chr1", "-H", vcf, stdout=subprocess.DEVNULL)
     return count
 
 
@@ -595,12 +712,14 @@ def publish_phase(out, checkpoint):
 
 def phase(out, cpus, checkpoint=None):
     phased = out / "phased.vcf.gz"
+    io_threads = 32 if cpus >= 64 else 16
+    emit_telemetry("admit", "hiphase", requested={"cpu": cpus})
     run(
         "hiphase",
         "--threads",
-        cpus - 16,
+        max(1, cpus - io_threads),
         "--io-threads",
-        16,
+        io_threads,
         "--ignore-read-groups",
         "--reference",
         "ref.fa",
@@ -619,11 +738,15 @@ def phase(out, cpus, checkpoint=None):
         "--summary-file",
         out / "phase.tsv",
     )
+    emit_telemetry("release", "hiphase")
+    idx_tasks = []
     for path in ("normal.ht.bam", "tumor.ht.bam"):
         if not Path(path + ".bai").exists():
-            run("samtools", "index", "-@", 16, path)
+            idx_tasks.append(lambda p=path: run("samtools", "index", "-@", min(32, max(8, cpus // 4)), p))
     if not Path(str(phased) + ".tbi").exists():
-        run("tabix", "-p", "vcf", phased)
+        idx_tasks.append(lambda: run("tabix", "-p", "vcf", phased))
+    if idx_tasks:
+        parallel(*idx_tasks)
     if checkpoint:
         if not int(subprocess.check_output(["bcftools", "index", "-n", phased])):
             raise ValueError("Empty phased callset")
@@ -864,6 +987,87 @@ def rank(out, config, bindings):
     return audit["all-five/ranked.csv"]["rows"]
 
 
+def rank_unified(out, config, bindings):
+    """Single-worker RNA extraction + all-five scoring + zero-inference unc-loh replay."""
+    from magnetar.sleuth import run_holistic_sleuth
+
+    emit_telemetry("admit", "rank_unified", requested={"cpu": config["cpus"]})
+    filter_for_evidence(out)
+    coding = out / "coding.vcf.gz"
+    context = out / "germline-context.vcf"
+    isovar_workers = min(16, max(1, config["cpus"] // 2))
+
+    vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
+    all_five = out / "all-five"
+    all_five.mkdir()
+    all_five_args = [
+        *vaxrank_cmd,
+        *rna_args(coding, context),
+        "--num-workers", str(isovar_workers),
+        "--output-dir", all_five,
+        "--output-patient-id", "COLO829",
+        "--output-csv", all_five / "ranked.csv",
+        "--output-isovar-csv", all_five / "isovar.csv",
+        "--output-tumor-board-dossier", all_five / "dossier.json",
+        "--output-epitopes", all_five / "epitopes.tsv.gz",
+        "--output-antigens", all_five / "antigens.json",
+        "--output-neoepitope-report", all_five / "neoepitopes.csv.gz",
+        "--output-passing-variants-csv", all_five / "passing.csv",
+        "--output-ascii-report", all_five / "report.txt",
+        "--output-json-file", all_five / "report.json",
+        "--force-overwrite",
+    ]
+    run(*all_five_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+
+    # Replay unc-loh directly from the verified all-five epitope predictions (~15s vs ~20m).
+    unc_loh = out / "unc-loh"
+    unc_loh.mkdir()
+    replay_args = [
+        *vaxrank_cmd,
+        "--external-input", all_five / "epitopes.tsv.gz",
+        "--external-policy", "keep",
+        "--mhc-loh-alleles", "HLA-B*08:01,HLA-C*07:06",
+        "--genome", "GRCh38",
+        "--output-dir", unc_loh,
+        "--output-patient-id", "COLO829_UNC_LOH",
+        "--output-csv", unc_loh / "ranked.csv",
+        "--output-tumor-board-dossier", unc_loh / "dossier.json",
+        "--no-output-epitopes",
+        "--force-overwrite",
+    ]
+    run(*replay_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+    shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
+
+    audit = {}
+    for name in (
+        "all-five/ranked.csv",
+        "all-five/isovar.csv",
+        "all-five/epitopes.tsv.gz",
+        "unc-loh/ranked.csv",
+        "unc-loh/isovar.csv",
+    ):
+        table = out / name
+        if name.endswith(".tsv.gz"):
+            with gzip.open(table, "rt", newline="") as handle:
+                audit["all-five/epitopes.tsv"] = audit_table(handle, "epitopes.tsv")
+        else:
+            with table.open(newline="") as handle:
+                audit[name] = audit_table(handle, table.name)
+    for stage in ("early", "final"):
+        result = run_holistic_sleuth(
+            sample="COLO829",
+            annotated_cancer_type="SKCM",
+            specimen_type="cell_line",
+            gene_expression_tsv="expression.tsv",
+            output_dir=out / stage,
+            assay_somatic_vcfs={"pacbio": coding} if stage == "final" else None,
+        )
+        audit[stage] = result.verdict
+    (out / "audit.json").write_text(json.dumps(audit, indent=2))
+    emit_telemetry("release", "rank_unified")
+    return audit["all-five/ranked.csv"]["rows"]
+
+
 def verify(out):
     names = []
     for role in ("tumor", "normal", "rna"):
@@ -959,8 +1163,11 @@ def execute(config, bindings):
             if "gtf" in inputs and role != "probe":
                 tasks["annotation"] = Task(lambda _: checked_fetch(inputs["gtf"], "genes.gtf"), 1, 2, 2, 1)
             if n:
-                tasks["gpu-setup"] = Task(lambda _: prepare_gpu(out, n, role != "rank" and IMAGE, config["gpu"]), 4, 8, 60, 1, priority=2)
-            if role in ("rank", "evidence"):
+                tasks["gpu-setup"] = Task(
+                    lambda _: prepare_gpu(out, n, role not in ("rank", "rank_unified") and IMAGE, config["gpu"]),
+                    4, 8, 60, 1, priority=2,
+                )
+            if role in ("rank", "evidence", "rank_unified") and not config.get("native_prebaked"):
                 tasks["models"] = Task(lambda _: prepare_rank(out, config), 6, 28, 80, 2, priority=2)
             if tiny:
                 for task in tasks.values():
@@ -971,7 +1178,9 @@ def execute(config, bindings):
             if role in ("normal", "tumor", "rna"):
                 genes = annotation() if role == "rna" and not tiny else {}
                 record["stream_reads"] = bool(stream)
+                emit_telemetry("admit", f"align_{role}", requested={"cpu": cpus})
                 count = align(role, out, cpus, tiny, stream)
+                emit_telemetry("release", f"align_{role}")
                 if not tiny:
                     with (out / f"{role}.qc.txt").open("w") as handle:
                         run("cramino", "-t", 12, out / f"{role}.bam", stdout=handle)
@@ -990,18 +1199,32 @@ def execute(config, bindings):
                 count = verify(out)
             elif role == "phase":
                 count = phase(out, cpus, config.get("phase_checkpoint"))
-            elif role in ("germline", "somatic"):
+            elif role in ("germline", "somatic", "somatic_shard"):
+                interval_bed = None
+                if role == "somatic_shard":
+                    regions = config.get("shard_regions") or []
+                    if not regions:
+                        raise ValueError("somatic_shard requires non-empty shard_regions")
+                    interval_bed = Path("shard.bed")
+                    interval_bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
                 count = call(
-                    role, n, out, tiny, config["host_gib"], config["max_partitions"], gpu=config["gpu"], cpus=cpus,
+                    role, n, out, tiny, config["host_gib"], config["max_partitions"],
+                    gpu=config["gpu"], cpus=cpus, interval_bed=interval_bed,
                 )
                 record["caller_s"] = json.loads((out / "caller-timing.json").read_text())["elapsed_s"]
                 if role == "somatic":
                     record["fingerprint"] = json.loads((out / "somatic-fingerprint.json").read_text())
+            elif role == "somatic_gather":
+                shard_vcfs = sorted(str(p) for p in Path.cwd().glob("*.vcf.gz"))
+                count = gather_somatic_shards(shard_vcfs, out, cpus)
+                record["fingerprint"] = json.loads((out / "somatic-fingerprint.json").read_text())
             elif role == "evidence":
                 record["transport"] = extract(out, config, bindings)
                 count = record["transport"]["count"]
             elif role == "rank":
                 count = rank(out, config, bindings)
+            elif role == "rank_unified":
+                count = rank_unified(out, config, bindings)
             else:
                 raise ValueError("Unknown benchmark role")
             if not count:

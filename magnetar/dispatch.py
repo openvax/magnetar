@@ -105,11 +105,15 @@ class GcpQuota:
 
 
 class PlacementTrace:
-    """Poll local runplz snapshots. Keep provider time and omit arguments, IDs and raw errors."""
+    """Poll local runplz snapshots and live worker telemetry (runplz 5.13+).
+
+    Keep provider time and omit arguments, IDs and raw errors.
+    """
 
     def __init__(self, decide, stages):
         self.decide = decide
         self.cursors = {}
+        self.obs_cursors = {}
         self.ordinals = {
             k: {s: i for i, s in enumerate(v.get("scatter_items") or (), 1)} for k, v in stages.items()
         }
@@ -118,22 +122,82 @@ class PlacementTrace:
         import time
         from contextlib import suppress
 
-        if not self.decide or not callable(getattr(handle, "events", None)):
+        if not self.decide:
             return
+        now = time.monotonic()
         cursor = self.cursors.setdefault(id(handle), [0, 0.0])
-        if not final and time.monotonic() < cursor[1]:
+        if not final and now < cursor[1]:
             return
-        cursor[1] = time.monotonic() + 1
+        cursor[1] = now + 1
         # Monitoring must never replay a job, hide its failure or prevent cleanup.
-        with suppress(Exception):
-            events = handle.events(redact=True)
-            while cursor[0] < len(events):
-                i = cursor[0]
-                cursor[0] += 1
-                with suppress(Exception):
-                    self.transition(key, shard, events[i], events[i - 1] if i else {})
+        if callable(getattr(handle, "events", None)):
+            with suppress(Exception):
+                events = handle.events(redact=True)
+                while cursor[0] < len(events):
+                    i = cursor[0]
+                    cursor[0] += 1
+                    with suppress(Exception):
+                        self.transition(key, shard, events[i], events[i - 1] if i else {})
+        if callable(getattr(handle, "observations", None)):
+            with suppress(Exception):
+                obs_cursor = self.obs_cursors.get(id(handle), 0)
+                batch = handle.observations(obs_cursor)
+                if isinstance(batch, dict) and batch.get("status") in ("active", "finished"):
+                    for row in batch.get("events", ()):
+                        with suppress(Exception):
+                            self.observation(key, shard, row)
+                    if isinstance(batch.get("cursor"), int) and batch["cursor"] >= obs_cursor:
+                        self.obs_cursors[id(handle)] = batch["cursor"]
         if final:
             self.cursors.pop(id(handle), None)
+            self.obs_cursors.pop(id(handle), None)
+
+    def observation(self, key, shard, row):
+        import re
+        from datetime import UTC, datetime
+
+        kind = row.get("kind")
+        stamp = row.get("observed_at")
+        if type(stamp) not in (int, float) or not 0 < stamp < 253402300799:
+            return
+        fields = {"at": datetime.fromtimestamp(stamp, UTC).isoformat()}
+        if shard is not None:
+            fields["shard"] = self.ordinals[key][shard]
+        if kind == "publication":
+            uploaded = row.get("uploaded_bytes")
+            upload_s = row.get("upload_seconds")
+            if type(uploaded) in (int, float) and uploaded >= 0:
+                fields["uploaded_bytes"] = int(uploaded)
+            if type(upload_s) in (int, float) and upload_s >= 0:
+                fields["elapsed_s"] = round(float(upload_s), 3)
+            retries = row.get("retries")
+            if type(retries) is int and retries >= 0:
+                fields["retries"] = retries
+            self.decide(key, "publication", "live upload progress", **fields)
+            return
+        task = row.get("task")
+        if not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,47}", task):
+            return
+        action = {
+            "admit": "task started",
+            "wait": "task waiting",
+            "release": "task released",
+            "sample": "telemetry",
+        }.get(kind)
+        if not action:
+            return
+        reason = row.get("reason")
+        detail = f"{task} ({reason})" if reason and reason != "unknown" else task
+        observed = row.get("observed") or {}
+        if type(observed.get("cpu_percent")) in (int, float) and 0 <= observed["cpu_percent"] <= 10000:
+            fields["cpu_percent"] = round(float(observed["cpu_percent"]), 1)
+        if type(observed.get("gpu_percent")) in (int, float) and 0 <= observed["gpu_percent"] <= 100:
+            fields["gpu_percent"] = round(float(observed["gpu_percent"]), 1)
+        if type(observed.get("ram_bytes")) in (int, float) and observed["ram_bytes"] >= 0:
+            fields["ram_gib"] = round(float(observed["ram_bytes"]) / (1 << 30), 2)
+        if type(observed.get("vram_bytes")) in (int, float) and observed["vram_bytes"] >= 0:
+            fields["vram"] = round(float(observed["vram_bytes"]) / (1 << 30), 2)
+        self.decide(key, action, detail, **fields)
 
     def transition(self, key, shard, row, prev):
         import re

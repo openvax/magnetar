@@ -27,6 +27,7 @@ from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
 from magnetar.locality import Flow, Locality, Route, Site
 from magnetar.manifest import load_patient_manifest
+from magnetar.matching import capability_rank_key, plan_dag_locality
 from magnetar.operations import worker_decision
 from magnetar.placement import PlacementPool
 from magnetar.preflight import run_preflight_checks
@@ -36,6 +37,7 @@ HERE = Path(__file__).resolve().parent
 # CPU, host memory, GPU model, GPU count, hourly USD before disk.
 SHAPES = {
     "c3-standard-176": (176, 704, None, 0, 8.88),
+    "c3-standard-176-lssd": (176, 704, None, 0, 10.20),
     # Include the four attached T4s ($0.35 per GPU-hour).
     "n1-highmem-32": (32, 208, "T4", 2, 2.60),
     "n1-highmem-64": (64, 416, "T4", 4, 5.19),
@@ -45,6 +47,9 @@ SHAPES = {
     "a2-highgpu-4g": (48, 340, "A100", 4, 14.70),
     "g2-standard-96": (96, 384, "L4", 8, 8.01),
     "g2-standard-24": (24, 96, "L4", 2, 2.01),
+    # RTX PRO 6000 Blackwell (48 Turin vCPUs/GPU, Parabricks 4.6 SM120 supported).
+    "g4-standard-96": (96, 360, "G4", 2, 7.80),
+    "g4-standard-192": (192, 720, "G4", 4, 15.60),
 }
 # Highest observed COLO829 cgroup memory.peak (GiB) for this release,
 # stage, machine, process count and CPU threads per GPU stream.
@@ -117,18 +122,30 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None):
         return primary
     # No VM reuse, job retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
     cpu = "c3-standard-176"
-    gpu = {"H100": "a3-highgpu-2g", "A100": "a2-highgpu-4g", "L4": "g2-standard-96", "T4": "n1-highmem-64"}[accelerator]
+    gpu = {
+        "H100": "a3-highgpu-2g",
+        "G4": "g4-standard-192",
+        "A100": "a2-highgpu-4g",
+        "L4": "g2-standard-96",
+        "T4": "n1-highmem-64",
+    }[accelerator]
     t4 = accelerator == "T4"
     return {
         "normal": (cpu, 115),
         "tumor": (cpu, 115),
         "rna": ("n2-standard-64", 155),
-        "germline": (f"n1-highmem-{deepvariant_t4_cpus or 96}" if accelerator != "L4" else "g2-standard-96", 110),
+        "germline": (
+            "g4-standard-96"
+            if accelerator == "G4"
+            else (f"n1-highmem-{deepvariant_t4_cpus or 96}" if accelerator != "L4" else "g2-standard-96"),
+            110,
+        ),
         "somatic": (gpu, 240 if t4 else 210),
         "phase": (cpu, 110),
         "evidence": ("n2-standard-64", 100),
         # The two concurrent HLA conditions each use exactly one CUDA device.
-        "rank": ("n1-highmem-32" if accelerator != "L4" else "g2-standard-24", 155),
+        "rank": ("n1-highmem-32" if accelerator not in ("L4", "G4") else "g2-standard-24", 155),
+        "rank_unified": ("g2-standard-24", 60),
         "probe": (gpu, 25),
         "verify": ("n2-standard-64", 15),
     }
@@ -306,9 +323,9 @@ def prepare_code(folder, stream_reads=False):
     # Ship only the package, the checked-in recipe and public fixture data.
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    for name in ("worker.py", "evidence.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
+    for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.10.0"]
+    deps = ["runplz==5.14.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -316,6 +333,92 @@ def prepare_code(folder, stream_reads=False):
         '[project]\nname="magnetar-benchmark"\nversion="0.1"\nrequires-python=">=3.11"\n'
         f'dependencies={json.dumps(deps)}\n[tool.setuptools.packages.find]\ninclude=["magnetar*"]\n'
     )
+
+
+def plan_colo829_locality(
+    spec,
+    data,
+    *,
+    home_region="us-east1",
+    remote_region="us-central1",
+    rate_usd_per_gib=0.02,
+    max_usd=5.32,
+):
+    """Compare local alignment + remote BAM transfer vs. streaming raw DNA to a GPU-rich region."""
+    home = f"gcp/{home_region}"
+    remote = f"gcp/{remote_region}"
+    routes = (
+        Route(Site("gcp", home_region), Site("gcp", remote_region), rate_usd_per_gib),
+        Route(Site("gcp", remote_region), Site("gcp", home_region), rate_usd_per_gib),
+    )
+    stage_ids = {s.stage_id for s in spec.stages}
+    # Somatic targets GPU-rich region; DNA alignments + germline + phase can colocate with it.
+    candidates = {}
+    for sid in stage_ids:
+        if sid == "somatic":
+            candidates[sid] = (remote,)
+        elif sid in ("normal", "tumor", "germline", "phase"):
+            candidates[sid] = (home, remote)
+        else:
+            candidates[sid] = (home,)
+    normal_raw = int(data.get("normal", {}).get("size", 58 << 30))
+    tumor_raw = int(data.get("tumor", {}).get("size", 55 << 30))
+    ref_size = int(data.get("ref", {}).get("size", 3 << 30))
+    # Aligned HiFi BAMs are ~1.15x raw uBAM size; VCFs are <300 MiB.
+    normal_bam = int(normal_raw * 1.15)
+    tumor_bam = int(tumor_raw * 1.15)
+    vcf_bytes = 300 << 20
+    external_reads = {
+        sid: size
+        for sid, size in (
+            ("normal", normal_raw + ref_size),
+            ("tumor", tumor_raw + ref_size),
+            ("germline", ref_size),
+            ("somatic", ref_size),
+            ("phase", ref_size),
+        )
+        if sid in stage_ids
+    }
+    edge_bytes = {
+        edge: size
+        for edge, size in (
+            (("normal", "germline"), normal_bam),
+            (("normal", "somatic"), normal_bam),
+            (("tumor", "somatic"), tumor_bam),
+            (("normal", "phase"), normal_bam),
+            (("tumor", "phase"), tumor_bam),
+            (("germline", "phase"), vcf_bytes),
+            (("somatic", "evidence"), vcf_bytes),
+            (("phase", "evidence"), vcf_bytes),
+            (("somatic", "rank_unified"), vcf_bytes),
+            (("phase", "rank_unified"), vcf_bytes),
+        )
+        if edge[0] in stage_ids and edge[1] in stage_ids
+    }
+    final_writes = {
+        sid: vcf_bytes for sid in ("germline", "somatic", "phase") if sid in stage_ids
+    }
+    return plan_dag_locality(
+        spec,
+        home=home,
+        candidate_regions=candidates,
+        external_reads=external_reads,
+        edge_bytes=edge_bytes,
+        final_writes=final_writes,
+        routes=routes,
+        max_usd=max_usd,
+    )
+
+
+def check_gcs_soft_delete(bucket_uri: str) -> int:
+    """Return GCS bucket soft-delete retention in seconds (0 = safe for parallel composite uploads)."""
+    bucket = bucket_uri.split("/")[2]
+    raw = subprocess.check_output(
+        ["gcloud", "storage", "buckets", "describe", "gs://" + bucket, "--format=value(softDeletePolicy.retentionDurationSeconds)"],
+        text=True,
+        timeout=30,
+    ).strip()
+    return int(raw) if raw.isdigit() else 0
 
 
 def result_prefix(spec, args, role):
@@ -381,8 +484,14 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
             request[key] = max(request[key], getattr(variant.resources, key))
     path = folder.parent / f"{role}.placements.jsonl"
     discover = args.mode in ("probe", "full")
+    fast_profile = getattr(args, "pipeline_profile", "legacy") == "fast"
+    rank_key = (
+        (lambda candidate, _plan: capability_rank_key(candidate, bottleneck="cpu_bound"))
+        if fast_profile and role in ("somatic", "probe")
+        else None
+    )
     if "H100" not in options:
-        return PlacementPool(choices, path, discover=discover)
+        return PlacementPool(choices, path, discover=discover, rank_key=rank_key)
     home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
     # Bound return traffic using the worker's publication ceiling. Reserve
     # the same conservative per-GiB allowance in both directions.
@@ -407,7 +516,9 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
             elif bindings or not data["ref"].get("version"):
                 raise ValueError("Unexpected probe inputs")
 
-    return PlacementPool(choices, path, locality=policy, flows=inventory, before_submit=authorize, discover=discover)
+    return PlacementPool(
+        choices, path, locality=policy, flows=inventory, before_submit=authorize, discover=discover, rank_key=rank_key,
+    )
 
 
 def bind(folder, spec, stage, args, data, links, *, suffix=""):
@@ -473,13 +584,22 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         "required": list(stage.outputs.values()),
         "devices": stage.resources.min_gpus if gpu else 0,
         "gpu": gpu,
-        "gpu_gib": {"T4": 15, "L4": 22, "A100": 40, "H100": 80, None: 0}[gpu],
+        "gpu_gib": {"T4": 15, "L4": 22, "A100": 40, "H100": 80, "G4": 96, None: 0}[gpu],
         "cpus": stage.resources.min_cpu,
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
     }
-    if role in ("rank", "evidence"):
-        config["pins"] = evidence.PINS
+    if role in ("rank", "evidence", "rank_unified"):
+        use_latest = getattr(args, "pipeline_profile", "legacy") == "fast"
+        config["pins"] = evidence.LATEST_PINS if use_latest else evidence.PINS
+    if getattr(args, "native_image", None):
+        config["native_prebaked"] = True
+    worker_env = {}
+    if getattr(args, "pipeline_profile", "legacy") == "fast":
+        worker_env["RUNPLZ_TELEMETRY"] = "1"
+    composite_parts = getattr(args, "gcs_composite_parts", 0)
+    if composite_parts and not local:
+        worker_env["RUNPLZ_GCS_COMPOSITE_PARTS"] = str(composite_parts)
     if role == "phase" and links.get(role, {}).get("checkpoint"):
         config["phase_checkpoint"] = links[role]["checkpoint"]
     caller = None
@@ -492,12 +612,15 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         )
         config["max_partitions"] = max_partitions
     # runplz loads decorated functions by file path on both sides.
+    fn_options = dict(stage.resources.runplz_options())
+    if worker_env:
+        fn_options["env"] = worker_env
     entry = folder / ("job_" + role + suffix + ".py")
     entry.write_text(f"""from runplz import App, FlexStart, GcpConfig, Image, storage
 app = App("magnetar-{role}",gcp_config={("GcpConfig(**" + repr(gcp) + ")") if not local else "None"})
 outputs = [storage.OutputDestination.from_dict(d) for d in {[d.to_dict() for d in outputs]!r}]
 @app.function(image=Image.from_registry({stage.container_image!r}), stage={role!r}, outputs=outputs,
-              **{stage.resources.runplz_options()!r})
+              **{fn_options!r})
 def execute(bindings):
     import worker
     return worker.execute({config!r}, bindings)
@@ -740,7 +863,18 @@ def main():
     parser.add_argument("--storage")
     parser.add_argument("--subnet")
     parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
-    parser.add_argument("--accelerator", choices=("auto", "L4", "A100", "T4", "H100"), default="auto")
+    parser.add_argument("--accelerator", choices=("auto", "G4", "L4", "A100", "T4", "H100"), default="auto")
+    parser.add_argument(
+        "--pipeline-profile", choices=("legacy", "fast"), default="legacy",
+        help="legacy preserves Dec 20 split evidence/rank pins; fast enables latest pins, telemetry, and unified rank.",
+    )
+    parser.add_argument(
+        "--gcs-composite-parts", type=int, default=0,
+        help="Enable runplz 5.13 parallel GCS composite uploads (2-32) when scratch bucket soft-delete is 0.",
+    )
+    parser.add_argument("--native-image", help="Pre-baked GCE NativeEnvironment image name (runplz 5.12+).")
+    parser.add_argument("--native-image-id", help="Immutable numeric GCE source image ID for NativeEnvironment.")
+    parser.add_argument("--native-python", default="/opt/magnetar-venv/bin/python", help="Interpreter path inside NativeEnvironment.")
     parser.add_argument(
         "--deepvariant-max-partitions",
         type=int,

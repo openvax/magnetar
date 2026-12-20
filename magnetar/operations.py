@@ -164,8 +164,9 @@ def read_decisions(path, run_id, stages, *, at=None):
             for k in (
                 "gpus", "cpu", "ram_gib", "limit_usd", "transfer_usd", "input_bytes", "output_bytes", "elapsed_s",
                 "depth", "active", "alternatives", "bypasses", "parents", "cpu_free", "gpu_free", "ram_free",
-                "files", "verified_bytes", "bytes_transferred", "retries", "peak_concurrency",
+                "files", "verified_bytes", "bytes_transferred", "uploaded_bytes", "retries", "peak_concurrency",
                 "device", "vram", "scratch", "transfers", "attempt", "placement_attempt", "queue_limit_s", "shard", "preference",
+                "cpu_percent", "gpu_percent",
             ):
                 v = row.get(k)
                 if type(v) in (int, float) and 0 <= v < 1e25:
@@ -214,7 +215,8 @@ def decision_rows(data):
         for k, unit in (
             ("queue_limit_s", "s queue limit"), ("files", "file" if event.get("files") == 1 else "files"),
             ("retries", "retry" if event.get("retries") == 1 else "retries"), ("peak_concurrency", "peak requests per file"),
-            ("cpu", "CPU"), ("ram_gib", "GiB RAM"), ("gpus", event.get("gpu") or "GPU"),
+            ("cpu", "CPU"), ("cpu_percent", "% CPU"), ("ram_gib", "GiB RAM"), ("gpus", event.get("gpu") or "GPU"),
+            ("gpu_percent", "% GPU"),
             ("depth", "chain depth"), ("active", "active"), ("parents", "dependencies"),
             ("device", "device index"), ("vram", "GiB VRAM"), ("scratch", "GiB scratch"),
             ("transfers", "transfer slot" if event.get("transfers") == 1 else "transfer slots"),
@@ -223,6 +225,9 @@ def decision_rows(data):
         ):
             if k in event:
                 detail.append(f"{event[k]} {unit}")
+        if "uploaded_bytes" in event:
+            count = event["uploaded_bytes"]
+            detail.append(f"{count / 2**30:.2f} GiB uploaded" if count >= 2**30 else f"{count:,} bytes uploaded")
         if "verified_bytes" in event:
             count = event["verified_bytes"]
             detail.append(f"{count / 2**30:.2f} GiB verified" if count >= 2**30 else f"{count:,} bytes verified")
