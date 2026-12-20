@@ -135,9 +135,21 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
     early = getattr(handoff, "try_early_handoff", None)
     next_poll = 0.0
 
-    def collect(key, shard, handle, token):
-        # Keep an uncertain launch reserved for explicit reconciliation after failure.
-        result = handle.result()
+    relocate = object()
+
+    def collect(key, shard, handle, token, *, draining=False):
+        # Only a typed pre-allocation failure may choose a different job.
+        # Keep delivery errors, quota reservations and failure drains outside it.
+        try:
+            result = handle.result()
+        except Exception as exc:
+            retry = getattr(functions[key], "retry_placement", None)
+            if (
+                not draining and quota is None and not stages[key].get("scatter_by")
+                and not stages[key].get("retries") and retry and retry(exc)
+            ):
+                return relocate
+            raise
         if quota is not None and token is not None:
             quota.release(token)
         if handoff:
@@ -227,6 +239,11 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                 except BaseException:
                     emit(key, shard, "failed", None)
                     raise
+                if receipt is relocate:
+                    shards[key].appendleft(shard)
+                    ready.append(key)
+                    emit(key, shard, "placement_wait", None)
+                    continue
                 emit(key, shard, "completed", receipt)
                 if deferred:
                     ready.extend(deferred)
@@ -262,7 +279,7 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
             receipt = None
             state = "failed"
             with suppress(Exception):
-                receipt = collect(key, shard, handle, token)
+                receipt = collect(key, shard, handle, token, draining=True)
                 state = "completed"
             with suppress(Exception):
                 emit(key, shard, state, receipt)

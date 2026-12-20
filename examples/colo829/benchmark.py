@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
 from magnetar.manifest import load_patient_manifest
+from magnetar.placement import PlacementPool
 from magnetar.preflight import run_preflight_checks
 from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
 
@@ -86,9 +88,24 @@ FILES = {
 }
 
 
+# Hardware preferences are per stage. A low-memory ranking worker is
+# never a substitute for a paired whole-genome caller.
+PROFILES = {
+    "somatic": ("A100", "L4", "T4"),
+    "probe": ("A100", "L4", "T4"),
+    "germline": ("T4", "L4"),
+    "rank": ("T4", "L4"),
+}
+
+
 def allocations(accelerator, *, deepvariant_t4_cpus=None):
     if deepvariant_t4_cpus is not None and (accelerator != "T4" or deepvariant_t4_cpus not in (64, 96)):
         raise ValueError("DeepVariant T4 CPU selection requires --accelerator T4 and 64 or 96 vCPUs")
+    if accelerator == "auto":
+        primary = allocations("A100")
+        for role, preferences in PROFILES.items():
+            primary[role] = allocations(preferences[0])[role]
+        return primary
     # No VM reuse, job retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
     cpu = "c3-standard-176"
     gpu = {"A100": "a2-highgpu-4g", "L4": "g2-standard-96", "T4": "n1-highmem-64"}[accelerator]
@@ -112,7 +129,16 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None):
     if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
         raise ValueError("Invalid spending limit")
     sizes = allocations(accelerator, deepvariant_t4_cpus=deepvariant_t4_cpus)
-    costs = {k: math.ceil((SHAPES[sizes[k][0]][4] + 0.24) * (sizes[k][1] + 2) / 60 * 100) / 100 for k in roles}
+
+    def upper(shape, minutes):
+        return math.ceil((SHAPES[shape][4] + 0.24) * (minutes + 2) / 60 * 100) / 100
+
+    # A fallback is allowed only when no worker was created.
+    costs = {
+        k: max(upper(*allocations(gpu)[k]) for gpu in PROFILES[k])
+        if accelerator == "auto" and k in PROFILES else upper(*sizes[k])
+        for k in roles
+    }
     total = round(sum(costs.values()) + prior + 25, 2)
     if total > limit:
         raise ValueError(f"Plan including earlier spend and reserve exceeds limit ({total:.2f} USD)")
@@ -236,6 +262,8 @@ def build(root, roles, args, metadata):
             timeout_seconds=minutes * 60,
         )
         params = {"shape": shape}
+        if args.accelerator == "auto" and not local and role in PROFILES:
+            params["placement_shapes"] = ",".join(allocations(g)[role][0] for g in PROFILES[role])
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
         stages.append(
@@ -309,14 +337,39 @@ def handoffs(stages, spec, args):
     return plans
 
 
-def bind(folder, spec, stage, args, data, links):
+def bind_stage(folder, spec, stage, args, data, links, stages):
+    """Compile independent jobs, then admit a single placement at a time."""
+    if "placement_shapes" not in stage.params:
+        return bind(folder, spec, stage, args, data, links)
+    role = stage.stage_id
+    choices = []
+    request = stages[role]["resources"]
+    for gpu in PROFILES[role]:
+        shape, minutes = allocations(gpu)[role]
+        cpu, ram, model, n, _ = SHAPES[shape]
+        variant = replace(
+            stage, params={**stage.params, "shape": shape},
+            resources=replace(stage.resources, min_cpu=cpu, min_memory_gb=ram, gpu=model,
+                              min_gpus=n, timeout_seconds=minutes * 60),
+        )
+        fn = bind(folder, spec, variant, args, data, links, suffix="_" + gpu)
+        plan = json.loads((folder.parent / f"{role}_{gpu}.plan.json").read_text())
+        choices.append((fn, plan))
+        # Charge the maximum in each dimension, including while moving
+        # between configurations. The concrete jobs keep their exact sizes.
+        for key in ("min_cpu", "min_memory_gb", "min_gpus"):
+            request[key] = max(request[key], getattr(variant.resources, key))
+    return PlacementPool(choices, folder.parent / f"{role}.placements.jsonl")
+
+
+def bind(folder, spec, stage, args, data, links, *, suffix=""):
     role = stage.stage_id
     local = spec.runtime.backend == "local"
     gpu = stage.resources.gpu
     family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if gpu else "ubuntu-2404-lts-amd64"
     gcp = {
         "project": args.project,
-        "zone": args.zone,
+        "zone": "us-east1-b" if gpu == "A100" else args.zone,
         "subnet": args.subnet,
         "no_address": True,
         "iap_tunnel": True,
@@ -328,7 +381,7 @@ def bind(folder, spec, stage, args, data, links):
         "boot_disk_type": "pd-ssd",
         "boot_disk_gb": 1000,
         # Retry confirmed placement shortages only, never a started job.
-        "capacity_wait_seconds": 120 if gpu and role != "probe" else 0,
+        "capacity_wait_seconds": 120 if gpu and role != "probe" and not suffix else 0,
         "fallback_zones": tuple(
             z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != args.zone and gpu != "A100"
         ),
@@ -374,7 +427,7 @@ def bind(folder, spec, stage, args, data, links):
         )
         config["max_partitions"] = max_partitions
     # runplz loads decorated functions by file path on both sides.
-    entry = folder / ("job_" + role + ".py")
+    entry = folder / ("job_" + role + suffix + ".py")
     entry.write_text(f"""from runplz import App, GcpConfig, Image, storage
 app = App("magnetar-{role}",gcp_config={("GcpConfig(**" + repr(gcp) + ")") if not local else "None"})
 outputs = [storage.OutputDestination.from_dict(d) for d in {[d.to_dict() for d in outputs]!r}]
@@ -408,13 +461,21 @@ def execute(bindings):
             or any(c["machine"] != stage.params["shape"] or c["region"] != "us-east1" for c in plan["candidates"])
         ):
             raise ValueError(str(plan["worker"]))
+        # runplz 5.9 leaves CPU and RAM unknown for pinned N1 highmem.
+        # Fill only from the exact shape after confirming the machine ID.
+        cpu, ram, _, _, _ = SHAPES[stage.params["shape"]]
+        for c in plan["candidates"]:
+            if c["vcpus"] not in (None, cpu) or c["memory_gb"] not in (None, ram):
+                raise ValueError("Pinned shape disagrees with runplz")
+            if c["vcpus"] is None or c["memory_gb"] is None:
+                c.update(vcpus=cpu, memory_gb=ram, hardware_source="recipe")
         if "phase_checkpoint" in config:
             plan["checkpoint"] = {"consumer": "evidence", "files": list(worker.PHASE_INPUTS)}
         if caller:
             key = (role, stage.params["shape"], caller["partitions"], caller["cpu_threads_per_stream"])
             peak = MEASURED_PEAK_GIB.get(key) if worker.IMAGE == MEASURED_IMAGE else None
             plan["caller"] = {**caller, "image": worker.IMAGE, "prior_peak_gib": peak}
-        (folder.parent / (role + ".plan.json")).write_text(json.dumps(plan, indent=2))
+        (folder.parent / (role + suffix + ".plan.json")).write_text(json.dumps(plan, indent=2))
     return fn
 
 
@@ -560,7 +621,7 @@ def main():
     parser.add_argument("--storage")
     parser.add_argument("--subnet")
     parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
-    parser.add_argument("--accelerator", choices=("L4", "A100", "T4"), default="A100")
+    parser.add_argument("--accelerator", choices=("auto", "L4", "A100", "T4"), default="auto")
     parser.add_argument(
         "--deepvariant-max-partitions",
         type=int,
@@ -625,7 +686,7 @@ def main():
     save_workflow_spec(spec, root / "workflow_spec.json")
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
     links = handoffs(stages, spec, args)
-    functions = {s.stage_id: bind(folder, spec, s, args, data, links) for s in spec.stages}
+    functions = {s.stage_id: bind_stage(folder, spec, s, args, data, links, stages) for s in spec.stages}
     if args.mode == "plan":
         return
     delivery = Delivery(root, links, stages, local)

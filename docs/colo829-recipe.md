@@ -169,6 +169,40 @@ not enforce that dollar ceiling. Recheck current costs, quota, IAP,
 [regional transfer and soft delete](https://cloud.google.com/storage/pricing)
 before paid use. Include previous attempts in `--prior-usd` on each launch.
 
+## Choose an available GPU
+
+The default `--accelerator auto` compiles each eligible worker separately.
+The example above pins A100 to keep a timing comparison on one GPU model.
+Use `auto` for a run that can finish on another available machine.
+
+| Stage | Order of on-demand requests |
+|---|---|
+| DeepSomatic and the separate probe | 4 A100, 8 L4, 4 T4 |
+| DeepVariant | 4 T4, 8 L4 |
+| Two ranking passes | 2 T4, 2 L4 |
+
+Each stage checks current quota through runplz when ready. All placements
+stay on the configured private subnet in us-east1. A100 uses us-east1-b.
+For L4 and T4, runplz tries the preferred zone and then the remaining
+zones. Only a confirmed stockout before worker creation permits another
+machine. Timeouts, worker errors and delivery failures stop the run. If
+quota cannot be verified, that candidate is skipped. Quota checks do not
+reserve capacity or coordinate independent drivers.
+
+The driver admits the largest CPU, RAM and GPU requests for each stage
+and budgets the most expensive eligible deadline. Each actual worker uses
+its own command, RAM cap, GPU count and deletion deadline. Inspect
+`<stage>_<model>.plan.json` for each configuration and
+`<stage>.placements.jsonl` for decisions. A successful probe never
+reserves a future slot. Keep the fixed hardware option for benchmarking
+and verify the exact GPU on the worker before comparing performance.
+
+[Google capacity advice](https://docs.cloud.google.com/compute/docs/instances/view-vm-availability)
+reports Spot obtainability and estimated uptime, or Flex-start wait
+categories. Neither provides an on-demand queue forecast. Auto mode uses
+on-demand placements only. Expanding to a new GPU requires a checked
+machine shape, tool and driver compatibility, a memory budget and pricing.
+
 ## Paid modes
 
 `probe` starts a single GPU worker with a 25-minute deadline. It checks
