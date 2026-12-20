@@ -6,6 +6,39 @@ baseline](benchmarks.md#elapsed-time) took 6 h 19 min 29 s through the
 audit, including retries. Its first successful DeepSomatic invocation
 alone took 146.4 minutes. Scheduling alone cannot close the gap.
 
+## Gap on the current graph
+
+The [fastest verified run](colo829-rerun.md#second-run) took **4 h 37 min 58 s**.
+It needs a 4.63× speedup to finish within one hour. From first fetch,
+normal alignment took 48 min 55 s through delivery. Placement and recovery
+added another 7 min 34 s before the successful DeepSomatic submission.
+DeepSomatic then took 2 h 38 min 28 s and ranking finished 1 h 03 min 02 s
+later. Rounding accounts for the one-second difference from the total.
+
+The joint phase and SV stage finished 34 min 23 s before somatic delivery.
+Germline acceleration alone cannot shorten that run. Counting only worker
+computation on the longest chain still gives 3 h 39 min 52 s. The current
+recipe waits for the entire joint phase and SV stage before ranking. The
+earlier proposal below assumes the two tools can finish independently.
+
+One possible **unverified budget** for the current dependencies follows.
+Each interval includes data movement and verification. It assumes enough
+capacity to start independent stages together.
+
+| Deliverable | Minutes allowed | Due by minute |
+|---|---:|---:|
+| Normal and tumor alignments, concurrent | 16 each | 16 |
+| RNA, quantification and fusions | 38 | 38 |
+| DeepVariant | 8 | 24 |
+| Joint HiPhase and Severus | 17 | 41 |
+| DeepSomatic | 25 | 41 |
+| Both rankings, audit and final publication | 16 | 57 |
+
+The highest priority is reducing somatic calling time. Measure it with
+the same two genomes and validate PASS alleles. Ranking and alignment
+also need independent speedups. The shorter germline comparison alone
+cannot establish a new end-to-end time.
+
 ## What counts
 
 Use the same three source BAMs. The [rerun](colo829-rerun.md) measured
@@ -25,7 +58,7 @@ and checksums verify in the results bucket. Also record the elapsed time
 from the initial submission so provisioning delays remain visible.
 Require **both** verified splits under 3,600 seconds.
 
-## Work backwards from the deadline
+## Earlier plan with separate HiPhase and Severus stages
 
 | Work | Earliest start → deadline (minutes) | Budget | v7 duration | Experiment |
 |---|---:|---:|---:|---|

@@ -332,14 +332,17 @@ def fusions(out, cpus):
 
 
 HOST_RESERVE_GIB = 64
-PARTITION_BUDGET_GIB = 128
+# The two-process COLO829 profile reached 300.93 GiB. Reducing the
+# number of independent processes does not halve memory across four GPUs.
+DEEPVARIANT_BUDGET_GIB = {2: 320, 4: 512}
+DEFAULT_DV_PARTITIONS = 2
 
 
 def caller_memory_gib(tool, host_gib):
     """Reserve host RAM outside the shared container for this benchmark."""
     available = host_gib - HOST_RESERVE_GIB
     if tool == "deepvariant":
-        minimum = 2 * PARTITION_BUDGET_GIB
+        minimum = DEEPVARIANT_BUDGET_GIB[2]
     elif tool == "deepsomatic":
         # The smallest supported worker is the 340 GiB A2. On T4 the
         # single process peaked at 236.13 GiB including charged file cache.
@@ -351,14 +354,18 @@ def caller_memory_gib(tool, host_gib):
     return available if tool == "deepvariant" else min(310, available)
 
 
-def caller_plan(tool, n, host_gib, max_partitions=4):
+def cpu_threads_per_stream(n):
+    return min(8, 48 // n)
+
+
+def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS):
     """Use the same memory and GPU allocation at plan time and on the worker."""
     if n not in (4, 8) or max_partitions not in (2, 4):
         raise ValueError("Unsupported COLO829 caller shape or partition count")
     limit = caller_memory_gib(tool, host_gib)
     partitions = 1
     if tool == "deepvariant":
-        partitions = min(max_partitions, 4 if limit >= 4 * PARTITION_BUDGET_GIB else 2)
+        partitions = min(max_partitions, 4 if limit >= DEEPVARIANT_BUDGET_GIB[4] else 2)
     return {
         "tool": tool,
         "host_gib": host_gib,
@@ -366,12 +373,12 @@ def caller_plan(tool, n, host_gib, max_partitions=4):
         "outside_container_gib": host_gib - limit,
         "partitions": partitions,
         "gpus_per_partition": n // partitions,
-        # Reservations, not predicted usage. Two partitions are uncalibrated.
-        "budget_gib": PARTITION_BUDGET_GIB * partitions if tool == "deepvariant" else limit,
+        "cpu_threads_per_stream": cpu_threads_per_stream(n),
+        "budget_gib": DEEPVARIANT_BUDGET_GIB[partitions] if tool == "deepvariant" else limit,
     }
 
 
-def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=4):
+def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS):
     cmd = [
         "pbrun",
         tool,
@@ -382,7 +389,7 @@ def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=4):
         "--num-streams-per-gpu",
         "1",
         "--num-cpu-threads-per-stream",
-        str(min(8, 48 // n)),
+        str(cpu_threads_per_stream(n)),
         "--ref",
         "ref.fa",
     ]
@@ -466,7 +473,7 @@ def run_caller(argv, out):
             raise subprocess.CalledProcessError(process.returncode, argv)
 
 
-def call(role, n, out, tiny, host_gib, max_partitions=4):
+def call(role, n, out, tiny, host_gib, max_partitions=DEFAULT_DV_PARTITIONS):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
     plan = caller_plan(tool, n, host_gib, max_partitions)
     cmd = pbrun(tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions)
@@ -811,7 +818,7 @@ def execute(config, bindings):
             elif role == "phase":
                 count = phase(out, cpus)
             elif role in ("germline", "somatic"):
-                count = call(role, n, out, tiny, config["host_gib"], config.get("max_partitions", 4))
+                count = call(role, n, out, tiny, config["host_gib"], config.get("max_partitions", DEFAULT_DV_PARTITIONS))
             elif role == "rank":
                 count = rank(out)
             else:

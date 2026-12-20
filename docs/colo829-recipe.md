@@ -50,8 +50,9 @@ mismatch invalidate the stage. Restart from the beginning on failure.
 The reference and GTF remain local files. Downstream random-access
 consumers still require published alignments and their indexes. Streaming
 changes the timing of input transfer. Record the mode when comparing
-runs. The synthetic test validates read identity and tags. A real full
-workflow is needed to measure any improvement.
+runs. The synthetic test validates read identity and tags. The
+[December 19 run](colo829-rerun.md#second-run) exercised streaming
+on the full input, alongside other execution changes.
 
 ## Plan without launching
 
@@ -137,7 +138,12 @@ the candidate set, model, or concurrency changes. See the
 [GCE GPU configurations](https://cloud.google.com/compute/docs/gpus).
 
 `--accelerator T4` selects four T4s on n1-highmem-64 for somatic calling
-and four on n1-highmem-96 for germline calling. The somatic
+and four on n1-highmem-96 for germline calling. To use n1-highmem-64
+for germline too, include `--deepvariant-t4-cpus 64` in both `plan` and
+`full`. This lowers the estimated germline worker allowance from $13.67
+to $10.14 for the same 110-minute deadline. See the
+[matched timings](colo829-rerun.md#matched-deepvariant-comparison).
+The somatic
 worker has a four-hour limit including setup and delivery. The guard
 charges separately attached GPUs at [$0.35 per card-hour](https://cloud.google.com/compute/gpus-pricing?hl=en).
 Use this option to measure the workflow when A2 and G2 are unavailable.
@@ -161,34 +167,37 @@ before interpreting a difference as biological.
 
 Read the `caller` object in `germline.plan.json` and `somatic.plan.json`
 before submission. Each plan leaves at least 64 GiB outside Docker.
-All caller processes share the same container limit. The DeepVariant
-planning budget is 128 GiB per concurrent process. DeepSomatic runs
+All caller processes share one container limit. DeepVariant needs at
+least 320 GiB inside the container for two processes and 512 GiB for
+four in this recipe. The previous two-process allowance of 256 GiB
+was below both observed peaks. The recipe rejects hosts smaller than
+384 GiB for germline calling, including a2-highgpu-4g. DeepSomatic runs
 as one process with a cap of 310 GiB or the available memory, whichever
 is smaller. The 340 GiB A100 host therefore allows 276 GiB.
 
 | Tool | Machine | GPUs | Processes × GPUs each | Container limit | Observed peak |
 |---|---|---|---|---:|---:|
+| DeepVariant | n1-highmem-96 | T4 | 2 × 2 | 560 GiB | 300.93 GiB |
+| DeepVariant | n1-highmem-64 | T4 | 2 × 2 | 352 GiB | 273.84 GiB |
 | DeepVariant | n1-highmem-96 | T4 | 4 × 1 | 560 GiB | 318.93 GiB |
 | DeepVariant | g2-standard-96 | L4 | 2 × 4 | 320 GiB | Unknown |
 | DeepSomatic | n1-highmem-64 | T4 | 1 × 4 | 310 GiB | 236.13 GiB |
 | DeepSomatic | g2-standard-96 | L4 | 1 × 8 | 310 GiB | Unknown |
 | DeepSomatic | a2-highgpu-4g | A100 | 1 × 4 | 276 GiB | Unknown |
 
-The [December 19 measurements](colo829-rerun.md#second-run) apply to
-these PacBio inputs and Parabricks 4.6.0-1. The plan reports
-`prior_peak_gib` only for a measured image, stage, machine and partition
-count. A null value means the combination still needs measurement.
-`budget_gib` describes the planning allowance. It cannot predict peak RAM
-on another sample.
+The plan reports the highest recorded `prior_peak_gib` for this
+release, stage, machine, partition count and CPU threads per stream.
+A null value means the combination still needs measurement. The
+`budget_gib` entry is a planning allowance. Peak memory can vary even
+on repeated runs of the same sample.
 
-For a lower-concurrency experiment add `--deepvariant-max-partitions 2`
-to both `plan` and `full`. On four T4s this changes
+DeepVariant defaults to two processes. On four T4s this sets
 [`--gpu-num-per-partition`](https://docs.nvidia.com/clara/parabricks/tool-reference/tools/deepvariant)
-from one to two. The two processes still share the 560 GiB limit. This
-preserves the GPU count, PacBio mode, read limits and reference. Measure
-time and memory and compare all VCF records after headers before adopting
-a new default. Neither memory savings nor speedup has been measured for
-that configuration.
+to two. To reproduce the four-process control, use `--accelerator T4`
+with `--deepvariant-t4-cpus 96 --deepvariant-max-partitions 4`. A host
+with insufficient memory for four processes still runs two. The
+eight-L4 worker has no measured peak. Review its cgroup counters before
+reusing this profile for other inputs.
 
 Check `caller-limits.json` for the configured limits and `caller-memory.jsonl`
 for cgroup v2 samples taken every two seconds. Memory values are bytes.

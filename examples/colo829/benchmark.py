@@ -40,10 +40,14 @@ SHAPES = {
     "g2-standard-96": (96, 384, "L4", 8, 8.01),
     "g2-standard-24": (24, 96, "L4", 2, 2.01),
 }
-# COLO829 Dec 19 cgroup memory.peak in GiB. Keep unmeasured combinations unknown.
+# Highest observed COLO829 cgroup memory.peak (GiB) for this release,
+# stage, machine, process count and CPU threads per GPU stream.
+MEASURED_IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1"
 MEASURED_PEAK_GIB = {
-    ("nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1", "germline", "n1-highmem-96", 4): 318.93,
-    ("nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1", "somatic", "n1-highmem-64", 1): 236.13,
+    ("germline", "n1-highmem-96", 2, 8): 300.93,
+    ("germline", "n1-highmem-64", 2, 8): 273.84,
+    ("germline", "n1-highmem-96", 4, 8): 318.93,
+    ("somatic", "n1-highmem-64", 1, 8): 236.13,
 }
 ALIGN = ("normal", "tumor", "rna")
 READS = {role: [role + ".bam", role + ".bam.bai"] for role in ALIGN}
@@ -78,7 +82,9 @@ FILES = {
 }
 
 
-def allocations(accelerator):
+def allocations(accelerator, *, deepvariant_t4_cpus=None):
+    if deepvariant_t4_cpus is not None and (accelerator != "T4" or deepvariant_t4_cpus not in (64, 96)):
+        raise ValueError("DeepVariant T4 CPU selection requires --accelerator T4 and 64 or 96 vCPUs")
     # No VM reuse, job retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
     cpu = "c3-standard-176"
     gpu = {"A100": "a2-highgpu-4g", "L4": "g2-standard-96", "T4": "n1-highmem-64"}[accelerator]
@@ -87,7 +93,7 @@ def allocations(accelerator):
         "normal": (cpu, 115),
         "tumor": (cpu, 115),
         "rna": ("n2-standard-64", 155),
-        "germline": ("n1-highmem-96" if t4 else "g2-standard-96", 110),
+        "germline": (f"n1-highmem-{deepvariant_t4_cpus or 96}" if t4 else "g2-standard-96", 110),
         "somatic": (gpu, 240 if t4 else 210),
         "phase": (cpu, 110),
         # The two concurrent HLA conditions each use exactly one CUDA device.
@@ -97,10 +103,10 @@ def allocations(accelerator):
     }
 
 
-def budget(roles, accelerator, prior, limit):
+def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None):
     if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
         raise ValueError("Invalid spending limit")
-    sizes = allocations(accelerator)
+    sizes = allocations(accelerator, deepvariant_t4_cpus=deepvariant_t4_cpus)
     costs = {k: math.ceil((SHAPES[sizes[k][0]][4] + 0.24) * (sizes[k][1] + 2) / 60 * 100) / 100 for k in roles}
     total = round(sum(costs.values()) + prior + 25, 2)
     if total > limit:
@@ -203,9 +209,10 @@ def build(root, roles, args, metadata):
         gcp_boot_disk_type="pd-ssd",
         max_gpus=16,
     )
+    sizes = allocations(args.accelerator, deepvariant_t4_cpus=getattr(args, "deepvariant_t4_cpus", None))
     stages = []
     for role in roles:
-        shape, minutes = allocations(args.accelerator)[role]
+        shape, minutes = sizes[role]
         cpu, memory, model, n, _ = SHAPES[shape]
         deps = DEPS[role]
         required = READS[role] if local and role in ALIGN else FILES[role]
@@ -220,7 +227,7 @@ def build(root, roles, args, metadata):
         )
         params = {"shape": shape}
         if role == "germline" and not local:
-            params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", 4))
+            params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
         stages.append(
             StageSpec(
                 role,
@@ -323,7 +330,7 @@ def bind(folder, spec, stage, args, data, links):
     caller = None
     if not local and role in ("germline", "somatic"):
         tool = "deepvariant" if role == "germline" else "deepsomatic"
-        max_partitions = int(stage.params.get("max_partitions", "4"))
+        max_partitions = int(stage.params.get("max_partitions", worker.DEFAULT_DV_PARTITIONS))
         caller = worker.caller_plan(tool, stage.resources.min_gpus, stage.resources.min_memory_gb, max_partitions)
         config["max_partitions"] = max_partitions
     # runplz loads decorated functions by file path on both sides.
@@ -362,8 +369,9 @@ def execute(bindings):
         ):
             raise ValueError(str(plan["worker"]))
         if caller:
-            key = (worker.IMAGE, role, stage.params["shape"], caller["partitions"])
-            plan["caller"] = {**caller, "image": worker.IMAGE, "prior_peak_gib": MEASURED_PEAK_GIB.get(key)}
+            key = (role, stage.params["shape"], caller["partitions"], caller["cpu_threads_per_stream"])
+            peak = MEASURED_PEAK_GIB.get(key) if worker.IMAGE == MEASURED_IMAGE else None
+            plan["caller"] = {**caller, "image": worker.IMAGE, "prior_peak_gib": peak}
         (folder.parent / (role + ".plan.json")).write_text(json.dumps(plan, indent=2))
     return fn
 
@@ -419,8 +427,14 @@ def main():
         "--deepvariant-max-partitions",
         type=int,
         choices=(2, 4),
-        default=4,
-        help="Limit simultaneous DeepVariant processes while keeping all GPUs assigned.",
+        default=worker.DEFAULT_DV_PARTITIONS,
+        help="Limit simultaneous DeepVariant processes (default 2) while keeping all GPUs assigned.",
+    )
+    parser.add_argument(
+        "--deepvariant-t4-cpus",
+        type=int,
+        choices=(64, 96),
+        help="Select the four-T4 germline worker (default 96 vCPUs). The 64-vCPU host fits two processes.",
     )
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
@@ -431,6 +445,8 @@ def main():
         help="Read generation-pinned ranges into samtools reset with whole-object verification.",
     )
     args = parser.parse_args()
+    if args.deepvariant_t4_cpus and args.accelerator != "T4":
+        parser.error("--deepvariant-t4-cpus requires --accelerator T4")
     local = args.mode == "fixture"
     roles = (
         (*ALIGN, "verify")
@@ -450,7 +466,9 @@ def main():
             parser.error("GCP requires --project, --subnet, --storage and --manifest")
         if args.accelerator == "A100" and args.zone != "us-east1-b":
             parser.error("A100 requires us-east1-b")
-        cap = budget(roles, args.accelerator, args.prior_usd, args.limit_usd)
+        cap = budget(
+            roles, args.accelerator, args.prior_usd, args.limit_usd, deepvariant_t4_cpus=args.deepvariant_t4_cpus
+        )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))
         data = verify_sources(args.manifest, args.storage)
