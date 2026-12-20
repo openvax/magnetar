@@ -90,7 +90,7 @@ def test_realization_without_submission(tmp_path):
                 assert caller["outside_container_gib"] >= 64
                 assert caller["budget_gib"] <= caller["container_gib"]
                 assert caller["image"] == worker.IMAGE
-                if gpu == "T4":
+                if s.resources.gpu == "T4":
                     assert caller["prior_peak_gib"] == (300.93 if s.stage_id == "germline" else 236.13)
                 else:
                     assert caller["prior_peak_gib"] is None
@@ -389,3 +389,42 @@ def test_memory_monitor_preserves_caller_exit(tmp_path, monkeypatch, code):
     else:
         worker.run_caller(command, tmp_path)
     assert (tmp_path / "caller-memory.jsonl").is_file()
+
+
+@pytest.mark.parametrize("model,n,mem,cpu,streams,threads,limit", [
+    ("A100", 4, 340, 48, 1, 10, 276),
+    ("H100", 8, 1872, 208, 2, 8, 1024),
+])
+def test_native_gpu_profiles(model, n, mem, cpu, streams, threads, limit):
+    plan = worker.caller_plan("deepsomatic", n, mem, gpu=model, cpus=cpu)
+    cmd = worker.pbrun("deepsomatic", n, host_gib=mem, gpu=model, cpus=cpu)
+    assert plan["container_gib"] == limit and plan["partitions"] == 1
+    assert plan["producer_threads"] == n * streams * threads <= cpu - 8
+    assert cmd[cmd.index("--num-cpu-threads-per-stream") + 1] == str(threads)
+    assert cmd[cmd.index("--num-streams-per-gpu") + 1] == str(streams)
+    assert "--run-partition" not in cmd
+    assert cmd[cmd.index("--ref"):] == worker.pbrun("deepsomatic", 4)[10:]
+    with pytest.raises(ValueError):
+        worker.caller_plan("deepsomatic", n, mem, gpu=model, cpus=cpu - 1)
+    with pytest.raises(ValueError):
+        worker.caller_plan("deepsomatic", n, mem - 1, gpu=model, cpus=cpu)
+
+
+def test_somatic_fingerprint_catches_order_count_and_annotation_drift(tmp_path):
+    import gzip
+
+    vcf = tmp_path / "sample.vcf.gz"
+    first = b"chr1\t100\t.\tAT\tA\t60\tPASS\t.\tGT:DP\t0/1:17\n"
+    second = first.replace(b"100", b"102")
+
+    def write(rows, header=b"#source=caller\n"):
+        vcf.write_bytes(gzip.compress(header + b"".join(rows)))
+        return worker.somatic_fingerprint(vcf, 2)
+
+    original = write([first, second])
+    assert write([first, second], b"#source=other\n") == original
+    assert write([second, first]) != original
+    assert write([first, second.replace(b":17", b":18")]) != original
+    for rows in ([first], [first, second, first], [first, second.replace(b"PASS", b"LowQual")]):
+        with pytest.raises(ValueError):
+            write(rows)

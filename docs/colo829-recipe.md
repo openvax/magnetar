@@ -191,7 +191,22 @@ worker preparation and includes subsequent setup and publication.
 
 ### When faster capacity is unavailable
 
-Ranking requests one device per HLA condition. The L4 and A100 plans use a
+The A100 plan uses four A100s for DeepSomatic, four T4s on n1-highmem-96
+for DeepVariant, and two T4s for ranking. This isolates the somatic
+comparison from past L4 placement failures. The caller keeps the PacBio
+model and 24 intervals, with ten CPU threads per GPU and one stream per
+GPU. The eight-H100 worker profile uses two streams and eight CPU threads
+per stream on a 208-CPU, 1,872 GiB host. It is tested offline only. The
+regional recipe has no H100 placement or price. See the
+[Parabricks performance options](https://docs.nvidia.com/clara/parabricks/4.6.0/documentation/tooldocs/man_deepsomatic.html).
+
+Bootstrap overlaps verified transfers and GPU setup. Both callers use the
+same image digest as the December 19 run. Compare `caller-timing.json`
+with `admission.jsonl` and delivery times. For DeepSomatic compare both
+ordered hashes in `somatic-fingerprint.json` and the full record count
+with the baseline. Differences invalidate a speed comparison.
+
+Ranking requests one device per HLA condition. The L4 plan uses a
 g2-standard-24 with two L4s and 96 GB RAM for this step. The T4 plan uses
 an n1-highmem-32 with two T4s and 208 GB RAM. These sizes are specific to
 the two COLO829 passes. Measure peak host memory and device use again if

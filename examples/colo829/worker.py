@@ -25,6 +25,7 @@ from magnetar.admission import Task, schedule
 from magnetar.handoff import fetch_handoff
 
 IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1"
+IMAGE_DIGEST = "sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb5734650447"
 ALLELES = "HLA-A*01:01,HLA-B*08:01,HLA-B*40:02,HLA-C*03:04,HLA-C*07:06"
 PEPTIDES = ("AELLLLHGGAQL", "AEAATLYGI", "FIDSEPALV", "AELLLLHGGA", "LLESGGREDLTY")
 BASE = Path(__file__).resolve().parent
@@ -359,12 +360,24 @@ def cpu_threads_per_stream(n):
     return min(8, 48 // n)
 
 
-def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS):
+def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=None, cpus=None):
     """Use the same memory and GPU allocation at plan time and on the worker."""
     if n not in (4, 8) or max_partitions not in (2, 4):
         raise ValueError("Unsupported COLO829 caller shape or partition count")
     limit = caller_memory_gib(tool, host_gib)
-    partitions = 1
+    partitions = streams = 1
+    threads = cpu_threads_per_stream(n)
+    if tool == "deepsomatic" and gpu in ("A100", "H100"):
+        # Keep one native caller. Extra streams multiply host-side buffers.
+        # Require a full A3 allocation for the higher-concurrency profile.
+        if gpu == "A100":
+            if n != 4 or not cpus or cpus < 48:
+                raise ValueError("A100 profile requires four devices and at least 48 CPUs")
+            threads = 10
+        else:
+            if n != 8 or not cpus or cpus < 208 or host_gib < 1872:
+                raise ValueError("H100 profile requires the full eight-device A3 allocation")
+            streams, threads, limit = 2, 8, 1024
     if tool == "deepvariant":
         partitions = min(max_partitions, 4 if limit >= DEEPVARIANT_BUDGET_GIB[4] else 2)
     return {
@@ -374,12 +387,18 @@ def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS):
         "outside_container_gib": host_gib - limit,
         "partitions": partitions,
         "gpus_per_partition": n // partitions,
-        "cpu_threads_per_stream": cpu_threads_per_stream(n),
+        "cpu_threads_per_stream": threads,
+        "streams_per_gpu": streams,
+        "producer_threads": threads * streams * n,
+        "gpu_model": gpu,
         "budget_gib": DEEPVARIANT_BUDGET_GIB[partitions] if tool == "deepvariant" else limit,
     }
 
 
-def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS):
+def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS, gpu=None, cpus=None):
+    if host_gib is None and (gpu is not None or (tool == "deepvariant" and not tiny)):
+        raise ValueError("Missing COLO829 DeepVariant or DeepSomatic worker shape")
+    plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus) if host_gib is not None else None
     cmd = [
         "pbrun",
         tool,
@@ -388,18 +407,15 @@ def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTI
         "--num-gpus",
         str(n),
         "--num-streams-per-gpu",
-        "1",
+        str(plan["streams_per_gpu"] if plan else 1),
         "--num-cpu-threads-per-stream",
-        str(cpu_threads_per_stream(n)),
+        str(plan["cpu_threads_per_stream"] if plan else cpu_threads_per_stream(n)),
         "--ref",
         "ref.fa",
     ]
     if tool == "deepvariant":
         cmd += ["--in-bam", "normal.bam", "--out-variants", "germline.vcf"]
         if not tiny:
-            if host_gib is None:
-                raise ValueError("Missing COLO829 DeepVariant worker shape")
-            plan = caller_plan(tool, n, host_gib, max_partitions)
             cmd += ["--run-partition", "--gpu-num-per-partition", str(plan["gpus_per_partition"])]
     elif tool == "deepsomatic":
         cmd += ["--in-tumor-bam", "tumor.bam", "--in-normal-bam", "normal.bam", "--out-variants", "somatic.vcf.gz"]
@@ -410,15 +426,15 @@ def pbrun(tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTI
     return cmd
 
 
-def prepare_gpu(out, n, image):
+def prepare_gpu(out, n, image, model):
     devices = subprocess.check_output(["nvidia-smi", "-L"], text=True).splitlines()
-    if len(devices) != n:
+    if len(devices) != n or any(model not in line for line in devices):
         raise RuntimeError("Unexpected GPU allocation")
     (out / "devices.txt").write_text("\n".join(devices))
     if image:
-        run("bash", BASE / "gpu.sh", image)
+        run("bash", BASE / "gpu.sh", image + "@" + IMAGE_DIGEST)
         (out / "image.json").write_bytes(
-            subprocess.check_output(["sudo", "docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image])
+            subprocess.check_output(["sudo", "docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image + "@" + IMAGE_DIGEST])
         )
 
 
@@ -474,10 +490,30 @@ def run_caller(argv, out):
             raise subprocess.CalledProcessError(process.returncode, argv)
 
 
-def call(role, n, out, tiny, host_gib, max_partitions=DEFAULT_DV_PARTITIONS):
+def somatic_fingerprint(vcf, count):
+    """Hash all records in order, including genotypes and annotations."""
+    records = hashlib.sha256()
+    alleles = hashlib.sha256()
+    seen = 0
+    with gzip.open(vcf, "rb") as handle:
+        for row in handle:
+            if row.startswith(b"#"):
+                continue
+            fields = row.rstrip().split(b"\t")
+            if len(fields) < 10 or fields[6] != b"PASS":
+                raise ValueError("Malformed or non-PASS somatic record")
+            records.update(row)
+            alleles.update(b"\t".join(fields[i] for i in (0, 1, 3, 4)) + b"\n")
+            seen += 1
+    if not seen or seen != count:
+        raise ValueError("Somatic index and VCF record counts differ")
+    return {"count": seen, "records_sha256": records.hexdigest(), "alleles_sha256": alleles.hexdigest()}
+
+
+def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
-    plan = caller_plan(tool, n, host_gib, max_partitions)
-    cmd = pbrun(tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions)
+    plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus)
+    cmd = pbrun(tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions, gpu=gpu, cpus=cpus)
     limit = plan["container_gib"]
     docker = [
         "sudo",
@@ -492,11 +528,14 @@ def call(role, n, out, tiny, host_gib, max_partitions=DEFAULT_DV_PARTITIONS):
         f"{Path.cwd()}:/work",
         "-w",
         "/work",
-        IMAGE,
+        IMAGE + "@" + IMAGE_DIGEST,
     ]
     (out / (tool + ".argv.json")).write_text(json.dumps(cmd))
     (out / "caller-limits.json").write_text(json.dumps(plan))
+    start = time.monotonic()
     run_caller(docker + cmd, out)
+    elapsed = time.monotonic() - start
+    (out / "caller-timing.json").write_text(json.dumps({"elapsed_s": elapsed, "plan": plan}))
     vcf = out / f"{role}.vcf.gz"
     opts = ["-f", "PASS"] if role == "somatic" else []
     run(
@@ -511,7 +550,13 @@ def call(role, n, out, tiny, host_gib, max_partitions=DEFAULT_DV_PARTITIONS):
         "somatic.vcf.gz" if role == "somatic" else "germline.vcf",
     )
     run("tabix", "-p", "vcf", vcf)
-    return int(subprocess.check_output(["bcftools", "index", "-n", vcf]))
+    count = int(subprocess.check_output(["bcftools", "index", "-n", vcf]))
+    if role == "somatic":
+        fingerprint = somatic_fingerprint(vcf, count)
+        (out / "somatic-fingerprint.json").write_text(json.dumps(fingerprint))
+        # Force an indexed lookup in addition to the full sequential scan.
+        run("bcftools", "view", "-r", "chr1", "-H", vcf, stdout=subprocess.DEVNULL)
+    return count
 
 
 PHASE_INPUTS = ("phased.vcf.gz", "phased.vcf.gz.tbi")
@@ -818,8 +863,6 @@ def execute(config, bindings):
                     "libharfbuzz-subset0",
                     "fonts-dejavu-core",
                 )
-                run("bash", BASE / "bootstrap.sh", root, BASE / "linux-64.txt")
-                shutil.copy("versions.json", out / "versions.json")
                 if n:
                     monitor = subprocess.Popen(
                         [
@@ -834,7 +877,14 @@ def execute(config, bindings):
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
-                os.environ["PATH"] = str(Path(root) / "tools" / "bin") + ":" + os.environ["PATH"]
+            def prepare_reference(_):
+                if not tiny:
+                    run("bash", BASE / "bootstrap.sh", root, BASE / "linux-64.txt")
+                    shutil.copy("versions.json", out / "versions.json")
+                    os.environ["PATH"] = str(Path(root) / "tools" / "bin") + ":" + os.environ["PATH"]
+                if role not in ("verify", "probe"):
+                    reference(inputs, tiny)
+
             record["fetch_started"] = time.time()
             tasks = {}
             if bindings:
@@ -843,8 +893,7 @@ def execute(config, bindings):
                     lambda _: fetch_handoff(bindings, Path(root), workers=2), 4, 8,
                     scratch=(total >> 30) + 1, transfers=2, priority=3,
                 )
-            if role not in ("verify", "probe"):
-                tasks["reference"] = Task(lambda _: reference(inputs, tiny), 4, 12, 16, 1)
+            tasks["tools-reference"] = Task(prepare_reference, 6, 12, 32, 1, priority=2)
             if "reads" in inputs and not stream:
                 tasks["reads"] = Task(
                     lambda _: checked_fetch(inputs["reads"], "input.bam"), 2, 4, (inputs["reads"].get("size", 0) >> 30) + 1, 1,
@@ -852,7 +901,7 @@ def execute(config, bindings):
             if "gtf" in inputs and role != "probe":
                 tasks["annotation"] = Task(lambda _: checked_fetch(inputs["gtf"], "genes.gtf"), 1, 2, 2, 1)
             if n:
-                tasks["gpu-setup"] = Task(lambda _: prepare_gpu(out, n, role != "rank" and IMAGE), 4, 8, 60, 1, priority=2)
+                tasks["gpu-setup"] = Task(lambda _: prepare_gpu(out, n, role != "rank" and IMAGE, config["gpu"]), 4, 8, 60, 1, priority=2)
             if role == "rank":
                 tasks["models"] = Task(lambda _: prepare_rank(out), 6, 28, 80, 2, priority=2)
             if tiny:
@@ -884,7 +933,12 @@ def execute(config, bindings):
             elif role == "phase":
                 count = phase(out, cpus, config.get("phase_checkpoint"))
             elif role in ("germline", "somatic"):
-                count = call(role, n, out, tiny, config["host_gib"], config.get("max_partitions", DEFAULT_DV_PARTITIONS))
+                count = call(
+                    role, n, out, tiny, config["host_gib"], config["max_partitions"], gpu=config["gpu"], cpus=cpus,
+                )
+                record["caller_s"] = json.loads((out / "caller-timing.json").read_text())["elapsed_s"]
+                if role == "somatic":
+                    record["fingerprint"] = json.loads((out / "somatic-fingerprint.json").read_text())
             elif role == "rank":
                 count = rank(out, config)
             else:
