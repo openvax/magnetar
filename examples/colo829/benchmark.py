@@ -94,11 +94,11 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None):
         "normal": (cpu, 115),
         "tumor": (cpu, 115),
         "rna": ("n2-standard-64", 155),
-        "germline": (f"n1-highmem-{deepvariant_t4_cpus or 96}" if t4 else "g2-standard-96", 110),
+        "germline": (f"n1-highmem-{deepvariant_t4_cpus or 96}" if accelerator != "L4" else "g2-standard-96", 110),
         "somatic": (gpu, 240 if t4 else 210),
         "phase": (cpu, 110),
         # The two concurrent HLA conditions each use exactly one CUDA device.
-        "rank": ("n1-highmem-32" if t4 else "g2-standard-24", 155),
+        "rank": ("n1-highmem-32" if accelerator != "L4" else "g2-standard-24", 155),
         "probe": (gpu, 25),
         "verify": ("n2-standard-64", 15),
     }
@@ -350,6 +350,7 @@ def bind(folder, spec, stage, args, data, links):
         "inputs": inputs,
         "required": list(stage.outputs.values()),
         "devices": stage.resources.min_gpus if gpu else 0,
+        "gpu": gpu,
         "gpu_gib": {"T4": 15, "L4": 22, "A100": 40, "H100": 80, None: 0}[gpu],
         "cpus": stage.resources.min_cpu,
         "host_gib": stage.resources.min_memory_gb,
@@ -361,7 +362,10 @@ def bind(folder, spec, stage, args, data, links):
     if not local and role in ("germline", "somatic"):
         tool = "deepvariant" if role == "germline" else "deepsomatic"
         max_partitions = int(stage.params.get("max_partitions", worker.DEFAULT_DV_PARTITIONS))
-        caller = worker.caller_plan(tool, stage.resources.min_gpus, stage.resources.min_memory_gb, max_partitions)
+        caller = worker.caller_plan(
+            tool, stage.resources.min_gpus, stage.resources.min_memory_gb, max_partitions,
+            gpu=gpu, cpus=stage.resources.min_cpu,
+        )
         config["max_partitions"] = max_partitions
     # runplz loads decorated functions by file path on both sides.
     entry = folder / ("job_" + role + ".py")
