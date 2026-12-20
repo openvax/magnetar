@@ -39,6 +39,7 @@ SHAPES = {
     "n1-highmem-64": (64, 416, "T4", 4, 5.19),
     "n1-highmem-96": (96, 624, "T4", 4, 7.08),
     "n2-standard-64": (64, 256, None, 0, 3.11),
+    "a3-highgpu-2g": (52, 468, "H100", 2, 14.00),
     "a2-highgpu-4g": (48, 340, "A100", 4, 14.70),
     "g2-standard-96": (96, 384, "L4", 8, 8.01),
     "g2-standard-24": (24, 96, "L4", 2, 2.01),
@@ -108,7 +109,7 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None):
         return primary
     # No VM reuse, job retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
     cpu = "c3-standard-176"
-    gpu = {"A100": "a2-highgpu-4g", "L4": "g2-standard-96", "T4": "n1-highmem-64"}[accelerator]
+    gpu = {"H100": "a3-highgpu-2g", "A100": "a2-highgpu-4g", "L4": "g2-standard-96", "T4": "n1-highmem-64"}[accelerator]
     t4 = accelerator == "T4"
     return {
         "normal": (cpu, 115),
@@ -253,6 +254,10 @@ def build(root, roles, args, metadata):
                 inputs.extend(worker.PHASE_INPUTS)
             else:
                 inputs.extend(READS[parent] if local else FILES[parent])
+        if model == "H100" and not local and (
+            role not in ("somatic", "probe") or not getattr(args, "h100_spot_subnet", None)
+        ):
+            raise ValueError("A remote H100 needs an approved private subnet")
         resources = ResourceProfile(
             min_cpu=2 if local else cpu,
             min_memory_gb=2 if local else memory,
@@ -262,6 +267,8 @@ def build(root, roles, args, metadata):
             timeout_seconds=minutes * 60,
         )
         params = {"shape": shape}
+        if model == "H100" and not local:
+            params["compute_region"] = "us-central1"
         if args.accelerator == "auto" and not local and role in PROFILES:
             params["placement_shapes"] = ",".join(allocations(g)[role][0] for g in PROFILES[role])
         if role == "germline" and not local:
@@ -386,6 +393,17 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
             z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != args.zone and gpu != "A100"
         ),
     }
+    remote = stage.params.get("compute_region")
+    if remote:
+        if (
+            local or remote != "us-central1" or gpu != "H100"
+            or role not in ("somatic", "probe") or not args.h100_spot_subnet
+        ):
+            raise ValueError("Unapproved regional worker")
+        gcp.update(
+            zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
+            subnet=args.h100_spot_subnet, spot=True, capacity_wait_seconds=0,
+        )
     results = result_prefix(spec, args, role)
     primary = links[role]["prefix"] if role in links else results
     if role in TEMP:
@@ -394,7 +412,9 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         outputs = [rules.output("default", include=names), rules.output("reports", exclude=names)]
     else:
         outputs = [storage.output(primary)]
-    inputs = data.copy() if role == "probe" else {}
+    inputs = data.copy() if role == "probe" and not remote else {}
+    if remote and role == "probe":
+        inputs["ref"] = data["ref"]
     if role in ALIGN:
         inputs["reads"] = data[role]
     if role not in ("verify", "probe"):
@@ -450,6 +470,23 @@ def execute(bindings):
     if not local:
         plan = fn.plan("gcp", worker_lifetime_seconds=lifetime)
         bound = plan["worker"]["lifetime"]
+        if remote:
+            # runplz 5.9 recognizes only the 8-GPU A3. Resolve only this
+            # exact pinned shape. The guest checks the device count and model.
+            for c in plan["candidates"]:
+                if (
+                    c["machine"] != "a3-highgpu-2g" or c["gpu"] not in (None, "H100")
+                    or c["gpu_count"] not in (None, 2) or c["provisioning"] != "spot"
+                ):
+                    raise ValueError("Unexpected remote GPU placement")
+                c.update(gpu="H100", gpu_count=2, gpu_bundled=True)
+            expected = sorted(READS["normal"] + READS["tumor"]) if role == "somatic" else []
+            if sorted(stage.inputs) != expected or set(inputs) != {"ref"}:
+                raise ValueError("Unexpected remote inputs")
+            plan["regional_transfer"] = {
+                "source": "us-east1", "destination": remote, "files": [*expected, "ref"],
+                "reference_bytes": inputs["ref"]["size"], "max_bytes": REMOTE_LIMIT,
+            }
         if (
             bound["termination_action"] != "DELETE"
             or bound["worker_lifetime_seconds"] != lifetime
@@ -458,7 +495,7 @@ def execute(bindings):
             or any(c["gpu_count"] != stage.resources.min_gpus for c in plan["candidates"] if gpu)
             or plan["worker"].get("error")
             or not plan["candidates"]
-            or any(c["machine"] != stage.params["shape"] or c["region"] != "us-east1" for c in plan["candidates"])
+            or any(c["machine"] != stage.params["shape"] or c["region"] != (remote or "us-east1") for c in plan["candidates"])
         ):
             raise ValueError(str(plan["worker"]))
         # runplz 5.9 leaves CPU and RAM unknown for pinned N1 highmem.
@@ -500,6 +537,29 @@ def read_phase_manifest(marker):
         return None
 
 
+REMOTE_LIMIT = 256 << 30
+
+
+def remote_bytes(selected, reference):
+    """Require the exact verified, immutable file set before crossing regions."""
+    if set(selected) != set(READS["normal"] + READS["tumor"]):
+        raise ValueError("Unexpected remote files")
+    for item in selected.values():
+        if not item.get("verified") or not re.fullmatch("sha256:[0-9a-f]{64}", item.get("sha256", "")):
+            raise ValueError("Unverified remote input")
+    items = [*selected.values(), reference]
+    for item in items:
+        if (
+            not item.get("version") or not item["uri"].startswith("gs://")
+            or type(item["size"]) is not int or item["size"] <= 0
+        ):
+            raise ValueError("Unpinned remote input")
+    size = sum(item["size"] for item in items)
+    if size > REMOTE_LIMIT:
+        raise ValueError("Regional transfer exceeds byte limit")
+    return size
+
+
 class Delivery(ReceiptHandoff):
     def __init__(self, root, plans, stages, local):
         super().__init__(plans, stages)
@@ -510,6 +570,14 @@ class Delivery(ReceiptHandoff):
 
     def inputs(self, key, shard):
         selected = super().inputs(key, shard)
+        if key == "somatic" and self.stages[key].get("params", {}).get("compute_region"):
+            reference = json.loads((self.root / "inputs.json").read_text())["ref"]
+            size = remote_bytes(selected, reference)
+            (self.root / "regional-transfer.json").write_text(json.dumps({
+                "stage": key, "source": "us-east1", "destination": "us-central1",
+                "input_bytes": size, "max_bytes": REMOTE_LIMIT, "files": [*sorted(selected), "ref"],
+                "estimated_read_transfer_usd": round(size / (1 << 30) * 0.02, 4),
+            }, indent=2))
         if key == "rank":
             # Only this invocation's successful CPU result can authorize
             # transport. Never derive the digest from a bucket or a cache.
@@ -621,7 +689,7 @@ def main():
     parser.add_argument("--storage")
     parser.add_argument("--subnet")
     parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
-    parser.add_argument("--accelerator", choices=("auto", "L4", "A100", "T4"), default="auto")
+    parser.add_argument("--accelerator", choices=("auto", "L4", "A100", "T4", "H100"), default="auto")
     parser.add_argument(
         "--deepvariant-max-partitions",
         type=int,
@@ -635,6 +703,10 @@ def main():
         choices=(64, 96),
         help="Select the four-T4 germline worker (default 96 vCPUs). The 64-vCPU host fits two processes.",
     )
+    parser.add_argument(
+        "--h100-spot-subnet",
+        help="Authorize us-central1 Spot for H100 only, with up to 256 GiB of remote caller inputs.",
+    )
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
     parser.add_argument("--fixture-receipt", type=Path)
@@ -644,6 +716,8 @@ def main():
         help="Read generation-pinned ranges into samtools reset with whole-object verification.",
     )
     args = parser.parse_args()
+    if bool(args.h100_spot_subnet) != (args.accelerator == "H100") or (args.h100_spot_subnet and args.mode == "fixture"):
+        parser.error("The H100 profile requires --h100-spot-subnet and a cloud mode")
     if args.deepvariant_t4_cpus and args.accelerator != "T4":
         parser.error("--deepvariant-t4-cpus requires --accelerator T4")
     local = args.mode == "fixture"

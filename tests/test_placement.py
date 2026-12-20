@@ -149,3 +149,53 @@ def test_no_relocation_when_draining_after_a_sibling_failure(tmp_path, monkeypat
         dispatch_ready({"other": {}, "job": {}}, jobs, None, handoff=handoff)
     assert launched == ["A100"]
     assert pool.selected == "a2-highgpu-4g"
+
+
+def test_remote_caller_only_and_offline_transfer_plan(tmp_path):
+    from examples.colo829 import benchmark as b
+
+    args = Namespace(
+        mode="plan", project="example", subnet="home", storage="gs://example/results",
+        zone="us-east1-c", accelerator="H100",
+    )
+    roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
+    with pytest.raises(ValueError, match="approved"):
+        b.build(tmp_path, roles, args, {"run_id": "sample"})
+    args.h100_spot_subnet = "remote"
+    spec = b.build(tmp_path, roles, args, {"run_id": "sample"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    plans = b.handoffs(stages, spec, args)
+    b.prepare_code(tmp_path / "code")
+    inputs = {k: {"uri": "gs://example/input", "version": "1", "size": 19} for k in (*b.ALIGN, "ref", "gtf")}
+    for stage in spec.stages:
+        fn = b.bind_stage(tmp_path / "code", spec, stage, args, inputs, plans, stages)
+        cfg = fn.app.gcp_config
+        plan = json.loads((tmp_path / (stage.stage_id + ".plan.json")).read_text())
+        assert cfg.no_address and cfg.iap_tunnel and plan["worker"]["lifetime"]["termination_action"] == "DELETE"
+        if stage.stage_id != "somatic":
+            assert cfg.subnet == "home" and not cfg.spot
+            assert {c["region"] for c in plan["candidates"]} == {"us-east1"}
+            assert "regional_transfer" not in plan
+            continue
+        assert cfg.subnet == "remote" and cfg.spot
+        assert {c["region"] for c in plan["candidates"]} == {"us-central1"}
+        assert all(c["gpu_count"] == 2 and c["gpu"] == "H100" for c in plan["candidates"])
+        assert plan["caller"]["producer_threads"] == 40
+        assert set(plan["regional_transfer"]["files"]) == {
+            "normal.bam", "normal.bam.bai", "tumor.bam", "tumor.bam.bai", "ref",
+        }
+
+
+def test_remote_transfer_requires_complete_pinned_inputs_within_budget(tmp_path):
+    from examples.colo829 import benchmark as b
+
+    item = {"uri": "gs://bucket/data", "size": 7, "version": "13", "verified": True, "sha256": "sha256:" + "f" * 64}
+    files = dict.fromkeys(b.READS["normal"] + b.READS["tumor"], item)
+    assert b.remote_bytes(files, item) == 35
+    for bad in ({"verified": False}, {"sha256": ""}, {"size": 0}, {"version": None}, {"size": b.REMOTE_LIMIT}):
+        with pytest.raises(ValueError):
+            b.remote_bytes({**files, "tumor.bam": {**item, **bad}}, item)
+    with pytest.raises(ValueError):
+        b.remote_bytes({**files, "rna.bam": item}, item)
+    with pytest.raises(ValueError):
+        b.remote_bytes(files, {**item, "version": None})

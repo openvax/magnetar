@@ -362,18 +362,23 @@ def cpu_threads_per_stream(n):
 
 def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=None, cpus=None):
     """Use the same memory and GPU allocation at plan time and on the worker."""
-    if n not in (4, 8) or max_partitions not in (2, 4):
+    dual_h100 = tool == "deepsomatic" and gpu == "H100" and n == 2
+    if (not dual_h100 and n not in (4, 8)) or max_partitions not in (2, 4):
         raise ValueError("Unsupported COLO829 caller shape or partition count")
     limit = caller_memory_gib(tool, host_gib)
     partitions = streams = 1
     threads = cpu_threads_per_stream(n)
     if tool == "deepsomatic" and gpu in ("A100", "H100"):
         # Keep one native caller. Extra streams multiply host-side buffers.
-        # Require a full A3 allocation for the higher-concurrency profile.
+        # Bound CPU and RAM separately for each tested machine layout.
         if gpu == "A100":
             if n != 4 or not cpus or cpus < 48:
                 raise ValueError("A100 profile requires four devices and at least 48 CPUs")
             threads = 10
+        elif dual_h100:
+            if not cpus or cpus < 52 or host_gib < 468:
+                raise ValueError("Two H100s require at least 52 CPUs and 468 GiB RAM")
+            streams, threads, limit = 2, 10, 384
         else:
             if n != 8 or not cpus or cpus < 208 or host_gib < 1872:
                 raise ValueError("H100 profile requires the full eight-device A3 allocation")

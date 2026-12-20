@@ -393,6 +393,7 @@ def test_memory_monitor_preserves_caller_exit(tmp_path, monkeypatch, code):
 
 @pytest.mark.parametrize("model,n,mem,cpu,streams,threads,limit", [
     ("A100", 4, 340, 48, 1, 10, 276),
+    ("H100", 2, 468, 52, 2, 10, 384),
     ("H100", 8, 1872, 208, 2, 8, 1024),
 ])
 def test_native_gpu_profiles(model, n, mem, cpu, streams, threads, limit):

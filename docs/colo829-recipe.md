@@ -203,6 +203,33 @@ categories. Neither provides an on-demand queue forecast. Auto mode uses
 on-demand placements only. Expanding to a new GPU requires a checked
 machine shape, tool and driver compatibility, a memory budget and pricing.
 
+## Restrict a remote GPU to DeepSomatic
+
+The two-H100 trial requires both `--accelerator H100` and
+`--h100-spot-subnet NAME`. The subnet must already provide private
+egress and IAP in us-central1. This opts into interruptible Spot capacity
+and cross-region input reads. The ordinary `--subnet` and `--zone` stay
+in us-east1. Automatic placement stays in the data region unless a
+different site is explicitly authorized. Never interpret the H100 probe
+as a reservation for the full job.
+
+Only the somatic stage uses the remote worker in a full run. Its handoff
+requires the two verified, generation-pinned DNA BAMs and their indexes.
+The pinned reference is the fifth file. Before submitting the caller,
+the driver checks this exact set against a 256 GiB total limit and writes
+`regional-transfer.json`. At the [Cloud Storage North American
+cross-region rate](https://cloud.google.com/storage/pricing) of $0.02/GiB,
+a single read of the set costs up to $5.12 from the $25 reserve.
+Retries, retrieval, [NAT](https://cloud.google.com/nat/pricing) and result
+delivery are separate. There is no replica bucket. RNA and downstream
+processing stay in us-east1.
+
+The a3-highgpu-2g worker has 52 vCPUs and 468 GiB RAM. A single caller
+uses two streams per device, ten CPU threads per stream and a 384 GiB
+container cap. Confirm current [Spot rates](https://cloud.google.com/spot-vms/pricing)
+against the $14 per hour planning allowance before launching. Preemption
+ends the attempt. A one-H100 host falls below the current RAM requirement.
+
 ## Paid modes
 
 `probe` starts a single GPU worker with a 25-minute deadline. It checks
