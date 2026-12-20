@@ -512,3 +512,24 @@ runplz to verify ownership, the committed manifest and exact object
 versions again. It never deletes by prefix. Generation changes, unknown
 providers or unsupported conditional deletion block removal. Soft delete
 and storage retention policies can continue billing after removal.
+
+## Inspect scheduling decisions
+
+Use `magnetar status DIRECTORY --watch --html` during execution. The command
+refreshes the terminal and writes `status.html` in the run directory.
+Use `magnetar status DIRECTORY --json` for structured replay after a run.
+The append-only `decisions.jsonl` retains past invocations. The views use
+the latest invocation and ignore unfinished records.
+
+Read the decision and reason together. A stage might wait for a dependency,
+a worker slot, quota or CPU, GPU or RAM headroom. Admission records the
+remaining chain depth, bypass count and other ready stages. A backfill
+uses resources that the current preferred stage cannot use yet. A verified
+early checkpoint can release a consumer before its producer finishes.
+
+The optional GPU pool records quota decisions, confirmed stockouts and
+requeueing. An admitted request is distinct from a provider-confirmed
+allocation. Drivers can also record candidate zones, purchase model,
+projected read bytes and cost, and actual placement times. Missing fields
+mean the driver did not report them. The trace excludes worker arguments,
+raw storage URIs, credentials and provider error text.

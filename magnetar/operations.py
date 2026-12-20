@@ -123,6 +123,66 @@ def read_status(spec: WorkflowSpec, log: Path) -> dict[str, Any]:
     }
 
 
+def read_decisions(path, run_id, stages):
+    """Read only complete events and the public scheduling fields."""
+    records = []
+    if not path.is_file():
+        return records
+    with path.open("rb") as stream:
+        for line in stream:
+            if not line.endswith(b"\n"):
+                continue
+            try:
+                row = json.loads(line)
+                if isinstance(row, dict) and row.get("run_id") == run_id and row.get("decision") == "start":
+                    if datetime.fromisoformat(row["at"]).tzinfo is not None:
+                        records.clear()
+                    continue
+                if (
+                    not isinstance(row, dict) or row.get("run_id") != run_id
+                    or not isinstance(row.get("stage"), str) or row["stage"] not in stages
+                    or not all(isinstance(row.get(k), str) for k in ("at", "decision", "reason"))
+                    or datetime.fromisoformat(row["at"]).tzinfo is None
+                ):
+                    continue
+            except (KeyError, ValueError, TypeError, UnicodeError):
+                continue
+            visible = {
+                k: row[k] for k in ("at", "stage", "decision", "reason", "machine", "zone", "provisioning", "gpu")
+                if isinstance(row.get(k), str)
+            }
+            for k in (
+                "gpus", "cpu", "ram_gib", "limit_usd", "transfer_usd", "input_bytes", "elapsed_s",
+                "depth", "active", "alternatives", "bypasses", "parents", "cpu_free", "gpu_free", "ram_free",
+            ):
+                v = row.get(k)
+                if type(v) in (int, float) and 0 <= v < 1e25:
+                    visible[k] = v
+            records.append(visible)
+    return records
+
+
+def decision_rows(data):
+    for event in data.get("decisions", ()):
+        stamp = datetime.fromisoformat(event["at"]).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S")
+        site = " ".join(str(event[k]) for k in ("machine", "zone", "provisioning") if k in event)
+        detail = []
+        for k, unit in (
+            ("cpu", "CPU"), ("ram_gib", "GiB RAM"), ("gpus", event.get("gpu") or "GPU"),
+            ("depth", "chain depth"), ("active", "active"), ("parents", "dependencies"),
+            ("cpu_free", "CPU free"), ("gpu_free", "GPU free"), ("ram_free", "GiB free"),
+            ("alternatives", "other ready"), ("bypasses", "bypasses"), ("elapsed_s", "s"),
+        ):
+            if k in event:
+                detail.append(f"{event[k]} {unit}")
+        if "input_bytes" in event:
+            detail.append(f"{event['input_bytes'] / (1 << 30):.2f} GiB read")
+        for field, label in (("transfer_usd", "read estimate"), ("limit_usd", "worker budget")):
+            if field in event:
+                detail.append(f"${event[field]:.2f} {label}")
+        yield (stamp, event["stage"], event["decision"], site, event["reason"], " · ".join(detail))
+
+
 def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: bool = False) -> str:
     heading = f"{data['run_id'] or 'Workflow'} • {data['state']} • {data['elapsed_s']:.1f}s"
     last = f"Last event {data['last_event'] or 'pending'}"
@@ -130,8 +190,13 @@ def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: boo
     for row in data["stages"]:
         duration = f"{row['elapsed_s']:.1f}s" if "elapsed_s" in row else "—"
         rows.append((row["stage"], row["state"], f"{row['done']}/{row['total']}", str(row["cached"]), duration))
+    decisions = list(decision_rows(data))
     if not dashboard:
-        return "\n".join([heading, last] + ["{:<34} {:<12} {:<10} {:<8} {}".format(*r) for r in rows])
+        lines = [heading, last] + ["{:<34} {:<12} {:<10} {:<8} {}".format(*r) for r in rows]
+        if decisions:
+            lines.append("Scheduling decisions (UTC, latest first)")
+            lines.extend(" | ".join(v for v in row if v) for row in reversed(decisions))
+        return "\n".join(lines)
     meta = '<meta http-equiv="refresh" content="3">' if refresh else ""
     content = []
     for idx, values in enumerate(rows):
@@ -146,6 +211,13 @@ def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: boo
         else:
             cells += "<th>Run timeline</th>"
         content.append("<tr>" + cells + "</tr>")
+    trace = ""
+    if decisions:
+        header = ("Time UTC", "Stage", "Decision", "Worker", "Reason", "Details")
+        items = ["<tr>" + "".join(f"<th>{v}</th>" for v in header) + "</tr>"]
+        for row in reversed(decisions):
+            items.append("<tr>" + "".join(f"<td>{html.escape(v)}</td>" for v in row) + "</tr>")
+        trace = "<h2>Scheduling decisions</h2><div><table>" + "".join(items) + "</table></div>"
     return f"""<!doctype html><html lang="en"><meta charset="utf-8">{meta}
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Magnetar status</title><style>
@@ -153,7 +225,7 @@ body{{font:16px system-ui;margin:3%;color:#183c56}}h1{{font-size:1.4rem;overflow
 table{{width:100%;border-collapse:collapse;text-align:left}}td,th{{padding:.6rem;border-bottom:1px solid #cadbe6}}
 td:last-child{{min-width:12rem;width:30%}}span{{display:block;height:.65rem;background:#147d76}}
 div{{overflow:auto}}</style><h1>{html.escape(heading)}</h1><p>{html.escape(last)}</p>
-<div><table>{"".join(content)}</table></div></html>"""
+<div><table>{"".join(content)}</table></div>{trace}</html>"""
 
 
 def _bounds(value, field):
@@ -318,6 +390,9 @@ def estimate(spec: WorkflowSpec, rates: dict[str, Any]) -> dict[str, Any]:
 def submission_status(spec: WorkflowSpec, root: Path) -> dict[str, Any]:
     """Include collection and optional host-side ranking when monitoring explicit submission."""
     data = read_status(spec, root / "events.jsonl")
+    data["decisions"] = read_decisions(
+        root / "decisions.jsonl", data["run_id"], {stage.stage_id for stage in spec.stages},
+    )
     path = root / "submission.json"
     if not path.exists():
         return data

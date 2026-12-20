@@ -127,3 +127,65 @@ def test_gcp_estimate_with_only_timings(spec, gpu, count, machine, usd, tmp_path
     timings["gpu"]["hourly_usd"] = 10
     overridden = estimate(wf, timings)
     assert "runplz_per_call" not in overridden and overridden["compute_usd"][1] == 8
+
+
+def test_decision_trace_replay_and_html_safety(tmp_path, spec):
+    from magnetar.operations import render_status, submission_status
+
+    root = tmp_path
+    item = {
+        "at": "2026-12-20T10:50:03+00:00", "stage": "first", "run_id": spec.metadata["run_id"],
+        "decision": "request", "reason": "fits<script>", "zone": "us-central1-a", "machine": "a3-highgpu-2g",
+        "provisioning": "flex_start", "input_bytes": 4 << 30, "transfer_usd": 0.08,
+        "command": "secret", "uri": "gs://secret", "api_key": "secret",
+    }
+    path = root / "decisions.jsonl"
+    items = [
+        {**item, "at": "invalid"}, {**item, "stage": "other"}, {**item, "run_id": "other"},
+        {**item, "decision": "old"}, {**item, "decision": "start"}, item,
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in items) + '{"partial":1}')
+    report = submission_status(spec, root)
+    assert len(report["decisions"]) == 1
+    assert "secret" not in json.dumps(report)
+    text = render_status(report)
+    assert "a3-highgpu-2g us-central1-a flex_start" in text
+    assert "4.00 GiB read" in text and "$0.08" in text
+    html = render_status(report, dashboard=True, refresh=True)
+    assert "Scheduling decisions" in html and "fits&lt;script&gt;" in html
+    assert "<script>" not in html and "refresh" in html
+
+
+def test_actual_scheduler_trace_explains_packing_and_waits(tmp_path, spec):
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from magnetar.dispatch import dispatch_ready
+    from magnetar.operations import submission_status
+
+    stages = {
+        "first": {"resources": {"min_cpu": 2}},
+        "second": {"resources": {"min_cpu": 2}},
+        "join": {"resources": {"min_cpu": 1}},
+    }
+    handles = {k: Future() for k in stages}
+
+    def start(key):
+        if key == "join":
+            # Inspect while the first job is still active.
+            try:
+                active = submission_status(spec, tmp_path)
+                assert active["state"] == "running"
+                assert any(d["reason"] == "insufficient CPU" and d["cpu_free"] == 1 for d in active["decisions"])
+            finally:
+                handles["first"].set_result({})
+        if key != "first":
+            handles[key].set_result({})
+        return handles[key]
+
+    funcs = {k: SimpleNamespace(spawn=lambda k=k: start(k)) for k in stages}
+    observe_run(dispatch_ready, stages, funcs, None, 2, tmp_path, spec.metadata["run_id"], limits=(3, None, None))
+    data = submission_status(spec, tmp_path)
+    assert data["state"] == "completed"
+    assert any(r["reason"] == "backfilled available resources" and r["stage"] == "join" for r in data["decisions"])
+    assert any(r["reason"] == "worker limit" for r in data["decisions"])
