@@ -9,8 +9,10 @@ import time
 class PlacementPool:
     """One unsharded stage. Keep each runplz job and its hardware plan together.
 
-    Supports both single-provider GCE placement groups and multi-target handles
-    compiled from one function via ``runplz 5.14`` ``fn.with_options(...).for_backend(...)``.
+    Supports both single-provider GCE placement groups, multi-target handles
+    compiled from one function via ``runplz 5.14`` ``fn.with_options(...).for_backend(...)``,
+    and capability-selected ``runplz 5.15`` ``Accelerator(...)`` plans across GCE, EC2,
+    and Slurm (CUDA, ROCm, Level Zero, XLA/TPU, or site-configured NPUs).
     A locality policy can authorize additional regions/providers, and an optional
     capability ``rank_key`` orders equally priced targets by bottleneck fitness
     (vCPUs, GPU FLOPS, RAM, NVMe) instead of fixed marketing names.
@@ -28,6 +30,7 @@ class PlacementPool:
         discover=False,
         allow_multi_provider=False,
         allow_launcher_bound_expiry=False,
+        allow_capability_fallback=False,
         rank_key=None,
         check_readiness=False,
     ):
@@ -37,6 +40,7 @@ class PlacementPool:
         self.before_submit = before_submit
         self.allow_multi_provider = allow_multi_provider
         self.allow_launcher_bound_expiry = allow_launcher_bound_expiry
+        self.allow_capability_fallback = allow_capability_fallback
         self.rank_key = rank_key
         self.check_readiness = check_readiness
         if (locality is None) != (flows is None):
@@ -52,24 +56,39 @@ class PlacementPool:
         for _, plan in self.remaining:
             worker = plan["worker"]
             lifetime = worker["lifetime"]
-            expiry_ok = bool(lifetime["survives_launcher_loss"]) or (
-                allow_launcher_bound_expiry and plan["candidates"][0]["provider"] == "aws"
-            )
-            if (
-                not plan["ok"] or not plan["candidates"] or worker["on_finish"] != "delete"
-                or worker["detached"] or worker.get("reuse")
-                or lifetime["termination_action"] != "DELETE"
-                or not expiry_ok
-            ):
+            if not plan["ok"] or not plan.get("candidates"):
                 raise ValueError("Require attached, deadline-bound workers with deletion")
             first = plan["candidates"][0]
-            allowed_providers = ("gcp", "aws") if allow_multi_provider else ("gcp",)
+            provider = first["provider"]
+            is_slurm = allow_multi_provider and provider == "slurm"
+            expiry_ok = bool(lifetime["survives_launcher_loss"]) or (
+                allow_launcher_bound_expiry and provider == "aws"
+            )
+            cleanup_ok = (
+                is_slurm
+                or (
+                    worker["on_finish"] == "delete"
+                    and lifetime["termination_action"] == "DELETE"
+                )
+            )
+            if worker["detached"] or worker.get("reuse") or not cleanup_ok or not expiry_ok:
+                raise ValueError("Require attached, deadline-bound workers with deletion")
+            allowed_providers = ("gcp", "aws", "slurm") if allow_multi_provider else ("gcp",)
+            has_capability_request = bool(allow_capability_fallback and worker.get("accelerator_request"))
+            uniform_keys = (
+                ("provider", "boot_type", "boot_gb", "provisioning", "project", "region")
+                if has_capability_request
+                else ("provider", "machine", "gpu", "gpu_count", "boot_type", "boot_gb", "provisioning", "project", "region")
+            )
             for c in plan["candidates"]:
-                scopes.add((c["provider"], c["project"], c["region"]))
-                models = ("on_demand", "spot", "flex_start") if (locality or allow_multi_provider) else ("on_demand",)
+                scopes.add((c["provider"], c.get("project"), c.get("region")))
+                models = (
+                    ("on_demand", "spot", "flex_start", None)
+                    if (locality or allow_multi_provider)
+                    else ("on_demand",)
+                )
                 if c["provider"] not in allowed_providers or c["provisioning"] not in models or any(
-                    c.get(k) != first.get(k)
-                    for k in ("provider", "machine", "gpu", "gpu_count", "boot_type", "boot_gb", "provisioning", "project", "region")
+                    c.get(k) != first.get(k) for k in uniform_keys
                 ):
                     raise ValueError("Only zones may differ within a placement in one project and region")
         if not allow_multi_provider and (
@@ -210,16 +229,29 @@ class PlacementPool:
         while self.remaining:
             fn, plan = self.remaining.pop(0)
             candidate = plan["candidates"][0]
-            self.selected = candidate["machine"]
+            self.selected = candidate.get("machine") or (candidate.get("device") or {}).get("name") or candidate["provider"]
             provider = candidate["provider"]
-            region = candidate["region"]
-            scope_key = (provider, candidate["project"], region)
+            region = candidate.get("region")
+            worker = plan["worker"]
+            if worker.get("accelerator_source"):
+                self.record(
+                    f"accelerator resolved ({worker['accelerator_source']})",
+                    region=region,
+                    eligible=True,
+                    devices=[d.get("name") for d in worker.get("devices", ())],
+                    excluded_accelerators=worker.get("excluded_accelerators") or {},
+                )
+            scope_key = (provider, candidate.get("project"), region)
             priority = self.priorities[id(plan)] if self.locality else (0, 0)
             if self.unknown_priority is not None and priority > self.unknown_priority:
                 self.record("cheaper placement quota unknown", region=region, eligible=False)
                 continue
             if not self._check_readiness(fn, plan):
                 continue
+            if provider == "slurm":
+                if self.before_submit:
+                    self.before_submit(plan, *args)
+                return fn.spawn(*args, retries=0)
             if scope_key not in snapshots:
                 if provider == "aws":
                     aws_scope = self._resolve_aws_scope(fn)
@@ -249,3 +281,42 @@ class PlacementPool:
         self.record("stockout")
         self.selected = None
         return bool(self.remaining)
+
+
+def expand_accelerator_plans(
+    fn,
+    targets,
+    *,
+    worker_lifetime_seconds=None,
+):
+    """Compile one capability-annotated runplz Function across multiple backends/sites.
+
+    Each target is a ``(backend, binding_kwargs, backend_config_overrides)`` tuple
+    (or ``(backend, binding_kwargs)``). Calls ``fn.with_options(...).for_backend(...)``
+    and offline ``.plan()``, returning ``(choices, excluded)`` without provisioning.
+    """
+    choices = []
+    excluded = []
+    for spec in targets:
+        if len(spec) == 2:
+            backend, binding = spec
+            config_override = None
+        elif len(spec) == 3:
+            backend, binding, config_override = spec
+        else:
+            raise ValueError("Expected (backend, binding_kwargs) or (backend, binding_kwargs, backend_config)")
+        configured = fn.with_options(backend_config={backend: config_override}) if config_override else fn
+        bound = configured.for_backend(backend, **dict(binding or {}))
+        plan_kw = {}
+        if worker_lifetime_seconds is not None and backend == "gcp":
+            plan_kw["worker_lifetime_seconds"] = worker_lifetime_seconds
+        plan = bound.plan(backend, **plan_kw)
+        if plan["ok"] and not plan["worker"].get("error"):
+            choices.append((bound, plan))
+        else:
+            excluded.append({
+                "backend": backend,
+                "error": plan["worker"].get("error") or "plan blocked",
+                "excluded_accelerators": plan["worker"].get("excluded_accelerators") or {},
+            })
+    return choices, excluded

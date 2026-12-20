@@ -135,7 +135,7 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None):
         "tumor": (cpu, 115),
         "rna": ("n2-standard-64", 155),
         "germline": (
-            "g4-standard-96"
+            "g4-standard-192"
             if accelerator == "G4"
             else (f"n1-highmem-{deepvariant_t4_cpus or 96}" if accelerator != "L4" else "g2-standard-96"),
             110,
@@ -325,7 +325,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.14.0"]
+    deps = ["runplz==5.15.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -333,6 +333,39 @@ def prepare_code(folder, stream_reads=False):
         '[project]\nname="magnetar-benchmark"\nversion="0.1"\nrequires-python=">=3.11"\n'
         f'dependencies={json.dumps(deps)}\n[tool.setuptools.packages.find]\ninclude=["magnetar*"]\n'
     )
+
+
+def stage_accelerator(role: str):
+    """Capability-based runplz 5.15+ Accelerator request for COLO829 GPU stages."""
+    from runplz import Accelerator
+
+    if role in ("somatic", "probe"):
+        # Parabricks 4.6 DeepSomatic benefits from Ampere+/Blackwell bf16/tf32 with >=24 GB VRAM.
+        return Accelerator(
+            kind="gpu",
+            runtimes=("cuda",),
+            min_memory_gb=24,
+            count=2,
+            features=("bf16",),
+            min_cuda_cc=(8, 0),
+        )
+    if role == "germline":
+        return Accelerator(
+            kind="gpu",
+            runtimes=("cuda",),
+            min_memory_gb=16,
+            count=2,
+            min_cuda_cc=(7, 5),
+        )
+    if role in ("rank", "rank_unified"):
+        return Accelerator(
+            kind="gpu",
+            runtimes=("cuda",),
+            min_memory_gb=16,
+            count=1 if role == "rank_unified" else 2,
+            min_cuda_cc=(7, 5),
+        )
+    return None
 
 
 def plan_colo829_locality(
@@ -525,7 +558,10 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
     role = stage.stage_id
     local = spec.runtime.backend == "local"
     gpu = stage.resources.gpu
-    family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if gpu else "ubuntu-2404-lts-amd64"
+    uses_gpu = stage.resources.uses_gpu
+    shape = stage.params.get("shape", "")
+    is_g4 = gpu == "G4" or shape.startswith("g4-")
+    family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if uses_gpu else "ubuntu-2404-lts-amd64"
     gcp = {
         "project": args.project,
         "zone": "us-east1-b" if gpu == "A100" else args.zone,
@@ -533,14 +569,14 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         "no_address": True,
         "iap_tunnel": True,
         "scopes": "storage-rw",
-        "machine_type": stage.params["shape"],
+        "machine_type": shape or None,
         "image_family": family,
-        "image_project": "ubuntu-os-accelerator-images" if gpu else "ubuntu-os-cloud",
+        "image_project": "ubuntu-os-accelerator-images" if uses_gpu else "ubuntu-os-cloud",
         "use_docker": False,
-        "boot_disk_type": "pd-ssd",
+        "boot_disk_type": "hyperdisk-balanced" if is_g4 else "pd-ssd",
         "boot_disk_gb": 1000,
         # Retry confirmed placement shortages only, never a started job.
-        "capacity_wait_seconds": 120 if gpu and role != "probe" and not suffix else 0,
+        "capacity_wait_seconds": 120 if uses_gpu and role != "probe" and not suffix else 0,
         "fallback_zones": tuple(
             z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != args.zone and gpu != "A100"
         ),
@@ -616,7 +652,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
     if worker_env:
         fn_options["env"] = worker_env
     entry = folder / ("job_" + role + suffix + ".py")
-    entry.write_text(f"""from runplz import App, FlexStart, GcpConfig, Image, storage
+    entry.write_text(f"""from runplz import Accelerator, App, FlexStart, GcpConfig, Image, storage
 app = App("magnetar-{role}",gcp_config={("GcpConfig(**" + repr(gcp) + ")") if not local else "None"})
 outputs = [storage.OutputDestination.from_dict(d) for d in {[d.to_dict() for d in outputs]!r}]
 @app.function(image=Image.from_registry({stage.container_image!r}), stage={role!r}, outputs=outputs,

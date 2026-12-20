@@ -17,7 +17,7 @@ from magnetar.dispatch import PlacementTrace, dispatch_ready, observe_run
 from magnetar.locality import Route, Site
 from magnetar.matching import capability_rank_key, match_workflow, plan_dag_locality
 from magnetar.operations import read_decisions, render_status
-from magnetar.placement import PlacementPool
+from magnetar.placement import PlacementPool, expand_accelerator_plans
 from magnetar.providers import order_zones, safe_to_delete_network
 
 rp = pytest.importorskip("runplz", minversion="5.14.0")
@@ -391,3 +391,200 @@ def test_bai_range_bam_slicer_recovers_exact_reads_across_bgzf_blocks(tmp_path):
     assert len(expected) > 20
     assert actual == expected
     _ = Route, Site
+
+
+def test_resource_profile_and_rendered_script_support_runplz_515_accelerator(tmp_path):
+    """ResourceProfile & Pipeline.stage() serialize and render native runplz 5.15 Accelerator(...)."""
+    import ast
+
+    from magnetar.workflow import ResourceProfile, WorkflowSpec
+
+    wf = (
+        Pipeline("accel", output_uri=str(tmp_path), backend="slurm", gpu=True)
+        .stage(
+            "train",
+            tool="deepsomatic",
+            cpu=16,
+            ram_gb=64,
+            vram_gb=48,
+            min_gpus=2,
+            accelerator_kind="gpu",
+            accelerator_runtimes=("cuda", "rocm"),
+            accelerator_features=("bf16",),
+            command=("echo", "train"),
+        )
+        .build()
+    )
+    stage = wf.stage_map()["train"]
+    assert stage.resources.uses_accelerator_spec and stage.resources.uses_gpu
+    assert "accel=gpu[cuda|rocm]>=48Gx2[bf16]" in wf.render_summary()
+    reloaded = WorkflowSpec.from_dict(wf.to_dict())
+    assert reloaded.stage_map()["train"].resources == stage.resources
+
+    opts = stage.resources.runplz_options()
+    assert "gpu" not in opts and "min_gpu_memory" not in opts and "min_gpus" not in opts
+    assert opts["accelerator"] == rp.Accelerator(
+        kind="gpu", runtimes=("cuda", "rocm"), min_memory_gb=48, count=2, features=("bf16",),
+    )
+
+    script = wf.render_runplz()
+    ast.parse(script)
+    assert "from runplz import Accelerator," in script
+    assert "accelerator=Accelerator(kind='gpu', runtimes=('cuda', 'rocm'), min_memory_gb=48, count=2, features=('bf16',))" in script
+
+    with pytest.raises(ValueError, match="named gpu"):
+        ResourceProfile(gpu="H100", accelerator_features=("bf16",))
+    with pytest.raises(ValueError, match="CUDA-only"):
+        ResourceProfile(accelerator_runtimes=("rocm",), min_cuda_cc=(8, 0))
+
+
+def test_live_runplz_515_capability_resolution_gce_g4_and_multi_backend_slurm(tmp_path, monkeypatch):
+    """Live offline runplz 5.15 Accelerator resolution across GCE (incl. G4), EC2, and Slurm ROCm/TPU."""
+    import json
+
+    # 1. Live COLO829 G4 realization via benchmark.bind() with zero mocks.
+    g4_root = tmp_path / "g4"
+    g4_root.mkdir()
+    args = Namespace(
+        mode="plan",
+        project="example",
+        subnet="private",
+        storage="gs://example/results",
+        zone="us-east1-b",
+        accelerator="G4",
+    )
+    roles = (*benchmark.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
+    spec = benchmark.build(g4_root, roles, args, {"run_id": "g4demo"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    plans = benchmark.handoffs(stages, spec, args)
+    data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
+    benchmark.prepare_code(g4_root / "code")
+    for role in ("germline", "somatic"):
+        stage = spec.stage_map()[role]
+        benchmark.bind(g4_root / "code", spec, stage, args, data, plans)
+        plan = json.loads((g4_root / f"{role}.plan.json").read_text())
+        first = plan["candidates"][0]
+        assert first["gpu"] == "G4"
+        assert first["boot_type"] == "hyperdisk-balanced"
+        assert first["nic_type"] == "GVNIC"
+        assert first["minimum_driver_major"] == 580
+        assert first["machine"] == "g4-standard-192"
+
+    # 2. One capability-annotated function expanded across GCE, EC2, and Slurm (ROCm + TPU).
+    from runplz import Accelerator, App, AwsConfig, Device, GcpConfig, Image, SlurmConfig
+
+    app = App(
+        "cap-demo",
+        gcp_config=GcpConfig(project="example", zone="us-central1-b", boot_disk_type="hyperdisk-balanced"),
+        aws_config=AwsConfig(region="us-east-1"),
+        slurm_config=SlurmConfig(
+            runtime="apptainer",
+            devices=(
+                Device("gpu:mi300x", "rocm", memory_gb=192, count=4, features=("bf16", "fp8")),
+            ),
+        ),
+    )
+
+    @app.function(
+        image=Image.from_registry("ubuntu:24.04"),
+        min_cpu=32,
+        min_memory=128,
+        accelerator=Accelerator(
+            kind="gpu",
+            runtimes=("cuda", "rocm"),
+            min_memory_gb=48,
+            count=2,
+            features=("bf16",),
+        ),
+    )
+    def call_somatic():
+        return "ok"
+
+    choices, _excluded = expand_accelerator_plans(
+        call_somatic,
+        [
+            ("gcp", {"repo_root": tmp_path}, {"spot": True}),
+            ("slurm", {"repo_root": tmp_path}),
+            ("aws", {"repo_root": tmp_path}, {"spot": True}),
+        ],
+        worker_lifetime_seconds=3600,
+    )
+    by_backend = {plan["worker"]["backend"]: (fn, plan) for fn, plan in choices}
+    assert {"gcp", "slurm"}.issubset(by_backend)
+    gcp_devices = {d["name"] for d in by_backend["gcp"][1]["worker"]["devices"]}
+    assert "G4" in gcp_devices and "H100" in gcp_devices and "T4" not in gcp_devices
+    assert by_backend["slurm"][1]["worker"]["devices"][0]["runtime"] == "rocm"
+    assert by_backend["slurm"][1]["worker"]["accelerator_source"] == "site"
+
+    # PlacementPool accepts multi-provider capability plans (including Slurm ROCm) and logs resolved devices.
+    launched = []
+    slurm_fn, slurm_plan = by_backend["slurm"]
+    gcp_fn, gcp_plan = by_backend["gcp"]
+    monkeypatch.setattr(quota, "snapshot", lambda c: {})
+    monkeypatch.setattr(quota, "assess", lambda *a, **kw: {"status": "exhausted"})
+    pool = PlacementPool(
+        [
+            (gcp_fn, gcp_plan),
+            (SimpleNamespace(app=slurm_fn.app, spawn=lambda *a, **kw: launched.append("slurm-rocm") or "slurm-rocm"), slurm_plan),
+        ],
+        tmp_path / "cap.placements.jsonl",
+        allow_multi_provider=True,
+        allow_capability_fallback=True,
+    )
+    assert pool.spawn() == "slurm-rocm"
+    assert launched == ["slurm-rocm"]
+    log_text = (tmp_path / "cap.placements.jsonl").read_text()
+    assert "accelerator resolved (catalog)" in log_text and "accelerator resolved (site)" in log_text
+
+    # Unsupported configuration fails cleanly before dispatch (e.g. ROCm requested on GCE).
+    rocm_only = call_somatic.with_options(
+        accelerator=Accelerator(kind="gpu", runtimes=("rocm",), min_memory_gb=48, count=2),
+    )
+    _, bad_excluded = expand_accelerator_plans(rocm_only, [("gcp", {"repo_root": tmp_path})])
+    assert bad_excluded and "No matching gcp accelerator" in bad_excluded[0]["error"]
+
+    # Non-GPU Slurm TPU/XLA device matching in match_workflow + empirical ranking key.
+    tpu_wf = (
+        Pipeline("tpu", output_uri=str(tmp_path))
+        .stage(
+            "embed",
+            tool="vaxrank",
+            cpu=8,
+            ram_gb=32,
+            min_gpus=2,
+            accelerator_kind="tpu",
+            accelerator_runtimes=("xla",),
+            accelerator_features=("bf16",),
+            command=("echo", "embed"),
+        )
+        .build()
+    )
+    slurm_scope = inv.Scope("slurm", "hpc", "unc", ("unc-a",))
+    slurm_catalog = {
+        **slurm_scope.observation("catalog", 600),
+        "status": "observed",
+        "provisioning": "on_demand",
+        "machines": ["tpu-node", "gpu-node"],
+        "offerings": [
+            {
+                "zone": "unc-a", "machine": "tpu-node", "vcpus": 64, "memory_gb": 256,
+                "devices": [{"name": "v5e", "kind": "tpu", "runtime": "xla", "memory_gb": 16, "count": 4, "features": ["bf16"]}],
+            },
+            {
+                "zone": "unc-a", "machine": "gpu-node", "vcpus": 64, "memory_gb": 256,
+                "devices": [{"name": "mi300x", "kind": "gpu", "runtime": "rocm", "memory_gb": 192, "count": 4, "features": ["bf16"]}],
+            },
+        ],
+    }
+    matched = match_workflow(tpu_wf, [slurm_catalog], home="slurm/unc")["embed"]
+    assert [m["machine"] for m in matched["matches"]] == ["tpu-node"]
+    assert "kind" in matched["excluded"][0]["reason"]
+
+    # Empirical ranking prefers faster measured performance (runplz 5.16 Workload estimates).
+    fast_measured = {"vcpus": 52, "memory_gb": 468, "gpu": "H100", "gpu_count": 2, "performance": {"status": "estimated", "median_seconds": 420.0}}
+    slow_measured = {"vcpus": 192, "memory_gb": 720, "gpu": "G4", "gpu_count": 4, "performance": {"status": "estimated", "median_seconds": 610.0}}
+    unmeasured = {"vcpus": 192, "memory_gb": 720, "gpu": "G4", "gpu_count": 4, "performance": {"status": "unknown"}}
+    assert sorted([unmeasured, slow_measured, fast_measured], key=lambda c: capability_rank_key(c, bottleneck="empirical")) == [
+        fast_measured, slow_measured, unmeasured,
+    ]
+    assert benchmark.stage_accelerator("somatic").min_cuda_cc == (8, 0)
