@@ -647,23 +647,20 @@ def severus(out, cpus, phased):
     return int(subprocess.check_output(["bcftools", "index", "-n", out / "sv.vcf.gz"]))
 
 
-def prepare_rank(out):
+def prepare_rank(out, config):
     run(
         sys.executable,
         "-m",
         "pip",
         "install",
         "-q",
-        "vaxrank==3.134.0",
-        "isovar==2.8.1",
-        "topiary==6.18.0",
+        *(name + "==" + release for name, release in config["pins"].items()),
         "pirlygenes==6.5.2",
-        "mhcflurry==2.5.45",
-        "pyensembl==2.47.0",
     )
     with (out / "ranking-versions.txt").open("w") as versions:
         run(sys.executable, "-m", "pip", "freeze", stdout=versions)
-    run(sys.executable, "-c", "import torch; assert torch.cuda.is_available()")
+    if config["devices"]:
+        run(sys.executable, "-c", "import torch; assert torch.cuda.is_available()")
     parallel(
         lambda: run("mhcflurry-downloads", "--quiet", "fetch", "models_class1_presentation"),
         lambda: run("pyensembl", "install", "--release", 115, "--species", "homo_sapiens"),
@@ -703,9 +700,8 @@ def audit_table(handle, name):
     return result
 
 
-def rank(out, config):
+def filter_for_evidence(out):
     from magnetar.postprocess import prefilter_germline_near_somatic
-    from magnetar.sleuth import run_holistic_sleuth
 
     annotation()
     coding = out / "coding.vcf.gz"
@@ -717,31 +713,83 @@ def rank(out, config):
     if not int(subprocess.check_output(["bcftools", "index", "-n", coding])):
         raise RuntimeError("No coding somatic variants")
 
+
+def rna_args(coding, context):
+    return [
+        "--vcf",
+        coding,
+        "--germline-vcf",
+        context,
+        "--genome-fasta",
+        "ref.fa",
+        "--bam",
+        "rna.bam",
+        "--gene-expression",
+        "expression.tsv",
+        "--reference-fallback",
+        "always",
+        "--mhc-predictor",
+        "mhcflurry",
+        "--mhc-alleles",
+        ALLELES,
+        "--tumor-purity",
+        "1.0",
+        "--genome",
+        "GRCh38",
+    ]
+
+
+def source_id(config, bindings):
+    # Immutable identities of all input files, before the HLA policy split.
+    sources = {
+        k: [v["version"], v["sha256"]] for k, v in bindings.items()
+        if k != "rna-evidence.bin"
+    }
+    args = rna_args("coding.vcf.gz", "germline-context.vcf")
+    pos = args.index("--mhc-alleles")
+    schema = {"files": sources, "references": config["inputs"], "pins": config["pins"],
+              "parameters": args[:pos] + args[pos + 2:]}
+    return hashlib.sha256(json.dumps(schema, sort_keys=True).encode()).hexdigest()
+
+
+def extract(out, config, bindings):
+    filter_for_evidence(out)
+    sources = source_id(config, bindings)
+    args = rna_args(out / "coding.vcf.gz", out / "germline-context.vcf")
+    run(
+        sys.executable, BASE / "evidence.py", "extract", out, "", sources, out / "extraction.json",
+        *args, "--output-csv", "ranking.csv", "--output-isovar-csv", "isovar.csv", "--force-overwrite",
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "4"},
+    )
+    with (out / "rna-evidence.bin").open("rb") as stream:
+        digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
+    return {
+        "sha256": digest, "sources": sources,
+        "rna": {k: bindings[k]["sha256"] for k in ("rna.bam", "rna.bam.bai", "expression.tsv")},
+        "ref": config["inputs"]["ref"],
+        **json.loads((out / "extraction.json").read_text()),
+    }
+
+
+def rank(out, config, bindings):
+    from magnetar.sleuth import run_holistic_sleuth
+
+    trusted = bindings["rna-evidence.bin"]["transport"]
+    if trusted["ref"] != config["inputs"]["ref"] or any(
+        bindings[k]["sha256"] != trusted["rna"][k] for k in ("rna.bam", "rna.bam.bai", "expression.tsv")
+    ):
+        raise ValueError("RNA or reference changed between extraction and scoring")
+    coding = Path("coding.vcf.gz")
+    context = Path("germline-context.vcf")
+    for path in (coding, context, Path("coding.vcf.gz.tbi")):
+        shutil.copyfile(path, out / path.name)
+
     def score(loh, device):
         folder = out / ("unc-loh" if loh else "all-five")
         folder.mkdir()
         args = [
-            "vaxrank",
-            "--vcf",
-            coding,
-            "--germline-vcf",
-            context,
-            "--genome-fasta",
-            "ref.fa",
-            "--bam",
-            "rna.bam",
-            "--gene-expression",
-            "expression.tsv",
-            "--reference-fallback",
-            "always",
-            "--mhc-predictor",
-            "mhcflurry",
-            "--mhc-alleles",
-            ALLELES,
-            "--tumor-purity",
-            "1.0",
-            "--genome",
-            "GRCh38",
+            sys.executable, BASE / "evidence.py", "score", Path.cwd(), trusted["sha256"], trusted["sources"],
+            folder / "evidence.json", *rna_args(coding, context),
             "--output-dir",
             folder,
             "--output-patient-id",
@@ -778,6 +826,10 @@ def rank(out, config):
         for name, loh in (("all-five", False), ("unc-loh", True))
     }
     run_batch(out, config, tasks, gpu=True)
+    for policy in tasks:
+        info = json.loads((out / policy / "evidence.json").read_text())
+        if any(info[field] != trusted[field] for field in ("key", "count", "bytes")):
+            raise ValueError("Ranking passes did not use the same verified evidence")
     audit = {}
     for name in (
         "all-five/ranked.csv",
@@ -902,8 +954,8 @@ def execute(config, bindings):
                 tasks["annotation"] = Task(lambda _: checked_fetch(inputs["gtf"], "genes.gtf"), 1, 2, 2, 1)
             if n:
                 tasks["gpu-setup"] = Task(lambda _: prepare_gpu(out, n, role != "rank" and IMAGE, config["gpu"]), 4, 8, 60, 1, priority=2)
-            if role == "rank":
-                tasks["models"] = Task(lambda _: prepare_rank(out), 6, 28, 80, 2, priority=2)
+            if role in ("rank", "evidence"):
+                tasks["models"] = Task(lambda _: prepare_rank(out, config), 6, 28, 80, 2, priority=2)
             if tiny:
                 for task in tasks.values():
                     task.run(None)
@@ -939,8 +991,11 @@ def execute(config, bindings):
                 record["caller_s"] = json.loads((out / "caller-timing.json").read_text())["elapsed_s"]
                 if role == "somatic":
                     record["fingerprint"] = json.loads((out / "somatic-fingerprint.json").read_text())
+            elif role == "evidence":
+                record["transport"] = extract(out, config, bindings)
+                count = record["transport"]["count"]
             elif role == "rank":
-                count = rank(out, config)
+                count = rank(out, config, bindings)
             else:
                 raise ValueError("Unknown benchmark role")
             if not count:

@@ -25,7 +25,7 @@ def recipe(tmp_path):
         mode="plan", project="example", subnet="example", storage="gs://example/data",
         zone="us-east1-d", accelerator="T4",
     )
-    roles = (*b.ALIGN, "germline", "somatic", "phase", "rank")
+    roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     spec = b.build(tmp_path, roles, args, {"run_id": "example"})
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
     return b, args, spec, stages
@@ -34,7 +34,7 @@ def recipe(tmp_path):
 @pytest.mark.parametrize("case", ["SV", "summary", "index only", "scatter", "retry", "other tool", "serial", "local"])
 def test_ineligible_edge_uses_only_final_publication(recipe, case):
     b, args, spec, stages = recipe
-    rank = stages["rank"]
+    rank = stages["evidence"]
     if case == "SV":
         rank["inputs"]["variants"] = "sv.vcf.gz"
     elif case == "summary":
@@ -53,7 +53,7 @@ def test_ineligible_edge_uses_only_final_publication(recipe, case):
         spec = replace(spec, runtime=replace(spec.runtime, backend="local"))
     plans = b.handoffs(stages, spec, args)
     assert "checkpoint" not in plans["phase"]
-    assert "rank" in plans["phase"]["files"]
+    assert "evidence" in plans["phase"]["files"]
 
 
 @pytest.fixture
@@ -61,18 +61,19 @@ def checkpoint(recipe, tmp_path):
     b, args, spec, stages = recipe
     plans = b.handoffs(stages, spec, args)
     phase = plans["phase"]
-    assert phase["files"]["rank"]["None"] == list(b.worker.PHASE_INPUTS)
+    assert phase["files"]["evidence"]["None"] == list(b.worker.PHASE_INPUTS)
     assert phase["checkpoint"]["attempt_id"] != b.handoffs(stages, spec, args)["phase"]["checkpoint"]["attempt_id"]
     assert "sv.vcf.gz" in stages["phase"]["outputs"].values()
-    assert "sv.vcf.gz" not in stages["rank"]["inputs"]
+    assert "sv.vcf.gz" not in stages["evidence"]["inputs"]
     b.prepare_code(tmp_path / "code")
     data = {"ref": {"uri": "gs://example/ref", "version": "12", "size": 16}}
     b.bind(tmp_path / "code", spec, spec.stage_map()["phase"], args, data, plans)
     assert phase["checkpoint"]["attempt_id"] in (tmp_path / "code/job_phase.py").read_text()
     assert json.loads((tmp_path / "phase.plan.json").read_text())["checkpoint"] == {
-        "consumer": "rank", "files": list(b.worker.PHASE_INPUTS),
+        "consumer": "evidence", "files": list(b.worker.PHASE_INPUTS),
     }
     # Use runplz's versioned in-memory provider for all storage calls.
+    plans["evidence"]["prefix"] = "memory://example/ranking"
     phase["prefix"] = "memory://example/result/" + uuid.uuid4().hex
     phase["checkpoint"]["prefix"] = "memory://example/scratch"
     root = tmp_path / "worker"
@@ -90,7 +91,7 @@ def test_unavailable_scratch_keeps_ordinary_phase_delivery(checkpoint, monkeypat
     with monkeypatch.context() as patch:
         patch.setattr(b.publication, "publish_outputs", lambda *args, **kwargs: failed)
         b.worker.publish_phase(root, phase["checkpoint"])
-    assert not driver.try_early_handoff("phase", "rank")
+    assert not driver.try_early_handoff("phase", "evidence")
     assert not driver.artifacts
     assert not json.loads((root / "phase-checkpoint.json").read_text())["delivery_ok"]
     for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.json"):
@@ -110,7 +111,7 @@ def test_cleanup_protects_permanent_phase_results(checkpoint, recipe, tmp_path, 
     monkeypatch.setattr("magnetar.expiry.checkpoint_prefix", lambda base, key: cp["prefix"])
     b.worker.publish_phase(root, cp)
     if used:
-        assert driver.try_early_handoff("phase", "rank")
+        assert driver.try_early_handoff("phase", "evidence")
     for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.json"):
         (root / name).write_text(name)
     receipt = b.publication.publish_outputs(root, [b.storage.output(phase["prefix"])])
@@ -154,10 +155,10 @@ def test_cleanup_protects_permanent_phase_results(checkpoint, recipe, tmp_path, 
 def test_early_publication_and_reconciliation(checkpoint, tmp_path):
     b, root, phase, driver = checkpoint
     cp = phase["checkpoint"]
-    assert not driver.try_early_handoff("phase", "rank")
+    assert not driver.try_early_handoff("phase", "evidence")
     b.worker.publish_phase(root, cp)
     assert not driver.try_early_handoff("phase", "other")
-    assert driver.try_early_handoff("phase", "rank")
+    assert driver.try_early_handoff("phase", "evidence")
     assert set(driver.artifacts) == set(b.worker.PHASE_INPUTS)
     fetch_handoff(driver.artifacts, tmp_path, workers=2)
     for name in b.worker.PHASE_INPUTS:
@@ -194,17 +195,17 @@ def test_checkpoint_rejects_partial_or_foreign_results(checkpoint, corruption):
         data["files"][0]["verified"] = False
     marker.put(json.dumps(data).encode())
     with pytest.raises(ValueError, match="checkpoint"):
-        driver.try_early_handoff("phase", "rank")
+        driver.try_early_handoff("phase", "evidence")
     assert not driver.artifacts
 
 
 @pytest.mark.parametrize("outcome", ["success", "severus failure", "changed VCF"])
-def test_rank_can_finish_first_but_cannot_hide_late_failure(checkpoint, outcome, tmp_path):
+def test_evidence_can_finish_first_but_cannot_hide_late_failure(checkpoint, outcome, tmp_path):
     b, root, phase, driver = checkpoint
     # Simulate already delivered somatic and RNA inputs.
-    driver.stages["rank"]["depends_on"] = ["phase"]
+    driver.stages["evidence"]["depends_on"] = ["phase"]
     driver.stages["phase"]["depends_on"] = []
-    stages = {key: driver.stages[key] for key in ("phase", "rank")}
+    stages = {key: driver.stages[key] for key in ("phase", "evidence")}
     events = []
     deadline = time.monotonic() + 3
 
@@ -241,10 +242,10 @@ def test_rank_can_finish_first_but_cannot_hide_late_failure(checkpoint, outcome,
         ranking = Ranking()
         folder = tmp_path / "ranking"
         folder.mkdir()
-        for name in b.FILES["rank"] + ["metrics.json"]:
+        for name in b.FILES["evidence"] + ["metrics.json"]:
             path = folder / name
             path.parent.mkdir(exist_ok=True)
-            path.write_text("rank")
+            path.write_text("evidence")
         ranking.outputs_dir = folder
         receipt = b.publication.publish_outputs(folder, [b.storage.output("memory://example/ranking")])
         b.publication.write_publication_receipt(folder / b.publication.PUBLICATION_RECEIPT_RELPATH, receipt)
@@ -253,7 +254,7 @@ def test_rank_can_finish_first_but_cannot_hide_late_failure(checkpoint, outcome,
 
     def dispatch():
         dispatch_ready(
-            stages, {"phase": SimpleNamespace(spawn=start_phase), "rank": SimpleNamespace(spawn=start_rank)},
+            stages, {"phase": SimpleNamespace(spawn=start_phase), "evidence": SimpleNamespace(spawn=start_rank)},
             None, max_workers=2, handoff=driver, emit=lambda k, shard, state, result: events.append((k, state)),
         )
 
@@ -264,7 +265,7 @@ def test_rank_can_finish_first_but_cannot_hide_late_failure(checkpoint, outcome,
         with pytest.raises((RuntimeError, ValueError), match="severus failure|differs"):
             dispatch()
         assert events[-1] == ("phase", "failed")
-    assert events[:3] == [("phase", "submitted"), ("rank", "submitted"), ("rank", "completed")]
+    assert events[:3] == [("phase", "submitted"), ("evidence", "submitted"), ("evidence", "completed")]
 
 
 def test_unavailable_gcloud_marker_is_never_a_success(monkeypatch):
@@ -302,7 +303,7 @@ def test_local_severus_overlaps_checkpoint_without_bam_publication(checkpoint, m
     def publish(out, cp):
         assert started.wait(timeout=5)
         original(out, cp)
-        assert driver.try_early_handoff("phase", "rank")
+        assert driver.try_early_handoff("phase", "evidence")
         assert set(driver.artifacts) == set(b.worker.PHASE_INPUTS)
         published.set()
 
@@ -321,7 +322,7 @@ def test_phase_handoff_does_not_override_resource_limit_or_other_inputs(checkpoi
     stages = {
         "phase": {"resources": {"min_cpu": 4}},
         "somatic": {},
-        "rank": {"depends_on": ["phase", "somatic"], "resources": {"min_cpu": 4}},
+        "evidence": {"depends_on": ["phase", "somatic"], "resources": {"min_cpu": 4}},
     }
     # This test exercises only the scheduling hook. The producer is still
     # using four of the five CPUs when the checkpoint arrives.
@@ -331,7 +332,7 @@ def test_phase_handoff_does_not_override_resource_limit_or_other_inputs(checkpoi
             self.polls = 0
 
         def spawn(self, bindings):
-            if self.key == "rank":
+            if self.key == "evidence":
                 assert "phase" in calls
             spawned.append(self.key)
             return self
@@ -346,12 +347,12 @@ def test_phase_handoff_does_not_override_resource_limit_or_other_inputs(checkpoi
     def early(parent, child):
         assert "somatic" in calls
         calls.append("checkpoint")
-        return (parent, child) == ("phase", "rank")
+        return (parent, child) == ("phase", "evidence")
 
     monkeypatch.setattr(driver, "try_early_handoff", early)
     monkeypatch.setattr(driver, "inputs", lambda *args: {})
     monkeypatch.setattr(driver, "commit", lambda key, *args: calls.append(key))
     jobs = {k: Job(k) for k in stages}
     dispatch_ready(stages, jobs, None, max_workers=3, handoff=driver, limits=(5, None, None))
-    assert spawned == ["phase", "somatic", "rank"]
-    assert calls == ["somatic", "checkpoint", "phase", "rank"]
+    assert spawned == ["phase", "somatic", "evidence"]
+    assert calls == ["somatic", "checkpoint", "phase", "evidence"]
