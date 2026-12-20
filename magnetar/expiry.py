@@ -5,7 +5,7 @@ from datetime import datetime
 from importlib import import_module
 from pathlib import Path
 
-from .handoff import plan_handoff, temporary_only
+from .handoff import checkpoint_prefix, plan_handoff, temporary_only
 from .operations import submission_status
 from .workflow import load_workflow_spec
 
@@ -40,13 +40,28 @@ def expire(directory, *, holds=(), confirm=None):
         plan = plans[key]
         receipt = storage.PublicationReceipt.from_dict(publication["receipt"])
         dest = receipt.destination("default")
-        if (
+        prefix = plan["prefix"]
+        if "checkpoint_for" in publication:
+            # Only the separate ephemeral copy of this consumer's entire input
+            # edge is eligible. Never take a root from the submitted receipt.
+            edge = plan["files"].get(publication["checkpoint_for"], {})
+            if (
+                not edge.get("None")
+                or edge.keys() != {"None"}
+                or receipt.run_id != run
+                or len(receipt.destinations) != 1
+                or dest.retention != "ephemeral"
+                or {f.path for f in dest.files} != set(edge["None"])
+            ):
+                raise ValueError("Unexpected checkpoint receipt")
+            prefix = checkpoint_prefix(spec.runtime.handoff_root, key)
+        elif (
             not temporary_only(stages[key])
             or any(d.retention != "retain" for d in receipt.destinations if d.name != "default")
             or not {f.path for f in dest.files} <= set(plan["publish"])
         ):
             raise ValueError("Receipt includes undeclared or retained files")
-        policy = storage.RetentionProfile("magnetar", {"default": (plan["prefix"], grace)})
+        policy = storage.RetentionProfile("magnetar", {"default": (prefix, grace)})
         requests.append((key, receipt, policy))
 
     rows = []

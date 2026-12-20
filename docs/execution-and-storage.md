@@ -483,9 +483,12 @@ before depending on automatic teardown to preserve the only copy.
 An opt-in site profile can set `handoff_grace_seconds` alongside `handoff_root`.
 For example, 86400 gives a one-day recovery window starting after the last
 successful delivery, including host ranking. By default all publications
-are retained. Only producers whose entire declared output set appears in
-`temp_outputs` get an expiring destination. Mixed or final outputs stay
-retained. This requires [runplz 5.6 or newer](https://github.com/pirl-unc/runplz/blob/main/docs/reuse-and-retention.md)
+are retained. A stage's ordinary publication can expire only when its
+entire declared output set appears in `temp_outputs`. Mixed and final
+outputs stay retained. The [COLO829 driver](colo829-recipe.md#overlap-ranking-with-severus)
+also tracks a separate temporary checkpoint. Its receipt must cover exactly
+the files the consumer needs from that stage, under a dedicated scratch
+prefix for this run. The same holds and completion checks apply. This requires [runplz 5.6 or newer](https://github.com/pirl-unc/runplz/blob/main/docs/reuse-and-retention.md)
 on driver and worker.
 
 Use a trusted, private directory per named `workflow build --submit` invocation.

@@ -65,6 +65,11 @@ def plan_handoff(stages, root, run_id):
     return plans
 
 
+def checkpoint_prefix(root, key):
+    """Separate scratch destination for a worker's immutable early copies."""
+    return root.rstrip("/") + "/" + key.replace("_", "-")
+
+
 def temporary_only(stage):
     return bool(stage["outputs"]) and set(stage["outputs"].values()) <= set(stage.get("temp_outputs", ()))
 

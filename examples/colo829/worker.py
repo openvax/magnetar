@@ -535,9 +535,11 @@ def publish_phase(out, checkpoint):
         run_id=checkpoint["run_id"],
         attempt_id=checkpoint["attempt_id"],
     )
-    if not receipt.delivery_ok:
-        raise RuntimeError("Failed to publish phased VCF checkpoint")
+    # A failed scratch upload has no committed marker. The ordinary phase
+    # publication is independent and remains mandatory.
     (out / "phase-checkpoint.json").write_text(receipt.to_json())
+    if not receipt.delivery_ok:
+        print("HiPhase checkpoint unavailable. Ranking will wait for final delivery.", file=sys.stderr, flush=True)
 
 
 def phase(out, cpus, checkpoint=None):
@@ -869,6 +871,8 @@ def execute(config, bindings):
                     raise RuntimeError(f"Missing or empty {name}")
             record.update(elapsed_s=round(time.monotonic() - started, 3), count=count, ended=time.time())
             (out / "metrics.json").write_text(json.dumps(record, indent=2))
+            if role == "phase" and config.get("phase_checkpoint"):
+                record["checkpoint_receipt"] = json.loads((out / "phase-checkpoint.json").read_text())
             return record
         finally:
             if monitor:

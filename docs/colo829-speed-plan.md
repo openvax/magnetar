@@ -17,11 +17,12 @@ later. Rounding accounts for the one-second difference from the total.
 
 The joint phase and SV stage finished 34 min 23 s before somatic delivery.
 Germline acceleration alone cannot shorten that run. Counting only worker
-computation on the longest chain still gives 3 h 39 min 52 s. The default
-recipe waits for the entire joint phase and SV stage before ranking.
-[Optional overlap](colo829-recipe.md#overlap-ranking-with-severus) lets
-ranking consume the indexed HiPhase checkpoint while Severus runs.
-Both results remain mandatory. A full run with this option is still needed.
+computation on the longest chain still gives 3 h 39 min 52 s. The GCP
+recipe now [overlaps ranking with Severus](colo829-recipe.md#overlap-ranking-with-severus)
+automatically when RNA, somatic calls and the verified HiPhase checkpoint
+are available and resources permit. Both results remain mandatory. This
+would have saved zero time on December 19. Its effect with a faster
+somatic caller still needs a full run.
 
 One possible **unverified budget** for the current dependencies follows.
 Each interval includes data movement and verification. It assumes enough
@@ -32,14 +33,18 @@ capacity to start independent stages together.
 | Normal and tumor alignments, concurrent | 16 each | 16 |
 | RNA, quantification and fusions | 38 | 38 |
 | DeepVariant | 8 | 24 |
-| Joint HiPhase and Severus | 17 | 41 |
+| Joint HiPhase through verified checkpoint | 17 | 41 |
 | DeepSomatic | 25 | 41 |
+| Severus and final phase delivery, overlapping ranking | 16 | 57 |
 | Both rankings, audit and final publication | 16 | 57 |
 
-The highest priority is reducing somatic calling time. Measure it with
-the same two genomes and validate PASS alleles. Ranking and alignment
-also need independent speedups. The shorter germline comparison alone
-cannot establish a new end-to-end time.
+At minute 41 the indexed phased VCF, somatic calls and RNA must all
+be ready. If the checkpoint is unavailable, the full phase delivery must
+meet the same deadline. The workflow finishes when both concurrent
+branches verify. The three current experiments are
+[dynamic CPU and GPU scheduling](https://github.com/openvax/magnetar/issues/59),
+[DeepSomatic acceleration](https://github.com/openvax/magnetar/issues/60) and
+[one Isovar extraction for both rankings](https://github.com/openvax/magnetar/issues/51).
 
 ## What counts
 
@@ -173,12 +178,20 @@ stock again before launching. Quota does not reserve a machine.
 
 | DeepSomatic candidate | Host RAM | vCPUs | Why test it |
 |---|---:|---:|---|
-| `a2-highgpu-4g` · 4 A100 | 340 GiB | 48 | First choice to measure. Enough room above the 217 GiB v7 peak. |
+| `a2-highgpu-4g` · 4 A100 | 340 GiB | 48 | First choice to measure. The container limit is 276 GiB. The T4 run peaked at 236.13 GiB. |
 | `g2-standard-96` · 8 L4 | 384 GiB | 96 | Compare sustained throughput, host preprocessing, initialization and cost. |
 | `a2-highgpu-8g` · 8 A100 | 680 GiB | 96 | Test only if the four-card run is GPU-bound and scaling could meet the deadline. |
 
+No matched PacBio timing is available for one or four A100s or eight
+H100s. [NVIDIA's Table 1](https://developer.nvidia.com/blog/shrink-genomics-and-single-cell-analysis-time-to-minutes-with-nvidia-parabricks-and-nvidia-blueprints/)
+reports 54.32 minutes on two H100s and 35.13 on four for 50× Illumina
+tumor-normal DeepSomatic. That 1.55× gain from doubling the GPU count
+applies to that workload. An eight-H100 comparison needs its own
+capacity, pricing and transfer checks.
+
 [Machine specifications](https://docs.cloud.google.com/compute/docs/accelerator-optimized-machines)
-give the four-L4 G2 machine 192 GiB by default, below the observed v7 peak.
+give a single A100 on A2 Standard 85 GiB of host memory and the four-L4
+G2 machine 192 GiB by default. Both are below the observed T4 peak.
 Test individual L4s for the two concurrent scoring jobs. Spend on faster
 GPUs only where profiles show that GPUs limit throughput.
 

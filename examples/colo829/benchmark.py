@@ -22,7 +22,7 @@ from runplz.storage import publication
 import magnetar
 from examples.colo829 import worker
 from magnetar.dispatch import dispatch_ready, observe_run
-from magnetar.handoff import ReceiptHandoff, plan_handoff
+from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
 from magnetar.manifest import load_patient_manifest
 from magnetar.preflight import run_preflight_checks
@@ -232,8 +232,6 @@ def build(root, roles, args, metadata):
             timeout_seconds=minutes * 60,
         )
         params = {"shape": shape}
-        if role == "phase" and getattr(args, "overlap_severus", False):
-            params["overlap_severus"] = "true"
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
         stages.append(
@@ -283,9 +281,24 @@ def handoffs(stages, spec, args):
         # Callsets feed downstream stages directly from their retained publication.
         if role not in ALIGN:
             plan["prefix"] = result_prefix(spec, args, role)
-    if "phase" in plans and stages["phase"]["params"].get("overlap_severus") == "true":
+    # Only this worker publishes an immutable subset before the rest of its
+    # outputs. A scatter or a retry would need a distinct marker per attempt.
+    needed = plans.get("phase", {}).get("files", {}).get("rank", {})
+    if (
+        spec.runtime.backend == "gcp"
+        and spec.runtime.max_workers > 1
+        and needed.keys() == {"None"}
+        and set(needed["None"]) == set(worker.PHASE_INPUTS)
+        and all(
+            stages[key]["tool"] == key
+            and not stages[key].get("scatter_by")
+            and not stages[key].get("scatter_items")
+            and not stages[key].get("retries")
+            for key in ("phase", "rank")
+        )
+    ):
         plans["phase"]["checkpoint"] = {
-            "prefix": spec.runtime.handoff_root.rstrip("/") + "/phase",
+            "prefix": checkpoint_prefix(spec.runtime.handoff_root, "phase"),
             "run_id": spec.metadata["run_id"],
             "attempt_id": uuid.uuid4().hex,
         }
@@ -384,6 +397,8 @@ def execute(bindings):
             or any(c["machine"] != stage.params["shape"] or c["region"] != "us-east1" for c in plan["candidates"])
         ):
             raise ValueError(str(plan["worker"]))
+        if "phase_checkpoint" in config:
+            plan["checkpoint"] = {"consumer": "rank", "files": list(worker.PHASE_INPUTS)}
         if caller:
             key = (role, stage.params["shape"], caller["partitions"], caller["cpu_threads_per_stream"])
             peak = MEASURED_PEAK_GIB.get(key) if worker.IMAGE == MEASURED_IMAGE else None
@@ -497,7 +512,16 @@ class Delivery(ReceiptHandoff):
         if any(not files[name].size for name in expected):
             raise ValueError("Empty output")
         (self.root / (key + ".receipt.json")).write_text(receipt.to_json())
-        self.metrics[key] = future.result()
+        self.metrics[key] = dict(future.result())
+        if key == "phase":
+            # Record the scratch copy even if somatic calling finished too
+            # late to use it. Cleanup must never target the retained results.
+            checkpoint = self.metrics[key].pop("checkpoint_receipt", None)
+            if checkpoint and checkpoint["delivery_ok"]:
+                expected_id = self.plans[key]["checkpoint"]
+                if any(checkpoint[k] != expected_id[k] for k in ("run_id", "attempt_id")):
+                    raise ValueError("Unexpected phase checkpoint identity")
+                self.receipts.append({"stage": key, "checkpoint_for": "rank", "receipt": checkpoint})
         if self.metrics[key]["count"] <= 0:
             raise ValueError("No verified records")
         print("VERIFIED", key, self.metrics[key], flush=True)
@@ -527,11 +551,8 @@ def main():
         choices=(64, 96),
         help="Select the four-T4 germline worker (default 96 vCPUs). The 64-vCPU host fits two processes.",
     )
-    parser.add_argument(
-        "--overlap-severus",
-        action="store_true",
-        help="Allow ranking on the verified HiPhase VCF while Severus completes on the same phasing worker.",
-    )
+    # Accept old benchmark scripts. Eligibility comes exclusively from the file edges.
+    parser.add_argument("--overlap-severus", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)
     parser.add_argument("--fixture-receipt", type=Path)
