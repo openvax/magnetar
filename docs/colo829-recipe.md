@@ -54,6 +54,51 @@ runs. The synthetic test validates read identity and tags. The
 [December 19 run](colo829-rerun.md#second-run) exercised streaming
 on the full input, alongside other execution changes.
 
+## What schedules each step?
+
+Magnetar maintains the workflow dependencies and checks available stage
+slots, CPU, GPU and host memory limits before dispatch. The COLO829 driver
+uses at most four active stages and a 16-GPU limit per workflow. It does
+not set aggregate CPU or host RAM limits across VMs. Each stage requests
+its own machine. runplz launches the jobs, monitors them and verifies
+delivery. The same Magnetar dispatcher runs the local fixture.
+
+Inside a worker, the recipe uses bounded read buffers, pipes and subprocesses
+to feed minimap2. It can prepare a reference, materialize handoffs and
+configure a GPU at the same time. The tools manage their own CPU threads
+and CUDA streams. This is static resource planning. GPU utilization is
+telemetry, and the dispatcher does not automatically resize a running job.
+
+### Overlap ranking with Severus
+
+Pass `--overlap-severus` to both `plan` and `full` for this benchmark.
+By default the phase stage must complete before ranking. With overlap on,
+the phase worker indexes and checks the HiPhase VCF, starts Severus on
+the two worker-local haplotagged BAMs and publishes a checkpoint concurrently.
+Only `phased.vcf.gz` and its index are copied. Ranking uses indexed region
+queries, which require a complete indexed file.
+
+The driver checks for a run- and attempt-specific manifest when both RNA
+and somatic calling have finished. A committed pair can release ranking
+about five seconds after it becomes visible, subject to resource limits.
+The ranking worker fetches the exact generations and verifies checksums.
+A missing or unreadable marker leaves the ordinary dependency in place.
+A malformed manifest fails validation.
+
+The phase worker retains its resources until it finishes. Its final
+publication must agree with the early file sizes and checksums. A late
+Severus failure still fails the workflow. Treat a ranking receipt as partial
+until the whole submission succeeds. The driver saves `phase-early.json`
+when it uses the checkpoint. The phase output includes the runplz
+`phase-checkpoint.json` receipt for the temporary copy under
+`scratch/phase/runs/<run-id>/attempts/<attempt-id>/`. Apply scratch cleanup
+only after the last reader finishes.
+
+The [December 19 timing](colo829-rerun.md#second-run) left more than
+34 minutes between phase completion and somatic delivery. Overlap would
+have saved no time in that run. It helps when somatic and RNA results
+are ready while Severus is still running.
+
 ## Plan without launching
 
 Start from examples/pacbio_wgs_kinnex.yaml. Use the three v7 **aligned**
