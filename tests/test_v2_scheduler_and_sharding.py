@@ -16,7 +16,7 @@ from magnetar import Pipeline
 from magnetar.dispatch import PlacementTrace, dispatch_ready, observe_run
 from magnetar.locality import Route, Site
 from magnetar.matching import capability_rank_key, match_workflow, plan_dag_locality
-from magnetar.operations import read_decisions, render_status
+from magnetar.operations import read_decisions, render_status, telemetry_alerts
 from magnetar.placement import PlacementPool, expand_accelerator_plans
 from magnetar.providers import order_zones, safe_to_delete_network
 
@@ -663,7 +663,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
 
     data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
     benchmark.prepare_code(root / "code")
-    assert "runplz==5.16.0" in (root / "code/pyproject.toml").read_text()
+    assert "runplz==5.19.0" in (root / "code/pyproject.toml").read_text()
     for s in spec.stages:
         benchmark.bind_stage(root / "code", spec, s, args, data, links, stages)
     shard_plan = json.loads((root / "somatic_shard_00.plan.json").read_text())
@@ -674,6 +674,15 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     assert first["native_image_id"] == "987654321012345"
     assert first["performance"]["workload"] == "colo829.somatic_shard.v2"
     assert first["estimate"]["duration_source"] in ("unknown", "history")
+    assert first["estimate"]["hourly_usd"]["boot"] is not None
+    # runplz 5.19 tracks CPU-only workloads and c3-standard-176-lssd bundled scratch & GVNIC.
+    normal_plan = json.loads((root / "normal.plan.json").read_text())
+    normal_first = normal_plan["candidates"][0]
+    assert normal_first["machine"] == "c3-standard-176-lssd"
+    assert normal_first["bundled_ssd"] is True and normal_first["local_ssd_gb"] == 12000
+    assert normal_first["nic_type"] == "GVNIC"
+    assert normal_first["performance"]["workload"] == "colo829.normal.v2"
+    assert normal_first["performance"]["kind"] == "cpu"
     phase_plan = json.loads((root / "phase.plan.json").read_text())
     assert phase_plan["checkpoint"]["consumer"] == "rank_unified"
 
@@ -726,3 +735,227 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     # prebake.sh passes bash syntax check.
     prebake = benchmark.HERE / "prebake.sh"
     subprocess.run(["bash", "-n", str(prebake)], check=True)
+
+
+def test_telemetry_bottleneck_alerts_in_cli_and_html():
+    """Live observations surface CPU-saturated GPU, GPU idle, and slow upload alerts."""
+    decisions = [
+        {
+            "at": "2026-12-20T15:00:00+00:00", "stage": "somatic", "decision": "telemetry",
+            "reason": "deepsomatic", "cpu_percent": 96.4, "gpu_percent": 14.2,
+        },
+        {
+            "at": "2026-12-20T15:05:00+00:00", "stage": "rank", "decision": "telemetry",
+            "reason": "rank_unified", "cpu_percent": 6.5, "gpu_percent": 0.1,
+        },
+        {
+            "at": "2026-12-20T15:10:00+00:00", "stage": "normal", "decision": "publication",
+            "reason": "live upload progress", "uploaded_bytes": 2 << 30, "elapsed_s": 80.0, "retries": 3,
+        },
+    ]
+    alerts = telemetry_alerts(decisions)
+    kinds = {(a["stage"], a["kind"]) for a in alerts}
+    assert kinds == {
+        ("somatic", "cpu_saturated_gpu"),
+        ("rank", "gpu_idle"),
+        ("normal", "slow_upload"),
+        ("normal", "upload_retries"),
+    }
+    status_data = {
+        "run_id": "alert-demo", "state": "running", "elapsed_s": 600.0, "last_event": None,
+        "stages": [
+            {"stage": s, "state": "submitted", "done": 0, "total": 1, "cached": 0, "elapsed_s": 100.0, "start_s": 0.0}
+            for s in ("normal", "somatic", "rank")
+        ],
+        "decisions": decisions,
+        "alerts": alerts,
+    }
+    cli_text = render_status(status_data, dashboard=False)
+    assert "Bottleneck alerts" in cli_text
+    assert "CPU-saturated GPU (96.4% CPU, 14.2% GPU)" in cli_text
+    assert "GPU idle (0.1% GPU, 6.5% CPU)" in cli_text
+    assert "Slow upload (25.6 MiB/s" in cli_text
+    html = render_status(status_data, dashboard=True)
+    assert 'class="alerts"' in html and "CPU-saturated GPU" in html and "Slow upload" in html
+
+
+@pytest.mark.skipif(
+    shutil.which("samtools") is None,
+    reason="samtools required for end-to-end sharded worker runtime test",
+)
+def test_sharded_fast_worker_runtime_slice_gather_and_rank_unified(tmp_path, monkeypatch):
+    """Execute slice_shard_bams -> gather_somatic_shards -> rank_unified locally."""
+    import gzip
+    import json
+    import random
+    from pathlib import Path
+
+    # 1. Build real indexed synthetic normal & tumor BAMs across chr1 and chr2 (random bases -> multiple BGZF blocks).
+
+    fixture_dir = tmp_path / "fixture"
+    fixture_dir.mkdir()
+    sam_lines = ["@HD\tVN:1.6\tSO:coordinate", "@SQ\tSN:chr1\tLN:500000", "@SQ\tSN:chr2\tLN:500000"]
+    rng = random.Random(42)
+    qual = "I" * 1000
+    for chrom in ("chr1", "chr2"):
+        for idx in range(120):
+            pos = 1 + idx * 4000
+            seq = "".join(rng.choices("ACGT", k=1000))
+            sam_lines.append(f"r_{chrom}_{idx}\t0\t{chrom}\t{pos}\t60\t1000M\t*\t0\t0\t{seq}\t{qual}")
+    sam_payload = "\n".join(sam_lines) + "\n"
+    bindings = {}
+    for prefix in ("normal", "tumor"):
+        bam = fixture_dir / f"{prefix}.bam"
+        subprocess.run(["samtools", "view", "-bo", str(bam), "-"], input=sam_payload, text=True, check=True)
+        subprocess.run(["samtools", "index", str(bam)], check=True)
+        for name in (f"{prefix}.bam", f"{prefix}.bam.bai"):
+            p = fixture_dir / name
+            bindings[name] = {"local": str(p), "size": p.stat().st_size}
+
+    monkeypatch.setattr(worker, "BASE", fixture_dir)
+    monkeypatch.syspath_prepend(str(benchmark.HERE))
+    slice_dir = tmp_path / "slice_work"
+    slice_dir.mkdir()
+    stats = worker.slice_shard_bams(bindings, [("chr2", 0, 500_000)], slice_dir, cpus=4)
+    assert stats["normal.bam"]["fetched_bytes"] < stats["normal.bam"]["source_bytes"]
+    assert (slice_dir / "normal.bam.bai").is_file() and (slice_dir / "tumor.bam.bai").is_file()
+    sliced_reads = subprocess.check_output(["samtools", "view", str(slice_dir / "tumor.bam"), "chr2"], text=True).splitlines()
+    assert len(sliced_reads) == 120
+
+    # 2. Run gather_somatic_shards across two disjoint shard VCFs (real bcftools/tabix if present,
+    #    or stdlib VCF emulation of bcftools so the full gather + fingerprint path executes everywhere).
+    vcf_header = (
+        "##fileformat=VCFv4.2\n"
+        "##FILTER=<ID=PASS,Description=\"Pass\">\n"
+        "##FILTER=<ID=LOWQ,Description=\"Low quality\">\n"
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+        "##contig=<ID=chr1,length=300000>\n"
+        "##contig=<ID=chr2,length=300000>\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTUMOR\tNORMAL\n"
+    )
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    s0 = shard_dir / "shard_00.vcf.gz"
+    s1 = shard_dir / "shard_01.vcf.gz"
+    has_bcftools = shutil.which("bcftools") is not None and shutil.which("tabix") is not None
+    with gzip.open(s0, "wt") as handle:
+        handle.write(vcf_header + "chr2\t500\t.\tA\tG\t50\tPASS\t.\tGT\t0/1\t0/0\nchr2\t900\t.\tC\tT\t10\tLOWQ\t.\tGT\t0/1\t0/0\n")
+    with gzip.open(s1, "wt") as handle:
+        handle.write(vcf_header + "chr1\t100\t.\tG\tA\t60\tPASS\t.\tGT\t0/1\t0/0\n")
+
+    gather_work = tmp_path / "gather_work"
+    gather_out = tmp_path / "gather_out"
+    gather_work.mkdir()
+    gather_out.mkdir()
+    monkeypatch.chdir(gather_work)
+    def _read_gz_text(path):
+        with gzip.open(path, "rt") as handle:
+            return handle.read()
+
+    if has_bcftools:
+        for src in (s0, s1):
+            subprocess.run(["bcftools", "view", "-Oz", "-o", str(src)], input=_read_gz_text(src), text=True, check=True)
+            subprocess.run(["tabix", "-p", "vcf", str(src)], check=True)
+        gathered_count = worker.gather_somatic_shards([str(s0), str(s1)], gather_out, cpus=4)
+        records = subprocess.check_output(["bcftools", "view", "-H", str(gather_out / "somatic.vcf.gz")], text=True).splitlines()
+    else:
+        def fake_bcftools_run(*argv, **options):
+            cmd = [str(x) for x in argv]
+            if cmd[:2] == ["bcftools", "concat"]:
+                out_p = Path(cmd[cmd.index("-o") + 1])
+                in_vcfs = cmd[cmd.index("-o") + 2 :]
+                body = [line for p in in_vcfs for line in _read_gz_text(p).splitlines(keepends=True) if not line.startswith("#")]
+                with gzip.open(out_p, "wt") as out_h:
+                    out_h.write(vcf_header + "".join(body))
+            elif cmd[:2] == ["bcftools", "sort"]:
+                out_p = Path(cmd[cmd.index("-o") + 1])
+                in_p = Path(cmd[-1])
+                body = [line for line in _read_gz_text(in_p).splitlines(keepends=True) if not line.startswith("#")]
+                body.sort(key=lambda r: (r.split("\t")[0], int(r.split("\t")[1])))
+                with gzip.open(out_p, "wt") as out_h:
+                    out_h.write(vcf_header + "".join(body))
+            elif cmd[:2] == ["bcftools", "view"]:
+                if "-o" in cmd:
+                    out_p = Path(cmd[cmd.index("-o") + 1])
+                    in_p = Path(cmd[-1])
+                    only_pass = "-f" in cmd and "PASS" in cmd
+                    body = [
+                        line for line in _read_gz_text(in_p).splitlines(keepends=True)
+                        if not line.startswith("#") and (not only_pass or line.split("\t")[6] == "PASS")
+                    ]
+                    with gzip.open(out_p, "wt") as out_h:
+                        out_h.write(vcf_header + "".join(body))
+            elif cmd[0] == "tabix":
+                Path(cmd[-1] + ".tbi").write_bytes(b"TBI")
+
+        def fake_check_output(cmd, **kw):
+            if cmd[:3] == ["bcftools", "index", "-n"]:
+                rows = [line for line in _read_gz_text(cmd[-1]).splitlines() if not line.startswith("#")]
+                return f"{len(rows)}\n".encode()
+            return subprocess.check_output(cmd, **kw)
+
+        with monkeypatch.context() as ctx:
+            ctx.setattr(worker, "run", fake_bcftools_run)
+            ctx.setattr(worker.subprocess, "check_output", fake_check_output)
+            gathered_count = worker.gather_somatic_shards([str(s0), str(s1)], gather_out, cpus=4)
+        records = [line for line in _read_gz_text(gather_out / "somatic.vcf.gz").splitlines() if not line.startswith("#")]
+
+    assert gathered_count == 2
+    fp = json.loads((gather_out / "somatic-fingerprint.json").read_text())
+    assert fp["count"] == 2 and len(fp["records_sha256"]) == 64
+    assert [r.split("\t")[0] for r in records] == ["chr1", "chr2"]
+
+    # 3. Execute worker.rank_unified locally (real audit_table + gzip + Sleuth hook; mocked vaxrank CLI).
+    rank_work = tmp_path / "rank_work"
+    rank_out = tmp_path / "rank_out"
+    rank_work.mkdir()
+    rank_out.mkdir()
+    monkeypatch.chdir(rank_work)
+    shutil.copy(gather_out / "somatic.vcf.gz", rank_work / "somatic.vcf.gz")
+    (rank_work / "somatic.vcf.gz.tbi").write_bytes(b"TBI")
+    shutil.copy(gather_out / "somatic.vcf.gz", rank_work / "phased.vcf.gz")
+    (rank_work / "phased.vcf.gz.tbi").write_bytes(b"TBI")
+    (rank_work / "genes.gtf").write_text(
+        'chr1\ttest\ttranscript\t50\t200\t.\t+\t.\tgene_id "G1.1"; gene_name "BRAF"; transcript_id "T1.1";\n'
+        'chr1\ttest\texon\t50\t200\t.\t+\t.\tgene_id "G1.1"; gene_name "BRAF"; transcript_id "T1.1";\n'
+        'chr1\ttest\tCDS\t50\t200\t.\t+\t.\tgene_id "G1.1"; gene_name "BRAF"; transcript_id "T1.1";\n'
+    )
+    (rank_work / "expression.tsv").write_text("gene_id\tgene_symbol\ttpm\nG1\tBRAF\t50.0\n")
+
+    invocations = []
+    real_run = worker.run
+
+    def fake_rank_run(*argv, **options):
+        if argv and str(argv[0]) == worker.sys.executable:
+            args_str = [str(x) for x in argv]
+            invocations.append(args_str)
+            out_dir = Path(args_str[args_str.index("--output-dir") + 1])
+            (out_dir / "ranked.csv").write_text("gene,amino_acids\nBRAF,XAELLLLHGGAQLX\n")
+            if "--external-input" not in args_str:
+                (out_dir / "isovar.csv").write_text(
+                    "protein_sequence,predicted_effect_mutant_protein_sequence\nXAELLLLHGGAQLX,XAELLLLHGGAQLX\n"
+                )
+                with gzip.open(out_dir / "epitopes.tsv.gz", "wt") as gz:
+                    gz.write("peptide\tcontext\nAELLLLHGGAQL\tctx\n")
+            return
+        real_run(*argv, **options)
+
+    import magnetar.sleuth as sleuth_mod
+
+    if not has_bcftools:
+        def fake_filter(out_dir):
+            shutil.copy(rank_work / "somatic.vcf.gz", out_dir / "coding.vcf.gz")
+            (out_dir / "germline-context.vcf").write_text(vcf_header)
+
+        monkeypatch.setattr(worker, "filter_for_evidence", fake_filter)
+    monkeypatch.setattr(worker, "run", fake_rank_run)
+    monkeypatch.setattr(sleuth_mod, "run_holistic_sleuth", lambda **kw: SimpleNamespace(verdict="PASS"))
+    rows = worker.rank_unified(rank_out, {"cpus": 24}, {})
+    assert rows == 1
+    assert len(invocations) == 2
+    assert "--num-workers" in invocations[0] and invocations[0][invocations[0].index("--num-workers") + 1] == "12"
+    assert "--external-input" in invocations[1] and "--mhc-loh-alleles" in invocations[1]
+    audit = json.loads((rank_out / "audit.json").read_text())
+    assert audit["early"] == "PASS" and audit["final"] == "PASS"
+    assert audit["all-five/epitopes.tsv"]["peptides"] == ["AELLLLHGGAQL"]
+    assert audit["unc-loh/ranked.csv"]["rows"] == 1

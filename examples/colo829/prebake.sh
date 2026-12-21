@@ -33,7 +33,7 @@ export PATH="$TOOLS_DIR/tools/bin:$PATH"
 python3 -m venv "$VENV_DIR"
 "$VENV_DIR/bin/pip" install --upgrade -q pip
 "$VENV_DIR/bin/pip" install -q \
-  runplz==5.16.0 \
+  runplz==5.19.0 \
   google-crc32c==1.9.1 \
   vaxrank==3.139.7 \
   isovar==2.17.0 \

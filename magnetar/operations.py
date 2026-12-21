@@ -245,6 +245,67 @@ def decision_rows(data):
         yield (stamp, event["stage"], event["decision"], site, event["reason"], " · ".join(detail))
 
 
+def telemetry_alerts(decisions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Derive actionable live/retrospective bottleneck alerts from runplz 5.13 observations."""
+    by_stage_kind: dict[tuple[str, str], dict[str, Any]] = {}
+    for event in decisions:
+        stage = event.get("stage")
+        decision = event.get("decision")
+        if not isinstance(stage, str):
+            continue
+        if decision == "telemetry":
+            cpu = event.get("cpu_percent")
+            gpu = event.get("gpu_percent")
+            if (
+                isinstance(cpu, (int, float)) and not isinstance(cpu, bool)
+                and isinstance(gpu, (int, float)) and not isinstance(gpu, bool)
+            ):
+                if cpu >= 90.0 and gpu <= 25.0:
+                    by_stage_kind[(stage, "cpu_saturated_gpu")] = {
+                        "stage": stage,
+                        "kind": "cpu_saturated_gpu",
+                        "severity": "warning",
+                        "at": event["at"],
+                        "message": f"CPU-saturated GPU ({cpu:.1f}% CPU, {gpu:.1f}% GPU)",
+                    }
+                elif gpu <= 5.0 and cpu < 50.0:
+                    by_stage_kind[(stage, "gpu_idle")] = {
+                        "stage": stage,
+                        "kind": "gpu_idle",
+                        "severity": "warning",
+                        "at": event["at"],
+                        "message": f"GPU idle ({gpu:.1f}% GPU, {cpu:.1f}% CPU)",
+                    }
+        elif decision == "publication":
+            uploaded = event.get("uploaded_bytes")
+            elapsed = event.get("elapsed_s")
+            retries = event.get("retries", 0)
+            if (
+                isinstance(uploaded, (int, float)) and not isinstance(uploaded, bool)
+                and isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool)
+                and uploaded >= (256 << 20)
+                and elapsed > 0
+            ):
+                mib_s = (uploaded / (1 << 20)) / elapsed
+                if mib_s < 50.0:
+                    by_stage_kind[(stage, "slow_upload")] = {
+                        "stage": stage,
+                        "kind": "slow_upload",
+                        "severity": "warning",
+                        "at": event["at"],
+                        "message": f"Slow upload ({mib_s:.1f} MiB/s over {uploaded / (1 << 30):.2f} GiB)",
+                    }
+            if isinstance(retries, int) and not isinstance(retries, bool) and retries >= 3:
+                by_stage_kind[(stage, "upload_retries")] = {
+                    "stage": stage,
+                    "kind": "upload_retries",
+                    "severity": "warning",
+                    "at": event["at"],
+                    "message": f"Repeated upload retries ({retries})",
+                }
+    return sorted(by_stage_kind.values(), key=lambda row: (row["stage"], row["kind"]))
+
+
 def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: bool = False) -> str:
     heading = f"{data['run_id'] or 'Workflow'} • {data['state']} • {data['elapsed_s']:.1f}s"
     if data.get("as_of"):
@@ -257,13 +318,17 @@ def render_status(data: dict[str, Any], *, dashboard: bool = False, refresh: boo
             duration = "Needs " + ", ".join(row["waiting_for"])
         rows.append((row["stage"], row["state"], f"{row['done']}/{row['total']}", str(row["cached"]), duration))
     decisions = list(decision_rows(data))
+    alerts = data.get("alerts") if "alerts" in data else telemetry_alerts(data.get("decisions", ()))
     if not dashboard:
         lines = [heading, last] + ["{:<34} {:<12} {:<10} {:<8} {}".format(*r) for r in rows]
+        if alerts:
+            lines.append("Bottleneck alerts")
+            lines.extend(f"  [{a['stage']}] {a['message']}" for a in alerts)
         if decisions:
             lines.append("Scheduling decisions (UTC, latest first)")
             lines.extend(" | ".join(v for v in row if v) for row in reversed(decisions))
         return "\n".join(lines)
-    return status_page(data, decisions, refresh)
+    return status_page({**data, "alerts": alerts}, decisions, refresh)
 
 
 def _bounds(value, field):
@@ -433,6 +498,7 @@ def submission_status(spec: WorkflowSpec, root: Path, *, at: datetime | None = N
     data["decisions"] = read_decisions(
         root / "decisions.jsonl", data["run_id"], {stage.stage_id for stage in spec.stages}, at=at,
     )
+    data["alerts"] = telemetry_alerts(data["decisions"])
     stage_map = {s.stage_id: s for s in spec.stages}
     waiting = {r["stage"] for r in data["stages"] if r["state"] not in ("completed", "cached", "simulated")}
     reasons = {d["stage"]: d["reason"] for d in data["decisions"]}
@@ -481,8 +547,9 @@ def inspect_workflow(args) -> int:
     while True:
         data = submission_status(spec, root, at=at)
         if stage is not None:
-            for key in ("decisions", "stages"):
-                data[key] = [row for row in data[key] if row["stage"] == stage]
+            for key in ("decisions", "stages", "alerts"):
+                if key in data:
+                    data[key] = [row for row in data[key] if row["stage"] == stage]
         watch = args.watch and data["state"] in ("running", "planned", "finalizing")
         if args.html:
             tmp = root / f".status-{os.getpid()}.tmp"

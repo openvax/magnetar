@@ -364,7 +364,7 @@ def build(root, roles, args, metadata):
             pkey not in ("somatic", "somatic_shard", "probe") or not getattr(args, "h100_subnet", None)
         ):
             raise ValueError("A remote H100 needs an approved private subnet")
-        wl_key = f"colo829.{pkey}.v2" if (fast and model is not None) else None
+        wl_key = f"colo829.{pkey}.v2" if fast else None
         resources = ResourceProfile(
             min_cpu=2 if local else cpu,
             min_memory_gb=2 if local else memory,
@@ -415,7 +415,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.16.0"]
+    deps = ["runplz==5.19.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(

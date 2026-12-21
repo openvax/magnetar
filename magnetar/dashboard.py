@@ -22,6 +22,10 @@ a{color:inherit;text-decoration-color:#6d989c;text-underline-offset:.21rem}
 a:focus-visible{outline:3px solid var(--teal);outline-offset:3px}
 em{font-style:normal;font-weight:600;color:var(--muted)}
 .ok{color:var(--teal)}.issue{color:var(--rust)}.live{color:#135c99}
+.alerts{margin:1rem 0 1.4rem;padding:.75rem 1rem;border-left:4px solid var(--rust);background:#fdf5ef;border-radius:4px}
+.alerts h2{margin:0 0 .4rem;font-size:1.05rem;color:var(--rust)}
+.alerts ul{margin:0;padding-left:1.2rem;font-size:.93rem}
+.alerts li{margin:.2rem 0}
 .timeline .plot{width:34%;padding-inline:1rem}
 .axis,.track{display:flex;align-items:center;justify-content:space-between}
 .axis{font-size:.82rem;color:var(--muted)}
@@ -154,6 +158,17 @@ def _history(rows, index):
 <th>Worker</th><th>Reason</th><th>Details</th></tr></thead><tbody>{"".join(events)}</tbody></table></section>"""
 
 
+def _alerts(data):
+    alerts = data.get("alerts") or ()
+    if not alerts:
+        return ""
+    items = "".join(
+        f'<li><strong>{escape(a["stage"])}</strong>: {escape(a["message"])}</li>'
+        for a in alerts
+    )
+    return f'<section class="alerts" aria-label="Bottleneck alerts"><h2>Bottleneck alerts</h2><ul>{items}</ul></section>'
+
+
 def status_page(data, decisions, refresh):
     meta = '<meta http-equiv="refresh" content="3">' if refresh else ""
     run = escape(data["run_id"] or "Workflow")
@@ -165,4 +180,4 @@ def status_page(data, decisions, refresh):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Magnetar · {run}</title><style>{_STYLE}</style></head><body><main>
 <header><h1>Magnetar workflow</h1><strong>{_tag(data["state"])} {_duration(data["elapsed_s"])}</strong></header>
-<p class="run">{run}</p>{_timeline(data, index)}{_history(decisions, index)}</main></body></html>"""
+<p class="run">{run}</p>{_alerts(data)}{_timeline(data, index)}{_history(decisions, index)}</main></body></html>"""

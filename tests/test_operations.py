@@ -121,9 +121,12 @@ def test_gcp_estimate_with_only_timings(spec, gpu, count, machine, usd, tmp_path
     if prices.AS_OF == "2026-12-18":
         assert round(q["allocation_usd"][1], 2) == usd
     assert estimate(wf, {})["unknown"] == ["first.seconds", "storage_usd", "transfer_usd"]
-    for overrides in ({"gcp_boot_disk_type": None}, {"gcp_zone": "us-east4-a"}):
-        unpriced = replace(wf, runtime=replace(rt, **overrides))
-        assert estimate(unpriced, timings)["compute_usd"] is None
+    unpriced_zone = replace(wf, runtime=replace(rt, gcp_zone="us-east4-a"))
+    assert estimate(unpriced_zone, timings)["compute_usd"] is None
+    # runplz >= 5.17 resolves boot_disk_type=None to a family-compatible priced disk (e.g. pd-balanced).
+    default_boot = replace(wf, runtime=replace(rt, gcp_boot_disk_type=None))
+    default_est = estimate(default_boot, timings)
+    assert default_est["compute_usd"] is None or default_est["runplz_per_call"]["first"]["hourly_usd"]["boot"] > 0
     timings["gpu"]["hourly_usd"] = 10
     overridden = estimate(wf, timings)
     assert "runplz_per_call" not in overridden and overridden["compute_usd"][1] == 8
