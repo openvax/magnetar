@@ -52,6 +52,7 @@ READ_ACCESS = {
             "minisv",
             "parabricks",
             "pbfusion",
+            "pyclone_vi",
             "samtools",
             "simpleaf",
             "skera",
