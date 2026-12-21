@@ -21,9 +21,17 @@ PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
 VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.140.1}"
 PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1@sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb5734650447"
 
+export DEBIAN_FRONTEND=noninteractive
+for _i in $(seq 1 60); do
+  if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
+    break
+  fi
+  sleep 5
+done
+sudo dpkg --configure -a >/dev/null 2>&1 || true
 sudo apt-get update -qq
 sudo apt-get install -y -q curl gpg git mdadm python3-venv libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
-sudo mkdir -p "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR/cache/pyensembl" "$PREBAKED_DIR/cache/mhcflurry"
+sudo mkdir -p "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR/cache/pyensembl" "$PREBAKED_DIR/cache/mhcflurry" "$PREBAKED_DIR/cache/vaxrank"
 sudo chown -R "$(id -un):$(id -gn)" "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 
 # 1. Bioinformatics CLI tools (pinned conda-lock).
@@ -46,18 +54,25 @@ python3 -m venv "$VENV_DIR"
   orfdata==0.70.0 \
   pirlygenes==6.5.2
 
-# 3. Warm MHCflurry weights + Ensembl 115 SQLite + VXKMER01 compact k-mer index in shared paths.
+# 3. Warm MHCflurry weights + Ensembl 115 SQLite + VXKMER01 compact k-mer indexes in shared paths.
 export PYENSEMBL_CACHE_DIR="$PREBAKED_DIR/cache/pyensembl"
 export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
+export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 "$VENV_DIR/bin/mhcflurry-downloads" fetch models_class1_presentation
 "$VENV_DIR/bin/pyensembl" install --release 115 --species homo_sapiens
 "$VENV_DIR/bin/python" -c "
-from pyensembl import ensembl_grch38
+from pyensembl import EnsemblRelease
 from vaxrank.reference_proteome import ReferenceProteome
-rp = ReferenceProteome.from_genome(ensembl_grch38)
+g = EnsemblRelease(115, species='homo_sapiens')
+rp = ReferenceProteome.from_genome(g)
 assert rp.contains('SIINFEKL') is not None
-print('Pre-baked VXKMER01 reference proteome cache verified.')
+rp_cta = ReferenceProteome.from_genome(g, exclude_cta_genes=True)
+assert rp_cta.contains('SIINFEKL') is not None
+print('Pre-baked VXKMER01 full + CTA-excluded reference proteome caches verified.')
 "
+if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+  "$VENV_DIR/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable in prebaked venv'; print('CUDA torch verified:', torch.cuda.get_device_name(0))"
+fi
 
 # 4. Pre-bake GRCh38 reference FASTA (preserving full GDC GRCh38.d1.vd1 decoys+viruses),
 # .fai, minimap2 .mmi indexes, compatible GENCODE v49 GTF + pbfusion cache, and transcriptome.
@@ -168,6 +183,7 @@ sudo tee /etc/profile.d/magnetar-prebaked.sh >/dev/null <<EOF
 export MAGNETAR_PREBAKED_DIR="$PREBAKED_DIR"
 export PYENSEMBL_CACHE_DIR="$PREBAKED_DIR/cache/pyensembl"
 export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
+export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$TOOLS_DIR/tools/bin:$VENV_DIR/bin:\$PATH"
 EOF
 echo "Magnetar NativeEnvironment pre-bake complete."

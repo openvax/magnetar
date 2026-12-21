@@ -1262,10 +1262,13 @@ def _activate_prebaked_environment(
         os.environ.setdefault("MAGNETAR_PREBAKED_DIR", str(prebaked_dir))
         pyensembl_cache = prebaked_dir / "cache" / "pyensembl"
         mhcflurry_cache = prebaked_dir / "cache" / "mhcflurry"
+        vaxrank_cache = prebaked_dir / "cache" / "vaxrank"
         if pyensembl_cache.is_dir():
             os.environ.setdefault("PYENSEMBL_CACHE_DIR", str(pyensembl_cache))
         if mhcflurry_cache.is_dir():
             os.environ.setdefault("MHCFLURRY_DATA_DIR", str(mhcflurry_cache))
+        if vaxrank_cache.is_dir():
+            os.environ.setdefault("VAXRANK_REF_PEPTIDES_DIR", str(vaxrank_cache))
 
 
 def execute(config, bindings):
