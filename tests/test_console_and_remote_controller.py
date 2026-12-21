@@ -564,6 +564,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     assert "--colocate-dna-region" in payload["startup_script"]
     assert "--g4-provisioning flex_start" in payload["startup_script"]
     assert "--h100-provisioning flex_start" in payload["startup_script"]
+    assert "--internal-ssh" in payload["startup_script"]
     assert "rsync openssh-client" in payload["startup_script"]
     assert "google-crc32c==1.9.1" in payload["startup_script"]
     assert "--serve --host 127.0.0.1 --port \"$CONSOLE_PORT\"" in payload["startup_script"]
