@@ -1911,6 +1911,10 @@ def compile_manifest_to_workflow(
                     "{tumor_fq}",
                     "--preset",
                     mm_preset,
+                    "--eqx",
+                    "--md",
+                    "--seeding-chaining-on-gpu",
+                    "on",
                     "--num-threads",
                     "{cpus}",
                     "--max-queue-reads",
@@ -1934,12 +1938,12 @@ def compile_manifest_to_workflow(
                     ),
                     accelerator_mode="gpu",
                     canonical=True,
-                    output_semantics="Canonical minimap2 long-read coordinate-sorted BAM; cs:Z: tag not emitted natively by pbrun minimap2.",
+                    output_semantics="Canonical minimap2 2.31 long-read coordinate-sorted BAM (--eqx --md); cs:Z: tag not emitted natively by pbrun minimap2.",
                     postprocess_notes="Run bam-add-cs from --eqx CIGAR + ref.fa if downstream Exacto requires cs:Z: tags.",
                     command_template=pb_mm_cmd,
                     estimated_duration_s=480.0,
                     throughput_gb_per_min=16.0,
-                    notes="Long-read alignment using Parabricks GPU minimap2 (--gpusort, bounded --max-queue-reads 100000).",
+                    notes="Long-read alignment using Parabricks 4.8 GPU minimap2 (--seeding-chaining-on-gpu on --eqx --md --gpusort).",
                 )
                 cpu_lr_impl = StageImplementation(
                     impl_id="minimap2_cpu",
@@ -1948,14 +1952,14 @@ def compile_manifest_to_workflow(
                     resources=ResourceProfile(min_cpu=16, min_memory_gb=24, timeout_seconds=14400),
                     accelerator_mode="cpu",
                     canonical=True,
-                    output_semantics="Canonical minimap2 long-read alignment with MD and =/X CIGAR.",
+                    output_semantics="Canonical minimap2 long-read alignment with MD, =/X CIGAR, and cs tag for Exacto.",
                     command_template=(
-                        "minimap2", "-Y", "--MD", "--eqx", "--secondary=no", "-r", "500,500", "-z", "400,50",
+                        "minimap2", "-Y", "--MD", "--eqx", "--cs", "--secondary=no", "-r", "500,500", "-z", "400,50",
                         "-K", "1G", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}",
                     ),
                     estimated_duration_s=1200.0,
                     throughput_gb_per_min=6.5,
-                    notes=f"Long-read alignment using minimap2 -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}.",
+                    notes=f"Long-read alignment using minimap2 -Y --MD --eqx --cs --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}.",
                 )
                 stages.append(
                     _build_dual_stage(

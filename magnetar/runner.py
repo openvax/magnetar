@@ -273,7 +273,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                         run_cmd([
                             pbrun_bin, "minimap2", "--ref", str(ref_fa),
                             "--in-fq", str(fq1), "--preset", str(preset_mm),
-                            "--out-bam", str(out_bam),
+                            "--eqx", "--md", "--seeding-chaining-on-gpu", "on",
+                            "--gpusort", "--gpuwrite", "--out-bam", str(out_bam),
                         ])
                     else:
                         dup_metrics = bam_dir / f"{sample}_{role}.parabricks.dup_metrics.txt"

@@ -684,7 +684,7 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
         "mhctools==4.36.0",
         "orfdata==0.72.0",
         "pirlygenes==6.5.3",
-        "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1@sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb5734650447",
+        "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c",
     ):
         assert pin in text
     # 3. Parallelized steps + uv with pip fallback + split-thread minimap2 indexing.

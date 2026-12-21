@@ -63,7 +63,7 @@ SHAPES = {
 }
 # Highest observed COLO829 cgroup memory.peak (GiB) for this release,
 # stage, machine, process count and CPU threads per GPU stream.
-MEASURED_IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1"
+MEASURED_IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
 MEASURED_PEAK_GIB = {
     ("germline", "n1-highmem-96", 2, 8): 300.93,
     ("germline", "n1-highmem-64", 2, 8): 273.84,
@@ -186,8 +186,8 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
     return {
         "normal": (cpu, 45 if fast else 115),
         "tumor": (cpu, 45 if fast else 115),
-        # Keep Wave 1 C3_CPUS at 176 + 176 + 88 = 440 <= 500 regional quota.
-        "rna": ("c3-standard-88-lssd" if fast else "n2-standard-64", 45 if fast else 155),
+        # Keep Wave 1 C3_CPUS at 176 + 176 + 88 = 440 <= 500 regional quota; 75 min gives safe headroom on 17M Kinnex reads.
+        "rna": ("c3-standard-88-lssd" if fast else "n2-standard-64", 75 if fast else 155),
         "germline": (
             "g4-standard-192"
             if accelerator == "G4"
@@ -212,6 +212,7 @@ def fast_stage_profile(
     *,
     preferred_gpu: str | None = "G4",
     pinned_gpu: str | None = None,
+    gpu_align: bool = False,
 ) -> ResourceProfile:
     """Declarative property-driven ResourceProfile for each stage of the fast COLO829 DAG.
 
@@ -221,6 +222,24 @@ def fast_stage_profile(
     """
     pkey = _profile_key(role)
     wl_key = f"colo829.{pkey}.v2"
+    if gpu_align and pkey in ("normal", "tumor", "rna"):
+        return ResourceProfile(
+            min_cpu=24,
+            desired_cpu=48,
+            min_memory_gb=96,
+            desired_memory_gb=180,
+            min_gpus=1,
+            desired_gpus=1,
+            min_gpu_memory_gb=24,
+            desired_gpu_memory_gb=96,
+            local_nvme_gb=300,
+            min_disk_gb=1000,
+            timeout_seconds=35 * 60,
+            preferred_gpu=None if pinned_gpu else preferred_gpu,
+            gpu=pinned_gpu,
+            bottleneck="gpu_bound",
+            workload_key=wl_key,
+        )
     if pkey in ("normal", "tumor", "phase"):
         return ResourceProfile(
             min_cpu=128,
@@ -242,7 +261,7 @@ def fast_stage_profile(
             desired_memory_gb=352,
             local_nvme_gb=3000,
             min_disk_gb=1000,
-            timeout_seconds=45 * 60,
+            timeout_seconds=75 * 60,
             bottleneck="cpu_bound",
             workload_key=wl_key,
         )
@@ -375,7 +394,7 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     return [home_site]
 
 
-def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_remote=False, pipeline_profile="legacy", preferred_gpu="G4"):
+def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_remote=False, pipeline_profile="legacy", preferred_gpu="G4", gpu_align=False):
     if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
         raise ValueError("Invalid spending limit")
     if pipeline_profile == "fast":
@@ -397,7 +416,7 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_
         costs = {}
         for role in roles:
             pkey = _profile_key(role)
-            prof = fast_stage_profile(role, preferred_gpu=preferred_gpu, pinned_gpu=pinned)
+            prof = fast_stage_profile(role, preferred_gpu=preferred_gpu, pinned_gpu=pinned, gpu_align=gpu_align)
             sites = [home_site, remote_site] if (allow_remote and pkey in ("somatic", "somatic_shard", "probe")) else [home_site]
             if pinned == "H100" and pkey in ("somatic", "somatic_shard", "probe"):
                 sites = [remote_site]
@@ -580,7 +599,7 @@ def build(root, roles, args, metadata):
             pinned = None if args.accelerator == "auto" else args.accelerator
             if pinned == "H100" and (pkey not in ("somatic", "somatic_shard", "probe") or not getattr(args, "h100_subnet", None)):
                 raise ValueError("A remote H100 needs an approved private subnet")
-            resources = fast_stage_profile(role, preferred_gpu=preferred_gpu, pinned_gpu=pinned)
+            resources = fast_stage_profile(role, preferred_gpu=preferred_gpu, pinned_gpu=pinned, gpu_align=bool(getattr(args, "gpu_align", False)))
             sites = gcp_sites_for_stage(role, args)
             resolved, _ = resolve_gcp_candidates(resources, sites)
             if not resolved:
@@ -641,7 +660,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship only the package, the checked-in recipe and public fixture data.
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
+    for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
     deps = ["runplz==5.21.1"]
     if stream_reads:
@@ -1500,6 +1519,11 @@ def main():
     parser.add_argument("--limit-usd", type=float, default=0)
     parser.add_argument("--fixture-receipt", type=Path)
     parser.add_argument(
+        "--gpu-align",
+        action="store_true",
+        help="Run Wave 1 normal/tumor/rna long-read alignments on GPU workers via Parabricks 4.8 pbrun minimap2 (--seeding-chaining-on-gpu on --eqx --md --gpusort --gpuwrite).",
+    )
+    parser.add_argument(
         "--stream-reads",
         action="store_true",
         help="Read generation-pinned ranges into samtools reset with whole-object verification.",
@@ -1552,7 +1576,7 @@ def main():
         cap = budget(
             roles, args.accelerator, args.prior_usd, args.limit_usd, deepvariant_t4_cpus=args.deepvariant_t4_cpus,
             allow_remote=bool(args.h100_subnet), pipeline_profile=args.pipeline_profile,
-            preferred_gpu=args.preferred_gpu,
+            preferred_gpu=args.preferred_gpu, gpu_align=bool(args.gpu_align),
         )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))
