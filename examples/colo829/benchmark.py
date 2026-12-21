@@ -378,7 +378,11 @@ def build(root, roles, args, metadata):
         if role in shard_map:
             params["shard_id"] = shard_map[role].shard_id
             params["shard_regions_json"] = json.dumps(shard_map[role].regions)
-        if model == "H100" and not local:
+        colocate_dna = bool(getattr(args, "colocate_dna_region", False)) and fast and bool(getattr(args, "h100_subnet", None))
+        if (
+            (colocate_dna and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_somatic_shard(role)))
+            or (model == "H100" and not local)
+        ):
             params["compute_region"] = "us-central1"
         if args.accelerator == "auto" and not local and pkey in PROFILES:
             options = profiles(role, bool(getattr(args, "h100_subnet", None)))
@@ -695,20 +699,30 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
             python=getattr(args, "native_python", "/opt/magnetar-venv/bin/python"),
         )
     remote = stage.params.get("compute_region")
+    colocated_remote = bool(getattr(args, "colocate_dna_region", False)) and getattr(args, "pipeline_profile", "legacy") == "fast"
     if remote:
-        if (
-            local or remote != "us-central1" or gpu != "H100"
-            or pkey not in ("somatic", "somatic_shard", "probe") or not args.h100_subnet
-        ):
-            raise ValueError("Unapproved regional worker")
-        provision = getattr(args, "h100_provisioning", "flex_start")
-        if provision not in ("spot", "flex_start"):
-            raise ValueError("Unsupported H100 provisioning")
-        gcp.update(
-            zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
-            subnet=args.h100_subnet, spot=provision == "spot", capacity_wait_seconds=0,
-            flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
+        allowed_remote = (
+            pkey in ("somatic", "somatic_shard", "probe") and gpu == "H100"
+        ) or (
+            colocated_remote and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_shard)
         )
+        if local or remote != "us-central1" or not allowed_remote or not getattr(args, "h100_subnet", None):
+            raise ValueError("Unapproved regional worker")
+        if gpu == "H100":
+            provision = getattr(args, "h100_provisioning", "flex_start")
+            if provision not in ("spot", "flex_start"):
+                raise ValueError("Unsupported H100 provisioning")
+            gcp.update(
+                zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
+                subnet=args.h100_subnet, spot=provision == "spot", capacity_wait_seconds=0,
+                flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
+            )
+        else:
+            provision = "on_demand"
+            gcp.update(
+                zone="us-central1-b", fallback_zones=("us-central1-a", "us-central1-c"),
+                subnet=args.h100_subnet, spot=False, capacity_wait_seconds=0,
+            )
     results = result_prefix(spec, args, role)
     primary = links[role]["prefix"] if role in links else results
     if is_temp_role(role):
@@ -791,7 +805,7 @@ def execute(bindings):
     if not local:
         plan = fn.plan("gcp", worker_lifetime_seconds=lifetime)
         bound = plan["worker"]["lifetime"]
-        if remote:
+        if remote and gpu == "H100" and not colocated_remote:
             for c in plan["candidates"]:
                 if (
                     c["machine"] != "a3-highgpu-2g" or c["gpu"] != "H100" or c["gpu_count"] != 2
@@ -804,6 +818,12 @@ def execute(bindings):
             plan["regional_transfer"] = {
                 "source": "us-east1", "destination": remote, "files": [*expected, "ref"],
                 "reference_bytes": inputs["ref"]["size"], "max_bytes": REMOTE_LIMIT,
+            }
+        elif remote and colocated_remote:
+            plan["regional_transfer"] = {
+                "source": "us-east1", "destination": remote, "colocated_dna": True,
+                "files": sorted(stage.inputs) + sorted(inputs),
+                "max_bytes": REMOTE_LIMIT,
             }
         if (
             bound["termination_action"] != "DELETE"
@@ -1031,6 +1051,10 @@ def main():
         help="In fast sharded mode, emit coding-region intervals as priority shard_00_coding while covering 100%% of GRCh38.",
     )
     parser.add_argument(
+        "--colocate-dna-region", action="store_true",
+        help="In fast mode with --h100-subnet, colocate normal/tumor alignment, germline, somatic shards, and phase in us-central1 to eliminate cross-region BAM egress.",
+    )
+    parser.add_argument(
         "--gcs-composite-parts", type=int, default=0,
         help="Enable runplz 5.13 parallel GCS composite uploads (2-32) when scratch bucket soft-delete is 0.",
     )
@@ -1069,9 +1093,10 @@ def main():
     args = parser.parse_args()
     if (
         (args.accelerator == "H100" and not args.h100_subnet)
-        or (args.h100_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
+        or (args.colocate_dna_region and (args.pipeline_profile != "fast" or not args.h100_subnet))
+        or (args.h100_subnet and not args.colocate_dna_region and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
     ):
-        parser.error("The H100 profile requires --h100-subnet and a cloud mode")
+        parser.error("Remote regional placement requires --h100-subnet and a compatible cloud profile")
     if args.deepvariant_t4_cpus and args.accelerator != "T4":
         parser.error("--deepvariant-t4-cpus requires --accelerator T4")
     local = args.mode == "fixture"

@@ -332,12 +332,33 @@ def align(role, out, cpus, tiny, stream=None):
     if any(codes):
         raise RuntimeError(f"One or more alignment partitions failed {codes}")
     bam = out / (role + ".bam")
-    run("samtools", "merge", "-@", min(cpus, 32), "-l", 1, "-o", bam, *[f"part{i}.bam" for i in range(pieces)])
-    run("samtools", "index", "-@", min(cpus, 32), bam)
-    _, primary = parallel(
-        lambda: run("samtools", "quickcheck", "-v", bam),
-        lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 16)), "-c", "-F", "0x900", bam])),
+    bai = out / (role + ".bam.bai")
+    merge_threads = min(cpus, 48)
+    run(
+        "samtools",
+        "merge",
+        "--write-index",
+        "-@",
+        merge_threads,
+        "-l",
+        1,
+        "-o",
+        f"{bam}##idx##{bai}",
+        *[f"part{i}.bam" for i in range(pieces)],
     )
+    if not bai.is_file():
+        run("samtools", "index", "-@", merge_threads, bam)
+    qc_calls = [
+        lambda: run("samtools", "quickcheck", "-v", bam),
+        lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", bam])),
+    ]
+    if not tiny:
+        def _cramino():
+            with (out / f"{role}.qc.txt").open("w") as handle:
+                run("cramino", "-t", min(24, max(4, cpus // 4)), bam, stdout=handle)
+        qc_calls.append(_cramino)
+    results = parallel(*qc_calls)
+    primary = results[1]
     if count != primary:
         raise ValueError("Alignment lost primary reads")
     return count
@@ -345,7 +366,7 @@ def align(role, out, cpus, tiny, stream=None):
 
 def quantify(out, genes, cpus):
     def expression():
-        run("samtools", "collate", "-@", 12, "-o", "collated.bam", out / "rna.bam")
+        run("samtools", "collate", "-@", min(32, max(12, cpus // 4)), "-o", "collated.bam", out / "rna.bam")
         run(
             "oarfish",
             "--genome-alignments",
@@ -358,7 +379,7 @@ def quantify(out, genes, cpus):
             out / "oarfish",
             "--model-coverage",
             "--threads",
-            max(4, cpus // 2),
+            min(64, max(4, cpus // 2)),
         )
         counts = defaultdict(float)
         with (out / "oarfish.quant").open() as handle:
@@ -381,13 +402,27 @@ def quantify(out, genes, cpus):
 def fusions(out, cpus):
     # minimap2 may abbreviate the SA tag to M even for --eqx alignments.
     # Never replace the original RNA alignment seen by the other consumers.
-    with (out / "fusion-input.json").open("w") as metrics:
-        run(
-            "python", BASE / "fusion_input.py", out / "rna.bam", "fusion.bam", min(8, max(1, cpus // 6)), stdout=metrics
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    baked_gff = Path(prebaked) / "genes.bin" if prebaked else None
+
+    def _build_fusion_bam():
+        with (out / "fusion-input.json").open("w") as metrics:
+            run(
+                "python", BASE / "fusion_input.py", out / "rna.bam", "fusion.bam", min(32, max(1, cpus // 4)),
+                stdout=metrics,
+            )
+        parallel(
+            lambda: run("samtools", "quickcheck", "-v", "fusion.bam"),
+            lambda: run("samtools", "index", "-@", min(32, max(1, cpus // 4)), "fusion.bam"),
         )
-    run("samtools", "quickcheck", "-v", "fusion.bam")
-    run("samtools", "index", "-@", min(8, cpus - 1), "fusion.bam")
-    run("pbfusion", "gff-cache", "--gtf", "genes.gtf", "--gtf-out", "genes.bin")
+
+    def _build_gff_cache():
+        if baked_gff and baked_gff.is_file():
+            os.symlink(baked_gff, "genes.bin")
+        else:
+            run("pbfusion", "gff-cache", "--gtf", "genes.gtf", "--gtf-out", "genes.bin")
+
+    parallel(_build_fusion_bam, _build_gff_cache)
     with open("fusion.log", "w") as log:
         run(
             "pbfusion",
@@ -397,7 +432,7 @@ def fusions(out, cpus):
             "--output-prefix",
             out / "pbfusion",
             "--threads",
-            max(1, cpus // 3),
+            min(64, max(1, cpus // 2)),
             "fusion.bam",
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -1151,6 +1186,35 @@ def slice_shard_bams(bindings, regions, dest_dir: Path, *, cpus: int = 8) -> dic
     return stats
 
 
+def prepare_nvme_scratch(mount_point: str = "/mnt/magnetar-nvme", *, dev_dir: Path = Path("/dev/disk/by-id")) -> str | None:
+    """Mount bundled GCE Local NVMe SSDs (e.g. c3-standard-176-lssd) as RAID-0 scratch if unmounted."""
+    existing = os.getenv("RUNPLZ_SCRATCH")
+    if existing and Path(existing).is_dir():
+        return existing
+    if not dev_dir.is_dir():
+        return None
+    disks = sorted(str(p) for p in dev_dir.glob("google-local-nvme-ssd-*") if not re.search(r"-part\d+$", p.name))
+    if not disks:
+        return None
+    target = Path(mount_point)
+    if target.is_dir() and os.path.ismount(target):
+        return str(target)
+    try:
+        run("sudo", "mkdir", "-p", target)
+        if len(disks) == 1:
+            device = disks[0]
+        else:
+            device = "/dev/md0"
+            if not Path(device).exists():
+                run("sudo", "mdadm", "--create", device, "--level=0", f"--raid-devices={len(disks)}", *disks)
+        run("sudo", "mkfs.ext4", "-F", "-m", "0", "-E", "lazy_itable_init=0,lazy_journal_init=0,discard", device)
+        run("sudo", "mount", "-o", "discard,defaults,noatime", device, target)
+        run("sudo", "chmod", "a+rwx", target)
+        return str(target)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def execute(config, bindings):
     """Bind only declared immutable inputs and write only within the assigned worker."""
     role = config["role"]
@@ -1169,7 +1233,9 @@ def execute(config, bindings):
         from runplz import hardware as rp_hardware
 
         record["hardware"] = rp_hardware.discover()
-    with tempfile.TemporaryDirectory(dir=os.getenv("RUNPLZ_SCRATCH") or str(Path.home())) as root:
+    scratch_base = (None if tiny else prepare_nvme_scratch()) or os.getenv("RUNPLZ_SCRATCH") or str(Path.home())
+    os.environ["TMPDIR"] = scratch_base
+    with tempfile.TemporaryDirectory(dir=scratch_base) as root:
         os.chdir(root)
         try:
             if not tiny:
@@ -1259,12 +1325,9 @@ def execute(config, bindings):
                 emit_telemetry("admit", f"align_{role}", requested={"cpu": cpus})
                 count = align(role, out, cpus, tiny, stream)
                 emit_telemetry("release", f"align_{role}")
-                if not tiny:
-                    with (out / f"{role}.qc.txt").open("w") as handle:
-                        run("cramino", "-t", 12, out / f"{role}.bam", stdout=handle)
-                    if role == "rna":
-                        quantify(out, genes, cpus)
-                        shutil.copy(out / "expression.tsv", out / "gene-expression.tsv")
+                if not tiny and role == "rna":
+                    quantify(out, genes, cpus)
+                    shutil.copy(out / "expression.tsv", out / "gene-expression.tsv")
             elif role == "probe":
                 from runplz import storage
 
