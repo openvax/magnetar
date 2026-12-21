@@ -27,6 +27,7 @@ from .registry import (
     get_preset,
     get_tool,
 )
+from .requirements import get_tool_requirement, plan_tool_requirements
 from .streaming import plan_streaming_for_stage
 from .tcrsift_bridge import normalize_tcrsift_context
 
@@ -257,6 +258,7 @@ class PipelinePlan:
     notes: tuple[str, ...] = field(default_factory=tuple)
     run_id: str | None = None
     run_created_at: str | None = None
+    requirement_decisions: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     @property
     def tool_names(self) -> tuple[str, ...]:
@@ -277,6 +279,7 @@ class PipelinePlan:
             "missing_vaxrank_inputs": list(self.missing_vaxrank_inputs),
             "inputs": self.inputs.to_dict(),
             "stages": [stage.to_dict() for stage in self.stages],
+            "tool_requirements": list(self.requirement_decisions),
             "notes": list(self.notes),
         }
 
@@ -505,11 +508,23 @@ def build_plan(
         notes.append("Sequenza allele-specific copy-number segments (*_segments.txt) will wire into Vaxrank --cn-segments.")
     if "t1k-rna" in stage_set and (bool(stage_set & {"lilac", "t1k-dna"}) or bool(inputs.existing_mhc_alleles)):
         notes.append("t1k-rna will restrict its RNA HLA reference to DNA-typed/supplied patient alleles for CPU speed.")
-    needs_gpu = bool(
-        inputs.use_gpu or any(get_tool(s.tool).runtime_profile == "gpu" for s in stages)
-    )
+    req_report = plan_tool_requirements(stages, use_gpu=inputs.use_gpu)
+    gpu_required_tools = [s.tool for s in stages if get_tool_requirement(s.tool).requires_gpu]
+    gpu_capable_tools = [s.tool for s in stages if get_tool_requirement(s.tool).supports_gpu]
+    # Hard guard: never silently route a purely CPU-only plan to GPU workers
+    needs_gpu = bool(gpu_required_tools or (inputs.use_gpu and gpu_capable_tools))
     runtime_profile = "gpu" if needs_gpu else "cpu"
     effective_gpu_type = (inputs.gpu_type or "L4") if needs_gpu else None
+    if inputs.use_gpu and not gpu_capable_tools:
+        notes.append(
+            "GPU requested (use_gpu=True), but all planned stages are CPU-only "
+            f"({', '.join(s.tool for s in stages)}); enforced CPU-only worker routing to avoid idle GPU waste."
+        )
+    if req_report.unmeasured_tools:
+        notes.append(
+            f"Conservative whole-worker/headroom defaults applied for unmeasured tool(s): "
+            f"{', '.join(req_report.unmeasured_tools)}."
+        )
 
     if "mutect2" in stage_set and inputs.mutect2_chromosomes:
         notes.append(
@@ -583,4 +598,5 @@ def build_plan(
         max_runtime_seconds=int(max_runtime_seconds),
         recommended_ram_gb=peak_ram_gb,
         notes=tuple(notes),
+        requirement_decisions=tuple(d.to_dict() for d in req_report.decisions),
     )
