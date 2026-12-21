@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import math
@@ -38,6 +39,7 @@ HERE = Path(__file__).resolve().parent
 SHAPES = {
     "c3-standard-176": (176, 704, None, 0, 8.88),
     "c3-standard-176-lssd": (176, 704, None, 0, 10.20),
+    "c3-standard-88-lssd": (88, 352, None, 0, 5.10),
     # Include the four attached T4s ($0.35 per GPU-hour).
     "n1-highmem-32": (32, 208, "T4", 2, 2.60),
     "n1-highmem-64": (64, 416, "T4", 4, 5.19),
@@ -177,7 +179,8 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
     return {
         "normal": (cpu, 45 if fast else 115),
         "tumor": (cpu, 45 if fast else 115),
-        "rna": (cpu if fast else "n2-standard-64", 45 if fast else 155),
+        # Keep Wave 1 C3_CPUS at 176 + 176 + 88 = 440 <= 500 regional quota.
+        "rna": ("c3-standard-88-lssd" if fast else "n2-standard-64", 45 if fast else 155),
         "germline": (
             "g4-standard-192"
             if accelerator == "G4"
@@ -562,6 +565,7 @@ def bake_colo829_native_image(
     ref_gcs_uri: str | None = None,
     gtf_gcs_uri: str | None = None,
     pull_parabricks: bool = True,
+    vaxrank_pip_spec: str | None = None,
     python: str = "/opt/magnetar-venv/bin/python",
     lifetime_seconds: int = 3600,
     profile=None,
@@ -569,13 +573,23 @@ def bake_colo829_native_image(
     """Bake a verified GCE NativeEnvironment image via runplz 5.21+ readiness.bake_native_environment."""
     from runplz import readiness
 
+    asset_lines = [
+        'MAGNETAR_BAKE_ASSET_DIR="$(mktemp -d)"',
+        'trap \'rm -rf "$MAGNETAR_BAKE_ASSET_DIR"\' EXIT',
+        'export MAGNETAR_BAKE_ASSET_DIR',
+    ]
+    for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh"):
+        encoded = base64.b64encode((HERE / name).read_bytes()).decode("ascii")
+        asset_lines.append(f'printf "%s" "{encoded}" | base64 -d > "$MAGNETAR_BAKE_ASSET_DIR/{name}"')
     env_lines = [f"export PULL_PARABRICKS={'1' if pull_parabricks else '0'}"]
     if ref_gcs_uri:
         env_lines.append(f"export REF_GCS_URI={json.dumps(ref_gcs_uri)}")
     if gtf_gcs_uri:
         env_lines.append(f"export GTF_GCS_URI={json.dumps(gtf_gcs_uri)}")
+    if vaxrank_pip_spec:
+        env_lines.append(f"export VAXRANK_PIP_SPEC={json.dumps(vaxrank_pip_spec)}")
     prebake_script = (HERE / "prebake.sh").read_text(encoding="utf-8")
-    setup = "\n".join(env_lines) + "\n" + prebake_script
+    setup = "\n".join(["set -euo pipefail", *asset_lines, *env_lines]) + "\n" + prebake_script
     baked = readiness.bake_native_environment(
         cfg,
         image=image,
@@ -745,9 +759,20 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
     shape = stage.params.get("shape", "")
     is_g4 = gpu == "G4" or shape.startswith("g4-")
     family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if uses_gpu else "ubuntu-2404-lts-amd64"
+    g4_local_zones = ("us-east1-b", "us-east1-d")
+    zone = "us-east1-b" if gpu == "A100" else (args.zone if not is_g4 or args.zone in g4_local_zones else "us-east1-b")
+    if gpu == "A100":
+        fallbacks: tuple[str, ...] = ()
+    elif is_g4:
+        fallbacks = tuple(z for z in g4_local_zones if z != zone)
+    else:
+        fallbacks = tuple(z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != zone)
+    g4_provision = getattr(args, "g4_provisioning", "flex_start")
+    if is_g4 and g4_provision not in ("flex_start", "spot", "on_demand"):
+        raise ValueError("Unsupported G4 provisioning")
     gcp = {
         "project": args.project,
-        "zone": "us-east1-b" if gpu == "A100" else args.zone,
+        "zone": zone,
         "subnet": args.subnet,
         "no_address": True,
         "iap_tunnel": True,
@@ -759,11 +784,13 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         "boot_disk_type": "hyperdisk-balanced" if is_g4 else "pd-ssd",
         "boot_disk_gb": 1000,
         # Retry confirmed placement shortages only, never a started job.
-        "capacity_wait_seconds": 120 if uses_gpu and role != "probe" and not suffix else 0,
-        "fallback_zones": tuple(
-            z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != args.zone and gpu != "A100"
-        ),
+        "capacity_wait_seconds": 0 if is_g4 and g4_provision == "flex_start" else (120 if uses_gpu and role != "probe" and not suffix else 0),
+        "fallback_zones": fallbacks,
     }
+    if is_g4 and g4_provision == "flex_start":
+        gcp["flex_start"] = FlexStart(660, stage.resources.timeout_seconds)
+    elif is_g4 and g4_provision == "spot":
+        gcp["spot"] = True
     baked_env_path = getattr(args, "baked_env", None)
     native_image = getattr(args, "native_image", None)
     native_image_id = getattr(args, "native_image_id", None)
@@ -806,6 +833,12 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
                 zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
                 subnet=args.h100_subnet, spot=provision == "spot", capacity_wait_seconds=0,
                 flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
+            )
+        elif is_g4:
+            gcp.update(
+                zone="us-central1-b", fallback_zones=("us-central1-c", "us-central1-f"),
+                subnet=args.h100_subnet, spot=g4_provision == "spot", capacity_wait_seconds=0,
+                flex_start=FlexStart(660, stage.resources.timeout_seconds) if g4_provision == "flex_start" else None,
             )
         else:
             provision = "on_demand"
@@ -1172,6 +1205,10 @@ def main():
     parser.add_argument(
         "--h100-provisioning", choices=("flex_start", "spot"), default="flex_start",
         help="Use bounded Flex-start queues (660 seconds per zone), or explicitly allow interruptible Spot.",
+    )
+    parser.add_argument(
+        "--g4-provisioning", choices=("flex_start", "spot", "on_demand"), default="flex_start",
+        help="Provisioning model for G4 RTX PRO 6000 workers (default flex_start, matching PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS quota).",
     )
     parser.add_argument("--prior-usd", type=float, default=0)
     parser.add_argument("--limit-usd", type=float, default=0)

@@ -581,9 +581,22 @@ def prepare_gpu(out, n, image, model):
         raise RuntimeError("Unexpected GPU allocation")
     (out / "devices.txt").write_text("\n".join(devices))
     if image:
-        run("bash", BASE / "gpu.sh", image + "@" + IMAGE_DIGEST)
+        image_ref = image + "@" + IMAGE_DIGEST
+        cached = (
+            shutil.which("docker") is not None
+            and shutil.which("nvidia-ctk") is not None
+            and subprocess.run(
+                ["sudo", "docker", "image", "inspect", image_ref],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            ).returncode
+            == 0
+        )
+        if not cached:
+            run("bash", BASE / "gpu.sh", image_ref)
         (out / "image.json").write_bytes(
-            subprocess.check_output(["sudo", "docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image + "@" + IMAGE_DIGEST])
+            subprocess.check_output(["sudo", "docker", "image", "inspect", "--format", "{{json .RepoDigests}}", image_ref])
         )
 
 
@@ -1215,6 +1228,28 @@ def prepare_nvme_scratch(mount_point: str = "/mnt/magnetar-nvme", *, dev_dir: Pa
         return None
 
 
+def _activate_prebaked_environment(
+    *,
+    tools_dir: Path = Path("/opt/magnetar-tools"),
+    venv_dir: Path = Path("/opt/magnetar-venv"),
+    prebaked_dir: Path = Path("/opt/magnetar-prebaked"),
+) -> None:
+    """Expose pre-baked binaries and reference/model caches to non-login SSH workers."""
+    extra_bins = [str(p) for p in (tools_dir / "tools" / "bin", venv_dir / "bin") if p.is_dir()]
+    if extra_bins:
+        current = os.environ.get("PATH", "").split(os.pathsep) if os.environ.get("PATH") else []
+        merged = [*[b for b in extra_bins if b not in current], *current]
+        os.environ["PATH"] = os.pathsep.join(merged)
+    if prebaked_dir.is_dir():
+        os.environ.setdefault("MAGNETAR_PREBAKED_DIR", str(prebaked_dir))
+        pyensembl_cache = prebaked_dir / "cache" / "pyensembl"
+        mhcflurry_cache = prebaked_dir / "cache" / "mhcflurry"
+        if pyensembl_cache.is_dir():
+            os.environ.setdefault("PYENSEMBL_CACHE_DIR", str(pyensembl_cache))
+        if mhcflurry_cache.is_dir():
+            os.environ.setdefault("MHCFLURRY_DATA_DIR", str(mhcflurry_cache))
+
+
 def execute(config, bindings):
     """Bind only declared immutable inputs and write only within the assigned worker."""
     role = config["role"]
@@ -1224,6 +1259,8 @@ def execute(config, bindings):
     inputs = config["inputs"]
     stream = inputs["reads"] if config.get("stream_reads") else None
     prebaked = bool(config.get("native_prebaked"))
+    if prebaked and not tiny:
+        _activate_prebaked_environment()
     out = Path(os.environ["RUNPLZ_OUT"]).resolve()
     out.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
@@ -1311,8 +1348,16 @@ def execute(config, bindings):
                     lambda _: prepare_gpu(out, n, role not in ("rank", "rank_unified") and IMAGE, config["gpu"]),
                     4, 8, 60, 1, priority=2,
                 )
-            if role in ("rank", "evidence", "rank_unified") and not prebaked:
-                tasks["models"] = Task(lambda _: prepare_rank(out, config), 6, 28, 80, 2, priority=2)
+            if role in ("rank", "evidence", "rank_unified"):
+                if not prebaked:
+                    tasks["models"] = Task(lambda _: prepare_rank(out, config), 6, 28, 80, 2, priority=2)
+                elif not tiny:
+                    def _verify_prebaked_rank(_):
+                        with (out / "ranking-versions.txt").open("w") as versions:
+                            run(sys.executable, "-m", "pip", "freeze", stdout=versions)
+                        if config["devices"]:
+                            run(sys.executable, "-c", "import torch; assert torch.cuda.is_available()")
+                    tasks["models"] = Task(_verify_prebaked_rank, 1, 2, 1, 0, priority=2)
             if tiny:
                 for task in tasks.values():
                     task.run(None)

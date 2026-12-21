@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import itertools
+import os
 import shutil
 import subprocess
 import time
@@ -358,7 +359,7 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     cmd = worker.pbrun("deepsomatic", 4, host_gib=720, gpu="G4", cpus=192, interval_bed="shard_00.bed")
     assert cmd[cmd.index("-L") + 1] == "shard_00.bed"
     assert cmd.count("-L") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "3.139.7"
+    assert evidence.LATEST_PINS["vaxrank"] == "3.140.1"
     assert evidence.LATEST_PINS["isovar"] == "2.17.0"
 
 
@@ -650,8 +651,13 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     spec = benchmark.build(root, roles, args, {"run_id": "fastdemo"})
     assert spec.runtime.max_workers >= 9
     assert spec.stage_map()["normal"].params["shape"] == "c3-standard-176-lssd"
-    assert spec.stage_map()["rna"].params["shape"] == "c3-standard-176-lssd"
+    assert spec.stage_map()["tumor"].params["shape"] == "c3-standard-176-lssd"
+    assert spec.stage_map()["rna"].params["shape"] == "c3-standard-88-lssd"
     assert spec.stage_map()["phase"].params["shape"] == "c3-standard-176-lssd"
+    # Wave 1 C3_CPUS total (176 + 176 + 88 = 440) fits within the 500 regional C3_CPUS quota.
+    wave1_c3 = sum(spec.stage_map()[r].resources.min_cpu for r in ("normal", "tumor", "rna"))
+    assert wave1_c3 == 440
+    assert wave1_c3 <= 500
     assert spec.stage_map()["somatic_shard_00"].params["shape"] == "g4-standard-96"
     assert spec.stage_map()["somatic_shard_00"].resources.workload_key == "colo829.somatic_shard.v2"
     assert spec.stage_map()["rank_unified"].depends_on == ("somatic_gather", "phase", "rna")
@@ -671,6 +677,8 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     assert first["machine"] == "g4-standard-96"
     assert first["gpu"] == "G4" and first["gpu_count"] == 2
     assert first["boot_type"] == "hyperdisk-balanced"
+    assert first["provisioning"] == "flex_start"
+    assert {c["zone"] for c in shard_plan["candidates"]} == {"us-east1-b", "us-east1-d"}
     assert first["native_image_id"] == "987654321012345"
     assert first["performance"]["workload"] == "colo829.somatic_shard.v2"
     assert first["estimate"]["duration_source"] in ("unknown", "history")
@@ -1019,10 +1027,31 @@ def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):
         image="magnetar-colo829-521",
         output_path=baked_json,
         ref_gcs_uri="gs://example/ref.fa",
+        vaxrank_pip_spec="git+https://github.com/openvax/vaxrank.git@testsha",
     )
     assert result == fake_baked
     assert "REF_GCS_URI" in captured_bake["setup"]
+    assert "MAGNETAR_BAKE_ASSET_DIR" in captured_bake["setup"]
+    assert "bootstrap.sh" in captured_bake["setup"] and "linux-64.txt" in captured_bake["setup"]
+    assert "VAXRANK_PIP_SPEC" in captured_bake["setup"] and "python3-venv" in captured_bake["setup"]
     assert captured_bake["imports"] == benchmark.COLO829_PREBAKED_IMPORTS
+
+    # Pre-baked worker activation sets PATH + reference/model cache env vars for non-login SSH.
+    fake_tools = tmp_path / "opt-tools"
+    fake_venv = tmp_path / "opt-venv"
+    fake_prebaked = tmp_path / "opt-prebaked"
+    (fake_tools / "tools" / "bin").mkdir(parents=True)
+    (fake_venv / "bin").mkdir(parents=True)
+    (fake_prebaked / "cache" / "pyensembl").mkdir(parents=True)
+    (fake_prebaked / "cache" / "mhcflurry").mkdir(parents=True)
+    monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+    monkeypatch.delenv("PYENSEMBL_CACHE_DIR", raising=False)
+    monkeypatch.delenv("MHCFLURRY_DATA_DIR", raising=False)
+    worker._activate_prebaked_environment(tools_dir=fake_tools, venv_dir=fake_venv, prebaked_dir=fake_prebaked)
+    assert os.environ["PATH"].startswith(str(fake_tools / "tools" / "bin"))
+    assert os.environ["MAGNETAR_PREBAKED_DIR"] == str(fake_prebaked)
+    assert os.environ["PYENSEMBL_CACHE_DIR"] == str(fake_prebaked / "cache" / "pyensembl")
+    assert os.environ["MHCFLURRY_DATA_DIR"] == str(fake_prebaked / "cache" / "mhcflurry")
 
     reloaded = benchmark.load_baked_environment(baked_json)
     assert reloaded == fake_baked
