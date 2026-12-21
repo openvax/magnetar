@@ -81,7 +81,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `mutect2` | 4.4.0.0 | `ajslee/gatk4:4.4.0.0` | Same |
 | `nanomonsv` | 0.8.0 | `friend1ws/nanomonsv:v0.8.0` | — |
 | `oarfish` | 0.6.2 | `ajslee/oarfish:0.6.2` | — |
-| `parabricks` | 4.6.0-1 | `nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1` | Same |
+| `parabricks` | 4.8.0-1 | `nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1` | Same |
 | `parakeet_clonality` | — | `python:3.12-slim` | Same |
 | `parakeet_profiler` | — | `python:3.12-slim` | Same |
 | `pbfusion` | 0.5.1 | `ajslee/pbfusion:0.5.1` | Same |
@@ -123,7 +123,7 @@ Verify remote/local file presence, BGZF EOF, BAM/CRAM headers, GRCh38/GRCh37 bui
 
 Align paired-end Illumina tumor/normal DNA via Clara Parabricks GPU fq2bam (~8-15 min) or streaming CPU bwa-mem2/minibwa.
 
-- **Tool / Container**: `parabricks` (`nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1`)
+- **Tool / Container**: `parabricks` (`nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1`)
 - **Modalities**: `illumina_wgs, illumina_wes`
 - **Compute defaults**: `16 vCPU`, `32 GB RAM`, GPU >= `16 GB VRAM` (10-25x on L4/A100/H100)
 - **I/O properties**: streaming=`local_nvme`, CRAM-native=`True`, preserves 5mC MM/ML=`False`
@@ -273,7 +273,7 @@ Compute CpG 5mC methylation across chr6 MHC-I/II and APM loci (B2M, NLRC5, CIITA
 
 Chimeric splice-aware alignment for Illumina bulk RNA via Parabricks GPU rna_fq2bam (2-pass CUDA STAR + GPU sort/write) by default on GPU, falling back to CPU STAR 2-pass (Pass-1 FIFO tee-cached to NVMe).
 
-- **Tool / Container**: `parabricks` (`nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1`)
+- **Tool / Container**: `parabricks` (`nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1`)
 - **Modalities**: `illumina_bulk_rna`
 - **Compute defaults**: `16 vCPU`, `40 GB RAM`, GPU >= `24 GB VRAM` (5-10x with Parabricks rna_fq2bam (--gpusort --gpuwrite))
 - **I/O properties**: streaming=`stream_tee`, CRAM-native=`True`, preserves 5mC MM/ML=`False`

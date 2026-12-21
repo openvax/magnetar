@@ -57,7 +57,7 @@ TOOL_TARGETS: dict[str, ToolTarget] = {
     "strelka2": _release("ajslee/strelka2", "2.9.10"),
     "deepsomatic": _release("google/deepsomatic", "1.9.0"),
     "clairs": _release("hkubal/clairs", "0.3.0", prefix="v"),
-    "parabricks": _release("nvcr.io/nvidia/clara/clara-parabricks", "4.6.0-1"),
+    "parabricks": _release("nvcr.io/nvidia/clara/clara-parabricks", "4.8.0-1"),
     "samtools": _release("ajslee/samtools", "1.18"),
     "bcftools-germline": ToolTarget("ajslee/samtools:1.18"),
     "manta": _release("ajslee/manta", "1.6.0"),

@@ -568,7 +568,7 @@ def _compute_budget_status(spec: WorkflowSpec, root: Path, data: Mapping[str, An
     )
 
     stage_machine: dict[str, str] = {}
-    transfer_usd = 0.0
+    stage_transfer_usd: dict[str, float] = {}
     decision_limits: dict[str, float] = {}
     for entry in data.get("decisions") or ():
         stage = entry.get("stage")
@@ -576,10 +576,14 @@ def _compute_budget_status(spec: WorkflowSpec, root: Path, data: Mapping[str, An
             continue
         if entry.get("decision") in ("allocated", "request") and isinstance(entry.get("machine"), str):
             stage_machine[stage] = entry["machine"]
-        if isinstance(entry.get("transfer_usd"), (int, float)):
-            transfer_usd += float(entry["transfer_usd"])
+        if (
+            entry.get("decision") in ("allocated", "transfer", "remote_transfer")
+            and isinstance(entry.get("transfer_usd"), (int, float))
+        ):
+            stage_transfer_usd[stage] = max(stage_transfer_usd.get(stage, 0.0), float(entry["transfer_usd"]))
         if isinstance(entry.get("limit_usd"), (int, float)):
             decision_limits[stage] = max(decision_limits.get(stage, 0.0), float(entry["limit_usd"]))
+    transfer_usd = sum(stage_transfer_usd.values())
 
     stage_costs: dict[str, float] = {}
     for row in data.get("stages") or ():

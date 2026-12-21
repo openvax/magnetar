@@ -83,6 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--native-image", default=None, help="Optional pre-baked GCE NativeEnvironment image name.")
     parser.add_argument("--native-image-id", default=None, help="Optional immutable numeric GCE image ID.")
     parser.add_argument("--fixture-receipt", default=None, help="Optional fixture receipt JSON path for --mode full.")
+    parser.add_argument("--gpu-align", action="store_true", help="Run Wave 1 normal/tumor/rna long-read alignments on GPU workers via Parabricks 4.8 pbrun minimap2.")
     parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
     parser.add_argument(
         "--worker-ssh",
@@ -218,6 +219,8 @@ def build_colo829_workflow_command(
     fixture_arg = staged.get("fixture_receipt") or args.fixture_receipt
     if fixture_arg:
         argv.extend(["--fixture-receipt", fixture_arg])
+    if getattr(args, "gpu_align", False):
+        argv.append("--gpu-align")
     if args.stream_reads:
         argv.append("--stream-reads")
     if getattr(args, "worker_ssh", "internal") == "internal":

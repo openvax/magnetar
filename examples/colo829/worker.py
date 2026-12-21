@@ -26,8 +26,8 @@ from pathlib import Path
 from magnetar.admission import Task, schedule
 from magnetar.handoff import fetch_handoff
 
-IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1"
-IMAGE_DIGEST = "sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb5734650447"
+IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
+IMAGE_DIGEST = "sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
 ALLELES = "HLA-A*01:01,HLA-B*08:01,HLA-B*40:02,HLA-C*03:04,HLA-C*07:06"
 PEPTIDES = ("AELLLLHGGAQL", "AEAATLYGI", "FIDSEPALV", "AELLLLHGGA", "LLESGGREDLTY")
 BASE = Path(__file__).resolve().parent
@@ -232,7 +232,135 @@ def pump_reads(item, sink):
             raise ValueError("Read stream checksum mismatch")
 
 
-def align(role, out, cpus, tiny, stream=None):
+def ensure_sa_stream_fix() -> Path | None:
+    """Return path to compiled C99 sa_stream_fix binary (prebaked or compiled on-the-fly in <0.2s)."""
+    existing = shutil.which("sa_stream_fix")
+    if existing:
+        return Path(existing)
+    src = BASE / "sa_stream_fix.c"
+    if not src.is_file():
+        return None
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    if not compiler:
+        return None
+    binary = Path("sa_stream_fix").resolve()
+    if not binary.is_file():
+        run(compiler, "-std=c99", "-O3", "-Wall", src, "-o", binary)
+    return binary
+
+
+def pbrun_minimap2(role: str, n: int, cpus: int, *, in_bam: Path | None = None, in_fq: Path | None = None, index_mmi: Path | None = None) -> list[str]:
+    """Build Parabricks 4.8+ GPU minimap2 argv for PacBio HiFi DNA or spliced Kinnex RNA."""
+    if not in_bam and not in_fq:
+        raise ValueError("pbrun_minimap2 requires in_bam or in_fq")
+    sample = "COLO829BL" if role == "normal" else "COLO829"
+    group = "COLO829_RNA" if role == "rna" else sample
+    rna = role == "rna"
+    preset = "splice:hq" if rna else "map-hifi"
+    cmd = [
+        "pbrun",
+        "minimap2",
+        "--ref",
+        "/work/ref.fa",
+        "--preset",
+        preset,
+        "--eqx",
+        "--md",
+        "--seeding-chaining-on-gpu",
+        "on",
+        "--gpusort",
+        "--gpuwrite",
+        "--gpuwrite-deflate-algo",
+        "1",
+        "--num-gpus",
+        str(n),
+        "--num-threads",
+        str(max(4, cpus)),
+        "--read-group-sm",
+        sample,
+        "--read-group-pl",
+        "PACBIO",
+        "--read-group-id-prefix",
+        group,
+        "--out-bam",
+        f"/work/{role}.bam",
+    ]
+    if index_mmi is not None:
+        cmd.extend(["--index", f"/work/{index_mmi.name}"])
+    if in_bam is not None:
+        cmd.extend(["--in-bam", f"/work/{in_bam.name}"])
+    elif in_fq is not None:
+        cmd.extend(["--in-fq", f"/work/{in_fq.name}"])
+    if rna:
+        cmd.append("-uf")
+        if Path("junctions.bed").is_file():
+            cmd.extend(["--junc-bed", "/work/junctions.bed"])
+    return cmd
+
+
+def align_gpu(role, out, cpus, devices, tiny, stream=None):
+    """Run Parabricks 4.8+ GPU minimap2 (--seeding-chaining-on-gpu on --eqx --md --gpusort --gpuwrite)."""
+    rna = role == "rna"
+    preset = "splice:hq" if rna else "map-hifi"
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    baked_mmi = Path(prebaked) / f"ref.{preset.replace(':', '-')}.mmi" if (prebaked and not tiny) else None
+    index_mmi: Path | None = None
+    if baked_mmi and baked_mmi.is_file():
+        mmi_link = Path(f"ref.{preset.replace(':', '-')}.mmi")
+        if not mmi_link.exists():
+            os.symlink(baked_mmi, mmi_link)
+        index_mmi = mmi_link
+    in_bam = Path("input.bam")
+    if stream and not in_bam.is_file():
+        with in_bam.open("wb") as sink:
+            pump_reads(stream, sink)
+    cmd = pbrun_minimap2(role, devices, cpus, in_bam=in_bam, index_mmi=index_mmi)
+    docker = [
+        "sudo",
+        "docker",
+        "run",
+        "--rm",
+        "--gpus",
+        "all",
+        "--ipc=host",
+        "-v",
+        f"{Path.cwd()}:/work",
+    ]
+    if prebaked and Path(prebaked).is_dir():
+        docker.extend(["-v", f"{prebaked}:{prebaked}:ro"])
+    docker.extend(["-w", "/work", IMAGE + "@" + IMAGE_DIGEST])
+    (out / f"{role}.minimap2.argv.json").write_text(json.dumps(cmd))
+    run_caller(docker + cmd, out)
+    bam = out / (role + ".bam")
+    bai = out / (role + ".bam.bai")
+    shutil.move(Path(f"{role}.bam"), bam)
+    local_bai = Path(f"{role}.bam.bai")
+    if local_bai.is_file():
+        shutil.move(local_bai, bai)
+    else:
+        run("samtools", "index", "-@", min(cpus, 32), bam)
+    qc_calls = [
+        lambda: run("samtools", "quickcheck", "-v", bam),
+        lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", bam])),
+    ]
+    if not tiny:
+        def _cramino():
+            with (out / f"{role}.qc.txt").open("w") as handle:
+                run("cramino", "-t", min(24, max(4, cpus // 4)), bam, stdout=handle)
+        def _idxstats():
+            with (out / f"{role}.idxstats.tsv").open("w") as handle:
+                run("samtools", "idxstats", bam, stdout=handle)
+        qc_calls.extend([_cramino, _idxstats])
+    results = parallel(*qc_calls)
+    primary = results[1]
+    if primary <= 0:
+        raise ValueError("GPU alignment produced zero primary reads")
+    return primary
+
+
+def align(role, out, cpus, tiny, stream=None, *, devices=0):
+    if devices and not tiny:
+        return align_gpu(role, out, cpus, devices, tiny, stream=stream)
     sample = "COLO829BL" if role == "normal" else "COLO829"
     group = "COLO829_RNA" if role == "rna" else sample
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
@@ -252,6 +380,7 @@ def align(role, out, cpus, tiny, stream=None):
     options = "-uf -G 500k -K 500M" if rna else "-r 500,500 -z 400,50 -K 1G"
     if rna and not tiny:
         options += " --junc-bed junctions.bed"
+    sa_fix_bin = ensure_sa_stream_fix() if (rna and not tiny) else None
     children = []
     queues = [queue.Queue(maxsize=16) for _ in range(pieces)]
     writer_errors: list[BaseException] = []
@@ -275,10 +404,29 @@ def align(role, out, cpus, tiny, stream=None):
     feeders: list[threading.Thread] = []
     try:
         for i in range(pieces):
-            command = (
-                f"{minimap2_bin} -y -Y --MD --eqx --secondary=no {options} -t {threads} "
-                f'-ax {preset} -R "$1" ref.mmi - | samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -'
-            )
+            if sa_fix_bin is not None:
+                # Single-pass streaming RNA: emit canonical rna part, fusion-safe EQX-SA part,
+                # and already name-grouped collated part for oarfish in ONE pass (zero samtools collate,
+                # zero 2-pass Python fusion_input.py!).
+                command = (
+                    f"rm -f fus_fifo_{i} col_fifo_{i}\n"
+                    f"mkfifo fus_fifo_{i} col_fifo_{i}\n"
+                    f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
+                    f"PID_FUS=$!\n"
+                    f"samtools view -b -l 1 -@ 1 -o collated_part{i}.bam col_fifo_{i} &\n"
+                    f"PID_COL=$!\n"
+                    f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
+                    f'-ax {preset} -R "$1" ref.mmi - '
+                    f"| {sa_fix_bin} --fusion-out fus_fifo_{i} --collated-out col_fifo_{i} --metrics-out fusion_metrics_{i}.json "
+                    f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
+                    f"wait $PID_FUS $PID_COL\n"
+                    f"rm -f fus_fifo_{i} col_fifo_{i}"
+                )
+            else:
+                command = (
+                    f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
+                    f'-ax {preset} -R "$1" ref.mmi - | samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -'
+                )
             child = subprocess.Popen(["bash", "-euo", "pipefail", "-c", command, "align", rg], stdin=subprocess.PIPE)
             children.append(child)
             t = threading.Thread(target=feed_child, args=(i, child), daemon=True)
@@ -348,20 +496,55 @@ def align(role, out, cpus, tiny, stream=None):
     bam = out / (role + ".bam")
     bai = out / (role + ".bam.bai")
     merge_threads = min(cpus, 48)
-    run(
-        "samtools",
-        "merge",
-        "--write-index",
-        "-@",
-        merge_threads,
-        "-l",
-        1,
-        "-o",
-        f"{bam}##idx##{bai}",
-        *[f"part{i}.bam" for i in range(pieces)],
-    )
-    if not bai.is_file():
-        run("samtools", "index", "-@", merge_threads, bam)
+
+    def _merge_main():
+        run(
+            "samtools",
+            "merge",
+            "--write-index",
+            "-@",
+            merge_threads if sa_fix_bin is None else max(4, merge_threads // 2),
+            "-l",
+            1,
+            "-o",
+            f"{bam}##idx##{bai}",
+            *[f"part{i}.bam" for i in range(pieces)],
+        )
+        if not bai.is_file():
+            run("samtools", "index", "-@", merge_threads, bam)
+
+    if sa_fix_bin is not None:
+        def _merge_fusion():
+            run(
+                "samtools",
+                "merge",
+                "--write-index",
+                "-@",
+                max(4, merge_threads // 2),
+                "-l",
+                1,
+                "-o",
+                "fusion.bam##idx##fusion.bam.bai",
+                *[f"fusion_part{i}.bam" for i in range(pieces)],
+            )
+            if not Path("fusion.bam.bai").is_file():
+                run("samtools", "index", "-@", max(4, merge_threads // 2), "fusion.bam")
+
+        def _cat_collated():
+            # Zero-recompression BGZF block concatenation of already read-name-grouped partitions!
+            run("samtools", "cat", "-o", "collated.bam", *[f"collated_part{i}.bam" for i in range(pieces)])
+
+        parallel(_merge_main, _merge_fusion, _cat_collated)
+        # Aggregate per-partition streaming fusion metrics into fusion-input.json.
+        agg_metrics: dict[str, int] = defaultdict(int)
+        for i in range(pieces):
+            mp = Path(f"fusion_metrics_{i}.json")
+            if mp.is_file():
+                for k, v in json.loads(mp.read_text()).items():
+                    agg_metrics[k] += int(v)
+        (out / "fusion-input.json").write_text(json.dumps(dict(agg_metrics)) + "\n")
+    else:
+        _merge_main()
     qc_calls = [
         lambda: run("samtools", "quickcheck", "-v", bam),
         lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", bam])),
@@ -383,7 +566,8 @@ def align(role, out, cpus, tiny, stream=None):
 
 def quantify(out, genes, cpus):
     def expression():
-        run("samtools", "collate", "-@", min(32, max(12, cpus // 4)), "-o", "collated.bam", out / "rna.bam")
+        if not Path("collated.bam").is_file():
+            run("samtools", "collate", "-@", min(32, max(12, cpus // 4)), "-o", "collated.bam", out / "rna.bam")
         run(
             "oarfish",
             "--genome-alignments",
@@ -423,6 +607,9 @@ def fusions(out, cpus):
     baked_gff = Path(prebaked) / "genes.bin" if prebaked else None
 
     def _build_fusion_bam():
+        if Path("fusion.bam").is_file() and Path("fusion.bam.bai").is_file():
+            run("samtools", "quickcheck", "-v", "fusion.bam")
+            return
         with (out / "fusion-input.json").open("w") as metrics:
             run(
                 "python", BASE / "fusion_input.py", out / "rna.bam", "fusion.bam", min(32, max(1, cpus // 4)),
@@ -570,7 +757,11 @@ def pbrun(
     elif tool == "deepsomatic":
         cmd += ["--in-tumor-bam", "tumor.bam", "--in-normal-bam", "normal.bam", "--out-variants", "somatic.vcf.gz"]
         if interval_bed is not None:
-            cmd.extend(["-L", str(interval_bed)])
+            # pbrun executes its inner deepsomatic binary from a tmp subdir, so -L must be
+            # an absolute in-container path (/work/...) rather than a relative filename.
+            bed_str = str(interval_bed)
+            bed_arg = bed_str if bed_str.startswith("/") else f"/work/{Path(bed_str).name}"
+            cmd.extend(["-L", bed_arg])
         else:
             for chrom in ["1"] if tiny else [*range(1, 23), "X", "Y"]:
                 cmd.extend(["-L", f"chr{chrom}"])
@@ -1334,8 +1525,7 @@ def slice_shard_bams(bindings, regions, dest_dir: Path, *, cpus: int = 8) -> dic
     from runplz import storage
     from runplz.storage.errors import StorageTransientError
 
-    stats = {}
-    for prefix in ("normal", "tumor"):
+    def _slice_one(prefix: str) -> tuple[str, dict]:
         bam_name = f"{prefix}.bam"
         bai_name = f"{prefix}.bam.bai"
         if bam_name not in bindings or bai_name not in bindings:
@@ -1365,10 +1555,12 @@ def slice_shard_bams(bindings, regions, dest_dir: Path, *, cpus: int = 8) -> dic
                         time.sleep(2**attempt)
 
         out_bam = dest_dir / bam_name
-        stats[bam_name] = sharding.slice_bam_by_bai(read_at, int(item["size"]), bai_bytes, regions, out_bam)
-        run("samtools", "index", "-@", min(16, max(1, cpus // 2)), out_bam)
+        st = sharding.slice_bam_by_bai(read_at, int(item["size"]), bai_bytes, regions, out_bam)
+        run("samtools", "index", "-@", max(4, cpus // 4), out_bam)
         bai_path.unlink(missing_ok=True)
-    return stats
+        return bam_name, st
+
+    return dict(parallel(lambda: _slice_one("normal"), lambda: _slice_one("tumor")))
 
 
 def prepare_nvme_scratch(mount_point: str = "/mnt/magnetar-nvme", *, dev_dir: Path = Path("/dev/disk/by-id")) -> str | None:
@@ -1549,8 +1741,8 @@ def execute(config, bindings):
             if role in ("normal", "tumor", "rna"):
                 genes = annotation() if role == "rna" and not tiny else {}
                 record["stream_reads"] = bool(stream)
-                emit_telemetry("admit", f"align_{role}", requested={"cpu": cpus})
-                count = align(role, out, cpus, tiny, stream)
+                emit_telemetry("admit", f"align_{role}", requested={"cpu": cpus, **({"gpu": n} if n else {})})
+                count = align(role, out, cpus, tiny, stream, devices=n)
                 emit_telemetry("release", f"align_{role}")
                 if not tiny and role == "rna":
                     quantify(out, genes, cpus)

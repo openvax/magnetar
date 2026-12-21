@@ -23,7 +23,7 @@ PREBAKE_PROGRESS_FILE="${PREBAKE_PROGRESS_FILE:-/tmp/prebake-progress.json}"
 PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
 PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
 PYENSEMBL_CACHE_GCS_URI="${PYENSEMBL_CACHE_GCS_URI:-}"
-PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1@sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb5734650447"
+PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
 PREBAKE_TOTAL_STEPS=6
 
 VENV_PACKAGES=(
@@ -328,6 +328,10 @@ emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Pyt
 
 wait_checked "$PID_MAMBA" "micromamba-bootstrap" /tmp/prebake-job-mamba.log
 export PATH="$TOOLS_DIR/tools/bin:$PATH"
+if [[ -f "$HERE/sa_stream_fix.c" ]]; then
+  gcc -std=c99 -O3 -Wall "$HERE/sa_stream_fix.c" -o "$TOOLS_DIR/tools/bin/sa_stream_fix"
+  chmod +x "$TOOLS_DIR/tools/bin/sa_stream_fix"
+fi
 emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 75 "Micromamba & Python 3.12 venv ready"
 
 if [[ -n "$PID_PARABRICKS" ]]; then

@@ -137,7 +137,7 @@ def test_workflow_tool_views(tmp_path, capsys):
     rows = {row["tool"]: row for row in json.loads(capsys.readouterr().out)}
     assert {name: row["container_image"] for name, row in rows.items()} == TOOL_CONTAINER_IMAGES
     assert rows["deepsomatic"]["target_version"] == "1.9.0"
-    assert rows["parabricks"]["target_version"] == "4.6.0-1"
+    assert rows["parabricks"]["target_version"] == "4.8.0-1"
     assert rows["simpleaf"]["target_version"] == "0.17.3"
     for name in ("assemble", "bcftools-germline", "cramino"):
         assert rows[name]["target_version"] is None
