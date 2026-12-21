@@ -1,0 +1,39 @@
+# COLO829 PacBio HiFi WGS + Kinnex FLNC RNA benchmark manifest using the unified
+# NCI GDC GRCh38.d1.vd1 (no-alt + hs38d1 decoys + viruses) + GENCODE v49 (Ensembl 115) bundle.
+
+patient:
+  id: COLO829
+  cancer_type: SKCM
+  hla: [HLA-A*01:01, HLA-B*08:01, HLA-B*40:02, HLA-C*03:04, HLA-C*07:06]
+
+reference:
+  build: GRCh38
+  genome: gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/GRCh38.d1.vd1.fa
+  gtf: gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/gencode.v49.primary_assembly.annotation.gtf
+  transcriptome: gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/gencode.v49.primary_assembly.transcripts.fa
+
+samples:
+  - id: colo829_hifi_wgs
+    role: tumor
+    specimen_type: cell_line
+    tumor_purity: 1.0
+    platform: pacbio_hifi
+    assay: wgs
+    bam: gs://igi-cell-line-genomics/homo_sapiens/COLO829/pacbio_2024q4_sprq/aligned/GRCh38/dna/pacbio_hifi_wgs__pbmm2/GRCh38.m84039_241015_223111_s2.hifi_reads.bc2025.bam
+    realign: true
+
+  - id: colo829bl_hifi_wgs
+    role: normal
+    specimen_type: lcl
+    platform: pacbio_hifi
+    assay: wgs
+    bam: gs://igi-cell-line-genomics/homo_sapiens/COLO829BL/pacbio_2024q4_sprq/aligned/GRCh38/dna/pacbio_hifi_wgs__pbmm2/GRCh38.m84039_241016_003403_s3.hifi_reads.bc2027.bam
+    realign: true
+
+  - id: colo829_kinnex_rna
+    role: tumor
+    specimen_type: cell_line
+    platform: pacbio_hifi
+    assay: bulk_rna
+    bam: gs://igi-cell-line-genomics/homo_sapiens/COLO829/smaht_uw/aligned/GRCh38/rna/pacbio_kinnex__pbmm2_1.13_pigeon_1.3/SMHTCOLO829T-X-X-M45-B102-uwsc-SMAFI23EHXSO-pbmm2_1.13.0_GRCh38_flnc.aligned.sorted.bam
+    realign: true

@@ -183,7 +183,9 @@ TOOL_RESOURCE_URLS: dict[str, str] = {
     "purple_jar": "https://github.com/hartwigmedical/hmftools/releases/download/purple-v4.0.2/purple_v4.0.2.jar",
     "hmf_resources_tar": "https://storage.googleapis.com/hmf-public/HMFtools-Resources/pipeline/oncoanalyser/3.1.0/pipeline-resources.hmftools.3_1_0-4.tar.gz",
     "grch37_fasta": "https://storage.googleapis.com/hmf-public/HMFtools-Resources/ref_genome/37/Homo_sapiens.GRCh37.GATK.illumina.fasta",
-    "grch38_fasta": "https://storage.googleapis.com/hmf-public/HMFtools-Resources/ref_genome/38/GCA_000001405.15_GRCh38_no_alt_analysis_set.fna",
+    # NCI GDC GRCh38.d1.vd1 (GRCh38 no-alt + hs38d1 decoys + human viruses; MD5 3ffbcfe2d05d43206f57f81ebb251dc9).
+    "grch38_fasta": "https://api.gdc.cancer.gov/data/254f697d-310d-4d7d-a27b-27fbf767a834",
+    "grch38_fasta_gcs": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/GRCh38.d1.vd1.fa",
     "t1k_repo": "https://github.com/mourisl/T1K.git",
     "t1k_tag": "v1.0.10",
     # Plain HTTP for EBI because cloud/Colab VMs often block port 443 to ftp.ebi.ac.uk.
@@ -198,11 +200,37 @@ TOOL_RESOURCE_URLS: dict[str, str] = {
     "kallisto_tar": "https://github.com/pachterlab/kallisto/releases/download/v0.52.0/kallisto_linux-v0.52.0.tar.gz",
     "salmon_tar": "https://github.com/COMBINE-lab/salmon/releases/download/v1.10.0/salmon-1.10.0_linux_x86_64.tar.gz",
     "sratoolkit_tar": "https://ftp-trace.ncbi.nlm.nih.gov/sra/sdk/current/sratoolkit.current-ubuntu64.tar.gz",
-    "ensembl_human_cdna_grch38": "https://ftp.ensembl.org/pub/release-112/fasta/homo_sapiens/cdna/Homo_sapiens.GRCh38.cdna.all.fa.gz",
+    # Unified GRCh38 annotation + transcriptome: GENCODE v49 == Ensembl 115 (matches pyensembl 115 & GRCh38.d1.vd1 chr-prefixed contigs).
+    "gencode_human_transcripts_grch38": "http://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_49/gencode.v49.transcripts.fa.gz",
+    "gencode_human_transcripts_grch38_gcs": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/gencode.v49.primary_assembly.transcripts.fa",
+    "ensembl_human_cdna_grch38": "http://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_49/gencode.v49.transcripts.fa.gz",
     "ensembl_human_cdna_grch37": "https://ftp.ensembl.org/pub/grch37/release-112/fasta/homo_sapiens/cdna/Homo_sapiens.GRCh37.cdna.all.fa.gz",
-    # GRCh38 GENCODE uses chr-prefixed contigs (matching grch38_fasta); GRCh37 Ensembl 87 uses unprefixed contigs (matching grch37_fasta).
-    "gencode_human_gtf_grch38": "http://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_46/gencode.v46.primary_assembly.annotation.gtf.gz",
+    # GRCh38 GENCODE v49 uses chr-prefixed contigs (matching GRCh38.d1.vd1); GRCh37 Ensembl 87 uses unprefixed contigs.
+    "gencode_human_gtf_grch38": "http://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_49/gencode.v49.primary_assembly.annotation.gtf.gz",
+    "gencode_human_gtf_grch38_gcs": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/gencode.v49.primary_assembly.annotation.gtf",
     "ensembl_human_gtf_grch37": "https://ftp.ensembl.org/pub/grch37/release-87/gtf/homo_sapiens/Homo_sapiens.GRCh37.87.gtf.gz",
+}
+
+# Canonical verified reference bundles shared across alignment, variant calling, RNA quant, fusion calling, and Vaxrank.
+REFERENCE_BUNDLES: dict[str, dict[str, Any]] = {
+    "GRCh38": {
+        "bundle_id": "GRCh38.d1.vd1_gencode.v49",
+        "genome_build": "GRCh38",
+        "genome_source": "NCI GDC GRCh38.d1.vd1 (GRCh38 no-alt + hs38d1 decoys + human viruses)",
+        "annotation_release": "GENCODE v49 (primary_assembly)",
+        "ensembl_release": 115,
+        "gcs_prefix": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49",
+        "reference_fasta": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/GRCh38.d1.vd1.fa",
+        "reference_fai": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/GRCh38.d1.vd1.fa.fai",
+        "annotation_gtf": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/gencode.v49.primary_assembly.annotation.gtf",
+        "transcriptome_fasta": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/gencode.v49.primary_assembly.transcripts.fa",
+        "gdc_fasta_url": "https://api.gdc.cancer.gov/data/254f697d-310d-4d7d-a27b-27fbf767a834",
+        "gdc_fasta_md5": "3ffbcfe2d05d43206f57f81ebb251dc9",
+        "gencode_gtf_url": "http://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_49/gencode.v49.primary_assembly.annotation.gtf.gz",
+        "gencode_gtf_md5": "8486a6bdcd27a8a7a08232d01cc13b77",
+        "gencode_transcripts_url": "http://ftp.ebi.ac.uk/pub/databases/gencode/Gencode_human/release_49/gencode.v49.transcripts.fa.gz",
+        "gencode_transcripts_md5": "ce72162016c56f64918a7dde76535ddb",
+    },
 }
 
 

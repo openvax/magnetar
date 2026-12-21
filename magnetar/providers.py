@@ -37,13 +37,16 @@ def _coverage(candidate, row, status):
     if not row:
         return "unlisted"
     if candidate.get("accelerator"):
-        if not any(
+        if any(
             a["gpu"] == candidate["gpu"] and candidate["gpu_count"] in a["counts"]
             for a in row.get("attached", [])
         ):
-            # In particular, the N1 highmem attachment table can be incomplete.
-            return "attachment unknown"
-    elif candidate.get("gpu") and (
+            return "listed"
+        # runplz 5.11+ distinguishes complete N1 attachment coverage from unknown tables.
+        if row.get("attachment_coverage") == "complete" and row.get("zonal_device_status") == "observed":
+            return "attachment unsupported"
+        return "attachment unknown"
+    if candidate.get("gpu") and (
         candidate["gpu"] != row.get("gpu") or candidate["gpu_count"] != row.get("gpu_count")
     ):
         return "accelerator unknown"
@@ -131,3 +134,47 @@ def inspect_sites(sites):
         catalog.update(provisioning=model, worker_lifetime_seconds=lifetime)
         result.append(catalog)
     return result
+
+
+def inspect_network_dependencies(
+    scope,
+    subnet: str,
+    *,
+    nat: str | None = None,
+    include_shared: bool = True,
+    expected_identity=None,
+    ttl_seconds: int = 60,
+    group_id: str | None = None,
+):
+    """Inspect GCE subnet and NAT dependencies via runplz 5.11+ (read-only)."""
+    from runplz import network
+
+    return network.dependencies(
+        scope,
+        subnet,
+        nat=nat,
+        include_shared=include_shared,
+        expected_identity=expected_identity,
+        ttl_seconds=ttl_seconds,
+        group_id=group_id,
+    )
+
+
+def safe_to_delete_network(report: dict) -> tuple[bool, tuple[str, ...]]:
+    """Fail-closed safety gate before touching any subnet, router, or Cloud NAT."""
+    from runplz import inventory
+
+    reasons: list[str] = []
+    status = inventory.status(report)
+    if status != "observed":
+        reasons.append(f"dependency observation is {status}")
+    unknowns = tuple(report.get("unknowns") or ())
+    if unknowns:
+        reasons.append("unknowns present: " + ", ".join(unknowns))
+    observed_vms = report.get("observed_vms")
+    if type(observed_vms) is not int or observed_vms > 0:
+        reasons.append(f"observed_vms={observed_vms!r}")
+    nat_mappings = report.get("nat_mappings")
+    if nat_mappings not in (None, 0):
+        reasons.append(f"active nat_mappings={nat_mappings!r}")
+    return (not reasons, tuple(reasons))

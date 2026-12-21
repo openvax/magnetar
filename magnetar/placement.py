@@ -1,4 +1,4 @@
-"""Select among fully compiled GCE jobs with the same input and output contract."""
+"""Select among compiled runplz targets with the same input and output contract."""
 
 from __future__ import annotations
 
@@ -9,17 +9,44 @@ import time
 class PlacementPool:
     """One unsharded stage. Keep each runplz job and its hardware plan together.
 
-    Each choice covers one machine across one or more zones in the same
-    project and region. A locality policy can authorize additional groups.
-    The caller budgets and admits the largest choice.
+    Supports both single-provider GCE placement groups, multi-target handles
+    compiled from one function via ``runplz 5.14`` ``fn.with_options(...).for_backend(...)``,
+    and capability-selected ``runplz 5.15`` ``Accelerator(...)`` plans across GCE, EC2,
+    and Slurm (CUDA, ROCm, Level Zero, XLA/TPU, or site-configured NPUs).
+    A locality policy can authorize additional regions/providers, and an optional
+    capability ``rank_key`` orders equally priced targets by bottleneck fitness
+    (vCPUs, GPU FLOPS, RAM, NVMe) instead of fixed marketing names.
     Stockouts may advance the pool. A worker failure must never advance it.
     """
 
-    def __init__(self, choices, log, *, locality=None, flows=None, before_submit=None, discover=False):
+    def __init__(
+        self,
+        choices,
+        log,
+        *,
+        locality=None,
+        flows=None,
+        before_submit=None,
+        discover=False,
+        allow_multi_provider=False,
+        allow_launcher_bound_expiry=False,
+        allow_capability_fallback=False,
+        allow_flex_start=True,
+        allow_spot=False,
+        rank_key=None,
+        check_readiness=False,
+    ):
         self.locality = locality
         self.flows = flows
         self.discover = discover
         self.before_submit = before_submit
+        self.allow_multi_provider = allow_multi_provider
+        self.allow_launcher_bound_expiry = allow_launcher_bound_expiry
+        self.allow_capability_fallback = allow_capability_fallback
+        self.allow_flex_start = allow_flex_start
+        self.allow_spot = allow_spot
+        self.rank_key = rank_key
+        self.check_readiness = check_readiness
         if (locality is None) != (flows is None):
             raise ValueError("A locality policy requires a transfer inventory")
         self.log = log
@@ -32,22 +59,50 @@ class PlacementPool:
             raise ValueError("No placement choices")
         for _, plan in self.remaining:
             worker = plan["worker"]
-            if (
-                not plan["ok"] or not plan["candidates"] or worker["on_finish"] != "delete"
-                or worker["detached"] or worker.get("reuse")
-                or worker["lifetime"]["termination_action"] != "DELETE"
-                or not worker["lifetime"]["survives_launcher_loss"]
-            ):
+            lifetime = worker["lifetime"]
+            if not plan["ok"] or not plan.get("candidates"):
                 raise ValueError("Require attached, deadline-bound workers with deletion")
             first = plan["candidates"][0]
+            provider = first["provider"]
+            is_slurm = allow_multi_provider and provider == "slurm"
+            expiry_ok = bool(lifetime["survives_launcher_loss"]) or (
+                allow_launcher_bound_expiry and provider == "aws"
+            )
+            cleanup_ok = (
+                is_slurm
+                or (
+                    worker["on_finish"] == "delete"
+                    and lifetime["termination_action"] == "DELETE"
+                )
+            )
+            if worker["detached"] or worker.get("reuse") or not cleanup_ok or not expiry_ok:
+                raise ValueError("Require attached, deadline-bound workers with deletion")
+            allowed_providers = ("gcp", "aws", "slurm") if allow_multi_provider else ("gcp",)
+            has_capability_request = bool(allow_capability_fallback and worker.get("accelerator_request"))
+            uniform_keys = (
+                ("provider", "boot_type", "boot_gb", "provisioning", "project", "region")
+                if has_capability_request
+                else ("provider", "machine", "gpu", "gpu_count", "boot_type", "boot_gb", "provisioning", "project", "region")
+            )
             for c in plan["candidates"]:
-                scopes.add((c["project"], c["region"]))
-                models = ("on_demand", "spot", "flex_start") if locality else ("on_demand",)
-                if c["provider"] != "gcp" or c["provisioning"] not in models or any(
-                    c[k] != first[k] for k in ("machine", "gpu", "gpu_count", "boot_type", "boot_gb", "provisioning", "project", "region")
+                scopes.add((c["provider"], c.get("project"), c.get("region")))
+                if locality or allow_multi_provider:
+                    models: tuple[str | None, ...] = ("on_demand", "spot", "flex_start", None)
+                else:
+                    allowed_models: list[str | None] = ["on_demand"]
+                    if allow_flex_start:
+                        allowed_models.append("flex_start")
+                    if allow_spot:
+                        allowed_models.append("spot")
+                    models = tuple(allowed_models)
+                if c["provider"] not in allowed_providers or c["provisioning"] not in models or any(
+                    c.get(k) != first.get(k) for k in uniform_keys
                 ):
                     raise ValueError("Only zones may differ within a placement in one project and region")
-        if len({project for project, _ in scopes}) != 1 or (len(scopes) != 1 and not locality):
+        if not allow_multi_provider and (
+            len({(provider, project) for provider, project, _ in scopes}) != 1
+            or (len(scopes) != 1 and not locality)
+        ):
             raise ValueError("All placements must stay in one project and region")
 
     def record(self, event, **fields):
@@ -56,6 +111,11 @@ class PlacementPool:
         with self.log.open("a") as out:
             print(json.dumps({"at": time.time(), "machine": self.selected, "event": event, **fields}), file=out)
 
+    def _capability_order(self, plan, index):
+        if self.rank_key is None:
+            return (0, index)
+        return (self.rank_key(plan["candidates"][0], plan), index)
+
     def prioritize(self, bindings):
         """Refresh after a stockout. Never filter just one zone from a bound job."""
         if self.flows is None or self.locality is None:
@@ -63,7 +123,7 @@ class PlacementPool:
         flows = tuple(self.flows(bindings))
         ordered = []
         self.priorities = {}
-        for fn, plan in self.remaining:
+        for index, (fn, plan) in enumerate(self.remaining):
             group = plan["candidates"]
             quote = self.locality.group(group, flows)
             for candidate in group:
@@ -75,12 +135,40 @@ class PlacementPool:
                 )
             if quote.allowed:
                 self.priorities[id(plan)] = quote.priority
-                ordered.append((quote.priority, fn, plan))
+                ordered.append((quote.priority, self._capability_order(plan, index), fn, plan))
         self.selected = None
-        ordered.sort(key=lambda row: row[0])
-        self.remaining = [(fn, plan) for _, fn, plan in ordered]
+        ordered.sort(key=lambda row: (row[0], row[1]))
+        self.remaining = [(fn, plan) for _, _, fn, plan in ordered]
         if not self.remaining:
             raise RuntimeError("No placement within the data movement policy")
+
+    def _resolve_aws_scope(self, fn):
+        app = getattr(fn, "app", None)
+        resolve = getattr(app, "resolve_config", None)
+        if not callable(resolve):
+            return None
+        cfg = resolve("aws", fn)
+        placement = getattr(cfg, "placement", None)
+        return getattr(placement, "scope", None)
+
+    def _check_readiness(self, fn, plan):
+        if not self.check_readiness:
+            return True
+        from runplz import readiness
+
+        candidate = plan["candidates"][0]
+        if candidate["provider"] != "gcp":
+            return True
+        app = getattr(fn, "app", None)
+        resolve = getattr(app, "resolve_config", None)
+        cfg = resolve("gcp", fn) if callable(resolve) else getattr(app, "gcp_config", None)
+        if cfg is None or getattr(cfg, "readiness", None) is None:
+            return True
+        assessment = readiness.assess(cfg)
+        status = assessment["status"]
+        ok = status in ("ready", "not_required")
+        self.record("readiness " + status, region=candidate["region"], eligible=ok)
+        return ok
 
     def arrange(self, fn, plan, args):
         """Rebind only the zone order of an independently compiled GCE app."""
@@ -92,6 +180,8 @@ class PlacementPool:
 
         group = plan["candidates"]
         first = group[0]
+        if first["provider"] != "gcp":
+            return plan
         scope = inventory.Scope("gcp", first["project"], first["region"], tuple(c["zone"] for c in group))
         order = order_zones(
             scope, group, locality=self.locality, flows=tuple(self.flows(*args)) if self.flows else (),
@@ -139,24 +229,62 @@ class PlacementPool:
             raise RuntimeError("Placement already submitted")
         if self.locality:
             self.prioritize(*args)
+        elif self.rank_key is not None:
+            indexed = [(self._capability_order(plan, i), fn, plan) for i, (fn, plan) in enumerate(self.remaining)]
+            indexed.sort(key=lambda row: row[0])
+            self.remaining = [(fn, plan) for _, fn, plan in indexed]
         snapshots = {}
         while self.remaining:
             fn, plan = self.remaining.pop(0)
             candidate = plan["candidates"][0]
-            self.selected = candidate["machine"]
-            region = candidate["region"]
+            self.selected = candidate.get("machine") or (candidate.get("device") or {}).get("name") or candidate["provider"]
+            provider = candidate["provider"]
+            region = candidate.get("region")
+            worker = plan["worker"]
+            if worker.get("accelerator_source"):
+                self.record(
+                    f"accelerator resolved ({worker['accelerator_source']})",
+                    region=region,
+                    eligible=True,
+                    devices=[d.get("name") for d in worker.get("devices", ())],
+                    excluded_accelerators=worker.get("excluded_accelerators") or {},
+                )
+            equiv = plan.get("equivalence")
+            if isinstance(equiv, dict) and equiv.get("summary"):
+                self.record(
+                    equiv["summary"],
+                    region=region,
+                    provisioning=candidate.get("provisioning"),
+                    eligible=True,
+                    preferred_match=equiv.get("preferred_match"),
+                    meets_desired=equiv.get("meets_desired"),
+                )
+            scope_key = (provider, candidate.get("project"), region)
             priority = self.priorities[id(plan)] if self.locality else (0, 0)
             if self.unknown_priority is not None and priority > self.unknown_priority:
                 self.record("cheaper placement quota unknown", region=region, eligible=False)
                 continue
-            if region not in snapshots:
-                snapshots[region] = quota.snapshot(candidate)
-            if self.check_quota(plan, snapshots[region], priority):
+            if not self._check_readiness(fn, plan):
+                continue
+            if provider == "slurm":
+                if self.before_submit:
+                    self.before_submit(plan, *args)
+                return fn.spawn(*args, retries=0)
+            if scope_key not in snapshots:
+                if provider == "aws":
+                    aws_scope = self._resolve_aws_scope(fn)
+                    snapshots[scope_key] = quota.snapshot(candidate, scope=aws_scope)
+                else:
+                    snapshots[scope_key] = quota.snapshot(candidate)
+            if self.check_quota(plan, snapshots[scope_key], priority):
                 if self.discover:
                     plan = self.arrange(fn, plan, args)
                     # Catalog probes can take longer than the quota freshness window.
-                    snapshots[region] = quota.snapshot(plan["candidates"][0])
-                    if not self.check_quota(plan, snapshots[region], priority, recheck=True):
+                    if provider == "aws":
+                        snapshots[scope_key] = quota.snapshot(plan["candidates"][0], scope=self._resolve_aws_scope(fn))
+                    else:
+                        snapshots[scope_key] = quota.snapshot(plan["candidates"][0])
+                    if not self.check_quota(plan, snapshots[scope_key], priority, recheck=True):
                         continue
                 if self.before_submit:
                     self.before_submit(plan, *args)
@@ -171,3 +299,77 @@ class PlacementPool:
         self.record("stockout")
         self.selected = None
         return bool(self.remaining)
+
+
+def expand_accelerator_plans(
+    fn,
+    targets,
+    *,
+    worker_lifetime_seconds=None,
+):
+    """Compile one capability-annotated runplz Function across multiple backends/sites.
+
+    Each target is a ``(backend, binding_kwargs, backend_config_overrides)`` tuple
+    (or ``(backend, binding_kwargs)``). Calls ``fn.with_options(...).for_backend(...)``
+    and offline ``.plan()``, returning ``(choices, excluded)`` without provisioning.
+    """
+    choices = []
+    excluded = []
+    for spec in targets:
+        if len(spec) == 2:
+            backend, binding = spec
+            config_override = None
+        elif len(spec) == 3:
+            backend, binding, config_override = spec
+        else:
+            raise ValueError("Expected (backend, binding_kwargs) or (backend, binding_kwargs, backend_config)")
+        configured = fn.with_options(backend_config={backend: config_override}) if config_override else fn
+        bound = configured.for_backend(backend, **dict(binding or {}))
+        plan_kw = {}
+        if worker_lifetime_seconds is not None and backend == "gcp":
+            plan_kw["worker_lifetime_seconds"] = worker_lifetime_seconds
+        plan = bound.plan(backend, **plan_kw)
+        if plan["ok"] and not plan["worker"].get("error"):
+            choices.append((bound, plan))
+        else:
+            excluded.append({
+                "backend": backend,
+                "error": plan["worker"].get("error") or "plan blocked",
+                "excluded_accelerators": plan["worker"].get("excluded_accelerators") or {},
+            })
+    return choices, excluded
+
+
+class PrewarmController:
+    """Trigger bounded runplz 5.20+ ``pool.warm(fn)`` calls when upstream stages begin uploading.
+
+    Each downstream target is warmed at most once so Wave 2 GPU VM provisioning
+    overlaps with Wave 1 upload tails without exceeding pool concurrency caps.
+    """
+
+    def __init__(self, pool, triggers, *, record=None):
+        self.pool = pool
+        self.triggers = {k: tuple(v) for k, v in triggers.items()}
+        self.record = record
+        self.warmed: dict[str, object] = {}
+
+    def on_publication(self, upstream_stage: str, shard=None, fields=None):
+        """Callback suitable for ``PlacementTrace(..., on_publication=ctrl.on_publication)``."""
+        targets = self.triggers.get(upstream_stage)
+        if not targets:
+            return []
+        started = []
+        for target_stage, fn in targets:
+            if target_stage in self.warmed:
+                continue
+            try:
+                future = self.pool.warm(fn)
+            except ValueError as exc:
+                if self.record:
+                    self.record(target_stage, "prewarm skipped", str(exc))
+                continue
+            self.warmed[target_stage] = future
+            started.append((target_stage, future))
+            if self.record:
+                self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
+        return started

@@ -67,9 +67,17 @@ def _slug_id(raw: str) -> str:
     return cleaned
 
 
+_VALID_BOTTLENECKS = ("balanced", "cpu_bound", "gpu_bound", "memory_bound", "io_bound", "empirical")
+
+
 @dataclass(frozen=True)
 class ResourceProfile:
-    """Capability-based compute budget for one workflow stage (CPU, RAM, VRAM — no GPU SKU pinning required)."""
+    """Capability-based compute budget for one workflow stage.
+
+    Distinguishes hard hardware floors (``min_*``) from soft targets (``desired_*``)
+    and soft accelerator preference (``preferred_gpu``) so the scheduler can reason
+    across property-equivalent GPUs and machine shapes instead of rigid SKU allowlists.
+    """
 
     min_cpu: int = 8
     min_memory_gb: int = 16
@@ -79,35 +87,200 @@ class ResourceProfile:
     min_disk_gb: int | None = None
     local_nvme_gb: int | None = None
     timeout_seconds: int = 7200
+    desired_cpu: int | None = None
+    desired_memory_gb: int | None = None
+    desired_gpu_memory_gb: int | None = None
+    desired_gpus: int | None = None
+    min_total_vram_gb: int | None = None
+    min_tensor_cores: int | None = None
+    min_tensor_core_gen: int | None = None
+    min_gpu_tflops: float | None = None
+    min_vcpu_per_gpu: float | None = None
+    max_hourly_usd: float | None = None
+    preferred_gpu: str | None = None
+    bottleneck: str = "balanced"
+    accelerator_kind: str | None = None
+    accelerator_runtimes: tuple[str, ...] = ()
+    accelerator_features: tuple[str, ...] = ()
+    min_cuda_cc: tuple[int, int] | None = None
+    workload_key: str | None = None
+    workload_units: int = 1
+    workload_unit: str = "job"
 
     def __post_init__(self) -> None:
+        non_int_fields = {
+            "gpu",
+            "preferred_gpu",
+            "bottleneck",
+            "min_gpu_tflops",
+            "min_vcpu_per_gpu",
+            "max_hourly_usd",
+            "accelerator_kind",
+            "accelerator_runtimes",
+            "accelerator_features",
+            "min_cuda_cc",
+            "workload_key",
+            "workload_unit",
+        }
         for key, value in asdict(self).items():
-            if key != "gpu" and value is not None and type(value) is not int:
+            if key not in non_int_fields and value is not None and type(value) is not int:
                 raise ValueError(f"{key} must be an integer")
         if self.gpu is not None and (not isinstance(self.gpu, str) or not self.gpu.strip()):
             raise ValueError("gpu must be a nonempty model name")
-        if self.min_gpus > 1 and not self.uses_gpu:
-            raise ValueError("min_gpus > 1 requires a GPU model or minimum GPU memory")
+        if self.preferred_gpu is not None:
+            if not isinstance(self.preferred_gpu, str) or not self.preferred_gpu.strip():
+                raise ValueError("preferred_gpu must be a nonempty model name")
+            object.__setattr__(self, "preferred_gpu", self.preferred_gpu.strip())
+        if self.bottleneck not in _VALID_BOTTLENECKS:
+            raise ValueError(f"bottleneck must be one of {_VALID_BOTTLENECKS}; got {self.bottleneck!r}")
+        for float_key in ("min_gpu_tflops", "min_vcpu_per_gpu", "max_hourly_usd"):
+            fval = getattr(self, float_key)
+            if fval is not None:
+                if isinstance(fval, bool) or not isinstance(fval, (int, float)) or float(fval) <= 0:
+                    raise ValueError(f"{float_key} must be a positive number; got {fval!r}")
+                object.__setattr__(self, float_key, float(fval))
+        if self.workload_key is not None:
+            if not isinstance(self.workload_key, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", self.workload_key.strip()
+            ):
+                raise ValueError("workload_key must be a nonempty runplz workload label")
+            object.__setattr__(self, "workload_key", self.workload_key.strip())
+        if type(self.workload_units) is not int or self.workload_units < 1:
+            raise ValueError(f"workload_units must be >= 1; got {self.workload_units!r}")
+        if not isinstance(self.workload_unit, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}", self.workload_unit.strip()
+        ):
+            raise ValueError("workload_unit must be a nonempty runplz unit label")
+        object.__setattr__(self, "workload_unit", self.workload_unit.strip())
+        if self.accelerator_kind is not None:
+            if not isinstance(self.accelerator_kind, str) or not self.accelerator_kind.strip():
+                raise ValueError("accelerator_kind must be a nonempty identifier")
+            object.__setattr__(self, "accelerator_kind", self.accelerator_kind.strip().lower())
+        if not isinstance(self.accelerator_runtimes, (tuple, list)) or any(
+            not isinstance(v, str) or not v.strip() for v in self.accelerator_runtimes
+        ):
+            raise ValueError("accelerator_runtimes must be a tuple/list of nonempty identifiers")
+        object.__setattr__(
+            self,
+            "accelerator_runtimes",
+            tuple(dict.fromkeys(v.strip().lower() for v in self.accelerator_runtimes)),
+        )
+        if not isinstance(self.accelerator_features, (tuple, list)) or any(
+            not isinstance(v, str) or not v.strip() for v in self.accelerator_features
+        ):
+            raise ValueError("accelerator_features must be a tuple/list of nonempty identifiers")
+        object.__setattr__(
+            self,
+            "accelerator_features",
+            tuple(dict.fromkeys(v.strip().lower() for v in self.accelerator_features)),
+        )
+        if self.min_cuda_cc is not None:
+            cc = tuple(self.min_cuda_cc) if isinstance(self.min_cuda_cc, (tuple, list)) else None
+            if (
+                cc is None
+                or len(cc) != 2
+                or any(type(n) is not int or n < 0 for n in cc)
+                or cc[0] < 1
+            ):
+                raise ValueError("min_cuda_cc must be a (major, minor) tuple of nonnegative ints with major >= 1")
+            object.__setattr__(self, "min_cuda_cc", cc)
+            if (self.accelerator_kind not in (None, "gpu")) or (
+                self.accelerator_runtimes not in ((), ("cuda",))
+            ):
+                raise ValueError("min_cuda_cc requires a CUDA-only GPU request")
+        if self.gpu is not None and self.uses_accelerator_spec:
+            raise ValueError("Use capability accelerator fields instead of a named gpu model")
+        if self.min_gpus > 1 and not self.uses_accelerator:
+            raise ValueError("min_gpus > 1 requires a GPU model, minimum GPU memory, or accelerator capability")
         if isinstance(self.min_cpu, bool) or self.min_cpu < 1:
             raise ValueError(f"min_cpu must be >= 1; got {self.min_cpu!r}")
         if isinstance(self.min_memory_gb, bool) or self.min_memory_gb < 1:
             raise ValueError(f"min_memory_gb must be >= 1; got {self.min_memory_gb!r}")
-        if self.min_gpu_memory_gb is not None and (
-            isinstance(self.min_gpu_memory_gb, bool) or self.min_gpu_memory_gb < 1
+        for pos_key in (
+            "min_gpu_memory_gb",
+            "min_gpus",
+            "min_disk_gb",
+            "local_nvme_gb",
+            "desired_cpu",
+            "desired_memory_gb",
+            "desired_gpu_memory_gb",
+            "desired_gpus",
+            "min_total_vram_gb",
+            "min_tensor_cores",
+            "min_tensor_core_gen",
         ):
-            raise ValueError(f"min_gpu_memory_gb must be >= 1; got {self.min_gpu_memory_gb!r}")
-        if isinstance(self.min_gpus, bool) or self.min_gpus < 1:
-            raise ValueError(f"min_gpus must be >= 1; got {self.min_gpus!r}")
+            pval = getattr(self, pos_key)
+            if pval is not None and (isinstance(pval, bool) or pval < 1):
+                raise ValueError(f"{pos_key} must be >= 1; got {pval!r}")
+        if self.desired_cpu is not None and self.desired_cpu < self.min_cpu:
+            raise ValueError("desired_cpu must be >= min_cpu")
+        if self.desired_memory_gb is not None and self.desired_memory_gb < self.min_memory_gb:
+            raise ValueError("desired_memory_gb must be >= min_memory_gb")
+        if (
+            self.desired_gpu_memory_gb is not None
+            and self.min_gpu_memory_gb is not None
+            and self.desired_gpu_memory_gb < self.min_gpu_memory_gb
+        ):
+            raise ValueError("desired_gpu_memory_gb must be >= min_gpu_memory_gb")
+        if self.desired_gpus is not None and self.desired_gpus < self.min_gpus:
+            raise ValueError("desired_gpus must be >= min_gpus")
         if isinstance(self.timeout_seconds, bool) or self.timeout_seconds < 60:
             raise ValueError(f"timeout_seconds must be >= 60; got {self.timeout_seconds!r}")
-        if self.min_disk_gb is not None and (isinstance(self.min_disk_gb, bool) or self.min_disk_gb < 1):
-            raise ValueError(f"min_disk_gb must be >= 1; got {self.min_disk_gb!r}")
-        if self.local_nvme_gb is not None and (isinstance(self.local_nvme_gb, bool) or self.local_nvme_gb < 1):
-            raise ValueError(f"local_nvme_gb must be >= 1; got {self.local_nvme_gb!r}")
+
+    @property
+    def uses_accelerator_spec(self) -> bool:
+        return bool(
+            self.accelerator_kind is not None
+            or self.accelerator_runtimes
+            or self.accelerator_features
+            or self.min_cuda_cc is not None
+        )
+
+    @property
+    def uses_accelerator(self) -> bool:
+        return bool(
+            self.gpu
+            or self.min_gpu_memory_gb
+            or self.desired_gpu_memory_gb
+            or self.min_total_vram_gb
+            or self.min_tensor_cores
+            or self.min_tensor_core_gen
+            or self.min_gpu_tflops
+            or self.preferred_gpu
+            or self.uses_accelerator_spec
+        )
 
     @property
     def uses_gpu(self) -> bool:
-        return bool(self.gpu or self.min_gpu_memory_gb)
+        return bool(self.uses_accelerator and self.accelerator_kind in (None, "gpu"))
+
+    def accelerator_kwargs(self) -> dict[str, Any] | None:
+        """Keyword arguments for ``runplz.Accelerator(...)`` when capability selection is enabled."""
+        if not self.uses_accelerator_spec:
+            return None
+        spec: dict[str, Any] = {"kind": self.accelerator_kind or "gpu"}
+        if self.accelerator_runtimes:
+            spec["runtimes"] = self.accelerator_runtimes
+        if self.min_gpu_memory_gb is not None:
+            spec["min_memory_gb"] = self.min_gpu_memory_gb
+        if self.min_gpus != 1:
+            spec["count"] = self.min_gpus
+        if self.accelerator_features:
+            spec["features"] = self.accelerator_features
+        if self.min_cuda_cc is not None:
+            spec["min_cuda_cc"] = self.min_cuda_cc
+        return spec
+
+    def workload_kwargs(self) -> dict[str, Any] | None:
+        """Keyword arguments for ``runplz.Workload(...)`` when empirical tracking is enabled."""
+        if self.workload_key is None:
+            return None
+        spec: dict[str, Any] = {"key": self.workload_key}
+        if self.workload_units != 1:
+            spec["units"] = self.workload_units
+        if self.workload_unit != "job":
+            spec["unit"] = self.workload_unit
+        return spec
 
     def runplz_options(self) -> dict[str, Any]:
         """Share exactly the same placement inputs between estimation and execution."""
@@ -118,6 +291,17 @@ class ResourceProfile:
             args["min_disk"] = self.min_disk_gb
         if self.local_nvme_gb:
             args["local_nvme_gb"] = self.local_nvme_gb
+        wl_kw = self.workload_kwargs()
+        if wl_kw is not None:
+            from runplz import Workload
+
+            args["workload"] = Workload(**wl_kw)
+        accel_kw = self.accelerator_kwargs()
+        if accel_kw is not None:
+            from runplz import Accelerator
+
+            args["accelerator"] = Accelerator(**accel_kw)
+            return args
         if self.gpu or not self.uses_gpu:
             args["gpu"] = self.gpu
         if self.min_gpu_memory_gb:
@@ -127,14 +311,63 @@ class ResourceProfile:
         return args
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        out: dict[str, Any] = {
+            "min_cpu": self.min_cpu,
+            "min_memory_gb": self.min_memory_gb,
+            "min_gpu_memory_gb": self.min_gpu_memory_gb,
+            "gpu": self.gpu,
+            "min_gpus": self.min_gpus,
+            "min_disk_gb": self.min_disk_gb,
+            "local_nvme_gb": self.local_nvme_gb,
+            "timeout_seconds": self.timeout_seconds,
+        }
+        for opt_key in (
+            "desired_cpu",
+            "desired_memory_gb",
+            "desired_gpu_memory_gb",
+            "desired_gpus",
+            "min_total_vram_gb",
+            "min_tensor_cores",
+            "min_tensor_core_gen",
+            "min_gpu_tflops",
+            "min_vcpu_per_gpu",
+            "max_hourly_usd",
+            "preferred_gpu",
+        ):
+            val = getattr(self, opt_key)
+            if val is not None:
+                out[opt_key] = val
+        if self.bottleneck != "balanced":
+            out["bottleneck"] = self.bottleneck
+        if self.accelerator_kind is not None:
+            out["accelerator_kind"] = self.accelerator_kind
+        if self.accelerator_runtimes:
+            out["accelerator_runtimes"] = list(self.accelerator_runtimes)
+        if self.accelerator_features:
+            out["accelerator_features"] = list(self.accelerator_features)
+        if self.min_cuda_cc is not None:
+            out["min_cuda_cc"] = list(self.min_cuda_cc)
+        if self.workload_key is not None:
+            out["workload_key"] = self.workload_key
+            if self.workload_units != 1:
+                out["workload_units"] = self.workload_units
+            if self.workload_unit != "job":
+                out["workload_unit"] = self.workload_unit
+        return out
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> ResourceProfile:
         unknown = set(payload) - {f.name for f in fields(cls)}
         if unknown:
             raise ValueError(f"Unknown resource fields: {sorted(unknown)}")
-        return cls(**dict(payload))
+        data = dict(payload)
+        if "accelerator_runtimes" in data and data["accelerator_runtimes"] is not None:
+            data["accelerator_runtimes"] = tuple(data["accelerator_runtimes"])
+        if "accelerator_features" in data and data["accelerator_features"] is not None:
+            data["accelerator_features"] = tuple(data["accelerator_features"])
+        if "min_cuda_cc" in data and data["min_cuda_cc"] is not None:
+            data["min_cuda_cc"] = tuple(data["min_cuda_cc"])
+        return cls(**data)
 
 
 @dataclass(frozen=True)
@@ -495,7 +728,13 @@ class WorkflowSpec:
         for idx, wave in enumerate(self.execution_waves(), start=1):
             lines.append(f"  Wave {idx} ({len(wave)} parallel stage{'s' if len(wave) != 1 else ''}):")
             for st in wave:
-                if st.resources.gpu:
+                if st.resources.uses_accelerator_spec:
+                    kind = st.resources.accelerator_kind or "gpu"
+                    rt_s = f"[{'|'.join(st.resources.accelerator_runtimes)}]" if st.resources.accelerator_runtimes else ""
+                    mem_s = f">={st.resources.min_gpu_memory_gb}G" if st.resources.min_gpu_memory_gb else ""
+                    feat_s = f"[{','.join(st.resources.accelerator_features)}]" if st.resources.accelerator_features else ""
+                    gpu_s = f", accel={kind}{rt_s}{mem_s}x{st.resources.min_gpus}{feat_s}"
+                elif st.resources.gpu:
                     gpu_s = f", gpu={st.resources.gpu}x{st.resources.min_gpus}"
                 elif st.resources.min_gpu_memory_gb:
                     gpu_s = f", vram>={st.resources.min_gpu_memory_gb}Gx{st.resources.min_gpus}"
@@ -612,6 +851,25 @@ class Pipeline:
         vram_gb: int | None = None,
         gpu: str | None = None,
         min_gpus: int = 1,
+        desired_cpu: int | None = None,
+        desired_ram_gb: int | None = None,
+        desired_vram_gb: int | None = None,
+        desired_gpus: int | None = None,
+        min_total_vram_gb: int | None = None,
+        min_tensor_cores: int | None = None,
+        min_tensor_core_gen: int | None = None,
+        min_gpu_tflops: float | None = None,
+        min_vcpu_per_gpu: float | None = None,
+        max_hourly_usd: float | None = None,
+        preferred_gpu: str | None = None,
+        bottleneck: str = "balanced",
+        accelerator_kind: str | None = None,
+        accelerator_runtimes: Sequence[str] = (),
+        accelerator_features: Sequence[str] = (),
+        min_cuda_cc: tuple[int, int] | None = None,
+        workload_key: str | None = None,
+        workload_units: int = 1,
+        workload_unit: str = "job",
         disk_gb: int | None = None,
         local_nvme_gb: int | None = None,
         timeout: int = 7200,
@@ -636,6 +894,25 @@ class Pipeline:
                     min_gpu_memory_gb=vram_gb,
                     gpu=gpu,
                     min_gpus=min_gpus,
+                    desired_cpu=desired_cpu,
+                    desired_memory_gb=desired_ram_gb,
+                    desired_gpu_memory_gb=desired_vram_gb,
+                    desired_gpus=desired_gpus,
+                    min_total_vram_gb=min_total_vram_gb,
+                    min_tensor_cores=min_tensor_cores,
+                    min_tensor_core_gen=min_tensor_core_gen,
+                    min_gpu_tflops=min_gpu_tflops,
+                    min_vcpu_per_gpu=min_vcpu_per_gpu,
+                    max_hourly_usd=max_hourly_usd,
+                    preferred_gpu=preferred_gpu,
+                    bottleneck=bottleneck,
+                    accelerator_kind=accelerator_kind,
+                    accelerator_runtimes=tuple(accelerator_runtimes),
+                    accelerator_features=tuple(accelerator_features),
+                    min_cuda_cc=min_cuda_cc,
+                    workload_key=workload_key,
+                    workload_units=workload_units,
+                    workload_unit=workload_unit,
                     min_disk_gb=disk_gb,
                     local_nvme_gb=local_nvme_gb,
                     timeout_seconds=timeout,
@@ -1872,6 +2149,10 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     uses_retries_obj = any(st.retries > 0 for st in spec.stages)
     if uses_retries_obj:
         config_imports.append("Retries")
+    if any(st.resources.uses_accelerator_spec for st in spec.stages):
+        config_imports.append("Accelerator")
+    if any(st.resources.workload_key is not None for st in spec.stages):
+        config_imports.append("Workload")
     out_uri_clean = str(spec.output_uri or "").strip().rstrip("/")
     is_remote_output = out_uri_clean.startswith(("gs://", "s3://", "r2://"))
     is_s3_or_r2_output = out_uri_clean.startswith(("s3://", "r2://"))
@@ -1887,13 +2168,40 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         output_endpoint_line = ""
 
     for st in spec.stages:
+        accel_kw = st.resources.accelerator_kwargs()
+        wl_kw = st.resources.workload_kwargs()
+        if accel_kw is not None or wl_kw is not None:
+            rendered_opts: list[str] = [
+                f"min_cpu={st.resources.min_cpu!r}",
+                f"min_memory={st.resources.min_memory_gb!r}",
+                f"timeout={st.resources.timeout_seconds!r}",
+            ]
+            if st.resources.min_disk_gb:
+                rendered_opts.append(f"min_disk={st.resources.min_disk_gb!r}")
+            if st.resources.local_nvme_gb:
+                rendered_opts.append(f"local_nvme_gb={st.resources.local_nvme_gb!r}")
+            if accel_kw is not None:
+                accel_parts = ", ".join(f"{k}={v!r}" for k, v in accel_kw.items())
+                rendered_opts.append(f"accelerator=Accelerator({accel_parts})")
+            else:
+                if st.resources.gpu or not st.resources.uses_gpu:
+                    rendered_opts.append(f"gpu={st.resources.gpu!r}")
+                if st.resources.min_gpu_memory_gb:
+                    rendered_opts.append(f"min_gpu_memory={st.resources.min_gpu_memory_gb!r}")
+                if st.resources.min_gpus > 1:
+                    rendered_opts.append(f"min_gpus={st.resources.min_gpus!r}")
+            if wl_kw is not None:
+                wl_parts = ", ".join(f"{k}={v!r}" for k, v in wl_kw.items())
+                rendered_opts.append(f"workload=Workload({wl_parts})")
+        else:
+            rendered_opts = [f"{key}={value!r}" for key, value in st.resources.runplz_options().items()]
         dec_args = [
             f"image=Image.from_registry({st.container_image!r})",
-            *(f"{key}={value!r}" for key, value in st.resources.runplz_options().items()),
+            *rendered_opts,
         ]
         if st.retries > 0:
             dec_args.append(f"retries=Retries({st.retries!r}, memory_multiplier=2.0, timeout_multiplier=1.5)")
-        if rt.backend == "slurm" and st.resources.uses_gpu and rt.slurm_gpu_partition:
+        if rt.backend == "slurm" and st.resources.uses_accelerator and rt.slurm_gpu_partition:
             dec_args.append(f'backend_config={{"slurm": {{"partition": {rt.slurm_gpu_partition!r}}}}}')
         if rt.backend == "modal" and rt.modal_volume:
             dec_args.append(f'volumes={{"/out": {rt.modal_volume!r}}}')

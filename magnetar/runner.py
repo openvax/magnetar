@@ -2739,19 +2739,84 @@ def slice_dna_alignment(
     return out_bam
 
 
+def _unpack_reference_archive(path: Path, work: Path) -> Path:
+    if tarfile.is_tarfile(path):
+        with tarfile.open(path, "r:*") as tf:
+            members = [m for m in tf.getmembers() if m.isfile() and m.name.lower().endswith((".fa", ".fasta", ".fna"))]
+            if not members:
+                raise RuntimeError(f"Reference tarball {{path}} contains no FASTA file")
+            dest = work / Path(members[0].name).name
+            if not dest.exists() or dest.stat().st_size == 0:
+                src = tf.extractfile(members[0])
+                if src is not None:
+                    with src, open(dest, "wb") as out_fh:
+                        shutil.copyfileobj(src, out_fh)
+            return dest
+    return path
+
+
 def ensure_reference_fasta(genome_build: str, custom_fasta: str | None, work: Path) -> Path:
     if custom_fasta:
-        fa = fetch_local(custom_fasta, work)
-        if not Path(str(fa) + ".fai").exists():
-            run_cmd(["samtools", "faidx", str(fa)])
+        fa = _unpack_reference_archive(fetch_local(custom_fasta, work), work)
+        fai = Path(str(fa) + ".fai")
+        if not fai.exists():
+            if is_remote_uri(custom_fasta):
+                try:
+                    fetch_local(custom_fasta + ".fai", work)
+                except Exception:
+                    pass
+            if not fai.exists():
+                run_cmd(["samtools", "faidx", str(fa)])
         return fa
     url = RESOURCE_URLS["grch37_fasta"] if genome_build == "GRCh37" else RESOURCE_URLS["grch38_fasta"]
-    fa = download_file(url, work / Path(url).name)
-    try:
-        download_file(url + ".fai", work / (Path(url).name + ".fai"))
-    except Exception:
-        run_cmd(["samtools", "faidx", str(fa)])
+    default_name = "GRCh38.d1.vd1.fa.tar.gz" if genome_build == "GRCh38" and "api.gdc.cancer.gov" in url else Path(url).name
+    downloaded = download_file(url, work / default_name)
+    fa = _unpack_reference_archive(downloaded, work)
+    if not Path(str(fa) + ".fai").exists():
+        try:
+            if not tarfile.is_tarfile(downloaded):
+                download_file(url + ".fai", work / (fa.name + ".fai"))
+        except Exception:
+            pass
+        if not Path(str(fa) + ".fai").exists():
+            run_cmd(["samtools", "faidx", str(fa)])
     return fa
+
+
+def _reconcile_gtf_contigs(gtf_path: Path, ref_fai: Path | None) -> Path:
+    """Remap GenBank scaffold accessions (e.g. GL000008.2) to UCSC names in ref_fa.fai when needed."""
+    if ref_fai is None or not ref_fai.is_file():
+        return gtf_path
+    ref_contigs = {{line.split("\\t", 1)[0] for line in ref_fai.read_text(encoding="utf-8").splitlines() if line.strip()}}
+    scaffold_re = re.compile(r"^(?:chr[0-9XYM]+_|chrUn_)([A-Z]{{2,4}}\\d+)v(\\d+)(?:_random|_decoy)?$")
+    gb_to_ucsc = {{}}
+    for contig in ref_contigs:
+        m = scaffold_re.match(contig)
+        if m:
+            gb_to_ucsc[f"{{m.group(1)}}.{{m.group(2)}}"] = contig
+    needs_remap = False
+    with open(gtf_path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("#"):
+                continue
+            chrom = line.split("\\t", 1)[0]
+            if chrom not in ref_contigs and chrom in gb_to_ucsc:
+                needs_remap = True
+                break
+    if not needs_remap:
+        return gtf_path
+    reconciled = gtf_path.with_suffix(".reconciled.gtf")
+    with open(gtf_path, encoding="utf-8") as src_fh, open(reconciled, "w", encoding="utf-8") as dst_fh:
+        for line in src_fh:
+            if line.startswith("#"):
+                dst_fh.write(line)
+                continue
+            chrom, sep, rest = line.partition("\\t")
+            if sep and chrom not in ref_contigs and chrom in gb_to_ucsc:
+                dst_fh.write(f"{{gb_to_ucsc[chrom]}}\\t{{rest}}")
+            else:
+                dst_fh.write(line)
+    return reconciled
 
 
 def ensure_annotation_gtf(
@@ -2760,6 +2825,7 @@ def ensure_annotation_gtf(
     work: Path,
     *,
     is_human: bool = True,
+    ref_fa: Path | None = None,
 ) -> Path | None:
     if custom_gtf:
         gtf_path = fetch_local(custom_gtf, work)
@@ -2778,8 +2844,9 @@ def ensure_annotation_gtf(
         if not plain.exists() or plain.stat().st_size == 0:
             with gzip.open(gtf_path, "rb") as src_fh, open(plain, "wb") as dst_fh:
                 shutil.copyfileobj(src_fh, dst_fh)
-        return plain
-    return gtf_path
+        gtf_path = plain
+    ref_fai = Path(str(ref_fa) + ".fai") if ref_fa is not None else None
+    return _reconcile_gtf_contigs(gtf_path, ref_fai)
 
 
 def ensure_hmf_resources(work: Path, genome_build: str, sections: tuple[str, ...]) -> Path:
@@ -3183,10 +3250,12 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         if custom_cdna:
             cdna_fa = fetch_local(custom_cdna, work_dir)
         elif is_human:
-            cdna_fa = download_file(
-                RESOURCE_URLS["ensembl_human_cdna_grch37"] if genome_build == "GRCh37" else RESOURCE_URLS["ensembl_human_cdna_grch38"],
-                work_dir / f"human_{{genome_build}}_cdna.fa.gz",
+            cdna_url = (
+                RESOURCE_URLS["ensembl_human_cdna_grch37"]
+                if genome_build == "GRCh37"
+                else RESOURCE_URLS["gencode_human_transcripts_grch38"]
             )
+            cdna_fa = download_file(cdna_url, work_dir / f"human_{{genome_build}}_transcripts.fa.gz")
         else:
             raise RuntimeError(f"Non-human species {{inputs.get('species')!r}} requires --transcriptome-fasta for RNA quantification.")
         tx_to_gene = parse_cdna_tx_to_gene(cdna_fa)
