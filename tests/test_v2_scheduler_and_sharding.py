@@ -669,7 +669,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
 
     data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
     benchmark.prepare_code(root / "code")
-    assert "runplz==5.21.1" in (root / "code/pyproject.toml").read_text()
+    assert "runplz==5.21.2" in (root / "code/pyproject.toml").read_text()
     for s in spec.stages:
         benchmark.bind_stage(root / "code", spec, s, args, data, links, stages)
     shard_plan = json.loads((root / "somatic_shard_00.plan.json").read_text())
@@ -1032,7 +1032,8 @@ def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):
     assert result == fake_baked
     assert "REF_GCS_URI" in captured_bake["setup"]
     assert "MAGNETAR_BAKE_ASSET_DIR" in captured_bake["setup"]
-    assert "bootstrap.sh" in captured_bake["setup"] and "linux-64.txt" in captured_bake["setup"]
+    assert "bootstrap.sh" in captured_bake["setup"] and "linux-64.txt" in captured_bake["setup"] and "sa_stream_fix.c" in captured_bake["setup"]
+    assert "parakeet" in captured_bake["imports"]
     assert "VAXRANK_PIP_SPEC" in captured_bake["setup"] and "python3-venv" in captured_bake["setup"]
     assert captured_bake["imports"] == benchmark.COLO829_PREBAKED_IMPORTS
 

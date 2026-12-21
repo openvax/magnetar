@@ -282,20 +282,62 @@ def pbrun_minimap2(role: str, n: int, cpus: int, *, in_bam: Path | None = None, 
         "PACBIO",
         "--read-group-id-prefix",
         group,
+        "--tmp-dir",
+        "/work/pb_tmp",
         "--out-bam",
         f"/work/{role}.bam",
     ]
     if index_mmi is not None:
         cmd.extend(["--index", f"/work/{index_mmi.name}"])
-    if in_bam is not None:
+    if in_fq is not None:
+        cmd.extend(["--in-fq", f"/work/{in_fq.name}", "-y"])
+    elif in_bam is not None:
         cmd.extend(["--in-bam", f"/work/{in_bam.name}"])
-    elif in_fq is not None:
-        cmd.extend(["--in-fq", f"/work/{in_fq.name}"])
     if rna:
         cmd.append("-uf")
         if Path("junctions.bed").is_file():
             cmd.extend(["--junc-bed", "/work/junctions.bed"])
     return cmd
+
+
+def _reset_to_fastq(in_fq: Path, cpus: int, stream=None) -> int:
+    """Stream or read an aligned/unaligned BAM through samtools reset -> FASTQ with MM/ML comments, counting reads."""
+    reads = "-" if stream else "input.bam"
+    reset_threads = min(16, max(4, cpus // 3))
+    fastq_threads = min(16, max(4, cpus // 3))
+    lines = 0
+    with (
+        ThreadPoolExecutor(max_workers=1) as writer,
+        subprocess.Popen(
+            [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                f"samtools reset -@ {reset_threads} -O bam,level=0 --no-PG {reads} | samtools fastq -@ {fastq_threads} -T MM,ML,Mm,Ml -",
+            ],
+            stdin=subprocess.PIPE if stream else None,
+            stdout=subprocess.PIPE,
+            bufsize=4 << 20,
+        ) as source,
+        in_fq.open("wb", buffering=4 << 20) as dst,
+    ):
+        assert source.stdout is not None
+        feeding = writer.submit(pump_reads, stream, source.stdin) if stream else None
+        read_chunk = source.stdout.read
+        while True:
+            chunk = read_chunk(4 << 20)
+            if not chunk:
+                break
+            lines += chunk.count(b"\n")
+            dst.write(chunk)
+        if feeding:
+            feeding.result()
+        if source.wait():
+            raise RuntimeError("Read reset or FASTQ conversion failed")
+    if lines == 0 or lines % 4 != 0:
+        raise ValueError(f"Malformed FASTQ line count from samtools reset/fastq: {lines}")
+    return lines // 4
 
 
 def align_gpu(role, out, cpus, devices, tiny, stream=None):
@@ -310,11 +352,15 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None):
         if not mmi_link.exists():
             os.symlink(baked_mmi, mmi_link)
         index_mmi = mmi_link
-    in_bam = Path("input.bam")
-    if stream and not in_bam.is_file():
-        with in_bam.open("wb") as sink:
-            pump_reads(stream, sink)
-    cmd = pbrun_minimap2(role, devices, cpus, in_bam=in_bam, index_mmi=index_mmi)
+    # Reset aligned/unaligned input BAM cleanly to unaligned FASTQ with MM/ML comments preserved
+    # so secondary/supplementary alignments from upstream BAMs are stripped and -y forwards 5mC tags.
+    in_fq = Path("input.fq")
+    count = _reset_to_fastq(in_fq, cpus, stream=stream)
+    if not stream:
+        Path("input.bam").unlink(missing_ok=True)
+    pb_tmp = Path("pb_tmp")
+    pb_tmp.mkdir(exist_ok=True)
+    cmd = pbrun_minimap2(role, devices, cpus, in_fq=in_fq, index_mmi=index_mmi)
     docker = [
         "sudo",
         "docker",
@@ -330,7 +376,11 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None):
         docker.extend(["-v", f"{prebaked}:{prebaked}:ro"])
     docker.extend(["-w", "/work", IMAGE + "@" + IMAGE_DIGEST])
     (out / f"{role}.minimap2.argv.json").write_text(json.dumps(cmd))
-    run_caller(docker + cmd, out)
+    try:
+        run_caller(docker + cmd, out)
+    finally:
+        in_fq.unlink(missing_ok=True)
+        shutil.rmtree(pb_tmp, ignore_errors=True)
     bam = out / (role + ".bam")
     bai = out / (role + ".bam.bai")
     shutil.move(Path(f"{role}.bam"), bam)
@@ -353,8 +403,8 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None):
         qc_calls.extend([_cramino, _idxstats])
     results = parallel(*qc_calls)
     primary = results[1]
-    if primary <= 0:
-        raise ValueError("GPU alignment produced zero primary reads")
+    if primary != count:
+        raise ValueError(f"GPU alignment lost primary reads: input={count} aligned={primary}")
     return primary
 
 
@@ -565,6 +615,33 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0):
 
 
 def quantify(out, genes, cpus):
+    # If GPU alignment produced only coordinate-sorted rna.bam (neither collated.bam nor fusion.bam yet),
+    # run a single-pass C99 sa_stream_fix over samtools collate to emit BOTH collated.bam and fusion.bam
+    # (+ .bai + metrics) in one pass — eliminating slow Python fusion_input.py on GPU RNA too!
+    if not Path("collated.bam").is_file() and not Path("fusion.bam").is_file():
+        sa_fix_bin = ensure_sa_stream_fix()
+        if sa_fix_bin is not None:
+            t_in = min(16, max(4, cpus // 4))
+            t_sort = min(16, max(4, cpus // 3))
+            t_col = min(8, max(2, cpus // 6))
+            script(
+                f"rm -f fus_fifo_q col_fifo_q\n"
+                f"mkfifo fus_fifo_q col_fifo_q\n"
+                f"samtools sort --write-index -l 1 -@ {t_sort} -m 2G -o fusion.bam##idx##fusion.bam.bai fus_fifo_q &\n"
+                f"PID_FUS=$!\n"
+                f"samtools view -b -l 1 -@ {t_col} -o collated.bam col_fifo_q &\n"
+                f"PID_COL=$!\n"
+                f'samtools collate -O -u -@ {t_in} "$1" collate_tmp '
+                f"| samtools view -h -@ {t_in} - "
+                f'| {sa_fix_bin} --fusion-out fus_fifo_q --collated-out col_fifo_q --metrics-out "$2" >/dev/null\n'
+                f"wait $PID_FUS $PID_COL\n"
+                f"rm -f fus_fifo_q col_fifo_q",
+                out / "rna.bam",
+                out / "fusion-input.json",
+            )
+            if not Path("fusion.bam.bai").is_file():
+                run("samtools", "index", "-@", t_sort, "fusion.bam")
+
     def expression():
         if not Path("collated.bam").is_file():
             run("samtools", "collate", "-@", min(32, max(12, cpus // 4)), "-o", "collated.bam", out / "rna.bam")
@@ -1632,7 +1709,11 @@ def execute(config, bindings):
     out.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     monitor = None
-    record = {"role": role, "started": time.time(), "tool_image": IMAGE if role in ("germline", "somatic", "somatic_shard") else None}
+    record = {
+        "role": role,
+        "started": time.time(),
+        "tool_image": IMAGE if (role in ("germline", "somatic", "somatic_shard") or (n and role in ("normal", "tumor", "rna"))) else None,
+    }
     with suppress(Exception):
         from runplz import hardware as rp_hardware
 

@@ -673,8 +673,9 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
     assert "PREBAKE_PROGRESS_GCS_URI" in text
     assert "PYENSEMBL_CACHE_GCS_URI" in text
     for pin in (
-        "runplz==5.21.1",
+        "runplz==5.21.2",
         "google-crc32c==1.9.1",
+        "parakeet==1.55.1",
         "vaxrank==3.140.1",
         "isovar==2.19.0",
         "topiary==6.27.0",
@@ -685,11 +686,14 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
         "orfdata==0.72.0",
         "pirlygenes==6.5.3",
         "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c",
+        "SPEARFISH_VERSION=\"0.5.1\"",
+        "ISOBATH_VERSION=\"0.1.1\"",
+        "sa_stream_fix.c",
     ):
         assert pin in text
-    # 3. Parallelized steps + uv with pip fallback + split-thread minimap2 indexing.
+    # 3. Parallelized steps + uv with pip fallback + split-thread minimap2 indexing + COMBINE-lab Rust tools.
     assert "uv pip install" in text and 'bin/pip" install' in text
-    assert "PID_MAMBA=" in text and "PID_VENV=" in text and "PID_PARABRICKS=" in text
+    assert "PID_MAMBA=" in text and "PID_VENV=" in text and "PID_PARABRICKS=" in text and "PID_COMBINE_LAB=" in text
     assert "PID_MHCFLURRY=" in text and "PID_PYENSEMBL=" in text
     assert "PID_MMI_HIFI=" in text and "PID_MMI_SPLICE=" in text
     assert "-x map-hifi -d" in text and "-x splice:hq -d" in text
