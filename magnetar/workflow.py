@@ -25,6 +25,7 @@ with content-hash stage receipts, atomic output staging, and automatic ``temp_ou
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import inspect
 import json
@@ -383,6 +384,131 @@ class ResourceProfile:
         return cls(**data)
 
 
+VALID_ACCELERATION_POLICIES: tuple[str, ...] = ("auto", "gpu", "cpu")
+VALID_ACCELERATOR_MODES: tuple[str, ...] = ("cpu", "gpu")
+
+
+def resolve_stage_acceleration_policy(
+    stage_id: str,
+    policies: Mapping[str, str] | None,
+    *,
+    tool: str | None = None,
+) -> str:
+    """Resolve explicit ``auto`` / ``gpu`` / ``cpu`` policy for a stage from exact ID, glob, or tool name."""
+    if not policies:
+        return "auto"
+    norm_id = _slug_id(stage_id)
+    if norm_id in policies:
+        val = str(policies[norm_id]).strip().lower()
+        if val not in VALID_ACCELERATION_POLICIES:
+            raise ValueError(f"Invalid acceleration policy {val!r} for {stage_id!r}; expected one of {VALID_ACCELERATION_POLICIES}")
+        return val
+    for pat, raw_val in policies.items():
+        val = str(raw_val).strip().lower()
+        if val not in VALID_ACCELERATION_POLICIES:
+            raise ValueError(f"Invalid acceleration policy {val!r} for pattern {pat!r}; expected one of {VALID_ACCELERATION_POLICIES}")
+        if fnmatch.fnmatch(norm_id, str(pat)) or (tool and str(pat).strip().lower() == tool.strip().lower()):
+            return val
+    return "auto"
+
+
+@dataclass(frozen=True)
+class StageImplementation:
+    """One concrete CPU or GPU execution implementation for a logical workflow stage."""
+
+    impl_id: str
+    tool: str
+    container_image: str
+    resources: ResourceProfile = field(default_factory=ResourceProfile)
+    accelerator_mode: str = "cpu"
+    canonical: bool = True
+    output_semantics: str = ""
+    postprocess_notes: str = ""
+    command_template: tuple[str, ...] = field(default_factory=tuple)
+    shell: str | None = None
+    inputs: dict[str, str] = field(default_factory=dict)
+    outputs: dict[str, str] = field(default_factory=dict)
+    params: dict[str, str] = field(default_factory=dict)
+    estimated_duration_s: float = 600.0
+    throughput_gb_per_min: float | None = None
+    max_shards: int = 1
+    notes: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "impl_id", _slug_id(self.impl_id))
+        if not str(self.tool or "").strip():
+            raise ValueError("StageImplementation.tool must be non-empty")
+        if not str(self.container_image or "").strip():
+            raise ValueError(f"Implementation {self.impl_id!r} requires a non-empty container_image.")
+        mode = str(self.accelerator_mode or "cpu").strip().lower()
+        if mode not in VALID_ACCELERATOR_MODES:
+            raise ValueError(f"accelerator_mode must be one of {VALID_ACCELERATOR_MODES}; got {self.accelerator_mode!r}")
+        object.__setattr__(self, "accelerator_mode", mode)
+        object.__setattr__(self, "command_template", tuple(str(x) for x in self.command_template))
+        if self.shell is not None:
+            cleaned = textwrap.dedent(str(self.shell)).strip()
+            object.__setattr__(self, "shell", cleaned or None)
+        object.__setattr__(self, "inputs", {str(k): str(v) for k, v in (self.inputs or {}).items()})
+        object.__setattr__(self, "outputs", {str(k): str(v) for k, v in (self.outputs or {}).items()})
+        object.__setattr__(self, "params", {str(k): str(v) for k, v in (self.params or {}).items()})
+        if isinstance(self.estimated_duration_s, bool) or float(self.estimated_duration_s) <= 0:
+            raise ValueError(f"estimated_duration_s must be positive; got {self.estimated_duration_s!r}")
+        object.__setattr__(self, "estimated_duration_s", float(self.estimated_duration_s))
+        if self.throughput_gb_per_min is not None:
+            if isinstance(self.throughput_gb_per_min, bool) or float(self.throughput_gb_per_min) <= 0:
+                raise ValueError("throughput_gb_per_min must be positive when set")
+            object.__setattr__(self, "throughput_gb_per_min", float(self.throughput_gb_per_min))
+        if type(self.max_shards) is not int or self.max_shards < 1:
+            raise ValueError(f"max_shards must be >= 1; got {self.max_shards!r}")
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "impl_id": self.impl_id,
+            "tool": self.tool,
+            "container_image": self.container_image,
+            "resources": self.resources.to_dict(),
+            "accelerator_mode": self.accelerator_mode,
+            "canonical": self.canonical,
+            "output_semantics": self.output_semantics,
+            "postprocess_notes": self.postprocess_notes,
+            "command_template": list(self.command_template),
+            "shell": self.shell,
+            "inputs": dict(self.inputs),
+            "outputs": dict(self.outputs),
+            "params": dict(self.params),
+            "estimated_duration_s": self.estimated_duration_s,
+            "max_shards": self.max_shards,
+            "notes": self.notes,
+        }
+        if self.throughput_gb_per_min is not None:
+            out["throughput_gb_per_min"] = self.throughput_gb_per_min
+        return out
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, Any]) -> StageImplementation:
+        res_raw = payload.get("resources")
+        resources = ResourceProfile.from_dict(res_raw) if isinstance(res_raw, Mapping) else ResourceProfile()
+        return cls(
+            impl_id=str(payload["impl_id"]),
+            tool=str(payload["tool"]),
+            container_image=str(payload["container_image"]),
+            resources=resources,
+            accelerator_mode=str(payload.get("accelerator_mode") or "cpu"),
+            canonical=bool(payload.get("canonical", True)),
+            output_semantics=str(payload.get("output_semantics") or ""),
+            postprocess_notes=str(payload.get("postprocess_notes") or ""),
+            command_template=tuple(payload.get("command_template") or ()),
+            shell=payload.get("shell"),
+            inputs=dict(payload.get("inputs") or {}),
+            outputs=dict(payload.get("outputs") or {}),
+            params=dict(payload.get("params") or {}),
+            estimated_duration_s=float(payload.get("estimated_duration_s") or 600.0),
+            throughput_gb_per_min=payload.get("throughput_gb_per_min"),
+            max_shards=int(payload.get("max_shards") or 1),
+            notes=str(payload.get("notes") or ""),
+        )
+
+
 @dataclass(frozen=True)
 class StageSpec:
     """One self-contained containerized stage node in a :class:`WorkflowSpec` DAG."""
@@ -404,6 +530,9 @@ class StageSpec:
     file_lists: dict[str, tuple[str, ...]] = field(default_factory=dict)
     retries: int = 0
     notes: str = ""
+    implementations: tuple[StageImplementation, ...] = field(default_factory=tuple)
+    acceleration_policy: str = "auto"
+    selected_implementation: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "stage_id", _slug_id(self.stage_id))
@@ -434,6 +563,51 @@ class StageSpec:
             "file_lists",
             {str(k): tuple(str(x) for x in vals) for k, vals in (self.file_lists or {}).items()},
         )
+        impls = tuple(self.implementations or ())
+        if len({impl.impl_id for impl in impls}) != len(impls):
+            raise ValueError(f"{self.stage_id}: duplicate implementation IDs")
+        object.__setattr__(self, "implementations", impls)
+        acc_pol = str(self.acceleration_policy or "auto").strip().lower()
+        if acc_pol not in VALID_ACCELERATION_POLICIES:
+            raise ValueError(
+                f"{self.stage_id}: acceleration_policy must be one of {VALID_ACCELERATION_POLICIES}; got {self.acceleration_policy!r}"
+            )
+        object.__setattr__(self, "acceleration_policy", acc_pol)
+
+    def with_implementation(self, impl: StageImplementation) -> StageSpec:
+        """Return a new StageSpec materialized to ``impl`` while retaining all declared alternatives."""
+        merged_inputs = dict(self.inputs)
+        merged_inputs.update(impl.inputs)
+        merged_outputs = dict(self.outputs)
+        merged_outputs.update(impl.outputs)
+        merged_params = dict(self.params)
+        merged_params.update(impl.params)
+        return replace(
+            self,
+            tool=impl.tool,
+            container_image=impl.container_image,
+            resources=impl.resources,
+            inputs=merged_inputs,
+            outputs=merged_outputs,
+            params=merged_params,
+            command_template=impl.command_template,
+            shell=impl.shell,
+            notes=impl.notes or self.notes,
+            selected_implementation=impl.impl_id,
+        )
+
+    @property
+    def active_implementation(self) -> StageImplementation | None:
+        if not self.implementations:
+            return None
+        if self.selected_implementation:
+            for impl in self.implementations:
+                if impl.impl_id == self.selected_implementation:
+                    return impl
+        for impl in self.implementations:
+            if impl.tool == self.tool and impl.resources.uses_gpu == self.resources.uses_gpu:
+                return impl
+        return self.implementations[0]
 
     @property
     def target_version(self) -> str | None:
@@ -464,6 +638,12 @@ class StageSpec:
             "retries": self.retries,
             "notes": self.notes,
         }
+        if self.implementations:
+            out["implementations"] = [impl.to_dict() for impl in self.implementations]
+        if self.acceleration_policy != "auto":
+            out["acceleration_policy"] = self.acceleration_policy
+        if self.selected_implementation is not None:
+            out["selected_implementation"] = self.selected_implementation
         return out
 
     @classmethod
@@ -474,6 +654,8 @@ class StageSpec:
         resources = ResourceProfile.from_dict(res_raw) if isinstance(res_raw, Mapping) else ResourceProfile()
         raw_fl = payload.get("file_lists")
         fl_map = {str(k): tuple(v) for k, v in raw_fl.items()} if isinstance(raw_fl, Mapping) else {}
+        raw_impls = payload.get("implementations") or ()
+        impls = tuple(StageImplementation.from_dict(item) for item in raw_impls)
         return cls(
             stage_id=str(payload["stage_id"]),
             tool=str(payload["tool"]),
@@ -492,6 +674,9 @@ class StageSpec:
             file_lists=fl_map,
             retries=payload.get("retries", 0),
             notes=str(payload.get("notes") or ""),
+            implementations=impls,
+            acceleration_policy=str(payload.get("acceleration_policy") or "auto"),
+            selected_implementation=payload.get("selected_implementation"),
         )
 
 
@@ -526,6 +711,7 @@ class BackendRuntimeConfig:
     brev_instance: str | None = None
     tool_checks: dict[str, dict[str, Any]] = field(default_factory=dict)
     stage_resources: dict[str, dict[str, Any]] = field(default_factory=dict)
+    stage_acceleration: dict[str, str] = field(default_factory=dict)
     scratch_root: str | None = None
     handoff_root: str | None = None
     shared_cache_stages: tuple[str, ...] = ()
@@ -554,13 +740,20 @@ class BackendRuntimeConfig:
             raise ValueError("max_gpus must be nonnegative")
         if self.max_memory_gb is not None and (type(self.max_memory_gb) is not int or self.max_memory_gb < 1):
             raise ValueError("max_memory_gb must be a positive integer")
-        if not isinstance(self.tool_checks, dict) or not isinstance(self.stage_resources, dict):
-            raise TypeError("tool_checks and stage_resources must be mappings")
+        if not isinstance(self.tool_checks, dict) or not isinstance(self.stage_resources, dict) or not isinstance(self.stage_acceleration, dict):
+            raise TypeError("tool_checks, stage_resources, and stage_acceleration must be mappings")
         for tool, contract in self.tool_checks.items():
             contracts.validate_contract(tool, contract)
         for key, overrides in self.stage_resources.items():
             if not isinstance(overrides, dict) or set(overrides) - {f.name for f in fields(ResourceProfile)}:
                 raise ValueError(f"{key}: invalid stage resource fields")
+        cleaned_accel: dict[str, str] = {}
+        for key, raw_mode in self.stage_acceleration.items():
+            mode = str(raw_mode).strip().lower()
+            if mode not in VALID_ACCELERATION_POLICIES:
+                raise ValueError(f"{key}: invalid stage_acceleration {raw_mode!r}; expected one of {VALID_ACCELERATION_POLICIES}")
+            cleaned_accel[str(key)] = mode
+        object.__setattr__(self, "stage_acceleration", cleaned_accel)
         if self.scratch_root is not None and not Path(self.scratch_root).is_absolute():
             raise ValueError("scratch_root must be an absolute worker filesystem path")
         stages = self.shared_cache_stages
@@ -979,7 +1172,7 @@ class PipelineTemplate:
     scrna_quantifier: str = "simpleaf"
     vdj_caller: str = "cellranger-vdj"
     include_cellsnp_lite: bool = False
-    use_parabricks_gpu_rna: bool | None = None
+    stage_acceleration: dict[str, str] = field(default_factory=dict)
     # Optional convenience defaults if a caller doesn't pass runtime=... at compile time
     backend: str = "slurm"
     use_gpu: bool = False
@@ -1008,6 +1201,7 @@ class PipelineTemplate:
             shared_fs_root=self.shared_fs_root,
             use_gpu=self.use_gpu,
             gpu_model=self.gpu_model,
+            stage_acceleration=dict(self.stage_acceleration),
         )
 
     def compile(
@@ -1036,7 +1230,7 @@ class PipelineTemplate:
             vdj_caller=self.vdj_caller,
             include_cellsnp_lite=self.include_cellsnp_lite,
             mirror=mirror if mirror is not None else rt.mirror,
-            use_parabricks_gpu_rna=self.use_parabricks_gpu_rna,
+            stage_acceleration=self.stage_acceleration or None,
             allow_realign=allow_realign,
         )
 
@@ -1111,6 +1305,46 @@ def _long_read_alignment(assay: AssayInput, stage_id: str, prefix: str, output: 
     )
 
 
+def _build_dual_stage(
+    *,
+    stage_id: str,
+    modality: str | None,
+    gpu_impl: StageImplementation,
+    cpu_impl: StageImplementation,
+    prefer_gpu: bool,
+    policy: str = "auto",
+    depends_on: tuple[str, ...] = (),
+    inputs: Mapping[str, str] | None = None,
+    outputs: Mapping[str, str] | None = None,
+    file_lists: Mapping[str, tuple[str, ...]] | None = None,
+) -> StageSpec:
+    """Build a StageSpec carrying both GPU and CPU implementations with explicit override support."""
+    use_gpu_now = policy == "gpu" or (policy == "auto" and prefer_gpu)
+    chosen = gpu_impl if use_gpu_now else cpu_impl
+    merged_inputs = dict(inputs or {})
+    merged_inputs.update(chosen.inputs)
+    merged_outputs = dict(outputs or {})
+    merged_outputs.update(chosen.outputs)
+    return StageSpec(
+        stage_id=stage_id,
+        tool=chosen.tool,
+        modality=modality,
+        container_image=chosen.container_image,
+        resources=chosen.resources,
+        depends_on=depends_on,
+        inputs=merged_inputs,
+        outputs=merged_outputs,
+        command_template=chosen.command_template,
+        shell=chosen.shell,
+        params=dict(chosen.params),
+        file_lists=dict(file_lists or {}),
+        notes=chosen.notes,
+        implementations=(gpu_impl, cpu_impl),
+        acceleration_policy=policy,
+        selected_implementation=chosen.impl_id,
+    )
+
+
 def compile_manifest_to_workflow(
     manifest: PatientManifest | str | Path,
     *,
@@ -1123,7 +1357,7 @@ def compile_manifest_to_workflow(
     vdj_caller: str = "cellranger-vdj",
     include_cellsnp_lite: bool = False,
     mirror: str | None = None,
-    use_parabricks_gpu_rna: bool | None = None,
+    stage_acceleration: Mapping[str, str] | None = None,
     allow_realign: bool = False,
     resolve_patterns: bool = True,
     lister: Any = None,
@@ -1154,6 +1388,13 @@ def compile_manifest_to_workflow(
     if not isinstance(manifest, PatientManifest):
         manifest = load_patient_manifest(manifest)
     rt = _coerce_runtime(runtime)
+    merged_stage_accel: dict[str, str] = dict(rt.stage_acceleration)
+    if stage_acceleration:
+        for k, v in stage_acceleration.items():
+            mode = str(v).strip().lower()
+            if mode not in VALID_ACCELERATION_POLICIES:
+                raise ValueError(f"Invalid stage_acceleration {v!r} for {k!r}; expected one of {VALID_ACCELERATION_POLICIES}")
+            merged_stage_accel[str(k)] = mode
     run = named_run_metadata(run_name, sample=manifest.patient_id)
     if run:
         output = f"{str(output).rstrip('/')}/{run['run_id']}"
@@ -1274,86 +1515,110 @@ def compile_manifest_to_workflow(
                             else "samtools fastq -T RG -n {tumor_in}"
                         )
                     )
-                    if rt.use_gpu:
-                        stages.append(
-                            StageSpec(
-                                stage_id=aln_stage_id,
-                                tool="parabricks",
-                                modality=mod_key,
-                                container_image=_container_for("parabricks"),
-                                resources=ResourceProfile(
-                                    min_cpu=16,
-                                    min_memory_gb=32,
-                                    min_gpu_memory_gb=16,
-                                    gpu=rt.gpu_model,
-                                    local_nvme_gb=400,
-                                    timeout_seconds=7200,
-                                ),
-                                inputs={"tumor_in": " ".join(tum_src_list), "normal_in": " ".join(norm_src_list), "ref": ref_fa},
-                                file_lists={"tumor_in": tum_src_list, **({"normal_in": norm_src_list} if norm_src_list else {})},
-                                outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
-                                shell=(
-                                    f"{realign_pipe} -1 \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" -2 \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\"\n"
-                                    "pbrun fq2bam --ref {ref} --in-fq \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\" "
-                                    "--bwa-options \"-Y -K 100000000\" --fix-mate --out-bam {tumor_bam}"
-                                ),
-                                notes=f"GPU Parabricks alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG{lane_note}.",
-                            )
-                        )
-                    else:
-                        stages.append(
-                            StageSpec(
-                                stage_id=aln_stage_id,
-                                tool="bwa-mem2",
-                                modality=mod_key,
-                                container_image=_container_for("bwa-mem2"),
-                                resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=28800),
-                                inputs={"tumor_in": " ".join(tum_src_list), "normal_in": " ".join(norm_src_list), "ref": ref_fa},
-                                file_lists={"tumor_in": tum_src_list, **({"normal_in": norm_src_list} if norm_src_list else {})},
-                                outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
-                                shell=(
-                                    f"{realign_pipe} | bwa-mem2 mem -Y -K 100000000 -p -C -t {{map_threads}} {{ref}} - "
-                                    "| samtools sort -l 1 -@ {sort_extra} --write-index -o {tumor_bam} -"
-                                ),
-                                notes=f"Streaming bwa-mem2 alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG (-T RG | -p -C){lane_note}.",
-                            )
-                        )
-                elif rt.use_gpu:
+                    aln_pol = resolve_stage_acceleration_policy(aln_stage_id, merged_stage_accel, tool="parabricks")
+                    gpu_ubam_impl = StageImplementation(
+                        impl_id="parabricks_fq2bam_ubam",
+                        tool="parabricks",
+                        container_image=_container_for("parabricks"),
+                        resources=ResourceProfile(
+                            min_cpu=16,
+                            min_memory_gb=32,
+                            min_gpu_memory_gb=16,
+                            gpu=rt.gpu_model,
+                            local_nvme_gb=400,
+                            timeout_seconds=7200,
+                        ),
+                        accelerator_mode="gpu",
+                        canonical=True,
+                        output_semantics="Canonical BWA-MEM + coordinate sort + markdup BAM parity with bwa-mem2.",
+                        shell=(
+                            f"{realign_pipe} -1 \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" -2 \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\"\n"
+                            "pbrun fq2bam --ref {ref} --in-fq \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\" "
+                            "--bwa-options \"-Y -K 100000000\" --fix-mate --out-bam {tumor_bam}"
+                        ),
+                        estimated_duration_s=420.0,
+                        throughput_gb_per_min=18.0,
+                        notes=f"GPU Parabricks alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG{lane_note}.",
+                    )
+                    cpu_ubam_impl = StageImplementation(
+                        impl_id="bwa_mem2_ubam_cpu",
+                        tool="bwa-mem2",
+                        container_image=_container_for("bwa-mem2"),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=28800),
+                        accelerator_mode="cpu",
+                        canonical=True,
+                        output_semantics="Canonical BWA-MEM alignments; coordinate-sorted via samtools (add markdup if comparing dup-flagged BAMs against fq2bam).",
+                        postprocess_notes="Run samtools markdup if strict duplicate-flag parity with pbrun fq2bam is required.",
+                        shell=(
+                            f"{realign_pipe} | bwa-mem2 mem -Y -K 100000000 -p -C -t {{map_threads}} {{ref}} - "
+                            "| samtools sort -l 1 -@ {sort_extra} --write-index -o {tumor_bam} -"
+                        ),
+                        estimated_duration_s=2400.0,
+                        throughput_gb_per_min=3.5,
+                        notes=f"Streaming bwa-mem2 alignment from {'aligned BAM/CRAM (realign)' if tum.realign else 'Illumina uBAM'} preserving @RG (-T RG | -p -C){lane_note}.",
+                    )
                     stages.append(
-                        StageSpec(
+                        _build_dual_stage(
                             stage_id=aln_stage_id,
-                            tool="parabricks",
                             modality=mod_key,
-                            container_image=_container_for("parabricks"),
-                            resources=ResourceProfile(
-                                min_cpu=16,
-                                min_memory_gb=32,
-                                min_gpu_memory_gb=16,
-                                gpu=rt.gpu_model,
-                                local_nvme_gb=400,
-                                timeout_seconds=7200,
-                            ),
-                            inputs={"tumor_r1": tum_f1_str, "normal_r1": norm_f1_str, "ref": ref_fa},
+                            gpu_impl=gpu_ubam_impl,
+                            cpu_impl=cpu_ubam_impl,
+                            prefer_gpu=rt.use_gpu,
+                            policy=aln_pol,
+                            inputs={"tumor_in": " ".join(tum_src_list), "normal_in": " ".join(norm_src_list), "ref": ref_fa},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
-                            command_template=(
-                                "pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", "{tumor_r1}",
-                                "--bwa-options", "-Y -K 100000000", "--fix-mate", "--out-bam", "{tumor_bam}",
-                            ),
-                            notes=f"GPU-accelerated Illumina alignment + sort + markdup (NVIDIA Clara Parabricks){lane_note}.",
+                            file_lists={"tumor_in": tum_src_list, **({"normal_in": norm_src_list} if norm_src_list else {})},
                         )
                     )
                 else:
+                    aln_pol = resolve_stage_acceleration_policy(aln_stage_id, merged_stage_accel, tool="parabricks")
+                    gpu_fq_impl = StageImplementation(
+                        impl_id="parabricks_fq2bam",
+                        tool="parabricks",
+                        container_image=_container_for("parabricks"),
+                        resources=ResourceProfile(
+                            min_cpu=16,
+                            min_memory_gb=32,
+                            min_gpu_memory_gb=16,
+                            gpu=rt.gpu_model,
+                            local_nvme_gb=400,
+                            timeout_seconds=7200,
+                        ),
+                        accelerator_mode="gpu",
+                        canonical=True,
+                        output_semantics="Canonical BWA-MEM + coordinate sort + markdup BAM parity with bwa-mem2.",
+                        command_template=(
+                            "pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", "{tumor_r1}",
+                            "--bwa-options", "-Y -K 100000000", "--fix-mate", "--out-bam", "{tumor_bam}",
+                        ),
+                        estimated_duration_s=360.0,
+                        throughput_gb_per_min=20.0,
+                        notes=f"GPU-accelerated Illumina alignment + sort + markdup (NVIDIA Clara Parabricks){lane_note}.",
+                    )
+                    cpu_fq_impl = StageImplementation(
+                        impl_id="bwa_mem2_cpu",
+                        tool="bwa-mem2",
+                        container_image=_container_for("bwa-mem2"),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=28800),
+                        accelerator_mode="cpu",
+                        canonical=True,
+                        output_semantics="Canonical BWA-MEM alignments; add coordinate sort + markdup for strict BAM parity with pbrun fq2bam.",
+                        postprocess_notes="Pipe through samtools sort + markdup for identical BAM flags vs pbrun fq2bam.",
+                        command_template=("bwa-mem2", "mem", "-Y", "-K", "100000000", "-t", "{cpus}", "{ref}", "{tumor_r1}"),
+                        estimated_duration_s=2400.0,
+                        throughput_gb_per_min=3.5,
+                        notes=f"Battle-tested short-read DNA alignment (bwa-mem2){lane_note}.",
+                    )
                     stages.append(
-                        StageSpec(
+                        _build_dual_stage(
                             stage_id=aln_stage_id,
-                            tool="bwa-mem2",
                             modality=mod_key,
-                            container_image=_container_for("bwa-mem2"),
-                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=28800),
+                            gpu_impl=gpu_fq_impl,
+                            cpu_impl=cpu_fq_impl,
+                            prefer_gpu=rt.use_gpu,
+                            policy=aln_pol,
                             inputs={"tumor_r1": tum_f1_str, "normal_r1": norm_f1_str, "ref": ref_fa},
                             outputs={"tumor_bam": f"{mod_slug}/tumor.markdup.bam", "normal_bam": f"{mod_slug}/normal.markdup.bam"},
-                            command_template=("bwa-mem2", "mem", "-Y", "-K", "100000000", "-t", "{cpus}", "{ref}", "{tumor_r1}"),
-                            notes=f"Battle-tested short-read DNA alignment (bwa-mem2){lane_note}.",
                         )
                     )
 
@@ -1361,42 +1626,22 @@ def compile_manifest_to_workflow(
             tum_bam_ref = f"{mod_slug}/tumor.markdup.bam" if aln_stage_id else (tum.bam or "")
             norm_bam_ref = (f"{mod_slug}/normal.markdup.bam" if (aln_stage_id and norm) else (norm.bam if norm else "")) or ""
 
-            # Somatic SNVs/indels: GPU DeepSomatic if GPU enabled, else multicore C++ Strelka2
-            # (or DeepSomatic tumor-only if no matched normal; opt-in chrom-scattered Mutect2 via use_mutect2_cpu=True)
+            # Somatic SNVs/indels: GPU DeepSomatic vs multicore C++ Strelka2 (or CPU DeepSomatic tumor-only;
+            # opt-in chrom-scattered Mutect2 via use_mutect2_cpu=True) with explicit per-stage GPU/CPU override.
             snv_id = f"snv_{mod_slug}"
-            if rt.use_gpu or (not use_mutect2_cpu and not norm):
-                ds_base = "WES" if tum.assay_type == "wes" else "WGS"
-                ds_model = ds_base if norm else f"{ds_base}_TUMOR_ONLY"
-                ds_cmd: tuple[str, ...] = (
-                    "run_deepsomatic",
-                    f"--model_type={ds_model}",
-                    "--ref={ref}",
-                    "--reads_tumor={tumor_bam}",
-                    *(("--reads_normal={normal_bam}",) if norm else ()),
-                    "--output_vcf={somatic_vcf}",
-                    "--num_shards={cpus}",
-                )
-                stages.append(
-                    StageSpec(
-                        stage_id=snv_id,
-                        tool="deepsomatic",
-                        modality=mod_key,
-                        container_image=_container_for("deepsomatic"),
-                        resources=ResourceProfile(
-                            min_cpu=12,
-                            min_memory_gb=32,
-                            min_gpu_memory_gb=16 if rt.use_gpu else None,
-                            gpu=rt.gpu_model if rt.use_gpu else None,
-                            timeout_seconds=7200 if rt.use_gpu else 28800,
-                        ),
-                        depends_on=aln_deps,
-                        inputs={"tumor_bam": tum_bam_ref, **({"normal_bam": norm_bam_ref} if norm else {}), "ref": ref_fa},
-                        outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
-                        command_template=ds_cmd,
-                        notes=f"{'GPU' if rt.use_gpu else 'CPU'} DeepSomatic ({ds_model}) somatic SNV/indel calling.",
-                    )
-                )
-            elif use_mutect2_cpu:
+            snv_pol = resolve_stage_acceleration_policy(snv_id, merged_stage_accel, tool="deepsomatic")
+            ds_base = "WES" if tum.assay_type == "wes" else "WGS"
+            ds_model = ds_base if norm else f"{ds_base}_TUMOR_ONLY"
+            ds_cmd: tuple[str, ...] = (
+                "run_deepsomatic",
+                f"--model_type={ds_model}",
+                "--ref={ref}",
+                "--reads_tumor={tumor_bam}",
+                *(("--reads_normal={normal_bam}",) if norm else ()),
+                "--output_vcf={somatic_vcf}",
+                "--num_shards={cpus}",
+            )
+            if use_mutect2_cpu and norm and snv_pol != "gpu" and not rt.use_gpu:
                 stages.append(
                     StageSpec(
                         stage_id=snv_id,
@@ -1413,20 +1658,66 @@ def compile_manifest_to_workflow(
                             "gatk", "Mutect2", "-R", "{ref}", "-I", "{tumor_bam}", "-L", "{chromosome}",
                             "-O", "{somatic_vcf}",
                         ),
+                        acceleration_policy=snv_pol,
                         notes="Opt-in chromosome-scattered GATK Mutect2 avoiding single-threaded WGS CPU bottlenecks.",
                     )
                 )
             else:
-                exome_flag = " --exome" if tum.assay_type == "wes" else ""
-                stages.append(
-                    StageSpec(
-                        stage_id=snv_id,
+                gpu_snv_impl = StageImplementation(
+                    impl_id="deepsomatic_gpu",
+                    tool="deepsomatic",
+                    container_image=_container_for("deepsomatic"),
+                    resources=ResourceProfile(
+                        min_cpu=12,
+                        min_memory_gb=32,
+                        min_gpu_memory_gb=16,
+                        gpu=rt.gpu_model,
+                        timeout_seconds=7200,
+                    ),
+                    accelerator_mode="gpu",
+                    canonical=True,
+                    output_semantics="DeepSomatic probabilistic QUAL/GQ/VAF somatic calls (single-sample FORMAT without normal AD).",
+                    postprocess_notes=(
+                        "If compared or merged with CPU Strelka2 calls, normalize QUAL/GQ/SomaticEVS and tier counts via "
+                        "magnetar.consensus; recount paired normal depth before feeding PURPLE."
+                    ),
+                    outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
+                    command_template=ds_cmd,
+                    estimated_duration_s=600.0 if tum.assay_type == "wgs" else 180.0,
+                    max_shards=6 if tum.assay_type == "wgs" else 2,
+                    notes=f"GPU DeepSomatic ({ds_model}) somatic SNV/indel calling.",
+                )
+                if not norm:
+                    cpu_snv_impl = StageImplementation(
+                        impl_id="deepsomatic_cpu",
+                        tool="deepsomatic",
+                        container_image=_container_for("deepsomatic"),
+                        resources=ResourceProfile(min_cpu=12, min_memory_gb=32, timeout_seconds=28800),
+                        accelerator_mode="cpu",
+                        canonical=True,
+                        output_semantics="Canonical DeepSomatic tumor-only somatic calls (identical model & scores to GPU DeepSomatic).",
+                        outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
+                        command_template=ds_cmd,
+                        estimated_duration_s=3600.0 if tum.assay_type == "wgs" else 900.0,
+                        max_shards=6 if tum.assay_type == "wgs" else 2,
+                        notes=f"CPU DeepSomatic ({ds_model}) somatic SNV/indel calling.",
+                    )
+                else:
+                    exome_flag = " --exome" if tum.assay_type == "wes" else ""
+                    cpu_snv_impl = StageImplementation(
+                        impl_id="strelka2_cpu",
                         tool="strelka2",
-                        modality=mod_key,
                         container_image=_container_for("strelka2"),
                         resources=ResourceProfile(min_cpu=16, min_memory_gb=16, timeout_seconds=10800),
-                        depends_on=aln_deps,
-                        inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                        accelerator_mode="cpu",
+                        canonical=False,
+                        output_semantics=(
+                            "Strelka2 paired tumor/normal QSS/TQSS/SomaticEVS scores (distinct scoring model from DeepSomatic GPU)."
+                        ),
+                        postprocess_notes=(
+                            "Normalize SomaticEVS/QSS/tier-1/2 allele depths via magnetar.consensus when reconciling against "
+                            "DeepSomatic GPU outputs; do not treat raw Strelka2 SomaticEVS as equivalent to DeepSomatic QUAL."
+                        ),
                         outputs={"somatic_vcf": f"{mod_slug}/strelka2.somatic.vcf.gz"},
                         shell=(
                             f"configureStrelkaSomaticWorkflow.py --tumorBam {{tumor_bam}} --normalBam {{normal_bam}} "
@@ -1437,7 +1728,20 @@ def compile_manifest_to_workflow(
                             "\"$MAGNETAR_SCRATCH_DIR/strelka2/results/variants/somatic.indels.vcf.gz\"\n"
                             "tabix -p vcf {somatic_vcf}"
                         ),
+                        estimated_duration_s=1500.0 if tum.assay_type == "wgs" else 360.0,
+                        max_shards=1,
                         notes="Multicore C++ Illumina Strelka2 paired somatic SNV/indel calling (zero-Java CPU default).",
+                    )
+                stages.append(
+                    _build_dual_stage(
+                        stage_id=snv_id,
+                        modality=mod_key,
+                        gpu_impl=gpu_snv_impl,
+                        cpu_impl=cpu_snv_impl,
+                        prefer_gpu=rt.use_gpu,
+                        policy=snv_pol,
+                        depends_on=aln_deps,
+                        inputs={"tumor_bam": tum_bam_ref, **({"normal_bam": norm_bam_ref} if norm else {}), "ref": ref_fa},
                     )
                 )
             snv_stage_ids.append(snv_id)
@@ -1596,7 +1900,8 @@ def compile_manifest_to_workflow(
                     aln_deps = (*aln_deps, normal_id)
             elif need_align:
                 aln_stage_id = f"align_{mod_slug}"
-                gpu_vram_req = 24 if (rt.use_gpu and rt.gpu_model and any(g in rt.gpu_model.upper() for g in ("L4", "A100", "H100", "L40"))) else (16 if rt.use_gpu else None)
+                lr_aln_pol = resolve_stage_acceleration_policy(aln_stage_id, merged_stage_accel, tool="minimap2")
+                gpu_vram_req = 24 if (rt.gpu_model and any(g in rt.gpu_model.upper() for g in ("L4", "A100", "H100", "L40", "G4"))) else 16
                 pb_mm_cmd: tuple[str, ...] = (
                     "pbrun",
                     "minimap2",
@@ -1611,33 +1916,57 @@ def compile_manifest_to_workflow(
                     "--max-queue-reads",
                     "100000",
                     "--gpusort",
-                    *(("--gpuwrite", "--gpuwrite-deflate-algo", "1") if (gpu_vram_req or 0) >= 24 else ()),
+                    *(("--gpuwrite", "--gpuwrite-deflate-algo", "1") if gpu_vram_req >= 24 else ()),
                     "--out-bam",
                     "{tumor_bam}",
                 )
+                gpu_lr_impl = StageImplementation(
+                    impl_id="parabricks_minimap2",
+                    tool="parabricks",
+                    container_image=_container_for("parabricks"),
+                    resources=ResourceProfile(
+                        min_cpu=24,
+                        min_memory_gb=48,
+                        min_gpu_memory_gb=gpu_vram_req,
+                        gpu=rt.gpu_model,
+                        local_nvme_gb=300,
+                        timeout_seconds=14400,
+                    ),
+                    accelerator_mode="gpu",
+                    canonical=True,
+                    output_semantics="Canonical minimap2 long-read coordinate-sorted BAM; cs:Z: tag not emitted natively by pbrun minimap2.",
+                    postprocess_notes="Run bam-add-cs from --eqx CIGAR + ref.fa if downstream Exacto requires cs:Z: tags.",
+                    command_template=pb_mm_cmd,
+                    estimated_duration_s=480.0,
+                    throughput_gb_per_min=16.0,
+                    notes="Long-read alignment using Parabricks GPU minimap2 (--gpusort, bounded --max-queue-reads 100000).",
+                )
+                cpu_lr_impl = StageImplementation(
+                    impl_id="minimap2_cpu",
+                    tool="minimap2",
+                    container_image=_container_for("minimap2"),
+                    resources=ResourceProfile(min_cpu=16, min_memory_gb=24, timeout_seconds=14400),
+                    accelerator_mode="cpu",
+                    canonical=True,
+                    output_semantics="Canonical minimap2 long-read alignment with MD and =/X CIGAR.",
+                    command_template=(
+                        "minimap2", "-Y", "--MD", "--eqx", "--secondary=no", "-r", "500,500", "-z", "400,50",
+                        "-K", "1G", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}",
+                    ),
+                    estimated_duration_s=1200.0,
+                    throughput_gb_per_min=6.5,
+                    notes=f"Long-read alignment using minimap2 -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}.",
+                )
                 stages.append(
-                    StageSpec(
+                    _build_dual_stage(
                         stage_id=aln_stage_id,
-                        tool="parabricks" if rt.use_gpu else "minimap2",
                         modality=mod_key,
-                        container_image=_container_for("parabricks" if rt.use_gpu else "minimap2"),
-                        resources=ResourceProfile(
-                            min_cpu=24 if rt.use_gpu else 16,
-                            min_memory_gb=48 if rt.use_gpu else 24,
-                            min_gpu_memory_gb=gpu_vram_req,
-                            gpu=rt.gpu_model if rt.use_gpu else None,
-                            local_nvme_gb=300 if rt.use_gpu else None,
-                            timeout_seconds=14400,
-                        ),
+                        gpu_impl=gpu_lr_impl,
+                        cpu_impl=cpu_lr_impl,
+                        prefer_gpu=rt.use_gpu,
+                        policy=lr_aln_pol,
                         inputs={"tumor_fq": tum.fastq_1 or "", "normal_fq": (norm.fastq_1 if norm else "") or "", "ref": ref_fa},
                         outputs={"tumor_bam": f"{mod_slug}/tumor.longread.bam", "normal_bam": f"{mod_slug}/normal.longread.bam"},
-                        command_template=pb_mm_cmd if rt.use_gpu else (
-                            "minimap2", "-Y", "--MD", "--eqx", "--secondary=no", "-r", "500,500", "-z", "400,50",
-                            "-K", "1G", "-ax", mm_preset, "-t", "{cpus}", "{ref}", "{tumor_fq}",
-                        ),
-                        notes=(
-                            f"Long-read alignment using {'Parabricks GPU minimap2 (--gpusort, bounded --max-queue-reads 100000)' if rt.use_gpu else f'minimap2 -Y --MD --eqx --secondary=no -r 500,500 -z 400,50 -K 1G -ax {mm_preset}'}."
-                        ),
                     )
                 )
                 aln_deps = (aln_stage_id,)
@@ -1664,49 +1993,90 @@ def compile_manifest_to_workflow(
 
             # Long-read somatic SNVs: ClairS for ONT, DeepSomatic (PACBIO) for PacBio HiFi
             snv_id = f"snv_{mod_slug}"
+            lr_snv_pol = resolve_stage_acceleration_policy(snv_id, merged_stage_accel, tool="clairs" if tum.platform == "ont" else "deepsomatic")
             if tum.platform == "ont":
+                clairs_cmd = ("run_clairs", "-T", "{tumor_bam}", "-N", "{normal_bam}", "-R", "{ref}")
                 stages.append(
-                    StageSpec(
+                    _build_dual_stage(
                         stage_id=snv_id,
-                        tool="clairs",
                         modality=mod_key,
-                        container_image=_container_for("clairs"),
-                        resources=ResourceProfile(
-                            min_cpu=16,
-                            min_memory_gb=32,
-                            min_gpu_memory_gb=16 if rt.use_gpu else None,
-                            gpu=rt.gpu_model if rt.use_gpu else None,
-                            timeout_seconds=14400 if rt.use_gpu else 43200,
+                        gpu_impl=StageImplementation(
+                            impl_id="clairs_ont_gpu",
+                            tool="clairs",
+                            container_image=_container_for("clairs"),
+                            resources=ResourceProfile(
+                                min_cpu=16, min_memory_gb=32, min_gpu_memory_gb=16, gpu=rt.gpu_model, timeout_seconds=14400,
+                            ),
+                            accelerator_mode="gpu",
+                            canonical=True,
+                            output_semantics="Canonical ClairS ONT somatic model; identical call semantics to CPU ClairS.",
+                            command_template=clairs_cmd,
+                            estimated_duration_s=900.0,
+                            max_shards=4,
+                            notes="ONT somatic SNV/indel calling (EPI2ME production standard, GPU).",
                         ),
+                        cpu_impl=StageImplementation(
+                            impl_id="clairs_ont_cpu",
+                            tool="clairs",
+                            container_image=_container_for("clairs"),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=43200),
+                            accelerator_mode="cpu",
+                            canonical=True,
+                            output_semantics="Canonical ClairS ONT somatic model on CPU (identical output semantics, higher latency).",
+                            command_template=clairs_cmd,
+                            estimated_duration_s=4800.0,
+                            max_shards=4,
+                            notes="ONT somatic SNV/indel calling (EPI2ME production standard, CPU).",
+                        ),
+                        prefer_gpu=rt.use_gpu,
+                        policy=lr_snv_pol,
                         depends_on=aln_deps,
                         inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
                         outputs={"somatic_vcf": f"{mod_slug}/clairs.somatic.vcf.gz"},
-                        command_template=("run_clairs", "-T", "{tumor_bam}", "-N", "{normal_bam}", "-R", "{ref}"),
-                        notes="ONT somatic SNV/indel calling (EPI2ME production standard).",
                     )
                 )
             else:
+                pb_ds_cmd = (
+                    "run_deepsomatic", "--model_type=PACBIO", "--ref={ref}",
+                    "--reads_tumor={tumor_bam}", "--reads_normal={normal_bam}", "--output_vcf={somatic_vcf}",
+                )
                 stages.append(
-                    StageSpec(
+                    _build_dual_stage(
                         stage_id=snv_id,
-                        tool="deepsomatic",
                         modality=mod_key,
-                        container_image=_container_for("deepsomatic"),
-                        resources=ResourceProfile(
-                            min_cpu=16,
-                            min_memory_gb=32,
-                            min_gpu_memory_gb=16 if rt.use_gpu else None,
-                            gpu=rt.gpu_model if rt.use_gpu else None,
-                            timeout_seconds=7200 if rt.use_gpu else 43200,
+                        gpu_impl=StageImplementation(
+                            impl_id="deepsomatic_pacbio_gpu",
+                            tool="deepsomatic",
+                            container_image=_container_for("deepsomatic"),
+                            resources=ResourceProfile(
+                                min_cpu=16, min_memory_gb=32, min_gpu_memory_gb=16, gpu=rt.gpu_model, timeout_seconds=7200,
+                            ),
+                            accelerator_mode="gpu",
+                            canonical=True,
+                            output_semantics="Canonical DeepSomatic PACBIO model; identical call semantics to CPU DeepSomatic.",
+                            command_template=pb_ds_cmd,
+                            estimated_duration_s=720.0,
+                            max_shards=6,
+                            notes="PacBio HiFi DeepSomatic somatic SNV/indel calling (GPU).",
                         ),
+                        cpu_impl=StageImplementation(
+                            impl_id="deepsomatic_pacbio_cpu",
+                            tool="deepsomatic",
+                            container_image=_container_for("deepsomatic"),
+                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=43200),
+                            accelerator_mode="cpu",
+                            canonical=True,
+                            output_semantics="Canonical DeepSomatic PACBIO model on CPU (identical call semantics, higher latency).",
+                            command_template=pb_ds_cmd,
+                            estimated_duration_s=7200.0,
+                            max_shards=6,
+                            notes="PacBio HiFi DeepSomatic somatic SNV/indel calling (CPU).",
+                        ),
+                        prefer_gpu=rt.use_gpu,
+                        policy=lr_snv_pol,
                         depends_on=aln_deps,
                         inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
                         outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
-                        command_template=(
-                            "run_deepsomatic", "--model_type=PACBIO", "--ref={ref}",
-                            "--reads_tumor={tumor_bam}", "--reads_normal={normal_bam}", "--output_vcf={somatic_vcf}",
-                        ),
-                        notes="PacBio HiFi DeepSomatic somatic SNV/indel calling.",
                     )
                 )
             snv_stage_ids.append(snv_id)
@@ -1813,88 +2183,99 @@ def compile_manifest_to_workflow(
                 star_id = f"star_{mod_slug}"
                 rna_r1_in = ",".join(rna.all_fastq_1)
                 rna_r2_in = ",".join(rna.all_fastq_2)
-                use_gpu_rna = rt.use_gpu if use_parabricks_gpu_rna is None else bool(use_parabricks_gpu_rna and rt.use_gpu)
-                if use_gpu_rna:
-                    star_idx_ref = manifest.star_index or f"reference/{manifest.genome_build}_star_index"
-                    rna_fq_args = (
-                        ("--in-fq", "{rna_r1}", "{rna_r2}")
-                        if rna_r2_in
-                        else ("--in-se-fq", "{rna_r1}")
+                rna_pol = resolve_stage_acceleration_policy(star_id, merged_stage_accel, tool="star")
+                star_idx_ref = manifest.star_index or f"reference/{manifest.genome_build}_star_index"
+                rna_fq_args = (
+                    ("--in-fq", "{rna_r1}", "{rna_r2}")
+                    if rna_r2_in
+                    else ("--in-se-fq", "{rna_r1}")
+                )
+                gpu_rna_impl = StageImplementation(
+                    impl_id="parabricks_rna_fq2bam",
+                    tool="parabricks",
+                    container_image=_container_for("parabricks"),
+                    resources=ResourceProfile(
+                        min_cpu=16,
+                        min_memory_gb=36,
+                        min_gpu_memory_gb=24,
+                        gpu=rt.gpu_model,
+                        local_nvme_gb=250,
+                        timeout_seconds=3600,
+                    ),
+                    accelerator_mode="gpu",
+                    canonical=True,
+                    output_semantics="Canonical 2-pass STAR spliced + WithinBAM_SoftClip chimeric BAM parity for Arriba.",
+                    inputs={
+                        "rna_r1": rna_r1_in,
+                        **({"rna_r2": rna_r2_in} if rna_r2_in else {}),
+                        "ref": ref_fa,
+                        "gtf": gtf,
+                        "star_index": star_idx_ref,
+                    },
+                    params={"rna_out_dir": f"{mod_slug}/rna_fq2bam"},
+                    command_template=(
+                        "pbrun", "rna_fq2bam",
+                        *rna_fq_args,
+                        "--ref", "{ref}",
+                        "--genome-lib-dir", "{star_index}",
+                        "--output-dir", "{rna_out_dir}",
+                        "--out-bam", "{rna_bam}",
+                        "--two-pass-mode", "Basic",
+                        "--min-chim-segment", "12",
+                        "--min-chim-overhang", "10",
+                        "--max-chim-multimap", "50",
+                        "--out-chim-type", "WithinBAM_SoftClip",
+                        "--gpusort",
+                        "--gpuwrite",
+                    ),
+                    estimated_duration_s=300.0,
+                    throughput_gb_per_min=15.0,
+                    notes="GPU-accelerated Parabricks rna_fq2bam (2-pass CUDA STAR + Arriba-compatible chimeric reads + GPU sort/write).",
+                )
+                cpu_rna_impl = StageImplementation(
+                    impl_id="star_2pass_cpu",
+                    tool="star",
+                    container_image=_container_for("star"),
+                    resources=ResourceProfile(min_cpu=16, min_memory_gb=36, local_nvme_gb=250, timeout_seconds=7200),
+                    accelerator_mode="cpu",
+                    canonical=True,
+                    output_semantics="Canonical 2-pass STAR spliced + WithinBAM SoftClip chimeric BAM for Arriba.",
+                    inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "gtf": gtf},
+                    command_template=(
+                        "STAR", "--runThreadN", "{cpus}", "--twopassMode", "Basic",
+                        "--chimSegmentMin", "12",
+                        "--chimOutType", "WithinBAM", "SoftClip",
+                        "--chimJunctionOverhangMin", "10",
+                        "--chimScoreDropMax", "30",
+                        "--chimScoreJunctionNonGTAG", "0",
+                        "--chimScoreSeparation", "1",
+                        "--chimSegmentReadGapMax", "3",
+                        "--chimMultimapNmax", "50",
+                        "--peOverlapNbasesMin", "10",
+                        "--alignSplicedMateMapLminOverLmate", "0.5",
+                        "--alignSJstitchMismatchNmax", "5", "-1", "5", "5",
+                        "--alignIntronMax", "1000000",
+                        "--alignMatesGapMax", "1000000",
+                        "--outFilterMismatchNmax", "999",
+                        "--outFilterMismatchNoverLmax", "0.1",
+                        "--outFilterMultimapNmax", "50",
+                        "--outSAMattributes", "NH", "HI", "AS", "nM", "NM", "MD", "jM", "jI", "ch",
+                    ),
+                    estimated_duration_s=1500.0,
+                    throughput_gb_per_min=3.0,
+                    notes="2-pass chimeric STAR alignment tuned for Arriba fusions, cryptic/mutant splicing, hypermutated melanoma, HERVs, and viral isoforms.",
+                )
+                stages.append(
+                    _build_dual_stage(
+                        stage_id=star_id,
+                        modality=rna.modality_key,
+                        gpu_impl=gpu_rna_impl,
+                        cpu_impl=cpu_rna_impl,
+                        prefer_gpu=rt.use_gpu,
+                        policy=rna_pol,
+                        outputs={"rna_bam": rna_bam_ref},
                     )
-                    stages.append(
-                        StageSpec(
-                            stage_id=star_id,
-                            tool="parabricks",
-                            modality=rna.modality_key,
-                            container_image=_container_for("parabricks"),
-                            resources=ResourceProfile(
-                                min_cpu=16,
-                                min_memory_gb=36,
-                                min_gpu_memory_gb=24,
-                                gpu=rt.gpu_model,
-                                local_nvme_gb=250,
-                                timeout_seconds=3600,
-                            ),
-                            inputs={
-                                "rna_r1": rna_r1_in,
-                                **({"rna_r2": rna_r2_in} if rna_r2_in else {}),
-                                "ref": ref_fa,
-                                "gtf": gtf,
-                                "star_index": star_idx_ref,
-                            },
-                            outputs={"rna_bam": rna_bam_ref},
-                            params={"rna_out_dir": f"{mod_slug}/rna_fq2bam"},
-                            command_template=(
-                                "pbrun", "rna_fq2bam",
-                                *rna_fq_args,
-                                "--ref", "{ref}",
-                                "--genome-lib-dir", "{star_index}",
-                                "--output-dir", "{rna_out_dir}",
-                                "--out-bam", "{rna_bam}",
-                                "--two-pass-mode", "Basic",
-                                "--min-chim-segment", "12",
-                                "--min-chim-overhang", "10",
-                                "--max-chim-multimap", "50",
-                                "--out-chim-type", "WithinBAM_SoftClip",
-                                "--gpusort",
-                                "--gpuwrite",
-                            ),
-                            notes="GPU-accelerated Parabricks rna_fq2bam (2-pass CUDA STAR + Arriba-compatible chimeric reads + GPU sort/write).",
-                        )
-                    )
-                else:
-                    stages.append(
-                        StageSpec(
-                            stage_id=star_id,
-                            tool="star",
-                            modality=rna.modality_key,
-                            container_image=_container_for("star"),
-                            resources=ResourceProfile(min_cpu=16, min_memory_gb=36, local_nvme_gb=250, timeout_seconds=7200),
-                            inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "gtf": gtf},
-                            outputs={"rna_bam": rna_bam_ref},
-                            command_template=(
-                                "STAR", "--runThreadN", "{cpus}", "--twopassMode", "Basic",
-                                "--chimSegmentMin", "12",
-                                "--chimOutType", "WithinBAM", "SoftClip",
-                                "--chimJunctionOverhangMin", "10",
-                                "--chimScoreDropMax", "30",
-                                "--chimScoreJunctionNonGTAG", "0",
-                                "--chimScoreSeparation", "1",
-                                "--chimSegmentReadGapMax", "3",
-                                "--chimMultimapNmax", "50",
-                                "--peOverlapNbasesMin", "10",
-                                "--alignSplicedMateMapLminOverLmate", "0.5",
-                                "--alignSJstitchMismatchNmax", "5", "-1", "5", "5",
-                                "--alignIntronMax", "1000000",
-                                "--alignMatesGapMax", "1000000",
-                                "--outFilterMismatchNmax", "999",
-                                "--outFilterMismatchNoverLmax", "0.1",
-                                "--outFilterMultimapNmax", "50",
-                                "--outSAMattributes", "NH", "HI", "AS", "nM", "NM", "MD", "jM", "jI", "ch",
-                            ),
-                            notes="2-pass chimeric STAR alignment tuned for Arriba fusions, cryptic/mutant splicing, hypermutated melanoma, HERVs, and viral isoforms.",
-                        )
-                    )
+                )
             preferred_sv = next((sid for sid in sv_stage_ids if "severus" in sid or "minisv" in sid), sv_stage_ids[0] if sv_stage_ids else None)
             arriba_deps = tuple(d for d in (star_id, preferred_sv) if d)
             arriba_id = f"arriba_{mod_slug}"
@@ -2512,6 +2893,7 @@ Launch with runplz:
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os

@@ -25,6 +25,7 @@ from dataclasses import replace
 from typing import Any
 
 from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, run_vaxrank
+from .cloud import GcpSite
 from .compare import benchmark_against_truth, compare_pipeline_runs
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
 from .doctor import run_doctor
@@ -45,7 +46,9 @@ from .purity import (
     select_purity_for_dna_ccf,
 )
 from .registry import PRESETS, TOOL_CONTAINER_IMAGES, VALID_BACKENDS, list_presets, list_tools, tool_target
+from .report import build_run_report, render_run_report_html, render_run_report_markdown, write_run_report
 from .runner import run_pipeline
+from .scheduler import SchedulerPolicy, detect_host_hardware, plan_autonomous_schedule
 from .sleuth import run_holistic_sleuth
 from .smoke import run_smoke_validation
 from .version import __version__
@@ -340,10 +343,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--worker-lifetime-seconds", type=int, help="Require a provider-enforced GCP VM lifetime.")
     p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
     p_wf_build.add_argument(
-        "--gpu-rna",
-        action=argparse.BooleanOptionalAction,
+        "--force-gpu",
+        action="append",
         default=None,
-        help="Use Parabricks GPU rna_fq2bam (CUDA STAR) for short-read RNA when --gpu is enabled (default: enabled with --gpu; pass --no-gpu-rna for CPU STAR).",
+        metavar="STAGE",
+        help="Force a specific stage ID or glob pattern (e.g. star_*, align_*) to its GPU implementation (repeatable).",
+    )
+    p_wf_build.add_argument(
+        "--force-cpu",
+        action="append",
+        default=None,
+        metavar="STAGE",
+        help="Force a specific stage ID or glob pattern (e.g. star_*, snv_*) to its CPU implementation (repeatable).",
     )
     p_wf_build.add_argument("--gpu-model", default=None, help="Request a specific GPU model. Otherwise, the profile and backend determine placement.")
     p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
@@ -440,6 +451,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--label", default="called", help="Label for this benchmark run.")
     p_bm.add_argument("--output-md", default=None, help="Optional path to write Markdown benchmark summary.")
     p_bm.add_argument("--json", dest="output_json", action="store_true")
+
+    # schedule (autonomous hardware-aware machine + CPU/GPU tool + <1hr sharding planner)
+    p_sched = sub.add_parser(
+        "schedule",
+        help="Plan machines, sharding, and canonical CPU/GPU tool choices for a manifest under latency and budget constraints.",
+    )
+    p_sched.add_argument("manifest", help="Patient manifest YAML/JSON file.")
+    p_sched.add_argument("--output", "-o", default="./magnetar_out", help="Output root URI/directory for compiled workflow.")
+    p_sched.add_argument("--target-minutes", type=float, default=60.0, help="Target end-to-end wall-clock minutes (default: 60).")
+    p_sched.add_argument("--max-machines", type=int, default=12, help="Maximum concurrent worker machines allowed (default: 12).")
+    p_sched.add_argument("--budget-usd", type=float, default=200.0, help="Budget ceiling in USD (default: 200).")
+    p_sched.add_argument("--gcp-project", default=None, help="Optional GCP project ID to plan against live GCE catalog.")
+    p_sched.add_argument("--gcp-zone", default="us-east1-b", help="Primary GCE zone when --gcp-project is set.")
+    p_sched.add_argument("--gcp-subnet", default="default", help="VPC subnet when --gcp-project is set.")
+    p_sched.add_argument("--local-host", action="store_true", help="Auto-probe and schedule against the current local machine.")
+    p_sched.add_argument("--force-gpu", action="append", default=None, metavar="STAGE", help="Force stage ID/glob to GPU (repeatable).")
+    p_sched.add_argument("--force-cpu", action="append", default=None, metavar="STAGE", help="Force stage ID/glob to CPU (repeatable).")
+    p_sched.add_argument("--out-dir", default=None, help="Optional directory to write schedule_plan.json and decisions.jsonl.")
+    p_sched.add_argument("--json", dest="output_json", action="store_true", help="Emit machine-readable schedule plan JSON.")
+
+    # report (comprehensive end-of-run report covering machines, tool choices, timings, and data processed)
+    p_rep = sub.add_parser(
+        "report",
+        help="Generate an end-of-run execution report (machines, tool choices, timings, and data processed).",
+    )
+    p_rep.add_argument("run_dir", help="Run directory containing workflow_spec.json, events.jsonl, and decisions.jsonl.")
+    p_rep.add_argument("--format", dest="report_format", choices=("md", "json", "html", "all"), default="md", help="Report format (default: md).")
+    p_rep.add_argument("--out-dir", default=None, help="Directory to write run_report.{json,md,html} (required for --format all, optional otherwise).")
+    p_rep.add_argument("--target-minutes", type=float, default=60.0, help="Target wall-clock SLA in minutes (default: 60).")
+    p_rep.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON report.")
 
     # smoke-test (offline zero-cloud-spend validation harness for streaming, sharding, barriers & fallback)
     p_smoke = sub.add_parser(
@@ -808,6 +849,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         for err in pre_rep.errors:
                             print(f"magnetar preflight ERROR [{err.code}]: {err.message}", file=sys.stderr)
                         return 2
+                stage_accel_overrides: dict[str, str] = {}
+                for pat in args.force_gpu or ():
+                    stage_accel_overrides[str(pat)] = "gpu"
+                for pat in args.force_cpu or ():
+                    stage_accel_overrides[str(pat)] = "cpu"
                 wf_spec = compile_manifest_to_workflow(
                     manifest,
                     output=str(Path(args.output).expanduser().resolve()),
@@ -818,7 +864,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     vdj_caller=args.vdj_caller,
                     mirror="" if args.preflight or args.submit else args.mirror,
                     resolve_patterns=not (args.preflight or args.submit),
-                    use_parabricks_gpu_rna=args.gpu_rna,
+                    stage_acceleration=stage_accel_overrides or None,
                     allow_realign=bool(args.allow_realign),
                 )
                 if args.preflight or args.submit:
@@ -1027,6 +1073,98 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(bm.to_dict(), indent=2))
         else:
             print(bm.render_markdown())
+        return 0
+
+    if args.command == "schedule":
+        try:
+            manifest = load_patient_manifest(args.manifest)
+            accel_map: dict[str, str] = {}
+            for pat in args.force_gpu or ():
+                accel_map[str(pat)] = "gpu"
+            for pat in args.force_cpu or ():
+                accel_map[str(pat)] = "cpu"
+            wf = compile_manifest_to_workflow(
+                manifest,
+                output=args.output,
+                runtime=BackendRuntimeConfig(
+                    backend="gcp" if args.gcp_project else ("local" if args.local_host else "slurm"),
+                    use_gpu=not args.local_host,
+                    gcp_project=args.gcp_project,
+                    gcp_zone=args.gcp_zone if args.gcp_project else None,
+                    stage_acceleration=accel_map,
+                ),
+                resolve_patterns=False,
+            )
+            sites = ()
+            if args.gcp_project:
+                region = "-".join(str(args.gcp_zone).split("-")[:2])
+                sites = (GcpSite(project=args.gcp_project, region=region, zones=(args.gcp_zone,), subnet=args.gcp_subnet),)
+            host_hw = detect_host_hardware() if args.local_host else None
+            policy = SchedulerPolicy(
+                target_wall_clock_s=float(args.target_minutes) * 60.0,
+                max_concurrent_machines=int(args.max_machines),
+                budget_limit_usd=float(args.budget_usd),
+                sites=sites,
+                host_hardware=host_hw,
+                stage_acceleration=accel_map,
+            )
+            plan = plan_autonomous_schedule(wf, policy)
+            if args.out_dir:
+                plan.write_artifacts(args.out_dir)
+            payload = plan.to_dict()
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"magnetar schedule: error: {exc}", file=sys.stderr)
+            return 2
+        if args.output_json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        else:
+            s = payload["summary"]
+            print(
+                f"Magnetar Autonomous Schedule ({plan.run_id}): "
+                f"est={s['estimated_wall_clock_s'] / 60.0:.1f}m / {s['target_wall_clock_s'] / 60.0:.0f}m target "
+                f"({'MET' if s['meets_target_wall_clock'] else 'EXCEEDED'}), "
+                f"peak={s['peak_concurrent_machines']} machines, "
+                f"cost=${s['estimated_total_usd']:.2f} / ${s['budget_limit_usd']:.2f} budget"
+            )
+            for dec in plan.stage_decisions:
+                gpu_lbl = f"{dec.gpu_count}x{dec.gpu}" if dec.gpu else "CPU"
+                print(
+                    f"  W{dec.wave_index} {dec.stage_id:<26s} {dec.selected_tool:<14s} "
+                    f"[{dec.accelerator_mode}/{dec.acceleration_policy}] "
+                    f"{dec.machine_count}x {dec.machine_type} ({gpu_lbl}) "
+                    f"~{dec.estimated_duration_s / 60.0:.1f}m ${dec.estimated_cost_usd:.2f}"
+                )
+            if plan.normalization_actions:
+                print("Normalization / comparability notes:")
+                for n in plan.normalization_actions:
+                    print(f"  - {n.stage_id} ({n.selected_tool}): {n.postprocess_notes}")
+        return 0
+
+    if args.command == "report":
+        try:
+            target_s = float(args.target_minutes) * 60.0
+            if args.report_format == "all" or args.out_dir:
+                written = write_run_report(
+                    args.run_dir,
+                    output_dir=args.out_dir or args.run_dir,
+                    target_wall_clock_s=target_s,
+                )
+                if args.output_json:
+                    print(json.dumps({k: str(v) for k, v in written.items()}, indent=2, sort_keys=True))
+                else:
+                    for k, p in written.items():
+                        print(f"  {k:<8s}: {p}")
+            else:
+                rep = build_run_report(args.run_dir, target_wall_clock_s=target_s)
+                if args.output_json or args.report_format == "json":
+                    print(json.dumps(rep, indent=2, sort_keys=True))
+                elif args.report_format == "html":
+                    print(render_run_report_html(rep))
+                else:
+                    print(render_run_report_markdown(rep))
+        except (OSError, ValueError, TypeError) as exc:
+            print(f"magnetar report: error: {exc}", file=sys.stderr)
+            return 2
         return 0
 
     if args.command == "smoke-test":

@@ -248,7 +248,6 @@ def test_multimodal_compiled_workflow_audit(use_gpu):
         _igi_multimodal_manifest(),
         runtime=BackendRuntimeConfig(use_gpu=use_gpu),
         include_hifiasm_minisv=True,
-        use_parabricks_gpu_rna=use_gpu,
         resolve_patterns=False,
     )
     report = audit_workflow_stages(wf)

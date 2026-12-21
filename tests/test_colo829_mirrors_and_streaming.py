@@ -237,7 +237,6 @@ def test_colo829_manifest_mirrors_multilane_and_variable_cohort_template(tmp_pat
         backend="slurm",
         use_gpu=True,
         gpu_model="A100",
-        use_parabricks_gpu_rna=True,
     )
     wf_colo = template.compile(loaded, output="/shared/COLO829", mirror="r2")
     wf_clin = template.compile(multisite, output="/shared/IGI_CLIN_042")
