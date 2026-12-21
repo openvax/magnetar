@@ -2783,12 +2783,49 @@ def ensure_reference_fasta(genome_build: str, custom_fasta: str | None, work: Pa
     return fa
 
 
+def _reconcile_gtf_contigs(gtf_path: Path, ref_fai: Path | None) -> Path:
+    """Remap GenBank scaffold accessions (e.g. GL000008.2) to UCSC names in ref_fa.fai when needed."""
+    if ref_fai is None or not ref_fai.is_file():
+        return gtf_path
+    ref_contigs = {{line.split("\\t", 1)[0] for line in ref_fai.read_text(encoding="utf-8").splitlines() if line.strip()}}
+    scaffold_re = re.compile(r"^(?:chr[0-9XYM]+_|chrUn_)([A-Z]{{2,4}}\\d+)v(\\d+)(?:_random|_decoy)?$")
+    gb_to_ucsc = {{}}
+    for contig in ref_contigs:
+        m = scaffold_re.match(contig)
+        if m:
+            gb_to_ucsc[f"{{m.group(1)}}.{{m.group(2)}}"] = contig
+    needs_remap = False
+    with open(gtf_path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.startswith("#"):
+                continue
+            chrom = line.split("\\t", 1)[0]
+            if chrom not in ref_contigs and chrom in gb_to_ucsc:
+                needs_remap = True
+                break
+    if not needs_remap:
+        return gtf_path
+    reconciled = gtf_path.with_suffix(".reconciled.gtf")
+    with open(gtf_path, encoding="utf-8") as src_fh, open(reconciled, "w", encoding="utf-8") as dst_fh:
+        for line in src_fh:
+            if line.startswith("#"):
+                dst_fh.write(line)
+                continue
+            chrom, sep, rest = line.partition("\\t")
+            if sep and chrom not in ref_contigs and chrom in gb_to_ucsc:
+                dst_fh.write(f"{{gb_to_ucsc[chrom]}}\\t{{rest}}")
+            else:
+                dst_fh.write(line)
+    return reconciled
+
+
 def ensure_annotation_gtf(
     genome_build: str,
     custom_gtf: str | None,
     work: Path,
     *,
     is_human: bool = True,
+    ref_fa: Path | None = None,
 ) -> Path | None:
     if custom_gtf:
         gtf_path = fetch_local(custom_gtf, work)
@@ -2807,8 +2844,9 @@ def ensure_annotation_gtf(
         if not plain.exists() or plain.stat().st_size == 0:
             with gzip.open(gtf_path, "rb") as src_fh, open(plain, "wb") as dst_fh:
                 shutil.copyfileobj(src_fh, dst_fh)
-        return plain
-    return gtf_path
+        gtf_path = plain
+    ref_fai = Path(str(ref_fa) + ".fai") if ref_fa is not None else None
+    return _reconcile_gtf_contigs(gtf_path, ref_fai)
 
 
 def ensure_hmf_resources(work: Path, genome_build: str, sections: tuple[str, ...]) -> Path:
