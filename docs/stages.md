@@ -85,6 +85,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `pbfusion` | 0.5.1 | `ajslee/pbfusion:0.5.1` | Same |
 | `piscem` | — | `ubuntu:22.04` | Same |
 | `purple` | 4.0.2 | `quay.io/biocontainers/hmftools-purple:4.0.2--hdfd78af_0` | Same |
+| `pyclone_vi` | 0.1.6 | `quay.io/biocontainers/pyclone-vi:0.1.6--pyhdfd78af_0` | — |
 | `salmon` | 1.10.3 | `ajslee/salmon:1.10.3` | — |
 | `samtools` | 1.18 | `ajslee/samtools:1.18` | — |
 | `savana` | 1.3.8 | `ajslee/savana:1.3.8` | — |

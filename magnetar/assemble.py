@@ -400,7 +400,8 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         elif name_l.endswith("_segments.txt") or ("cn_segments" in name_l and name_l.endswith((".tsv", ".txt"))):
             found["cn_segments"].append(path)
         elif (
-            (any(tok in name_l for tok in ("facets", "purple.cnv.somatic", "pyclone", "purecn")) and name_l.endswith((".tsv", ".csv")))
+            (any(tok in name_l for tok in ("facets", "purple.cnv.somatic", "purecn")) and name_l.endswith((".tsv", ".csv")))
+            or ("pyclone" in name_l and "input" not in name_l and name_l.endswith((".tsv", ".csv")))
             or name_l.endswith((".clonality.json", ".clonality.tsv"))
             or (("clonality_input" in name_l or "clonality-input" in name_l) and name_l.endswith((".json", ".tsv", ".csv")))
         ):
