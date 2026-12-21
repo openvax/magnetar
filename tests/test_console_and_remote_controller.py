@@ -470,6 +470,11 @@ def test_remote_controller_spec_command_startup_and_safety_guards(tmp_path: Path
 
     script = build_remote_controller_startup_script(spec)
     assert "set -euo pipefail" in script
+    assert 'ssh-keygen -q -t rsa -b 2048 -N "" -f "$HOME/.ssh/google_compute_engine"' in script
+    assert "gcloud compute os-login ssh-keys add" in script
+    assert "--project=openvax-prod" in script
+    assert "--ttl=21600s" in script
+    assert script.index("os-login ssh-keys add") < script.index(spec.workflow_command)
     assert "magnetar\" status \"$RUN_DIR\" --serve --host 127.0.0.1 --port \"$CONSOLE_PORT\"" in script
     assert "--publish-uri gs://openvax-runs/console/colo829" in script
     assert "export PULL_PARABRICKS=1" in script

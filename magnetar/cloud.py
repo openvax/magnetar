@@ -725,6 +725,7 @@ def build_remote_controller_startup_script(
     )
     project_q = shlex.quote(spec.project)
     zone_q = shlex.quote(spec.zone)
+    ssh_key_ttl_s = max(21600, spec.max_run_duration_seconds + 3600)
     publish_flag = f" --publish-uri {shlex.quote(spec.gcs_console_uri)}" if spec.gcs_console_uri else ""
     env_exports = "\n".join(
         f"export {key}={shlex.quote(str(val))}" for key, val in sorted(spec.env.items())
@@ -791,6 +792,23 @@ for _i in $(seq 1 30); do
 done
 apt-get update -qq
 apt-get install -y -q git python3-venv curl rsync openssh-client
+
+# Pre-generate and register the GCE SSH key once so concurrent Wave 1 workers
+# never race ssh-keygen or OS Login importSshPublicKey on a fresh controller VM.
+mkdir -p "$HOME/.ssh"
+chmod 700 "$HOME/.ssh"
+if [[ ! -f "$HOME/.ssh/google_compute_engine" ]]; then
+  ssh-keygen -q -t rsa -b 2048 -N "" -f "$HOME/.ssh/google_compute_engine"
+fi
+for _attempt in 1 2 3; do
+  if gcloud compute os-login ssh-keys add \
+    --project={project_q} \
+    --key-file="$HOME/.ssh/google_compute_engine.pub" \
+    --ttl={ssh_key_ttl_s}s >/dev/null 2>&1; then
+    break
+  fi
+  sleep 2
+done || true
 
 if [[ ! -d "$SRC_DIR/.git" ]]; then
   if ! git clone --depth 1 --branch {repo_ref_q} {repo_url_q} "$SRC_DIR" 2>/dev/null; then
