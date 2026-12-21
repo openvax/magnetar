@@ -566,6 +566,30 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     assert "--h100-provisioning flex_start" in payload["startup_script"]
     assert "--internal-ssh" in payload["startup_script"]
     assert "rsync openssh-client" in payload["startup_script"]
+
+    # Verify gcp_sites_for_stage propagates internal_ssh -> iap_tunnel=False on both home and remote sites.
+    from types import SimpleNamespace
+
+    from examples.colo829 import benchmark as colo_benchmark
+
+    sites_internal = colo_benchmark.gcp_sites_for_stage(
+        "somatic_shard_00",
+        SimpleNamespace(
+            project="openvax-prod",
+            zone="us-east1-b",
+            subnet="private-us-east1",
+            h100_subnet="private-us-central1",
+            pipeline_profile="fast",
+            internal_ssh=True,
+        ),
+    )
+    assert len(sites_internal) == 2
+    assert all(site.iap_tunnel is False for site in sites_internal)
+    sites_default = colo_benchmark.gcp_sites_for_stage(
+        "normal",
+        SimpleNamespace(project="openvax-prod", zone="us-east1-b", subnet="private-us-east1"),
+    )
+    assert all(site.iap_tunnel is True for site in sites_default)
     assert "google-crc32c==1.9.1" in payload["startup_script"]
     assert "--serve --host 127.0.0.1 --port \"$CONSOLE_PORT\"" in payload["startup_script"]
     subprocess.run(["bash", "-n", str(tmp_path / "colo829-ctrl-test.startup.sh")], check=True)
