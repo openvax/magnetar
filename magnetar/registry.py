@@ -253,6 +253,15 @@ class ToolSpec:
     summary: str = ""
     upstream_url: str = ""
 
+    @property
+    def operating_mode(self) -> str:
+        """Canonical operating mode: 'cpu_only', 'optional_gpu', or 'required_gpu'."""
+        if self.runtime_profile == "gpu":
+            return "required_gpu"
+        if self.runtime_profile == "gpu_optional":
+            return "optional_gpu"
+        return "cpu_only"
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 

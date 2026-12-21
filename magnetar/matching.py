@@ -6,6 +6,7 @@ import math
 from dataclasses import dataclass
 
 from .locality import Flow, Locality, Route, Site
+from .requirements import get_tool_requirement
 
 
 @dataclass(frozen=True)
@@ -574,7 +575,7 @@ def _hardware(request, row, model: _OfferingDevice | None, lifetime, *, params=N
         return "insufficient or unverified local NVMe"
     uses_accel = getattr(request, "uses_accelerator", request.uses_gpu)
     if not uses_accel:
-        return "GPU bundled with CPU placement" if row.get("gpu_bundled") else None
+        return "GPU bundled with CPU placement" if (row.get("gpu_bundled") or row.get("gpu")) else None
     if not model:
         return "accelerator support unverified" if getattr(request, "uses_accelerator_spec", False) else "GPU support unverified"
     label, count, vram = model.name, model.count, model.memory_gb
@@ -627,6 +628,9 @@ def match_workflow(spec, catalogs, *, home, stages=None):
     report = {}
     for stage in spec.stages:
         key, request = stage.stage_id, stage.resources
+        tool_req = get_tool_requirement(stage.tool)
+        override_reason = stage.params.get("allow_gpu_override_reason")
+        uses_accel = getattr(request, "uses_accelerator", request.uses_gpu)
         policy, flows = _policy(home, workers, stages.get(key, {}))
         shape = stage.params.get("shape")
         region = stage.params.get("compute_region")
@@ -645,6 +649,12 @@ def match_workflow(spec, catalogs, *, home, stages=None):
                     row = offers.get((machine, zone))
                     if status != "observed" or not row:
                         excluded.append({**base, "reason": "catalog " + (status if status != "observed" else "unlisted")})
+                        continue
+                    if tool_req.operating_mode == "cpu_only" and uses_accel and not override_reason:
+                        excluded.append({**base, "reason": "CPU-only tool refused GPU worker placement"})
+                        continue
+                    if tool_req.operating_mode == "required_gpu" and not uses_accel:
+                        excluded.append({**base, "reason": "required-GPU tool lacks GPU resource request"})
                         continue
                     if shape and machine != shape:
                         excluded.append({**base, "reason": "outside declared stage shape"})
@@ -732,6 +742,10 @@ def match_workflow(spec, catalogs, *, home, stages=None):
             "matches": [candidate for _, candidate in eligible], "excluded": excluded,
             "required_disk_gb": request.min_disk_gb, "quota": "unchecked", "capacity": "unreserved",
             "shape": shape, "compute_region": region,
+            "operating_mode": tool_req.operating_mode,
+            "reservation_scope": tool_req.effective_reservation_scope,
+            "memory_headroom_fraction": tool_req.effective_memory_headroom_fraction,
+            "measured": tool_req.measured,
         }
     return report
 
