@@ -165,9 +165,19 @@ def test_multisite_clonal_sharing_drivers_and_immune_escape(tmp_path):
         {"primary": primary, "liver_met": liver_met, "relapse": relapse},
         annotated_cancer_type="SKCM",
     )
-    assert summary["truncal_count"] == 2
-    assert summary["private_count"] == 2
-    assert any(d["gene"] == "BRAF" and d["clonality"] == "truncal" and d["hotspot"] == "BRAF p.V600E" for d in summary["drivers_detected"])
+    assert summary["shared_all_sites_count"] == 2
+    assert summary["single_site_only_count"] == 2
+    assert summary["clonal_inference_performed"] is False
+    assert summary["evidence_scope"] == "vcf_call_overlap_only"
+    assert "truncal_count" not in summary
+    assert any(
+        d["gene"] == "BRAF"
+        and d["detection_sharing"] == "shared_all_sites"
+        and d["clonality"] == "unassessed"
+        and d["clonal_inference"] == "not_inferred_vcf_presence_only"
+        and d["hotspot"] == "BRAF p.V600E"
+        for d in summary["drivers_detected"]
+    )
     assert summary["sharing_assessed"]
     assert any(f.code == "SITE_CALL_OVERLAP" for f in findings)
     assert any(f.code == "EXPECTED_DRIVERS_PRESENT" and "BRAF" in f.summary for f in findings)
@@ -461,9 +471,16 @@ def test_sleuth_requires_multiple_sites_with_calls_for_overlap(tmp_path):
         summary = report.multisite_clonality
         assert summary["total_unique_mutations"] == 1
         assert not summary["sharing_assessed"]
-        for key in ("truncal_count", "branch_count", "private_count", "truncal_fraction"):
+        assert summary["clonal_inference_performed"] is False
+        for key in (
+            "shared_all_sites_count",
+            "shared_subset_sites_count",
+            "single_site_only_count",
+            "shared_all_sites_fraction",
+        ):
             assert summary[key] is None
-        assert summary["drivers_detected"][0]["clonality"] == "detected"
+        assert summary["drivers_detected"][0]["detection_sharing"] == "detected"
+        assert summary["drivers_detected"][0]["clonality"] == "unassessed"
         md = report.render_markdown()
         assert "Cross-site sharing was not assessed" in md
         assert "BRAF" in md and "truncal" not in md.lower()

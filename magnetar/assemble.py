@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
+from .longitudinal import CrossPatientError
 from .purity import (
     PurityEstimate,
     PurityEvidenceRecord,
@@ -183,6 +184,60 @@ def _prefer_t1k_genotype_files(paths: list[Path]) -> list[Path]:
     ]
 
 
+def _prefer_json_over_sibling_table(paths: list[Path]) -> list[Path]:
+    """Prefer ``<stem>.json`` over sibling ``<stem>.tsv`` / ``<stem>.csv`` in the same directory."""
+    json_stems = {(p.parent, p.stem.lower()) for p in paths if p.suffix.lower() == ".json"}
+    return [
+        p
+        for p in paths
+        if p.suffix.lower() == ".json" or (p.parent, p.stem.lower()) not in json_stems
+    ]
+
+
+def _extract_patient_ids_from_structured_file(path: Path) -> set[str]:
+    """Inspect a clonality or longitudinal observations JSON/TSV file for declared patient_id values."""
+    ids: set[str] = set()
+    if not path.is_file():
+        return ids
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ids
+        if isinstance(payload, dict):
+            top_pid = str(payload.get("patient_id") or "").strip()
+            if top_pid:
+                ids.add(top_pid)
+            for list_key in ("observations", "records"):
+                items = payload.get(list_key)
+                if isinstance(items, list):
+                    for item in items:
+                        if isinstance(item, dict):
+                            pid = str(item.get("patient_id") or "").strip()
+                            if pid:
+                                ids.add(pid)
+        elif isinstance(payload, list):
+            for item in payload:
+                if isinstance(item, dict):
+                    pid = str(item.get("patient_id") or "").strip()
+                    if pid:
+                        ids.add(pid)
+    elif suffix in (".tsv", ".csv"):
+        delim = "," if suffix == ".csv" else "\t"
+        try:
+            with open(path, encoding="utf-8") as fh:
+                reader = csv.DictReader(fh, delimiter=delim)
+                if reader.fieldnames and "patient_id" in reader.fieldnames:
+                    for row in reader:
+                        pid = str(row.get("patient_id") or "").strip()
+                        if pid:
+                            ids.add(pid)
+        except OSError:
+            return ids
+    return ids
+
+
 @dataclass(frozen=True)
 class AssembledVaxrankInputs:
     """Canonical Vaxrank-ready inputs assembled from ``magnetar`` outputs."""
@@ -198,8 +253,12 @@ class AssembledVaxrankInputs:
     fusions_path: str | None = None
     fusions_paths: tuple[str, ...] = field(default_factory=tuple)
     clonality_input_path: str | None = None
+    clonality_input_paths: tuple[str, ...] = field(default_factory=tuple)
+    longitudinal_observations_path: str | None = None
+    longitudinal_observations_paths: tuple[str, ...] = field(default_factory=tuple)
     cn_segments_path: str | None = None
     purity_evidence_path: str | None = None
+    purity_evidence_paths: tuple[str, ...] = field(default_factory=tuple)
     tumor_purity: float | None = None
     cancer_type: str | None = None
     mhc_alleles_path: str | None = None
@@ -220,6 +279,9 @@ class AssembledVaxrankInputs:
             "mhc_alleles": list(self.mhc_alleles),
             "vcf_paths": list(self.vcf_paths),
             "fusions_paths": list(self.fusions_paths),
+            "clonality_input_paths": list(self.clonality_input_paths),
+            "longitudinal_observations_paths": list(self.longitudinal_observations_paths),
+            "purity_evidence_paths": list(self.purity_evidence_paths),
             "recommended_vaxrank_flags": list(self.recommended_vaxrank_flags),
             "warnings": list(self.warnings),
         }
@@ -238,6 +300,7 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         "rna_bam": [],
         "fusions": [],
         "clonality": [],
+        "longitudinal_observations": [],
         "cn_segments": [],
         "purity_evidence": [],
         "lilac": [],
@@ -328,9 +391,18 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
             or (("purity_evidence" in name_l or "purity-evidence" in name_l) and name_l.endswith(".json"))
         ):
             found["purity_evidence"].append(path)
+        elif (
+            ("longitudinal_observations" in name_l or "longitudinal-observations" in name_l)
+            and name_l.endswith((".json", ".tsv", ".csv"))
+        ):
+            found["longitudinal_observations"].append(path)
         elif name_l.endswith("_segments.txt") or ("cn_segments" in name_l and name_l.endswith((".tsv", ".txt"))):
             found["cn_segments"].append(path)
-        elif any(tok in name_l for tok in ("facets", "purple.cnv.somatic")) and name_l.endswith((".tsv", ".csv")):
+        elif (
+            (any(tok in name_l for tok in ("facets", "purple.cnv.somatic", "pyclone", "purecn")) and name_l.endswith((".tsv", ".csv")))
+            or name_l.endswith((".clonality.json", ".clonality.tsv"))
+            or (("clonality_input" in name_l or "clonality-input" in name_l) and name_l.endswith((".json", ".tsv", ".csv")))
+        ):
             found["clonality"].append(path)
         elif name_l.endswith((".cramino.txt", ".cramino.tsv")):
             found["qc"].append(path)
@@ -354,6 +426,7 @@ def assemble_vaxrank_inputs(
     output_dir: str | Path,
     *,
     sample: str = "patient",
+    patient_id: str | None = None,
     cloud_output_uri: str | None = None,
     tumor_purity: float | None = None,
     purity_aliquot_id: str | None = None,
@@ -583,15 +656,52 @@ def assemble_vaxrank_inputs(
     fusions_paths = tuple(fusions_list)
     fusions_path = fusions_paths[0] if fusions_paths else None
 
-    clonality_path = str(discovered["clonality"][0]) if discovered["clonality"] else (
-        existing_inputs.existing_clonality_input if existing_inputs is not None else None
-    )
+    clonality_candidates = _prefer_json_over_sibling_table(list(discovered["clonality"]))
+    clonality_list: list[str] = []
+    seen_clonality: set[str] = set()
+    for cp in clonality_candidates:
+        cp_s = str(cp)
+        if cp_s not in seen_clonality:
+            seen_clonality.add(cp_s)
+            clonality_list.append(cp_s)
+    if existing_inputs is not None and existing_inputs.existing_clonality_input:
+        ext_clon = str(existing_inputs.existing_clonality_input)
+        if ext_clon not in seen_clonality:
+            seen_clonality.add(ext_clon)
+            clonality_list.append(ext_clon)
+    clonality_paths = tuple(clonality_list)
+    clonality_path = clonality_paths[0] if clonality_paths else None
+
+    longitudinal_candidates = _prefer_json_over_sibling_table(list(discovered["longitudinal_observations"]))
+    longitudinal_paths = tuple(str(p) for p in longitudinal_candidates)
+    longitudinal_path = longitudinal_paths[0] if longitudinal_paths else None
+
+    # Enforce strict patient identity consistency across all clonality & longitudinal inputs.
+    expected_patient_id = str(patient_id).strip() if patient_id is not None and str(patient_id).strip() else None
+    observed_patient_ids: set[str] = set()
+    if expected_patient_id is not None:
+        observed_patient_ids.add(expected_patient_id)
+    for structured_path_str in (*clonality_paths, *longitudinal_paths):
+        sp = Path(structured_path_str)
+        pids = _extract_patient_ids_from_structured_file(sp)
+        for pid in pids:
+            if expected_patient_id is not None and pid != expected_patient_id:
+                raise CrossPatientError(
+                    f"Input {sp.name} declares patient_id={pid!r}, expected {expected_patient_id!r}"
+                )
+            observed_patient_ids.add(pid)
+    if len(observed_patient_ids) > 1:
+        raise CrossPatientError(
+            f"Refusing cross-patient inputs in {root}: found conflicting patient_id values {sorted(observed_patient_ids)}"
+        )
+
     cn_segments_path = str(discovered["cn_segments"][0]) if discovered["cn_segments"] else (
         existing_inputs.existing_cn_segments if existing_inputs is not None else None
     )
     mhc_baf_path = str(discovered["mhc_baf"][0]) if discovered["mhc_baf"] else None
 
     purity_evidence_path: str | None = None
+    purity_evidence_paths_list: list[str] = []
     purity_selection = None
     resolved_purity = effective_purity_arg
 
@@ -604,8 +714,9 @@ def assemble_vaxrank_inputs(
     if purity_sources:
         json_records = [p for p in purity_sources if p.name.lower().endswith(".json")]
         purple_tsvs = [p for p in purity_sources if p.name.lower().endswith(".purple.purity.tsv")]
+        loaded_json_recs: list[tuple[Path, PurityEvidenceRecord]] = []
         merged_estimates: list[PurityEstimate] = []
-        seen_eids: set[str] = set()
+        seen_eids: set[tuple[str, str]] = set()
         record_specimen_id = sample
 
         # Avoid double-reading a previously merged top-level purity_evidence.json alongside raw inputs
@@ -616,13 +727,29 @@ def assemble_vaxrank_inputs(
         for jpath in use_jsons:
             try:
                 loaded_rec = load_purity_evidence_record(jpath)
+                loaded_json_recs.append((jpath, loaded_rec))
                 record_specimen_id = loaded_rec.specimen_id or record_specimen_id
                 for est in loaded_rec.estimates:
-                    if est.estimate_id not in seen_eids:
-                        seen_eids.add(est.estimate_id)
+                    if est.specimen.patient_id:
+                        if expected_patient_id is not None and est.specimen.patient_id != expected_patient_id:
+                            raise CrossPatientError(
+                                f"Purity estimate {est.estimate_id!r} in {jpath.name} declares "
+                                f"patient_id={est.specimen.patient_id!r}, expected {expected_patient_id!r}"
+                            )
+                        observed_patient_ids.add(est.specimen.patient_id)
+                    ekey = (est.specimen.specimen_id, est.estimate_id)
+                    if ekey not in seen_eids:
+                        seen_eids.add(ekey)
                         merged_estimates.append(est)
+            except CrossPatientError:
+                raise
             except (OSError, ValueError, TypeError) as exc:
                 warnings_list.append(f"Could not parse purity evidence record {jpath.name}: {exc}")
+
+        if len(observed_patient_ids) > 1:
+            raise CrossPatientError(
+                f"Refusing cross-patient purity/clonality inputs in {root}: {sorted(observed_patient_ids)}"
+            )
 
         for ptsv in purple_tsvs:
             try:
@@ -630,42 +757,61 @@ def assemble_vaxrank_inputs(
                     ptsv,
                     specimen=SpecimenIdentity(specimen_id=record_specimen_id, aliquot_id=effective_aliquot_id),
                 )
-                if est.estimate_id not in seen_eids:
-                    seen_eids.add(est.estimate_id)
+                ekey = (est.specimen.specimen_id, est.estimate_id)
+                if ekey not in seen_eids:
+                    seen_eids.add(ekey)
                     merged_estimates.append(est)
             except (OSError, ValueError) as exc:
                 warnings_list.append(f"Could not parse PURPLE purity table {ptsv.name}: {exc}")
 
-        purity_record: PurityEvidenceRecord | None = None
-        if merged_estimates:
-            # Harmonize specimen_id across multi-source merged estimates when needed
-            normalized_ests = tuple(
-                replace(e, specimen=replace(e.specimen, specimen_id=record_specimen_id))
-                if e.specimen.specimen_id != record_specimen_id
-                else e
-                for e in merged_estimates
-            )
-            detected_conflicts = detect_purity_conflicts(normalized_ests)
-            purity_record = PurityEvidenceRecord(
-                specimen_id=record_specimen_id,
-                estimates=normalized_ests,
-                conflicts=detected_conflicts,
-            )
-            if len(use_jsons) == 1 and not purple_tsvs:
-                purity_evidence_path = str(use_jsons[0])
-            else:
-                saved = save_purity_evidence_record(purity_record, top_merged)
-                purity_evidence_path = str(saved)
+        distinct_specimens = {e.specimen.specimen_id for e in merged_estimates}
+        distinct_timepoints = {
+            e.specimen.collection_timepoint
+            for e in merged_estimates
+            if e.specimen.collection_timepoint is not None
+        }
+        multi_specimen_or_visit = len(distinct_specimens) > 1 or len(distinct_timepoints) > 1
 
-        if purity_record is not None:
-            purity_selection = select_purity_for_dna_ccf(
-                purity_record,
-                target_aliquot_id=effective_aliquot_id,
-                allow_rna_proxy=effective_allow_rna_proxy,
+        if multi_specimen_or_visit:
+            # Never pool or average purity across distinct specimens or visits!
+            purity_evidence_paths_list = [str(p) for p, _ in loaded_json_recs]
+            purity_evidence_path = purity_evidence_paths_list[0] if purity_evidence_paths_list else None
+            warnings_list.append(
+                f"Preserved {len(distinct_specimens)} specimen-scoped purity record(s) across "
+                f"{max(1, len(distinct_timepoints))} visit(s) without cross-visit averaging."
             )
-            if resolved_purity is None and purity_selection.selected_purity is not None:
-                resolved_purity = purity_selection.selected_purity
-            warnings_list.extend(purity_selection.warnings)
+        else:
+            purity_record: PurityEvidenceRecord | None = None
+            if merged_estimates:
+                # Harmonize specimen_id across multi-source merged estimates for a single specimen
+                normalized_ests = tuple(
+                    replace(e, specimen=replace(e.specimen, specimen_id=record_specimen_id))
+                    if e.specimen.specimen_id != record_specimen_id
+                    else e
+                    for e in merged_estimates
+                )
+                detected_conflicts = detect_purity_conflicts(normalized_ests)
+                purity_record = PurityEvidenceRecord(
+                    specimen_id=record_specimen_id,
+                    estimates=normalized_ests,
+                    conflicts=detected_conflicts,
+                )
+                if len(use_jsons) == 1 and not purple_tsvs:
+                    purity_evidence_path = str(use_jsons[0])
+                else:
+                    saved = save_purity_evidence_record(purity_record, top_merged)
+                    purity_evidence_path = str(saved)
+                purity_evidence_paths_list = [purity_evidence_path]
+
+            if purity_record is not None:
+                purity_selection = select_purity_for_dna_ccf(
+                    purity_record,
+                    target_aliquot_id=effective_aliquot_id,
+                    allow_rna_proxy=effective_allow_rna_proxy,
+                )
+                if resolved_purity is None and purity_selection.selected_purity is not None:
+                    resolved_purity = purity_selection.selected_purity
+                warnings_list.extend(purity_selection.warnings)
 
     flags: list[str] = []
     emitted_vcfs: list[str] = []
@@ -695,8 +841,10 @@ def assemble_vaxrank_inputs(
     # proxy-expression runs while still recording assembled.cancer_type for sleuth QC.
     if effective_cancer_type and gene_expr_path is None:
         flags.extend(["--cancer-type", effective_cancer_type])
-    if clonality_path:
-        flags.extend(["--clonality-input", clonality_path])
+    for lp in longitudinal_paths:
+        flags.extend(["--longitudinal-observations", lp])
+    for cp in clonality_paths:
+        flags.extend(["--clonality-input", cp])
     if cn_segments_path:
         flags.extend(["--cn-segments", cn_segments_path])
     # Vaxrank v3.131+ accepts --purity-evidence directly (mutually exclusive with --tumor-purity).
@@ -731,8 +879,12 @@ def assemble_vaxrank_inputs(
         fusions_path=fusions_path,
         fusions_paths=fusions_paths,
         clonality_input_path=clonality_path,
+        clonality_input_paths=clonality_paths,
+        longitudinal_observations_path=longitudinal_path,
+        longitudinal_observations_paths=longitudinal_paths,
         cn_segments_path=cn_segments_path,
         purity_evidence_path=purity_evidence_path,
+        purity_evidence_paths=tuple(purity_evidence_paths_list),
         tumor_purity=resolved_purity,
         cancer_type=effective_cancer_type,
         mhc_alleles_path=str(mhc_alleles_path) if mhc_alleles_path else None,
