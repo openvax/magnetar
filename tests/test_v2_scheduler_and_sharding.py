@@ -1209,3 +1209,60 @@ def test_property_driven_gpu_equivalence_and_auto_placement_pool(tmp_path):
     l4_plan = json.loads((root / "somatic_shard_00_g2-standard-96.plan.json").read_text())
     assert "equivalent to G4" in l4_plan["equivalence"]["summary"]
     assert l4_plan["candidates"][0]["provisioning"] == "on_demand"
+
+
+def test_unified_gdc_grch38_and_gencode_v49_bundle_consistency(tmp_path, monkeypatch):
+    """All magnetar tools share GDC GRCh38.d1.vd1 (decoys+viruses) + GENCODE v49 (Ensembl 115)."""
+    from magnetar.manifest import load_patient_manifest
+    from magnetar.registry import REFERENCE_BUNDLES, TOOL_RESOURCE_URLS
+
+    bundle = REFERENCE_BUNDLES["GRCh38"]
+    assert bundle["bundle_id"] == "GRCh38.d1.vd1_gencode.v49"
+    assert bundle["ensembl_release"] == 115
+    assert "gencode.v49" in TOOL_RESOURCE_URLS["gencode_human_gtf_grch38"]
+    assert "gencode.v49" in TOOL_RESOURCE_URLS["gencode_human_transcripts_grch38"]
+    assert "gencode.v49" in TOOL_RESOURCE_URLS["ensembl_human_cdna_grch38"]
+    assert "254f697d-310d-4d7d-a27b-27fbf767a834" in TOOL_RESOURCE_URLS["grch38_fasta"]
+
+    # Manifest loads unified genome, GTF, and transcriptome URIs cleanly.
+    manifest = load_patient_manifest(benchmark.HERE / "colo829-gdc-v49.yaml")
+    assert manifest.reference_fasta == bundle["reference_fasta"]
+    assert manifest.annotation_gtf == bundle["annotation_gtf"]
+    assert manifest.transcriptome_fasta == bundle["transcriptome_fasta"]
+
+    # worker.reference() preserves decoys & viral contigs on no-alt genomes like GRCh38.d1.vd1.
+    if shutil.which("samtools"):
+        work = tmp_path / "ref_test"
+        work.mkdir()
+        src_fa = work / "gdc_mini.fa"
+        src_fa.write_text(
+            ">chr1\n" + "ACGT" * 50 + "\n"
+            ">chrEBV\n" + "TGCA" * 40 + "\n"
+            ">chrUn_JTFH01000001v1_decoy\n" + "GGCC" * 30 + "\n"
+            ">HPV16_NC_001526\n" + "AATT" * 30 + "\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(worker, "BASE", work)
+        monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+        monkeypatch.chdir(work)
+        worker.reference({"ref": {"local": "gdc_mini.fa", "size": src_fa.stat().st_size}}, tiny=False)
+        contigs = [line.split("\t")[0] for line in (work / "ref.fa.fai").read_text().splitlines()]
+        assert contigs == ["chr1", "chrEBV", "chrUn_JTFH01000001v1_decoy", "HPV16_NC_001526"]
+
+        # worker.annotation() validates GTF contigs against ref.fa.fai and fails closed on mismatch.
+        (work / "genes.gtf").write_text(
+            'chr1\tHAVANA\ttranscript\t1\t100\t.\t+\t.\tgene_id "ENSG00000000001.1"; transcript_id "ENST00000000001.1"; gene_name "TEST";\n'
+            'chr1\tHAVANA\texon\t1\t40\t.\t+\t.\tgene_id "ENSG00000000001.1"; transcript_id "ENST00000000001.1";\n'
+            'chr1\tHAVANA\texon\t60\t100\t.\t+\t.\tgene_id "ENSG00000000001.1"; transcript_id "ENST00000000001.1";\n'
+            'chr1\tHAVANA\tCDS\t10\t90\t.\t+\t0\tgene_id "ENSG00000000001.1"; transcript_id "ENST00000000001.1";\n',
+            encoding="utf-8",
+        )
+        genes = worker.annotation()
+        assert genes["ENST00000000001.1"] == ("ENSG00000000001", "TEST")
+
+        (work / "genes.gtf").write_text(
+            'chr99\tHAVANA\ttranscript\t1\t100\t.\t+\t.\tgene_id "ENSG00000000002.1"; transcript_id "ENST00000000002.1";\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="missing from reference FASTA"):
+            worker.annotation()

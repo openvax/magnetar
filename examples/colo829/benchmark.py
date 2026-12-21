@@ -493,6 +493,8 @@ def verify_sources(path, dest):
     if set(reads) != set(ALIGN) or any(not a.realign for a in manifest.assays):
         raise ValueError("Expected normal, tumor and RNA with explicit realignment")
     data = {**reads, "ref": manifest.reference_fasta, "gtf": manifest.annotation_gtf}
+    if getattr(manifest, "transcriptome_fasta", None):
+        data["transcriptome"] = manifest.transcriptome_fasta
     for bucket in {s.split("/")[2] for s in [*data.values(), dest]}:
         location = (
             subprocess.check_output(
@@ -784,6 +786,7 @@ def bake_colo829_native_image(
     output_path: Path | None = None,
     ref_gcs_uri: str | None = None,
     gtf_gcs_uri: str | None = None,
+    transcripts_gcs_uri: str | None = None,
     pull_parabricks: bool = True,
     vaxrank_pip_spec: str | None = None,
     python: str = "/opt/magnetar-venv/bin/python",
@@ -796,6 +799,8 @@ def bake_colo829_native_image(
         env["REF_GCS_URI"] = ref_gcs_uri
     if gtf_gcs_uri:
         env["GTF_GCS_URI"] = gtf_gcs_uri
+    if transcripts_gcs_uri:
+        env["TRANSCRIPTS_GCS_URI"] = transcripts_gcs_uri
     if vaxrank_pip_spec:
         env["VAXRANK_PIP_SPEC"] = vaxrank_pip_spec
     return bake_native_image(

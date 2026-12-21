@@ -83,9 +83,16 @@ def reference(inputs, tiny):
     if tiny:
         Path("source.fa").rename("ref.fa")
     else:
-        # Reproduce the exact v7 selection, including chrM and unplaced records.
         run("samtools", "faidx", "source.fa")
         contigs = [line.split()[0] for line in Path("source.fa.fai").read_text().splitlines()]
+        has_alt = any(c.endswith("_alt") for c in contigs)
+        if not has_alt:
+            # Modern no-alt genomes (e.g. NCI GDC GRCh38.d1.vd1 with hs38d1 decoys and viruses)
+            # are preserved 100% intact across alignment, calling, phasing, RNA quant, and Vaxrank.
+            Path("source.fa").rename("ref.fa")
+            Path("source.fa.fai").rename("ref.fa.fai")
+            return
+        # Legacy ALT-bearing FASTA (e.g. Dec 20 assembly38): keep exact v7 194-contig subset.
         selected = [
             c
             for c in contigs
@@ -100,6 +107,11 @@ def reference(inputs, tiny):
 
 
 def annotation():
+    ref_contigs = (
+        {line.split()[0] for line in Path("ref.fa.fai").read_text().splitlines() if line.strip()}
+        if Path("ref.fa.fai").is_file()
+        else None
+    )
     exons = defaultdict(list)
     coding = defaultdict(list)
     genes = {}
@@ -111,6 +123,8 @@ def annotation():
             if len(fields) != 9:
                 continue
             chrom, _, kind, start, end, _, strand, _, tags = fields
+            if ref_contigs is not None and chrom not in ref_contigs:
+                raise ValueError(f"Annotation GTF contig {chrom!r} is missing from reference FASTA")
             if kind in ("CDS", "start_codon", "stop_codon"):
                 coding[chrom].append((max(0, int(start) - 26), int(end) + 25))
             if kind not in ("exon", "transcript"):
@@ -356,7 +370,10 @@ def align(role, out, cpus, tiny, stream=None):
         def _cramino():
             with (out / f"{role}.qc.txt").open("w") as handle:
                 run("cramino", "-t", min(24, max(4, cpus // 4)), bam, stdout=handle)
-        qc_calls.append(_cramino)
+        def _idxstats():
+            with (out / f"{role}.idxstats.tsv").open("w") as handle:
+                run("samtools", "idxstats", bam, stdout=handle)
+        qc_calls.extend([_cramino, _idxstats])
     results = parallel(*qc_calls)
     primary = results[1]
     if count != primary:
@@ -1343,7 +1360,14 @@ def execute(config, bindings):
                     lambda _: checked_fetch(inputs["reads"], "input.bam"), 2, 4, (inputs["reads"].get("size", 0) >> 30) + 1, 1,
                 )
             if "gtf" in inputs and role != "probe":
-                tasks["annotation"] = Task(lambda _: checked_fetch(inputs["gtf"], "genes.gtf"), 1, 2, 2, 1)
+                def _prepare_gtf(_):
+                    baked_dir = os.environ.get("MAGNETAR_PREBAKED_DIR")
+                    baked_gtf = Path(baked_dir) / "genes.gtf" if (baked_dir and prebaked) else None
+                    if baked_gtf and baked_gtf.is_file() and baked_gtf.stat().st_size == inputs["gtf"]["size"]:
+                        os.symlink(baked_gtf, "genes.gtf")
+                    else:
+                        checked_fetch(inputs["gtf"], "genes.gtf")
+                tasks["annotation"] = Task(_prepare_gtf, 1, 2, 2, 1)
             if n:
                 tasks["gpu-setup"] = Task(
                     lambda _: prepare_gpu(out, n, role not in ("rank", "rank_unified") and IMAGE, config["gpu"]),

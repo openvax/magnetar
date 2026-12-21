@@ -59,33 +59,82 @@ assert rp.contains('SIINFEKL') is not None
 print('Pre-baked VXKMER01 reference proteome cache verified.')
 "
 
-# 4. Pre-bake GRCh38 reference FASTA, .fai, minimap2 .mmi indexes, and pbfusion gff cache.
+# 4. Pre-bake GRCh38 reference FASTA (preserving full GDC GRCh38.d1.vd1 decoys+viruses),
+# .fai, minimap2 .mmi indexes, compatible GENCODE v49 GTF + pbfusion cache, and transcriptome.
 if [[ -n "${REF_GCS_URI:-}" ]]; then
   gcloud storage cp "$REF_GCS_URI" "$PREBAKED_DIR/source.fa"
   samtools faidx "$PREBAKED_DIR/source.fa"
   python3 - "$PREBAKED_DIR/source.fa" "$PREBAKED_DIR/ref.fa" <<'PY'
-import re, subprocess, sys
+import re, shutil, subprocess, sys
 from pathlib import Path
-src, dst = sys.argv[1], sys.argv[2]
-contigs = [line.split()[0] for line in Path(src + ".fai").read_text().splitlines()]
-selected = [
-    c for c in contigs
-    if re.fullmatch(r"chr([0-9]+|X|Y|M)(_.*_random)?", c)
-    or (c.startswith("chrUn_") and not c.endswith("_decoy"))
-]
-assert len(selected) == 194, f"Unexpected contig count: {len(selected)}"
-with open(dst, "wb") as out:
-    subprocess.run(["samtools", "faidx", src, *selected], stdout=out, check=True)
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+contigs = [line.split()[0] for line in Path(str(src) + ".fai").read_text().splitlines()]
+if not any(c.endswith("_alt") for c in contigs):
+    # No-ALT genome (e.g. NCI GDC GRCh38.d1.vd1 with hs38d1 decoys and viruses): keep 100% intact.
+    shutil.move(str(src), str(dst))
+    shutil.move(str(src) + ".fai", str(dst) + ".fai")
+    print(f"Preserved full no-alt reference ({len(contigs)} contigs, including decoys/viruses).")
+else:
+    selected = [
+        c for c in contigs
+        if re.fullmatch(r"chr([0-9]+|X|Y|M)(_.*_random)?", c)
+        or (c.startswith("chrUn_") and not c.endswith("_decoy"))
+    ]
+    assert len(selected) == 194, f"Unexpected contig count: {len(selected)}"
+    with open(dst, "wb") as out:
+        subprocess.run(["samtools", "faidx", str(src), *selected], stdout=out, check=True)
+    src.unlink(missing_ok=True)
+    Path(str(src) + ".fai").unlink(missing_ok=True)
 PY
-  samtools faidx "$PREBAKED_DIR/ref.fa"
-  rm -f "$PREBAKED_DIR/source.fa" "$PREBAKED_DIR/source.fa.fai"
+  if [[ ! -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
+    samtools faidx "$PREBAKED_DIR/ref.fa"
+  fi
   minimap2 -t "$(nproc)" -x map-hifi -d "$PREBAKED_DIR/ref.map-hifi.mmi" "$PREBAKED_DIR/ref.fa"
   minimap2 -t "$(nproc)" -x splice:hq -d "$PREBAKED_DIR/ref.splice-hq.mmi" "$PREBAKED_DIR/ref.fa"
 fi
 
 if [[ -n "${GTF_GCS_URI:-}" ]]; then
   gcloud storage cp "$GTF_GCS_URI" "$PREBAKED_DIR/genes.gtf"
+  if [[ -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
+    python3 - "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR/genes.gtf" <<'PY'
+import sys
+from pathlib import Path
+ref_contigs = {line.split()[0] for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()}
+gtf_contigs = set()
+with open(sys.argv[2], encoding="utf-8") as fh:
+    for line in fh:
+        if not line.startswith("#"):
+            gtf_contigs.add(line.split("\t", 1)[0])
+missing = sorted(gtf_contigs - ref_contigs)
+assert not missing, f"GTF contigs missing from reference FASTA: {missing[:10]}"
+print(f"Verified GTF/FASTA compatibility: all {len(gtf_contigs)} GTF contigs present in reference.")
+PY
+  fi
   pbfusion gff-cache --gtf "$PREBAKED_DIR/genes.gtf" --gtf-out "$PREBAKED_DIR/genes.bin"
+fi
+
+if [[ -n "${TRANSCRIPTS_GCS_URI:-}" ]]; then
+  gcloud storage cp "$TRANSCRIPTS_GCS_URI" "$PREBAKED_DIR/transcripts.fa"
+  samtools faidx "$PREBAKED_DIR/transcripts.fa"
+  if [[ -f "$PREBAKED_DIR/genes.gtf" ]]; then
+    python3 - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/transcripts.fa.fai" <<'PY'
+import re, sys
+from pathlib import Path
+tx_re = re.compile(r'transcript_id "([^"]+)"')
+gtf_tx = set()
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for line in fh:
+        if not line.startswith("#"):
+            fields = line.split("\t")
+            if len(fields) >= 9 and fields[2] == "transcript":
+                m = tx_re.search(fields[8])
+                if m:
+                    gtf_tx.add(m.group(1))
+fa_tx = {line.split("\t", 1)[0].split("|", 1)[0] for line in Path(sys.argv[2]).read_text().splitlines() if line.strip()}
+assert gtf_tx == fa_tx, f"Transcriptome/GTF mismatch: gtf_only={len(gtf_tx - fa_tx)}, fa_only={len(fa_tx - gtf_tx)}"
+print(f"Verified 1:1 GTF/transcriptome parity: {len(fa_tx)} transcripts.")
+PY
+  fi
 fi
 
 # 5. Pre-pull Parabricks 4.6 image + NVIDIA Container Toolkit on builder VMs.
