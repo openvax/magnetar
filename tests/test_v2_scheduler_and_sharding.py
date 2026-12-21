@@ -1203,10 +1203,10 @@ def test_property_driven_gpu_equivalence_and_auto_placement_pool(tmp_path):
     assert pool_machines[0] == "g4-standard-96"
     assert {"g4-standard-96", "g2-standard-96", "a2-highgpu-4g", "n1-highmem-64"}.issubset(set(pool_machines))
     # Every plan carries its structured equivalence proof for live/replay inspection.
-    g4_plan = json.loads((root / "somatic_shard_00_g4-standard-96.plan.json").read_text())
+    g4_plan = json.loads((root / "somatic_shard_00_us-east1_g4-standard-96.plan.json").read_text())
     assert g4_plan["equivalence"]["preferred_match"] is True
     assert g4_plan["candidates"][0]["provisioning"] == "flex_start"
-    l4_plan = json.loads((root / "somatic_shard_00_g2-standard-96.plan.json").read_text())
+    l4_plan = json.loads((root / "somatic_shard_00_us-east1_g2-standard-96.plan.json").read_text())
     assert "equivalent to G4" in l4_plan["equivalence"]["summary"]
     assert l4_plan["candidates"][0]["provisioning"] == "on_demand"
 

@@ -891,7 +891,7 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
         request = stages[role]["resources"]
         has_remote = False
         for cand in resolved:
-            suffix = f"_{cand.offering.name}"
+            suffix = f"_{cand.site.region}_{cand.offering.name}"
             params = {**stage.params, "shape": cand.offering.name}
             if cand.site.region != "us-east1":
                 params["compute_region"] = cand.site.region
@@ -1188,13 +1188,14 @@ def execute(bindings):
     if not local:
         plan = fn.plan("gcp", worker_lifetime_seconds=lifetime)
         bound = plan["worker"]["lifetime"]
-        if remote and gpu == "H100" and not colocated_remote:
-            for c in plan["candidates"]:
-                if (
-                    c["machine"] != "a3-highgpu-2g" or c["gpu"] != "H100" or c["gpu_count"] != 2
-                    or c["provisioning"] != provision
-                ):
-                    raise ValueError("Unexpected remote GPU placement")
+        if remote and not colocated_remote:
+            if gpu == "H100":
+                for c in plan["candidates"]:
+                    if (
+                        c["machine"] != "a3-highgpu-2g" or c["gpu"] != "H100" or c["gpu_count"] != 2
+                        or c["provisioning"] != provision
+                    ):
+                        raise ValueError("Unexpected remote GPU placement")
             expected = sorted(READS["normal"] + READS["tumor"]) if pkey in ("somatic", "somatic_shard") else []
             if sorted(stage.inputs) != expected or set(inputs) != {"ref"}:
                 raise ValueError("Unexpected remote inputs")
