@@ -18,7 +18,7 @@ Every step in Magnetar's default fast pipeline is an instantiatable, typed Pytho
 | `CallSomaticSVSeverus` | `severus` | somatic_sv | Python/Cython | CPU | `local_nvme` | Yes | — | ~5-12 min (35x HiFi) | [paper](https://doi.org/10.1038/s41587-025-02618-8) |
 | `CallSomaticSVManta` | `manta` | somatic_sv | C++ | CPU | `local_nvme` | BAM | — | ~30-60 min (WGS) / ~5 min (WES) | [paper](https://doi.org/10.1093/bioinformatics/btv710) |
 | `PersonalNormalAssembly` | `hifiasm+minisv` | somatic_sv | C/C++ | CPU | `local_nvme` | BAM | — | ~2-4 h (opt-in --hifiasm-minisv) | [repo](https://github.com/lh3/minisv) · [paper](https://doi.org/10.1101/2024.08.28.610150) |
-| `CopyNumberPurityPurple` | `purple` | cn_purity | Java | CPU | `local_nvme` | BAM | — | ~25-45 min (WGS) | [paper](https://doi.org/10.1038/s41586-019-1689-y) |
+| `CopyNumberPurityPurple` | `purple` | cn_purity | Java | CPU | `local_nvme` | Yes | — | ~25-45 min (WGS) | [paper](https://doi.org/10.1038/s41586-019-1689-y) |
 | `MethylationModkit` | `modkit` | methylation | Rust | CPU | `local_nvme` | Yes | Yes | ~15-30 sec (MHC/APM panel) | [paper](https://github.com/nanoporetech/modkit) |
 | `AlignBulkShortRNA` | `star` | rna_align | C++ / CUDA | 5-10x with Parabricks 4.6 rna_fq2bam | `stream_tee` | Yes | — | ~15-30 min (CPU) / ~4-8 min (GPU) | [paper](https://doi.org/10.1093/bioinformatics/bts635) |
 | `QuantShortRNA` | `piscem` | rna_quant | Rust | CPU | `stream_fifo` | Yes | — | ~2-5 min | [paper](https://doi.org/10.1093/bioinformatics/btad533) |
@@ -41,6 +41,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 
 | Tool | Target version | Registry image | Typed stage image |
 |---|---|---|---|
+| `amber` | 4.0.1 | `quay.io/biocontainers/hmftools-amber:4.0.1--hdfd78af_0` | — |
 | `arcashla` | 0.6.0 | `ajslee/arcashla:0.6.0` | — |
 | `arriba` | 2.4.0 | `ajslee/arriba:2.4.0` | Same |
 | `assemble` | — | `python:3.12-slim` | — |
@@ -50,6 +51,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `cellsnp-lite` | 1.2.3 | `quay.io/biocontainers/cellsnp-lite:1.2.3--h919a2d8_2` | — |
 | `chopper` | — | `ubuntu:22.04` | — |
 | `clairs` | 0.3.0 | `hkubal/clairs:v0.3.0` | Same |
+| `cobalt` | 1.16 | `quay.io/biocontainers/hmftools-cobalt:1.16--hdfd78af_0` | — |
 | `cramino` | — | `ubuntu:22.04` | Same |
 | `deepsomatic` | 1.9.0 | `google/deepsomatic:1.9.0` | Same |
 | `deepvariant` | 1.8.0 | — | `google/deepvariant:1.8.0-gpu` |
@@ -61,7 +63,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `isoseq` | 4.0.0 | `ajslee/isoseq:4.0.0` | — |
 | `isoseq+oarfish+longcallr` | — | — | `ajslee/isoseq:4.0.0` |
 | `kallisto` | 0.51.1 | `ajslee/kallisto:0.51.1` | — |
-| `lilac` | — | `ubuntu:22.04` | Same |
+| `lilac` | 2.0.1 | `quay.io/biocontainers/hmftools-lilac:2.0.1--hdfd78af_0` | Same |
 | `lohhla` | — | `ubuntu:22.04` | — |
 | `longcallr` | 2.0.0 | `ajslee/longcallr:2.0.0` | — |
 | `longphase` | 2.0.1 | `ajslee/longphase:2.0.1` | — |
@@ -82,7 +84,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `parabricks` | 4.6.0-1 | `nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1` | Same |
 | `pbfusion` | 0.5.1 | `ajslee/pbfusion:0.5.1` | Same |
 | `piscem` | — | `ubuntu:22.04` | Same |
-| `purple` | — | `ubuntu:22.04` | Same |
+| `purple` | 4.0.2 | `quay.io/biocontainers/hmftools-purple:4.0.2--hdfd78af_0` | Same |
 | `salmon` | 1.10.3 | `ajslee/salmon:1.10.3` | — |
 | `samtools` | 1.18 | `ajslee/samtools:1.18` | — |
 | `savana` | 1.3.8 | `ajslee/savana:1.3.8` | — |
@@ -228,13 +230,13 @@ De novo diploid assembly of matched normal with hifiasm + lh3/minisv joint evalu
 
 ### `CopyNumberPurityPurple` (`cn_purity_purple`)
 
-Intended AMBER, COBALT and PURPLE analysis of matched DNA for allele-specific copy number, purity and ploidy. The generated workflow still needs per-specimen validation.
+Specimen-scoped Hartwig AMBER, COBALT (concurrent under one budget) and PURPLE purity, ploidy, QC, segment, gene and variant copy-number profiling feeding LILAC and purity_evidence.v1.
 
-- **Tool / Container**: `purple` (`ubuntu:22.04`)
+- **Tool / Container**: `purple` (`quay.io/biocontainers/hmftools-purple:4.0.2--hdfd78af_0`)
 - **Modalities**: `illumina_wgs, pacbio_hifi_wgs, ont_wgs`
 - **Compute defaults**: `16 vCPU`, `32 GB RAM` (CPU-only)
-- **I/O properties**: streaming=`local_nvme`, CRAM-native=`False`, preserves 5mC MM/ML=`False`
-- **Consumes**: `tumor_dna_bam, normal_dna_bam, somatic_vcf, sv_vcf` -> **Produces**: `purity/{sample}.purple.purity.tsv, purity/{sample}.purple.cnv.somatic.tsv`
+- **I/O properties**: streaming=`local_nvme`, CRAM-native=`True`, preserves 5mC MM/ML=`False`
+- **Consumes**: `tumor_dna_bam, normal_dna_bam, somatic_vcf, sv_vcf` -> **Produces**: `purity/{sample}.purple.purity.tsv, purity/{sample}.purple.purity.range.tsv, purity/{sample}.purple.qc, purity/{sample}.purple.cnv.somatic.tsv, purity/{sample}.purple.cnv.gene.tsv`
 
 ### `MethylationModkit` (`methylation_modkit`)
 
@@ -330,7 +332,7 @@ Assembles paired alpha/beta TCR clonotypes from 10x 5' TIL/Tc V(D)J + GEX data a
 
 Slices only chr6 MHC reads (even from remote cloud BAM/CRAM) to call 4-digit HLA-I alleles, somatic HLA mutations, and allele-specific copy-number LOH.
 
-- **Tool / Container**: `lilac` (`ubuntu:22.04`)
+- **Tool / Container**: `lilac` (`quay.io/biocontainers/hmftools-lilac:2.0.1--hdfd78af_0`)
 - **Modalities**: `illumina_wgs, illumina_wes`
 - **Compute defaults**: `8 vCPU`, `16 GB RAM` (CPU-only)
 - **I/O properties**: streaming=`stream_fifo`, CRAM-native=`False`, preserves 5mC MM/ML=`False`

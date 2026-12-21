@@ -93,6 +93,8 @@ class PipelineInputs:
     tumor_purity: float | None = None
     purity_aliquot_id: str | None = None
     allow_rna_purity_proxy: bool = False
+    allow_hmf_no_small_variant: bool = False
+    hmf_resources_dir: str | None = None
     cancer_type: str | None = None
     scrna_chemistry: str | None = None
     barcode_whitelist: str | None = None
