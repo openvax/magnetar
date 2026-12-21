@@ -108,7 +108,7 @@ def candidate_properties(candidate: dict) -> dict[str, int | float | str | None]
     """Derive normalized compute, memory, VRAM, tensor-core, and bandwidth properties for one candidate."""
     vcpus = int(candidate.get("vcpus") or 0)
     memory_gb = int(candidate.get("memory_gb") or 0)
-    nvme_gb = int(candidate.get("bundled_nvme_gb") or candidate.get("local_ssd_gb") or 0)
+    nvme_gb = max(int(candidate.get("bundled_nvme_gb") or 0), int(candidate.get("local_ssd_gb") or 0))
     gpu_label = candidate.get("gpu")
     gpu_count = int(candidate.get("gpu_count") or 0) if gpu_label else 0
     caps = gpu_capabilities(gpu_label)

@@ -118,4 +118,11 @@ def submit_workflow(
     finally:
         result["ended_at"] = datetime.now(UTC).isoformat()
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
+        try:
+            from .report import write_run_report
+
+            written = write_run_report(root, spec=spec)
+            result["report"] = {k: str(v) for k, v in written.items()}
+        except (OSError, ValueError, TypeError) as exc:
+            result["report_error"] = str(exc)
         _write_progress(root, result)

@@ -94,6 +94,13 @@ _GCP_HOURLY_USD: dict[str, float] = {
 }
 
 
+def _default_attachable_nvme_gb(machine_name: str) -> int:
+    """Return max attachable Local NVMe SSD GiB for GCE GPU families that support --local-ssd."""
+    if machine_name.startswith(("g2-", "g4-", "a2-highgpu-")):
+        return 9000  # Up to 24 x 375 GiB NVMe partitions attachable via runplz local_nvme_gb
+    return 0
+
+
 @dataclass(frozen=True)
 class MachineOfferingSpec:
     """Normalized cloud machine offering with compute, RAM, NVMe, and accelerator properties."""
@@ -126,6 +133,7 @@ class MachineOfferingSpec:
             "vcpus": self.vcpus,
             "memory_gb": self.memory_gb,
             "bundled_nvme_gb": self.bundled_nvme_gb,
+            "local_ssd_gb": max(self.bundled_nvme_gb, _default_attachable_nvme_gb(self.name)),
             "gpu": self.gpu,
             "gpu_count": self.gpu_count,
             "gpu_memory_gb": self.gpu_memory_gb or None,

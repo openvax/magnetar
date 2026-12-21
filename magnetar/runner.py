@@ -1762,7 +1762,36 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         else:
             st_t0 = time.time()
             try:
-                pbrun_bin = shutil.which("pbrun") if inputs.get("use_gpu") else None
+                def _probe_host_gpu_vram_gb() -> tuple[int, int]:
+                    if shutil.which("nvidia-smi") is None:
+                        return 0, 0
+                    try:
+                        out = subprocess.check_output(
+                            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                            text=True,
+                            stderr=subprocess.DEVNULL,
+                            timeout=10,
+                        )
+                    except Exception:
+                        return 0, 0
+                    mibs = [float(ln.strip()) for ln in out.splitlines() if ln.strip().replace(".", "", 1).isdigit()]
+                    if not mibs:
+                        return 0, 0
+                    return len(mibs), int(round(min(mibs) / 1024.0))
+
+                star_accel_pol = str((inputs.get("stage_acceleration") or {}).get("star", "auto")).strip().lower()
+                host_gpus, host_vram_gb = _probe_host_gpu_vram_gb()
+                has_pbrun = shutil.which("pbrun")
+                use_pbrun_rna = False
+                if star_accel_pol == "gpu":
+                    if has_pbrun is None:
+                        raise RuntimeError("star forced to GPU but pbrun is not installed on this machine.")
+                    use_pbrun_rna = True
+                elif star_accel_pol != "cpu":
+                    use_pbrun_rna = has_pbrun is not None and (
+                        (host_gpus > 0 and host_vram_gb >= 24) or bool(inputs.get("use_gpu"))
+                    )
+                pbrun_bin = has_pbrun if use_pbrun_rna else None
                 star_idx = inputs.get("star_index")
                 star_bin = shutil.which("STAR")
                 if star_bin is None and (pbrun_bin is None or not star_idx):
