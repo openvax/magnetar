@@ -21,6 +21,7 @@ PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
 VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.140.1}"
 PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1@sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb5734650447"
 
+export PATH="$PATH:/snap/bin:/usr/local/bin"
 export DEBIAN_FRONTEND=noninteractive
 for _i in $(seq 1 60); do
   if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
@@ -30,7 +31,7 @@ for _i in $(seq 1 60); do
 done
 sudo dpkg --configure -a >/dev/null 2>&1 || true
 sudo apt-get update -qq
-sudo apt-get install -y -q curl gpg git mdadm python3-venv libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
+sudo apt-get install -y -q curl gpg git mdadm rsync build-essential python3-venv libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
 sudo mkdir -p "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR/cache/pyensembl" "$PREBAKED_DIR/cache/mhcflurry" "$PREBAKED_DIR/cache/vaxrank"
 sudo chown -R "$(id -un):$(id -gn)" "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 
