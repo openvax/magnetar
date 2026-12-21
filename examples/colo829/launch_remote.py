@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""One-command launcher for running COLO829 remotely on a self-terminating GCE controller VM.
+
+Eliminates any dependency on keeping a local laptop awake or online:
+  1. Provisions a lightweight GCE controller VM (default ``e2-standard-4``) with
+     hard provider-enforced ``--max-run-duration`` + ``--instance-termination-action=DELETE``
+     + ``--boot-disk-auto-delete``.
+  2. Starts the live Magnetar progress console (``magnetar status --serve``) on the
+     controller VM and optionally publishes snapshots to GCS.
+  3. Runs ``examples.colo829.benchmark`` directly from the controller VM inside GCP.
+  4. Prints the IAP SSH port-forward command, live console URL, log tail command,
+     and GCS console URI.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shlex
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+from magnetar.cloud import (
+    RemoteControllerHandle,
+    RemoteControllerSpec,
+    build_remote_controller_startup_script,
+    launch_remote_controller,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="launch_remote.py",
+        description="Launch COLO829 on an autonomous remote GCE controller VM with live progress console.",
+    )
+    parser.add_argument("--project", required=True, help="GCP project ID.")
+    parser.add_argument("--subnet", required=True, help="Private VPC subnet for controller and workers.")
+    parser.add_argument("--storage", required=True, help="GCS output & scratch prefix (gs://bucket/prefix).")
+    parser.add_argument("--zone", default="us-east1-b", help="GCE zone for controller & home workers (default: us-east1-b).")
+    parser.add_argument(
+        "--manifest",
+        default="examples/colo829/colo829-gdc-v49.yaml",
+        help="Path to COLO829 manifest inside the repository (default: examples/colo829/colo829-gdc-v49.yaml).",
+    )
+    parser.add_argument("--mode", choices=("plan", "probe", "full"), default="full", help="Benchmark mode (default: full).")
+    parser.add_argument(
+        "--pipeline-profile",
+        choices=("fast", "legacy"),
+        default="fast",
+        help="COLO829 pipeline profile (default: fast).",
+    )
+    parser.add_argument(
+        "--accelerator",
+        choices=("auto", "G4", "L4", "A100", "T4", "H100"),
+        default="auto",
+        help="Worker accelerator mode (default: auto).",
+    )
+    parser.add_argument(
+        "--preferred-gpu",
+        choices=("G4", "A100", "L4", "T4", "H100"),
+        default="G4",
+        help="Soft GPU preference in fast auto mode (default: G4).",
+    )
+    parser.add_argument("--somatic-shards", type=int, default=6, help="Number of sub-chromosome somatic shards (default: 6).")
+    parser.add_argument("--coding-first-shard", action="store_true", help="Enable coding-first priority shard.")
+    parser.add_argument("--h100-subnet", default=None, help="Optional us-central1 subnet for remote H100 fallback/colocation.")
+    parser.add_argument(
+        "--h100-provisioning",
+        choices=("flex_start", "spot"),
+        default="flex_start",
+        help="Provisioning model for H100 fallback/colocation workers (default: flex_start).",
+    )
+    parser.add_argument(
+        "--g4-provisioning",
+        choices=("flex_start", "spot", "on_demand"),
+        default="flex_start",
+        help="Provisioning model for G4 RTX PRO 6000 workers (default: flex_start).",
+    )
+    parser.add_argument("--colocate-dna-region", action="store_true", help="Colocate DNA stages with us-central1 GPU region.")
+    parser.add_argument("--gcs-composite-parts", type=int, default=0, help="Parallel GCS composite upload part count (0=disabled).")
+    parser.add_argument("--baked-env", default=None, help="Optional BakedEnvironment JSON path or gs:// URI.")
+    parser.add_argument("--native-image", default=None, help="Optional pre-baked GCE NativeEnvironment image name.")
+    parser.add_argument("--native-image-id", default=None, help="Optional immutable numeric GCE image ID.")
+    parser.add_argument("--fixture-receipt", default=None, help="Optional fixture receipt JSON path for --mode full.")
+    parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
+    parser.add_argument("--prior-usd", type=float, default=0.0, help="Prior spend USD for budget cap.")
+    parser.add_argument("--limit-usd", type=float, default=200.0, help="Hard USD budget cap (default: 200.0).")
+
+    # Controller VM settings
+    parser.add_argument(
+        "--controller-machine-type",
+        default="e2-standard-4",
+        help="Lightweight CPU machine type for the controller VM (default: e2-standard-4).",
+    )
+    parser.add_argument("--controller-name", default=None, help="Optional explicit GCE controller VM name.")
+    parser.add_argument(
+        "--controller-max-hours",
+        type=float,
+        default=4.0,
+        help="Hard GCE auto-delete ceiling in hours (default: 4.0; range 0.1..24.0).",
+    )
+    parser.add_argument("--controller-disk-gb", type=int, default=100, help="Controller boot disk GiB (default: 100).")
+    parser.add_argument("--console-port", type=int, default=8765, help="Live console port on controller VM (default: 8765).")
+    parser.add_argument("--service-account", default=None, help="Optional GCP service account email for controller VM.")
+    parser.add_argument(
+        "--repo-url",
+        default="https://github.com/openvax/magnetar.git",
+        help="Git URL cloned onto controller VM.",
+    )
+    parser.add_argument("--repo-ref", default="main", help="Git branch/tag/commit checked out on controller VM.")
+    parser.add_argument(
+        "--keep-console-seconds",
+        type=int,
+        default=900,
+        help="Grace window after workflow finish before controller self-deletes (default: 900s).",
+    )
+    parser.add_argument("--script-dir", type=Path, default=None, help="Optional local directory to save generated startup script.")
+    parser.add_argument("--dry-run", action="store_true", help="Print gcloud create command and connection handle without provisioning.")
+    parser.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON output.")
+    return parser
+
+
+def _plan_staged_inputs(
+    args: argparse.Namespace,
+    *,
+    gcs_console_uri: str,
+) -> tuple[dict[str, str], list[tuple[Path, str]], dict[str, str]]:
+    """Map local or gs:// --baked-env / --fixture-receipt paths to controller-staged paths."""
+    gcs_input_files: dict[str, str] = {}
+    local_uploads: list[tuple[Path, str]] = []
+    remote_paths: dict[str, str] = {}
+    for attr, remote_name in (("baked_env", "baked-env.json"), ("fixture_receipt", "fixture-receipt.json")):
+        raw = getattr(args, attr, None)
+        if not raw:
+            continue
+        raw_s = str(raw).strip()
+        if raw_s.startswith("gs://"):
+            gcs_input_files[remote_name] = raw_s
+            remote_paths[attr] = f"$MAGNETAR_CONTROLLER_RUN_DIR/inputs/{remote_name}"
+        else:
+            local_path = Path(raw_s).expanduser().resolve()
+            if not local_path.is_file():
+                raise FileNotFoundError(f"--{attr.replace('_', '-')} file not found: {local_path}")
+            dest_uri = f"{gcs_console_uri.rstrip('/')}/inputs/{remote_name}"
+            gcs_input_files[remote_name] = dest_uri
+            local_uploads.append((local_path, dest_uri))
+            remote_paths[attr] = f"$MAGNETAR_CONTROLLER_RUN_DIR/inputs/{remote_name}"
+    return gcs_input_files, local_uploads, remote_paths
+
+
+def build_colo829_workflow_command(
+    args: argparse.Namespace,
+    *,
+    staged_remote_paths: dict[str, str] | None = None,
+) -> str:
+    """Build the remote COLO829 benchmark command executed inside the controller VM."""
+    staged = staged_remote_paths or {}
+    argv = [
+        "python",
+        "-m",
+        "examples.colo829.benchmark",
+        args.mode,
+        "--directory",
+        "$MAGNETAR_CONTROLLER_RUN_DIR",
+        "--manifest",
+        args.manifest,
+        "--project",
+        args.project,
+        "--subnet",
+        args.subnet,
+        "--storage",
+        args.storage,
+        "--zone",
+        args.zone,
+        "--pipeline-profile",
+        args.pipeline_profile,
+        "--accelerator",
+        args.accelerator,
+        "--preferred-gpu",
+        args.preferred_gpu,
+        "--g4-provisioning",
+        getattr(args, "g4_provisioning", "flex_start"),
+        "--h100-provisioning",
+        getattr(args, "h100_provisioning", "flex_start"),
+        "--limit-usd",
+        str(args.limit_usd),
+        "--prior-usd",
+        str(args.prior_usd),
+    ]
+    if args.pipeline_profile == "fast":
+        argv.extend(["--somatic-shards", str(args.somatic_shards)])
+    if args.coding_first_shard:
+        argv.append("--coding-first-shard")
+    if args.h100_subnet:
+        argv.extend(["--h100-subnet", args.h100_subnet])
+    if args.colocate_dna_region:
+        argv.append("--colocate-dna-region")
+    if args.gcs_composite_parts:
+        argv.extend(["--gcs-composite-parts", str(args.gcs_composite_parts)])
+    baked_env_arg = staged.get("baked_env") or args.baked_env
+    if baked_env_arg:
+        argv.extend(["--baked-env", baked_env_arg])
+    if args.native_image:
+        argv.extend(["--native-image", args.native_image])
+    if args.native_image_id:
+        argv.extend(["--native-image-id", args.native_image_id])
+    fixture_arg = staged.get("fixture_receipt") or args.fixture_receipt
+    if fixture_arg:
+        argv.extend(["--fixture-receipt", fixture_arg])
+    if args.stream_reads:
+        argv.append("--stream-reads")
+    # Preserve $MAGNETAR_CONTROLLER_RUN_DIR expansion while quoting all user values safely.
+    quoted = [
+        f'"{tok}"' if tok.startswith("$MAGNETAR_CONTROLLER_RUN_DIR") else shlex.quote(tok)
+        for tok in argv
+    ]
+    return " ".join(quoted)
+
+
+def build_controller_spec(
+    args: argparse.Namespace,
+) -> tuple[RemoteControllerSpec, list[tuple[Path, str]]]:
+    """Construct and validate the :class:`RemoteControllerSpec` and any local GCS input uploads."""
+    if not args.storage.startswith("gs://"):
+        raise ValueError(f"--storage must be a gs:// URI (got {args.storage!r})")
+    max_duration_s = round(float(args.controller_max_hours) * 3600)
+    storage_base = args.storage.rstrip("/")
+    console_slug = args.controller_name or "latest"
+    gcs_console_uri = f"{storage_base}/console/{console_slug}"
+    gcs_log_uri = f"{gcs_console_uri}/controller.log"
+    gcs_input_files, local_uploads, staged_remote_paths = _plan_staged_inputs(
+        args,
+        gcs_console_uri=gcs_console_uri,
+    )
+    spec = RemoteControllerSpec(
+        project=args.project,
+        workflow_command=build_colo829_workflow_command(args, staged_remote_paths=staged_remote_paths),
+        zone=args.zone,
+        subnet=args.subnet,
+        instance_name=args.controller_name,
+        machine_type=args.controller_machine_type,
+        boot_disk_gb=args.controller_disk_gb,
+        max_run_duration_seconds=max_duration_s,
+        console_port=args.console_port,
+        gcs_console_uri=gcs_console_uri,
+        gcs_log_uri=gcs_log_uri,
+        gcs_input_files=gcs_input_files,
+        repo_url=args.repo_url,
+        repo_ref=args.repo_ref,
+        service_account=args.service_account,
+        keep_console_seconds_after_finish=args.keep_console_seconds,
+        labels={"magnetar-workflow": "colo829"},
+    )
+    return spec, local_uploads
+
+
+def format_handle_summary(handle: RemoteControllerHandle) -> str:
+    mode_tag = "[DRY RUN] " if handle.dry_run else ""
+    lines = [
+        f"{mode_tag}Magnetar remote GCE controller: {handle.instance_name}",
+        f"  Project / Zone     : {handle.project} / {handle.zone}",
+        f"  Auto-delete ceiling: {handle.max_run_duration_seconds}s (DELETE + boot-disk-auto-delete)",
+        f"  Remote run dir     : {handle.remote_run_dir}",
+        f"  Live web console   : {handle.console_url}",
+        f"  SSH tunnel (IAP)   : {handle.ssh_tunnel_command}",
+        f"  Tail remote logs   : {handle.log_command}",
+    ]
+    if handle.gcs_console_uri:
+        lines.append(f"  GCS console mirror : {handle.gcs_console_uri}")
+    lines.append(f"  gcloud create cmd  : {shlex.join(handle.gcloud_create_command)}")
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        spec, local_uploads = build_controller_spec(args)
+        if not args.dry_run:
+            for local_path, dest_uri in local_uploads:
+                subprocess.run(["gcloud", "storage", "cp", str(local_path), dest_uri], check=True)
+        handle = launch_remote_controller(
+            spec,
+            dry_run=args.dry_run,
+            script_dir=args.script_dir,
+        )
+    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
+        parser.error(str(exc))
+    if args.output_json:
+        payload = {
+            "handle": handle.to_dict(),
+            "startup_script": build_remote_controller_startup_script(spec, instance_name=handle.instance_name),
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        print(format_handle_summary(handle))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

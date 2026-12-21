@@ -1,23 +1,17 @@
 #!/usr/bin/env bash
 # Pre-bake a GCE NativeEnvironment image for sub-1-hour COLO829 runs.
 #
-# Installs into /opt/magnetar-{tools,venv,prebaked} so private-subnet workers
-# boot in <20s with zero runtime apt/conda/pip/Ensembl/reference downloads:
-#   - Micromamba bioinformatics tools (linux-64.txt)
-#   - Isolated Python venv with runplz==5.21.0, vaxrank==3.140.1, isovar==2.19.0,
-#     topiary==6.27.0, varcode==15.8.0, mhcflurry==2.5.45, mhctools==4.36.0,
-#     orfdata==0.72.0, pirlygenes==6.5.3
-#   - Pre-downloaded MHCflurry models, PyEnsembl GRCh38 release 115 SQLite DB,
-#     and compact VXKMER01 reference k-mer index
-#   - Optional GRCh38 reference FASTA + .fai + minimap2 .mmi (map-hifi & splice-hq)
-#     + pbfusion genes.bin cache (when REF_GCS_URI and GTF_GCS_URI are provided)
-#   - Optional pre-pulled Clara Parabricks 4.6.0-1 container image (PULL_PARABRICKS=1)
+# Installs into /opt/magnetar-{tools,venv,prebaked} in 6 parallelized steps with
+# atomic JSON progress reporting so private-subnet workers boot in <20s with zero
+# runtime apt/conda/pip/Ensembl/reference downloads:
+#   Step 1: System packages & uv bootstrap
+#   Step 2: Parallel micromamba (linux-64.txt) + uv/pip Python 3.12 venv + Parabricks 4.6 pull
+#   Step 3: Parallel MHCflurry models + PyEnsembl GRCh38 release 115 (optional GCS restore) + VXKMER01
+#   Step 4: GRCh38.d1.vd1 FASTA + parallel split-thread minimap2 (map-hifi & splice:hq) indexing
+#   Step 5: Compatible GENCODE v49 GTF + pbfusion gff-cache + transcripts.fa 1:1 parity (overlapping Step 4)
+#   Step 6: Permissions, /etc/profile.d/magnetar-prebaked.sh, and readiness handoff
 set -euo pipefail
-export PATH="$PATH:/snap/bin:/usr/local/bin"
-if [[ -n "${BAKE_DIAG_GCS_URI:-}" ]]; then
-  exec >>/tmp/prebake.log 2>&1
-  trap 'rc=$?; if [[ $rc -ne 0 ]]; then if command -v gcloud >/dev/null 2>&1; then gcloud storage cp /tmp/prebake.log "$BAKE_DIAG_GCS_URI" >/dev/null 2>&1 || true; elif [[ -x "${VENV_DIR:-/opt/magnetar-venv}/bin/python" ]]; then "${VENV_DIR:-/opt/magnetar-venv}/bin/python" -c "from pathlib import Path; from runplz import storage; storage.ref(\"$BAKE_DIAG_GCS_URI\", kind=\"file\").write_bytes(Path(\"/tmp/prebake.log\").read_bytes())" >/dev/null 2>&1 || true; fi; fi; rm -rf "${MAGNETAR_BAKE_ASSET_DIR:-}"' EXIT
-fi
+export PATH="$PATH:/snap/bin:/usr/local/bin:${HOME:-/root}/.local/bin"
 
 HERE="${MAGNETAR_BAKE_ASSET_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
@@ -25,8 +19,235 @@ VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
 PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
 PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
 VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.140.1}"
+PREBAKE_PROGRESS_FILE="${PREBAKE_PROGRESS_FILE:-/tmp/prebake-progress.json}"
+PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
+PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
+PYENSEMBL_CACHE_GCS_URI="${PYENSEMBL_CACHE_GCS_URI:-}"
 PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1@sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb5734650447"
+PREBAKE_TOTAL_STEPS=6
 
+VENV_PACKAGES=(
+  "runplz==5.21.0"
+  "google-crc32c==1.9.1"
+  "$VAXRANK_PIP_SPEC"
+  "isovar==2.19.0"
+  "topiary==6.27.0"
+  "varcode==15.8.0"
+  "pyensembl==2.47.0"
+  "mhcflurry==2.5.45"
+  "mhctools==4.36.0"
+  "orfdata==0.72.0"
+  "pirlygenes==6.5.3"
+)
+
+upload_gcs_best_effort() {
+  local src="$1"
+  local uri="$2"
+  [[ -n "$uri" && -f "$src" ]] || return 0
+  if command -v gcloud >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 20 gcloud storage cp "$src" "$uri" >/dev/null 2>&1 || true
+    else
+      gcloud storage cp "$src" "$uri" >/dev/null 2>&1 || true
+    fi
+  elif [[ -x "$VENV_DIR/bin/python" ]]; then
+    "$VENV_DIR/bin/python" -c "import sys; from pathlib import Path; from runplz import storage; storage.ref(sys.argv[1], kind='file').put(Path(sys.argv[2]), overwrite=True)" "$uri" "$src" >/dev/null 2>&1 || true
+  fi
+}
+
+emit_prebake_progress() {
+  local step_index="$1"
+  local step_id="$2"
+  local label="$3"
+  local status="$4"
+  local percent="$5"
+  local detail="${6:-}"
+  mkdir -p "$(dirname "$PREBAKE_PROGRESS_FILE")" 2>/dev/null || true
+  /usr/bin/python3 - "$PREBAKE_PROGRESS_FILE" "$PREBAKE_TOTAL_STEPS" "$step_index" "$step_id" "$label" "$status" "$percent" "$detail" "$PREBAKE_IMAGE_NAME" <<'PY' || true
+import fcntl
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+prog_path = Path(sys.argv[1])
+total_steps = int(sys.argv[2])
+step_index = int(sys.argv[3])
+step_id = sys.argv[4]
+label = sys.argv[5]
+status = sys.argv[6]
+percent = max(0.0, min(100.0, float(sys.argv[7])))
+detail = sys.argv[8]
+image_name = sys.argv[9]
+
+DEFAULT_STEPS = [
+    (1, "system_bootstrap", "System packages & uv bootstrap"),
+    (2, "parallel_envs", "Parallel environments (micromamba + Python 3.12 venv + Parabricks)"),
+    (3, "model_caches", "Parallel model & reference caches (MHCflurry + Ensembl 115 + VXKMER01)"),
+    (4, "reference_indexes", "GRCh38.d1.vd1 reference + parallel minimap2 indexing"),
+    (5, "annotation_caches", "GENCODE v49 GTF + pbfusion cache + transcriptome parity"),
+    (6, "finalize_handoff", "Permissions, /etc/profile.d & readiness handoff"),
+]
+
+now_dt = datetime.now(timezone.utc)
+now = now_dt.isoformat()
+lock_path = Path(str(prog_path) + ".lock")
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+with lock_path.open("a+") as lock_fh:
+    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+    doc = {}
+    if prog_path.is_file():
+        try:
+            loaded = json.loads(prog_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                doc = loaded
+        except Exception:
+            doc = {}
+    by_id = {s["step_id"]: dict(s) for s in doc.get("steps", []) if isinstance(s, dict) and s.get("step_id")}
+    for idx, sid, lbl in DEFAULT_STEPS:
+        if sid not in by_id:
+            by_id[sid] = {
+                "step_index": idx,
+                "total_steps": total_steps,
+                "step_id": sid,
+                "label": lbl,
+                "status": "pending",
+                "percent": 0.0,
+                "started_at": None,
+                "ended_at": None,
+                "elapsed_s": None,
+                "detail": "",
+            }
+    if step_id == "__mark_running_failed__":
+        for rec in by_id.values():
+            if rec.get("status") == "running":
+                rec["status"] = "failed"
+                rec["ended_at"] = now
+                if detail and not rec.get("detail"):
+                    rec["detail"] = detail
+                if rec.get("started_at"):
+                    rec["elapsed_s"] = round(
+                        max(0.0, (now_dt - datetime.fromisoformat(rec["started_at"])).total_seconds()), 3
+                    )
+    elif step_id != "__init__":
+        rec = by_id.get(step_id, {
+            "step_index": step_index,
+            "total_steps": total_steps,
+            "step_id": step_id,
+            "label": label,
+            "started_at": None,
+            "ended_at": None,
+            "elapsed_s": None,
+        })
+        rec["step_index"] = step_index
+        rec["total_steps"] = total_steps
+        rec["step_id"] = step_id
+        rec["label"] = label
+        rec["status"] = status
+        rec["percent"] = 100.0 if status in ("done", "skipped") else round(percent, 1)
+        rec["detail"] = detail
+        if status == "running":
+            if not rec.get("started_at"):
+                rec["started_at"] = now
+            rec["ended_at"] = None
+            rec["elapsed_s"] = round(
+                max(0.0, (now_dt - datetime.fromisoformat(rec["started_at"])).total_seconds()), 3
+            )
+        elif status in ("done", "failed", "skipped"):
+            if not rec.get("started_at"):
+                rec["started_at"] = now
+            rec["ended_at"] = now
+            rec["elapsed_s"] = round(
+                max(0.0, (now_dt - datetime.fromisoformat(rec["started_at"])).total_seconds()), 3
+            )
+        by_id[step_id] = rec
+
+    steps = sorted(by_id.values(), key=lambda r: (int(r.get("step_index", 0)), str(r.get("step_id", ""))))
+    completed = sum(1 for s in steps if s["status"] in ("done", "skipped"))
+    running = sum(1 for s in steps if s["status"] == "running")
+    failed = sum(1 for s in steps if s["status"] == "failed")
+    overall_status = "failed" if failed else ("running" if running else ("done" if completed >= total_steps else "pending"))
+    overall_pct = round(
+        sum(100.0 if s["status"] in ("done", "skipped") else float(s.get("percent", 0.0)) for s in steps) / max(total_steps, 1),
+        1,
+    )
+    started_at = doc.get("started_at") or now
+    elapsed_s = round(max(0.0, (now_dt - datetime.fromisoformat(started_at)).total_seconds()), 3)
+    payload = {
+        "schema": "magnetar.prebake_progress.v1",
+        "status": overall_status,
+        "total_steps": total_steps,
+        "completed_steps": completed,
+        "running_steps": running,
+        "failed_steps": failed,
+        "percent": overall_pct,
+        "started_at": started_at,
+        "updated_at": now,
+        "elapsed_s": elapsed_s,
+        "current_step": next((s["label"] for s in steps if s["status"] in ("running", "failed")), steps[-1]["label"]),
+        "steps": steps,
+    }
+    if image_name:
+        payload["image"] = image_name
+    tmp_path = Path(f"{prog_path}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(prog_path)
+PY
+  if [[ -n "$PREBAKE_PROGRESS_GCS_URI" ]]; then
+    upload_gcs_best_effort "$PREBAKE_PROGRESS_FILE" "$PREBAKE_PROGRESS_GCS_URI" &
+  fi
+}
+
+_on_prebake_exit() {
+  local rc=$?
+  if [[ $rc -ne 0 ]]; then
+    emit_prebake_progress 0 "__mark_running_failed__" "Prebake failed" "failed" 0 "Exited with status $rc"
+    if [[ -n "${PREBAKE_PROGRESS_GCS_URI:-}" ]]; then
+      upload_gcs_best_effort "$PREBAKE_PROGRESS_FILE" "$PREBAKE_PROGRESS_GCS_URI"
+    fi
+    if [[ -n "${BAKE_DIAG_GCS_URI:-}" && -f /tmp/prebake.log ]]; then
+      upload_gcs_best_effort /tmp/prebake.log "$BAKE_DIAG_GCS_URI"
+    fi
+  fi
+  rm -rf "${MAGNETAR_BAKE_ASSET_DIR:-}" /tmp/prebake-job-*.log "${PREBAKE_PROGRESS_FILE}.lock" 2>/dev/null || true
+}
+
+if [[ -n "${BAKE_DIAG_GCS_URI:-}" ]]; then
+  exec >>/tmp/prebake.log 2>&1
+fi
+trap _on_prebake_exit EXIT
+
+wait_checked() {
+  local pid="$1"
+  local name="$2"
+  local logfile="${3:-}"
+  if ! wait "$pid"; then
+    echo "ERROR: parallel prebake task '$name' failed." >&2
+    if [[ -n "$logfile" && -f "$logfile" ]]; then
+      echo "--- tail of $logfile ---" >&2
+      tail -n 80 "$logfile" >&2 || true
+      echo "--- end of $logfile ---" >&2
+    fi
+    return 1
+  fi
+}
+
+fetch_gcs() {
+  if command -v gcloud >/dev/null 2>&1; then
+    gcloud storage cp "$1" "$2"
+  else
+    "$VENV_DIR/bin/python" -c "import sys; from pathlib import Path; from runplz import storage; storage.ref(sys.argv[1], kind='file').materialize(Path(sys.argv[2]))" "$1" "$2"
+  fi
+}
+
+# Initialize all 6 steps in progress JSON immediately for live console visibility.
+emit_prebake_progress 0 "__init__" "Initialize prebake" "pending" 0 "Starting 6-step parallel prebake"
+
+# =============================================================================
+# Step 1: System packages & uv bootstrap
+# =============================================================================
+emit_prebake_progress 1 "system_bootstrap" "System packages & uv bootstrap" "running" 10 "Waiting for dpkg lock and installing apt prerequisites"
 export DEBIAN_FRONTEND=noninteractive
 for _i in $(seq 1 60); do
   if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
@@ -40,32 +261,124 @@ sudo apt-get install -y -q curl gpg git mdadm rsync build-essential python3-venv
 sudo mkdir -p "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR/cache/pyensembl" "$PREBAKED_DIR/cache/mhcflurry" "$PREBAKED_DIR/cache/vaxrank"
 sudo chown -R "$(id -un):$(id -gn)" "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 
-# 1. Bioinformatics CLI tools (pinned conda-lock).
-bash "$HERE/bootstrap.sh" "$TOOLS_DIR" "$HERE/linux-64.txt"
+emit_prebake_progress 1 "system_bootstrap" "System packages & uv bootstrap" "running" 70 "Bootstrapping uv for fast Python wheel installation"
+if ! command -v uv >/dev/null 2>&1; then
+  curl -fsSL --retry 3 https://astral.sh/uv/install.sh | env UV_UNMANAGED_INSTALL="/usr/local/bin" sudo -E sh >/dev/null 2>&1 || true
+fi
+if command -v uv >/dev/null 2>&1; then
+  UV_STATUS="uv $(uv --version 2>/dev/null || echo ready)"
+else
+  UV_STATUS="uv unavailable (will fall back to pip)"
+fi
+emit_prebake_progress 1 "system_bootstrap" "System packages & uv bootstrap" "done" 100 "apt prerequisites ready; $UV_STATUS"
+
+# =============================================================================
+# Step 2: Parallel environment installation (micromamba + Python 3.12 venv + Parabricks 4.6)
+# =============================================================================
+emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 5 "Launching micromamba, Python 3.12 venv, and Parabricks 4.6 pull concurrently"
+
+# 2A: Micromamba bioinformatics CLI tools (pinned conda-lock).
+(
+  bash "$HERE/bootstrap.sh" "$TOOLS_DIR" "$HERE/linux-64.txt"
+) >/tmp/prebake-job-mamba.log 2>&1 &
+PID_MAMBA=$!
+
+# 2B: Pre-baked Python 3.12 venv (explicitly system /usr/bin/python3, never conda's Python 3.14).
+(
+  /usr/bin/python3 -m venv "$VENV_DIR"
+  if command -v uv >/dev/null 2>&1 && uv pip install --python "$VENV_DIR/bin/python" --quiet "${VENV_PACKAGES[@]}"; then
+    echo "Python 3.12 venv installed with uv."
+  else
+    echo "uv unavailable or failed; falling back to pip." >&2
+    "$VENV_DIR/bin/pip" install --upgrade -q pip
+    "$VENV_DIR/bin/pip" install -q "${VENV_PACKAGES[@]}"
+  fi
+) >/tmp/prebake-job-venv.log 2>&1 &
+PID_VENV=$!
+
+# 2C: Clara Parabricks 4.6 container pull + NVIDIA Container Toolkit (only job touching apt/docker).
+PID_PARABRICKS=""
+if [[ "$PULL_PARABRICKS" == "1" ]]; then
+  (
+    if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+      bash "$HERE/gpu.sh" "$PARABRICKS_REF"
+    else
+      if ! command -v docker >/dev/null 2>&1; then
+        sudo apt-get install --no-install-recommends -y -q docker.io
+      fi
+      if ! command -v nvidia-ctk >/dev/null 2>&1; then
+        curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey |
+          sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+        curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list |
+          sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' |
+          sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
+        sudo apt-get update -qq
+        sudo apt-get install --no-install-recommends -y -q nvidia-container-toolkit
+      fi
+      sudo nvidia-ctk runtime configure --runtime=docker
+      sudo systemctl restart docker
+      sudo docker pull "$PARABRICKS_REF"
+    fi
+  ) >/tmp/prebake-job-parabricks.log 2>&1 &
+  PID_PARABRICKS=$!
+fi
+
+wait_checked "$PID_VENV" "python-venv" /tmp/prebake-job-venv.log
+emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 45 "Python 3.12 venv ready; waiting on micromamba & Parabricks"
+
+wait_checked "$PID_MAMBA" "micromamba-bootstrap" /tmp/prebake-job-mamba.log
 export PATH="$TOOLS_DIR/tools/bin:$PATH"
+emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 75 "Micromamba & Python 3.12 venv ready"
 
-# 2. Pre-baked Python 3.12 venv (explicitly use system /usr/bin/python3, never conda's Python 3.14).
-/usr/bin/python3 -m venv "$VENV_DIR"
-"$VENV_DIR/bin/pip" install --upgrade -q pip
-"$VENV_DIR/bin/pip" install -q \
-  runplz==5.21.0 \
-  google-crc32c==1.9.1 \
-  "$VAXRANK_PIP_SPEC" \
-  isovar==2.19.0 \
-  topiary==6.27.0 \
-  varcode==15.8.0 \
-  pyensembl==2.47.0 \
-  mhcflurry==2.5.45 \
-  mhctools==4.36.0 \
-  orfdata==0.72.0 \
-  pirlygenes==6.5.3
+if [[ -n "$PID_PARABRICKS" ]]; then
+  wait_checked "$PID_PARABRICKS" "parabricks-pull" /tmp/prebake-job-parabricks.log
+fi
+emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "done" 100 "Micromamba, Python 3.12 venv, and Parabricks container ready"
 
-# 3. Warm MHCflurry weights + Ensembl 115 SQLite + VXKMER01 compact k-mer indexes in shared paths.
+# =============================================================================
+# Step 3: Parallel model & reference caches (MHCflurry + Ensembl 115 + VXKMER01)
+# =============================================================================
+emit_prebake_progress 3 "model_caches" "Parallel model & reference caches (MHCflurry + Ensembl 115 + VXKMER01)" "running" 10 "Downloading MHCflurry models and Ensembl 115 cache in parallel"
 export PYENSEMBL_CACHE_DIR="$PREBAKED_DIR/cache/pyensembl"
 export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
-"$VENV_DIR/bin/mhcflurry-downloads" fetch models_class1_presentation
-"$VENV_DIR/bin/pyensembl" install --release 115 --species homo_sapiens
+
+# 3A: MHCflurry class I presentation models.
+(
+  "$VENV_DIR/bin/mhcflurry-downloads" fetch models_class1_presentation
+) >/tmp/prebake-job-mhcflurry.log 2>&1 &
+PID_MHCFLURRY=$!
+
+# 3B: PyEnsembl GRCh38 release 115 (fast GCS restore when PYENSEMBL_CACHE_GCS_URI is set, fallback to pyensembl install).
+(
+  restored=0
+  if [[ -n "$PYENSEMBL_CACHE_GCS_URI" ]]; then
+    if [[ "$PYENSEMBL_CACHE_GCS_URI" == *.tar.gz || "$PYENSEMBL_CACHE_GCS_URI" == *.tgz || "$PYENSEMBL_CACHE_GCS_URI" == *.tar ]]; then
+      if fetch_gcs "$PYENSEMBL_CACHE_GCS_URI" /tmp/pyensembl-cache.archive && tar -xf /tmp/pyensembl-cache.archive -C "$PYENSEMBL_CACHE_DIR"; then
+        rm -f /tmp/pyensembl-cache.archive
+        restored=1
+      fi
+    elif command -v gcloud >/dev/null 2>&1; then
+      if gcloud storage cp -r "${PYENSEMBL_CACHE_GCS_URI%/}/*" "$PYENSEMBL_CACHE_DIR/"; then
+        restored=1
+      fi
+    fi
+    if [[ "$restored" == "1" ]]; then
+      if ! "$VENV_DIR/bin/python" -c "from pyensembl import EnsemblRelease; g = EnsemblRelease(115, species='homo_sapiens'); assert g.db is not None and len(g.gene_ids_at_locus('1', 1, 1000000)) > 0"; then
+        restored=0
+      fi
+    fi
+  fi
+  if [[ "$restored" != "1" ]]; then
+    "$VENV_DIR/bin/pyensembl" install --release 115 --species homo_sapiens
+  fi
+) >/tmp/prebake-job-pyensembl.log 2>&1 &
+PID_PYENSEMBL=$!
+
+wait_checked "$PID_MHCFLURRY" "mhcflurry-downloads" /tmp/prebake-job-mhcflurry.log
+wait_checked "$PID_PYENSEMBL" "pyensembl-install" /tmp/prebake-job-pyensembl.log
+
+emit_prebake_progress 3 "model_caches" "Parallel model & reference caches (MHCflurry + Ensembl 115 + VXKMER01)" "running" 75 "Building & verifying VXKMER01 full + CTA-excluded reference proteomes"
 "$VENV_DIR/bin/python" -c "
 from pyensembl import EnsemblRelease
 from vaxrank.reference_proteome import ReferenceProteome
@@ -79,21 +392,36 @@ print('Pre-baked VXKMER01 full + CTA-excluded reference proteome caches verified
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   "$VENV_DIR/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable in prebaked venv'; print('CUDA torch verified:', torch.cuda.get_device_name(0))"
 fi
+emit_prebake_progress 3 "model_caches" "Parallel model & reference caches (MHCflurry + Ensembl 115 + VXKMER01)" "done" 100 "MHCflurry, Ensembl 115, and VXKMER01 caches verified"
 
-fetch_gcs() {
-  if command -v gcloud >/dev/null 2>&1; then
-    gcloud storage cp "$1" "$2"
-  else
-    "$VENV_DIR/bin/python" -c "from pathlib import Path; from runplz import storage; storage.ref('$1', kind='file').materialize(Path('$2'))"
+# =============================================================================
+# Step 4 & Step 5 (overlapping safely):
+#   Step 4: GRCh38.d1.vd1 FASTA + parallel split-thread minimap2 indexing
+#   Step 5: GENCODE v49 GTF + pbfusion gff-cache + transcripts.fa 1:1 parity
+# =============================================================================
+PID_GTF_DL=""
+PID_TX_DL=""
+if [[ -n "${GTF_GCS_URI:-}" || -n "${TRANSCRIPTS_GCS_URI:-}" ]]; then
+  emit_prebake_progress 5 "annotation_caches" "GENCODE v49 GTF + pbfusion cache + transcriptome parity" "running" 10 "Downloading GENCODE v49 GTF & transcriptome in parallel with reference FASTA"
+  if [[ -n "${GTF_GCS_URI:-}" ]]; then
+    ( fetch_gcs "$GTF_GCS_URI" "$PREBAKED_DIR/genes.gtf" ) >/tmp/prebake-job-gtf-dl.log 2>&1 &
+    PID_GTF_DL=$!
   fi
-}
+  if [[ -n "${TRANSCRIPTS_GCS_URI:-}" ]]; then
+    ( fetch_gcs "$TRANSCRIPTS_GCS_URI" "$PREBAKED_DIR/transcripts.fa" ) >/tmp/prebake-job-tx-dl.log 2>&1 &
+    PID_TX_DL=$!
+  fi
+else
+  emit_prebake_progress 5 "annotation_caches" "GENCODE v49 GTF + pbfusion cache + transcriptome parity" "skipped" 100 "GTF_GCS_URI and TRANSCRIPTS_GCS_URI not set"
+fi
 
-# 4. Pre-bake GRCh38 reference FASTA (preserving full GDC GRCh38.d1.vd1 decoys+viruses),
-# .fai, minimap2 .mmi indexes, compatible GENCODE v49 GTF + pbfusion cache, and transcriptome.
+PID_MMI_HIFI=""
+PID_MMI_SPLICE=""
 if [[ -n "${REF_GCS_URI:-}" ]]; then
+  emit_prebake_progress 4 "reference_indexes" "GRCh38.d1.vd1 reference + parallel minimap2 indexing" "running" 10 "Fetching GRCh38 reference FASTA and building .fai"
   fetch_gcs "$REF_GCS_URI" "$PREBAKED_DIR/source.fa"
   samtools faidx "$PREBAKED_DIR/source.fa"
-  python3 - "$PREBAKED_DIR/source.fa" "$PREBAKED_DIR/ref.fa" <<'PY'
+  /usr/bin/python3 - "$PREBAKED_DIR/source.fa" "$PREBAKED_DIR/ref.fa" <<'PY'
 import re, shutil, subprocess, sys
 from pathlib import Path
 src, dst = Path(sys.argv[1]), Path(sys.argv[2])
@@ -118,14 +446,27 @@ PY
   if [[ ! -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
     samtools faidx "$PREBAKED_DIR/ref.fa"
   fi
-  minimap2 -t "$(nproc)" -x map-hifi -d "$PREBAKED_DIR/ref.map-hifi.mmi" "$PREBAKED_DIR/ref.fa"
-  minimap2 -t "$(nproc)" -x splice:hq -d "$PREBAKED_DIR/ref.splice-hq.mmi" "$PREBAKED_DIR/ref.fa"
+  TOTAL_CPUS="$(nproc)"
+  HIFI_THREADS=$(( TOTAL_CPUS > 1 ? TOTAL_CPUS / 2 : 1 ))
+  SPLICE_THREADS=$(( TOTAL_CPUS - HIFI_THREADS > 0 ? TOTAL_CPUS - HIFI_THREADS : 1 ))
+  emit_prebake_progress 4 "reference_indexes" "GRCh38.d1.vd1 reference + parallel minimap2 indexing" "running" 40 "Building map-hifi (${HIFI_THREADS}t) and splice:hq (${SPLICE_THREADS}t) .mmi indexes concurrently"
+  ( minimap2 -t "$HIFI_THREADS" -x map-hifi -d "$PREBAKED_DIR/ref.map-hifi.mmi" "$PREBAKED_DIR/ref.fa" ) >/tmp/prebake-job-mmi-hifi.log 2>&1 &
+  PID_MMI_HIFI=$!
+  ( minimap2 -t "$SPLICE_THREADS" -x splice:hq -d "$PREBAKED_DIR/ref.splice-hq.mmi" "$PREBAKED_DIR/ref.fa" ) >/tmp/prebake-job-mmi-splice.log 2>&1 &
+  PID_MMI_SPLICE=$!
+else
+  emit_prebake_progress 4 "reference_indexes" "GRCh38.d1.vd1 reference + parallel minimap2 indexing" "skipped" 100 "REF_GCS_URI not set"
 fi
 
-if [[ -n "${GTF_GCS_URI:-}" ]]; then
-  fetch_gcs "$GTF_GCS_URI" "$PREBAKED_DIR/genes.gtf"
-  if [[ -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
-    python3 - "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR/genes.gtf" <<'PY'
+# Overlap Step 5 processing with Step 4's concurrent minimap2 indexing (ref.fa.fai is already complete).
+if [[ -n "${GTF_GCS_URI:-}" || -n "${TRANSCRIPTS_GCS_URI:-}" ]]; then
+  PID_PBFUSION=""
+  PID_TX_FAI=""
+  if [[ -n "$PID_GTF_DL" ]]; then
+    wait_checked "$PID_GTF_DL" "gtf-download" /tmp/prebake-job-gtf-dl.log
+    emit_prebake_progress 5 "annotation_caches" "GENCODE v49 GTF + pbfusion cache + transcriptome parity" "running" 45 "Validating GTF/FASTA contigs and building pbfusion gff-cache"
+    if [[ -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
+      /usr/bin/python3 - "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR/genes.gtf" <<'PY'
 import sys
 from pathlib import Path
 ref_contigs = {line.split()[0] for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()}
@@ -138,15 +479,25 @@ missing = sorted(gtf_contigs - ref_contigs)
 assert not missing, f"GTF contigs missing from reference FASTA: {missing[:10]}"
 print(f"Verified GTF/FASTA compatibility: all {len(gtf_contigs)} GTF contigs present in reference.")
 PY
+    fi
+    ( pbfusion gff-cache --gtf "$PREBAKED_DIR/genes.gtf" --gtf-out "$PREBAKED_DIR/genes.bin" ) >/tmp/prebake-job-pbfusion.log 2>&1 &
+    PID_PBFUSION=$!
   fi
-  pbfusion gff-cache --gtf "$PREBAKED_DIR/genes.gtf" --gtf-out "$PREBAKED_DIR/genes.bin"
-fi
 
-if [[ -n "${TRANSCRIPTS_GCS_URI:-}" ]]; then
-  fetch_gcs "$TRANSCRIPTS_GCS_URI" "$PREBAKED_DIR/transcripts.fa"
-  samtools faidx "$PREBAKED_DIR/transcripts.fa"
-  if [[ -f "$PREBAKED_DIR/genes.gtf" ]]; then
-    python3 - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/transcripts.fa.fai" <<'PY'
+  if [[ -n "$PID_TX_DL" ]]; then
+    wait_checked "$PID_TX_DL" "transcripts-download" /tmp/prebake-job-tx-dl.log
+    ( samtools faidx "$PREBAKED_DIR/transcripts.fa" ) >/tmp/prebake-job-tx-fai.log 2>&1 &
+    PID_TX_FAI=$!
+  fi
+
+  if [[ -n "$PID_PBFUSION" ]]; then
+    wait_checked "$PID_PBFUSION" "pbfusion-gff-cache" /tmp/prebake-job-pbfusion.log
+  fi
+  if [[ -n "$PID_TX_FAI" ]]; then
+    wait_checked "$PID_TX_FAI" "transcripts-faidx" /tmp/prebake-job-tx-fai.log
+    if [[ -f "$PREBAKED_DIR/genes.gtf" ]]; then
+      emit_prebake_progress 5 "annotation_caches" "GENCODE v49 GTF + pbfusion cache + transcriptome parity" "running" 85 "Checking 1:1 GTF/transcriptome parity"
+      /usr/bin/python3 - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/transcripts.fa.fai" <<'PY'
 import re, sys
 from pathlib import Path
 tx_re = re.compile(r'transcript_id "([^"]+)"')
@@ -163,33 +514,26 @@ fa_tx = {line.split("\t", 1)[0].split("|", 1)[0] for line in Path(sys.argv[2]).r
 assert gtf_tx == fa_tx, f"Transcriptome/GTF mismatch: gtf_only={len(gtf_tx - fa_tx)}, fa_only={len(fa_tx - gtf_tx)}"
 print(f"Verified 1:1 GTF/transcriptome parity: {len(fa_tx)} transcripts.")
 PY
+    fi
   fi
+  emit_prebake_progress 5 "annotation_caches" "GENCODE v49 GTF + pbfusion cache + transcriptome parity" "done" 100 "GTF, pbfusion genes.bin, and transcripts.fa verified"
 fi
 
-# 5. Pre-pull Parabricks 4.6 image + NVIDIA Container Toolkit on builder VMs.
-if [[ "$PULL_PARABRICKS" == "1" ]]; then
-  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
-    bash "$HERE/gpu.sh" "$PARABRICKS_REF"
-  else
-    if ! command -v docker >/dev/null 2>&1; then
-      sudo apt-get install --no-install-recommends -y -q docker.io
-    fi
-    if ! command -v nvidia-ctk >/dev/null 2>&1; then
-      curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey |
-        sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-      curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list |
-        sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' |
-        sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
-      sudo apt-get update -qq
-      sudo apt-get install --no-install-recommends -y -q nvidia-container-toolkit
-    fi
-    sudo nvidia-ctk runtime configure --runtime=docker
-    sudo systemctl restart docker
-    sudo docker pull "$PARABRICKS_REF"
-  fi
+if [[ -n "$PID_MMI_HIFI" ]]; then
+  wait_checked "$PID_MMI_HIFI" "minimap2-map-hifi" /tmp/prebake-job-mmi-hifi.log
+  emit_prebake_progress 4 "reference_indexes" "GRCh38.d1.vd1 reference + parallel minimap2 indexing" "running" 80 "map-hifi .mmi ready; waiting on splice:hq .mmi"
+fi
+if [[ -n "$PID_MMI_SPLICE" ]]; then
+  wait_checked "$PID_MMI_SPLICE" "minimap2-splice-hq" /tmp/prebake-job-mmi-splice.log
+fi
+if [[ -n "${REF_GCS_URI:-}" ]]; then
+  emit_prebake_progress 4 "reference_indexes" "GRCh38.d1.vd1 reference + parallel minimap2 indexing" "done" 100 "GRCh38 ref.fa + map-hifi & splice:hq .mmi indexes ready"
 fi
 
-# Make pre-baked tools, venv, and caches readable by any worker SSH user.
+# =============================================================================
+# Step 6: Permissions, /etc/profile.d/magnetar-prebaked.sh, and readiness handoff
+# =============================================================================
+emit_prebake_progress 6 "finalize_handoff" "Permissions, /etc/profile.d & readiness handoff" "running" 25 "Setting shared permissions and writing /etc/profile.d/magnetar-prebaked.sh"
 sudo chmod -R a+rX "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 
 # Expose pre-baked tool paths and caches for login shells (worker.py also sets these directly).
@@ -200,5 +544,10 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:\$PATH"
 EOF
+
+emit_prebake_progress 6 "finalize_handoff" "Permissions, /etc/profile.d & readiness handoff" "done" 100 "Magnetar NativeEnvironment pre-bake complete"
+if [[ -n "$PREBAKE_PROGRESS_GCS_URI" ]]; then
+  upload_gcs_best_effort "$PREBAKE_PROGRESS_FILE" "$PREBAKE_PROGRESS_GCS_URI"
+fi
 rm -f /tmp/prebake.log
 echo "Magnetar NativeEnvironment pre-bake complete."
