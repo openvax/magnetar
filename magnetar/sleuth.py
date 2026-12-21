@@ -797,11 +797,11 @@ def analyze_multisite_clonality(
                 meta_by_key[k] = meta
 
     assessed = n_sites >= 2 and bool(presence)
-    truncal_keys = [k for k, sl in presence.items() if len(sl) == n_sites]
-    branch_keys = [k for k, sl in presence.items() if 1 < len(sl) < n_sites]
-    private_keys = [k for k, sl in presence.items() if len(sl) == 1]
+    shared_all_keys = [k for k, sl in presence.items() if len(sl) == n_sites]
+    shared_subset_keys = [k for k, sl in presence.items() if 1 < len(sl) < n_sites]
+    single_site_keys = [k for k, sl in presence.items() if len(sl) == 1]
     total_unique = len(presence)
-    truncal_frac = round(len(truncal_keys) / total_unique, 4) if total_unique else 0.0
+    shared_all_frac = round(len(shared_all_keys) / total_unique, 4) if total_unique else 0.0
 
     drivers_found: list[dict[str, Any]] = []
     immune_escape_hits: list[dict[str, Any]] = []
@@ -810,15 +810,18 @@ def analyze_multisite_clonality(
         gene = meta.get("gene")
         if gene and gene in panels.pan_cancer_driver_genes and meta.get("is_coding_or_hotspot", True):
             vafs = {s: by_site[s][k]["vaf"] for s in sl if by_site[s][k]["vaf"] is not None}
+            sharing_label = (
+                "detected" if not assessed else
+                "shared_all_sites" if len(sl) == n_sites else
+                "shared_subset_sites" if len(sl) > 1 else "single_site_only"
+            )
             entry = {
                 "gene": gene,
                 "hotspot": meta.get("hotspot"),
                 "variant": f"{k[0]}:{k[1]}:{k[2]}>{k[3]}",
-                "clonality": (
-                    "detected" if not assessed else
-                    "truncal" if len(sl) == n_sites else
-                    "shared_branch" if len(sl) > 1 else "private"
-                ),
+                "detection_sharing": sharing_label,
+                "clonal_inference": "not_inferred_vcf_presence_only",
+                "clonality": "unassessed",
                 "sites": sl,
                 "vafs": vafs,
             }
@@ -828,23 +831,33 @@ def analyze_multisite_clonality(
 
     findings: list[SleuthFinding] = []
     if assessed:
-        if truncal_frac < 0.15 and total_unique >= 5:
+        if shared_all_frac < 0.15 and total_unique >= 5:
             findings.append(
                 SleuthFinding(
                     severity="ALERT",
-                    category="multisite_clonality",
-                    code="LOW_TRUNCAL_SHARING",
-                    summary=f"Very low call overlap across {', '.join(sites)} ({len(truncal_keys)}/{total_unique}, {truncal_frac:.1%}).",
-                    detail="Samples may represent independent primaries, extreme purity/coverage dropout, or a mislabeled sample.",
+                    category="multisite_call_overlap",
+                    code="LOW_SITE_CALL_OVERLAP",
+                    summary=f"Very low call overlap across {', '.join(sites)} ({len(shared_all_keys)}/{total_unique}, {shared_all_frac:.1%}).",
+                    detail=(
+                        "Samples may represent independent primaries, extreme purity/coverage dropout, or a mislabeled sample. "
+                        "VCF call overlap measures shared detection only and does not establish clonal membership."
+                    ),
                 )
             )
         else:
             findings.append(
                 SleuthFinding(
                     severity="PASS",
-                    category="multisite_clonality",
+                    category="multisite_call_overlap",
                     code="SITE_CALL_OVERLAP",
-                    summary=f"Observed {len(truncal_keys)} calls in all {n_sites} site or timepoint VCFs ({truncal_frac:.1%} of {total_unique} unique calls).",
+                    summary=(
+                        f"Shared detection observed for {len(shared_all_keys)} calls across all {n_sites} "
+                        f"site/timepoint VCFs ({shared_all_frac:.1%} of {total_unique} unique calls)."
+                    ),
+                    detail=(
+                        "Shared VCF detection alone cannot establish clonal (truncal) membership; "
+                        "clonal inference requires specimen-scoped purity, copy number, and coverage-powered CCF modeling."
+                    ),
                 )
             )
 
@@ -880,14 +893,23 @@ def analyze_multisite_clonality(
         "per_site_counts": {s: len(by_site[s]) for s in sites},
         "total_unique_mutations": total_unique,
         "sharing_assessed": assessed,
-        "truncal_count": len(truncal_keys) if assessed else None,
-        "branch_count": len(branch_keys) if assessed else None,
-        "private_count": len(private_keys) if assessed else None,
-        "truncal_fraction": truncal_frac if assessed else None,
+        "evidence_scope": "vcf_call_overlap_only",
+        "clonal_inference_performed": False,
+        "clonal_inference_note": (
+            "Shared VCF detection across sites/timepoints cannot establish clonal (truncal) membership "
+            "without specimen-scoped purity, copy number, and coverage-powered CCF modeling."
+        ),
+        "shared_all_sites_count": len(shared_all_keys) if assessed else None,
+        "shared_subset_sites_count": len(shared_subset_keys) if assessed else None,
+        "single_site_only_count": len(single_site_keys) if assessed else None,
+        "shared_all_sites_fraction": shared_all_frac if assessed else None,
         "drivers_detected": drivers_found,
         "immune_escape_hits": immune_escape_hits,
     }
     return summary, findings
+
+
+analyze_multisite_call_sharing = analyze_multisite_clonality
 
 
 def load_trufflepig_sleuthing_summary(trufflepig_path: str | Path) -> dict[str, Any]:
@@ -1291,22 +1313,28 @@ class HolisticSleuthReport:
         if self.multisite_clonality:
             mc = self.multisite_clonality
             lines.extend([
-                "## Somatic calls and drivers",
+                "## Somatic Call Overlap & Drivers (Shared Detection — Not Clonal Inference)",
                 f"- The supplied callsets contain **{mc['total_unique_mutations']}** distinct calls.",
             ])
             if mc.get("sharing_assessed"):
                 lines.extend([
                     f"- The comparison covers {', '.join(mc['sites'])}.",
-                    f"- **{mc['truncal_count']}** ({mc['truncal_fraction']:.1%}) occur in every site or timepoint VCF.",
-                    f"- **{mc['branch_count']}** occur in several but not all, and **{mc['private_count']}** in one.",
-                    "- Call overlap alone cannot establish clone prevalence or ancestry.",
+                    f"- **{mc['shared_all_sites_count']}** ({mc['shared_all_sites_fraction']:.1%}) show shared detection in every site or timepoint VCF.",
+                    f"- **{mc['shared_subset_sites_count']}** appear in a subset of sites, and **{mc['single_site_only_count']}** in a single site.",
+                    "- Shared detection alone cannot establish clonal membership or prevalence; use specimen-scoped purity and clonality inputs in Vaxrank for CCF inference.",
                 ])
             else:
                 lines.append("- Cross-site sharing was not assessed. It requires multiple sites and observed calls.")
             if mc.get("drivers_detected"):
-                labels = {"truncal": "all sites", "shared_branch": "several sites", "private": "one site"}
+                labels = {
+                    "shared_all_sites": "shared in all sites; clonality unassessed",
+                    "shared_subset_sites": "shared in subset of sites; clonality unassessed",
+                    "single_site_only": "one site only; clonality unassessed",
+                }
                 drivers = [
-                    f"{d['gene']} ({labels[d['clonality']]})" if d["clonality"] in labels else d["gene"]
+                    f"{d['gene']} ({labels[d['detection_sharing']]})"
+                    if d.get("detection_sharing") in labels
+                    else d["gene"]
                     for d in mc["drivers_detected"]
                 ]
                 lines.append(f"- Detected drivers include {', '.join(drivers)}.")
@@ -1409,7 +1437,9 @@ def run_holistic_sleuth(
                     "gene": gene,
                     "hotspot": meta.get("hotspot"),
                     "variant": f"{k[0]}:{k[1]}:{k[2]}>{k[3]}",
-                    "clonality": "detected",
+                    "detection_sharing": "detected",
+                    "clonal_inference": "not_inferred_vcf_presence_only",
+                    "clonality": "unassessed",
                     "sites": merged_assays[k],
                     "vafs": {
                         a: loaded_assays[a][k]["vaf"]
@@ -1449,10 +1479,16 @@ def run_holistic_sleuth(
             "per_site_counts": {"primary": len(merged_meta)},
             "total_unique_mutations": len(merged_meta),
             "sharing_assessed": False,
-            "truncal_count": None,
-            "branch_count": None,
-            "private_count": None,
-            "truncal_fraction": None,
+            "evidence_scope": "vcf_call_overlap_only",
+            "clonal_inference_performed": False,
+            "clonal_inference_note": (
+                "Shared VCF detection across sites/timepoints cannot establish clonal (truncal) membership "
+                "without specimen-scoped purity, copy number, and coverage-powered CCF modeling."
+            ),
+            "shared_all_sites_count": None,
+            "shared_subset_sites_count": None,
+            "single_site_only_count": None,
+            "shared_all_sites_fraction": None,
             "drivers_detected": drivers_found,
             "immune_escape_hits": immune_escape_hits,
         }
