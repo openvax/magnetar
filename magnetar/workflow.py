@@ -39,9 +39,22 @@ from typing import Any
 from . import contracts, handoff, stage_store
 from .dispatch import GcpQuota, PlacementTrace, dispatch_ready, next_ready, observe_run
 from .execution import native_environment, thread_budget
+from .hmf import (
+    HmfBundleManifest,
+    HmfComputeBudget,
+    HmfOutputManifest,
+    HmfResourceBundle,
+    HmfSegmentationConfig,
+    HmfSpecimenPair,
+    HmfToolVersions,
+    build_hmf_workflow_stages,
+    build_lilac_command,
+    resolve_hmf_specimen_pairs,
+    validate_hmf_setup,
+)
 from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
-from .preflight import resolve_manifest_patterns
+from .preflight import AlignmentHeaderSummary, resolve_manifest_patterns
 from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS, tool_target
 from .tcrsift_bridge import normalize_tcrsift_context
 from .yaml_io import dumps_yaml, loads_yaml
@@ -1114,6 +1127,12 @@ def compile_manifest_to_workflow(
     allow_realign: bool = False,
     resolve_patterns: bool = True,
     lister: Any = None,
+    hmf_bundle: HmfBundleManifest | HmfResourceBundle | None = None,
+    validate_hmf: bool = False,
+    hmf_somatic_mode: str = "auto",
+    hmf_compute_budget: HmfComputeBudget | None = None,
+    hmf_alignment_headers: Mapping[str, AlignmentHeaderSummary] | None = None,
+    hmf_sample_identities: Mapping[str, Mapping[str, str]] | None = None,
 ) -> WorkflowSpec:
     """Compile a multi-modality :class:`PatientManifest` into a multi-container :class:`WorkflowSpec` DAG.
 
@@ -1163,6 +1182,12 @@ def compile_manifest_to_workflow(
     vdj_tool = str(vdj_caller or "cellranger-vdj").strip().lower()
     if vdj_tool not in ("cellranger-vdj", "trust4"):
         raise ValueError(f"Unknown vdj_caller {vdj_caller!r}; choose 'cellranger-vdj' or 'trust4'.")
+    hmf_mode_norm = str(hmf_somatic_mode or "auto").strip().lower()
+    if hmf_mode_norm not in ("auto", "with_somatic_vcf", "validated_count_source", "no_small_variant"):
+        raise ValueError(
+            f"Unknown hmf_somatic_mode {hmf_somatic_mode!r}; "
+            "choose 'auto', 'with_somatic_vcf', 'validated_count_source', or 'no_small_variant'."
+        )
 
     stages: list[StageSpec] = []
     leaf_stage_ids: list[str] = []
@@ -1172,10 +1197,44 @@ def compile_manifest_to_workflow(
     chroms = tuple(str(c) for c in scatter_chromosomes if str(c).strip())
     ref_fa = manifest.reference_fasta or f"reference/{manifest.genome_build}.fa"
     gtf = manifest.annotation_gtf or f"reference/{manifest.genome_build}.gtf"
-    mhc_added = False
-    purple_added = False
+    germline_added_normals: set[str] = set()
+    lilac_added_any = False
 
-    # Process WGS before WES so PURPLE/germline/LILAC attach to the broadest DNA modality first
+    # Resolve all eligible matched tumor-normal WGS pairs up front (rejects ambiguous pairs,
+    # reference build mismatches, and sample-identity swaps before provisioning).
+    hmf_pairs = resolve_hmf_specimen_pairs(
+        manifest,
+        alignment_headers=hmf_alignment_headers,
+        sample_identities=hmf_sample_identities,
+        allow_realign=allow_realign,
+    )
+    hmf_pair_by_tumor_id: dict[str, HmfSpecimenPair] = {p.tumor_assay_id: p for p in hmf_pairs}
+    resolved_hmf_bundle: HmfBundleManifest | None = None
+    if hmf_bundle is not None:
+        resolved_hmf_bundle = (
+            hmf_bundle
+            if isinstance(hmf_bundle, HmfBundleManifest)
+            else HmfBundleManifest(
+                tools=HmfToolVersions(resource_bundle_version=hmf_bundle.resource_bundle_version),
+                resources=hmf_bundle,
+            )
+        )
+    elif hmf_pairs:
+        resolved_hmf_bundle = HmfBundleManifest.default_for_build(
+            manifest.genome_build,
+            reference_fasta=ref_fa,
+        )
+    if resolved_hmf_bundle is not None and (validate_hmf or hmf_bundle is not None):
+        validate_hmf_setup(
+            resolved_hmf_bundle,
+            check_files_exist=validate_hmf,
+            require_lilac_resources=any(not p.is_long_read for p in hmf_pairs),
+            expected_genome_build=manifest.genome_build,
+            raise_on_error=True,
+        )
+    hmf_output_manifests: list[HmfOutputManifest] = []
+
+    # Process WGS before WES so germline/HMF/LILAC attach to whole-genome pairs first
     ordered_dna_pairs = sorted(
         manifest.dna_pairs(),
         key=lambda item: (0 if item[1].assay_type == "wgs" and not item[1].is_long_read else (1 if not item[1].is_long_read else 2)),
@@ -1369,65 +1428,112 @@ def compile_manifest_to_workflow(
             sv_stage_ids.append(sv_id)
             leaf_stage_ids.append(sv_id)
 
-            # Matched germline + PURPLE + LILAC (once per patient on highest-priority short-read DNA)
-            if not mhc_added:
-                mhc_added = True
-                if norm:
-                    germ_id = f"germline_{mod_slug}"
-                    stages.append(
-                        StageSpec(
-                            stage_id=germ_id,
-                            tool="bcftools-germline",
-                            modality=mod_key,
-                            container_image=_container_for("bcftools-germline"),
-                            resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=10800),
-                            depends_on=aln_deps,
-                            inputs={"normal_bam": norm_bam_ref, "ref": ref_fa},
-                            outputs={"germline_vcf": f"{mod_slug}/germline.vcf.gz"},
-                            command_template=("bcftools", "mpileup", "-f", "{ref}", "{normal_bam}"),
-                            notes="Matched-normal germline calling for Isovar cis-phasing.",
-                        )
+            # Matched germline (once per distinct normal alignment for WGS, or WES if no WGS germline exists)
+            if norm and norm.assay_id not in germline_added_normals and (
+                tum.assay_type == "wgs" or not germline_added_normals
+            ):
+                germline_added_normals.add(norm.assay_id)
+                germ_id = f"germline_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=germ_id,
+                        tool="bcftools-germline",
+                        modality=mod_key,
+                        container_image=_container_for("bcftools-germline"),
+                        resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=10800),
+                        depends_on=aln_deps,
+                        inputs={"normal_bam": norm_bam_ref, "ref": ref_fa},
+                        outputs={"germline_vcf": f"{mod_slug}/germline.vcf.gz"},
+                        command_template=("bcftools", "mpileup", "-f", "{ref}", "{normal_bam}"),
+                        notes="Matched-normal germline calling for Isovar cis-phasing.",
                     )
-                    leaf_stage_ids.append(germ_id)
+                )
+                leaf_stage_ids.append(germ_id)
 
-                purple_deps = aln_deps
-                if not purple_added and norm and tum.assay_type == "wgs" and manifest.species == "human":
-                    purple_added = True
-                    purple_id = f"purple_{mod_slug}"
-                    stages.append(
-                        StageSpec(
-                            stage_id=purple_id,
-                            tool="purple",
-                            modality=mod_key,
-                            container_image=_container_for("purple"),
-                            resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=10800),
-                            depends_on=(*aln_deps, snv_id, sv_id),
-                            inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
-                            outputs={"purity_tsv": f"{mod_slug}/purple.purity.tsv", "gene_cn": f"{mod_slug}/purple.cnv.gene.tsv"},
-                            command_template=("java", "-Xmx16G", "-jar", "purple.jar", "-ref_genome", "{ref}", "-no_charts"),
-                            notes="Hartwig AMBER+COBALT+PURPLE purity/CN (CRAM-native via -ref_genome) feeding LILAC and purity_evidence.json.",
-                        )
-                    )
-                    purple_deps = (*aln_deps, purple_id)
-                    leaf_stage_ids.append(purple_id)
-
+            # Specimen-scoped concurrent AMBER + COBALT -> barrier PURPLE -> LILAC
+            if tum.assay_id in hmf_pair_by_tumor_id and resolved_hmf_bundle is not None:
+                hmf_pair = replace(
+                    hmf_pair_by_tumor_id[tum.assay_id],
+                    stage_slug=mod_slug,
+                    tumor_alignment=tum_bam_ref,
+                    normal_alignment=norm_bam_ref,
+                )
+                if hmf_mode_norm == "auto":
+                    # Mutect2 emits paired tumor+normal AD/DP; GPU DeepSomatic single-sample VCF lacks normal depth.
+                    eff_somatic_mode = "no_small_variant" if rt.use_gpu else "with_somatic_vcf"
+                else:
+                    eff_somatic_mode = hmf_mode_norm
+                somatic_vcf_ref = (
+                    None
+                    if eff_somatic_mode == "no_small_variant"
+                    else (f"{mod_slug}/deepsomatic.somatic.vcf.gz" if rt.use_gpu else f"{mod_slug}/mutect2.somatic.vcf.gz")
+                )
+                hmf_stages, hmf_out = build_hmf_workflow_stages(
+                    hmf_pair,
+                    bundle=resolved_hmf_bundle,
+                    aln_deps=aln_deps,
+                    snv_stage_id=snv_id,
+                    sv_stage_id=sv_id,
+                    somatic_vcf_path=somatic_vcf_ref,
+                    sv_vcf_path=f"{mod_slug}/manta.somaticSV.vcf.gz",
+                    include_lilac=(manifest.species == "human"),
+                    somatic_mode=eff_somatic_mode,
+                    compute_budget=hmf_compute_budget,
+                    segmentation=HmfSegmentationConfig.default_for_platform(tum.platform),
+                )
+                stages.extend(hmf_stages)
+                hmf_output_manifests.append(hmf_out)
+                purple_stage_id = f"purple_{mod_slug}"
+                leaf_stage_ids.append(purple_stage_id)
                 if manifest.species == "human":
-                    lilac_id = f"lilac_{mod_slug}"
-                    stages.append(
-                        StageSpec(
-                            stage_id=lilac_id,
-                            tool="lilac",
-                            modality=mod_key,
-                            container_image=_container_for("lilac"),
-                            resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=3600),
-                            depends_on=purple_deps,
-                            inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
-                            outputs={"lilac_tsv": f"{mod_slug}/lilac.tsv"},
-                            command_template=("java", "-Xmx8G", "-jar", "lilac.jar", "-ref_genome", "{ref}", "-write_types", "SUMMARY"),
-                            notes="Hartwig LILAC Class I+II HLA typing & LOH (CRAM-native via -ref_genome).",
-                        )
+                    lilac_added_any = True
+                    leaf_stage_ids.append(f"lilac_{mod_slug}")
+            elif not lilac_added_any and manifest.species == "human" and tum.assay_type == "wes":
+                # WES-only fallback: run pinned LILAC directly without WGS PURPLE copy numbers
+                lilac_added_any = True
+                lilac_id = f"lilac_{mod_slug}"
+                lilac_bundle = HmfBundleManifest.default_for_build(manifest.genome_build, reference_fasta=ref_fa)
+                lilac_res_dir = lilac_bundle.resources.lilac_resource_dir or f"hmf_resources/{lilac_bundle.resources.ref_genome_version}/lilac"
+                lilac_sample = tum.aliquot_id or tum.assay_id
+                lilac_dir = f"{mod_slug}/lilac"
+                stages.append(
+                    StageSpec(
+                        stage_id=lilac_id,
+                        tool="lilac",
+                        modality=mod_key,
+                        container_image=lilac_bundle.tools.lilac_image,
+                        resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=3600),
+                        depends_on=aln_deps,
+                        inputs={
+                            "tumor_bam": tum_bam_ref,
+                            **({"normal_bam": norm_bam_ref} if norm_bam_ref else {}),
+                            "ref": ref_fa,
+                            "lilac_resource_dir": lilac_res_dir,
+                        },
+                        outputs={
+                            "lilac_tsv": f"{lilac_dir}/{lilac_sample}.lilac.tsv",
+                            "lilac_qc_tsv": f"{lilac_dir}/{lilac_sample}.lilac.qc.tsv",
+                        },
+                        params={
+                            "tumor_sample": lilac_sample,
+                            "lilac_output_dir": lilac_dir,
+                        },
+                        command_template=build_lilac_command(
+                            sample_name="{tumor_sample}",
+                            ref_genome="{ref}",
+                            ref_genome_version=lilac_bundle.resources.lilac_ref_genome_version,
+                            resource_dir="{lilac_resource_dir}",
+                            output_dir="{lilac_output_dir}",
+                            threads="{cpus}",
+                            reference_bam="{normal_bam}" if norm_bam_ref else None,
+                            tumor_bam="{tumor_bam}",
+                            write_types="SUMMARY",
+                            java_xmx_gb=8,
+                        ),
+                        notes=f"Hartwig LILAC {lilac_bundle.tools.lilac} WES HLA typing & LOH (CRAM-native via -ref_genome).",
                     )
-                    leaf_stage_ids.append(lilac_id)
+                )
+                leaf_stage_ids.append(lilac_id)
         else:
             # --- Long-read DNA (ONT WGS or PacBio HiFi WGS) ---
             mm_preset = tum.minimap2_preset
@@ -1582,6 +1688,43 @@ def compile_manifest_to_workflow(
             )
             sv_stage_ids.append(sv_id)
             leaf_stage_ids.append(sv_id)
+
+            # Specimen-scoped concurrent AMBER + COBALT -> barrier PURPLE for eligible long-read WGS
+            # (PacBio HiFi DeepSomatic / ONT ClairS default to documented no_small_variant mode unless
+            # a validated paired count source is explicitly configured; HiFi segmentation profile tracked).
+            if tum.assay_id in hmf_pair_by_tumor_id and resolved_hmf_bundle is not None:
+                hmf_pair = replace(
+                    hmf_pair_by_tumor_id[tum.assay_id],
+                    stage_slug=mod_slug,
+                    tumor_alignment=tum_bam_ref,
+                    normal_alignment=norm_bam_ref,
+                )
+                eff_lr_mode = "no_small_variant" if hmf_mode_norm == "auto" else hmf_mode_norm
+                lr_somatic_vcf = (
+                    None
+                    if eff_lr_mode == "no_small_variant"
+                    else (
+                        f"{mod_slug}/clairs.somatic.vcf.gz"
+                        if tum.platform == "ont"
+                        else f"{mod_slug}/deepsomatic.somatic.vcf.gz"
+                    )
+                )
+                hmf_stages, hmf_out = build_hmf_workflow_stages(
+                    hmf_pair,
+                    bundle=resolved_hmf_bundle,
+                    aln_deps=aln_deps,
+                    snv_stage_id=snv_id,
+                    sv_stage_id=sv_id,
+                    somatic_vcf_path=lr_somatic_vcf,
+                    sv_vcf_path=f"{mod_slug}/severus.somatic_sv.vcf.gz",
+                    include_lilac=False,
+                    somatic_mode=eff_lr_mode,
+                    compute_budget=hmf_compute_budget,
+                    segmentation=HmfSegmentationConfig.default_for_platform(tum.platform),
+                )
+                stages.extend(hmf_stages)
+                hmf_output_manifests.append(hmf_out)
+                leaf_stage_ids.append(f"purple_{mod_slug}")
 
             # Optional Heng Li personal normal hifiasm + minisv filter (vg-free!)
             if include_hifiasm_minisv and norm and norm.fastq_1:
@@ -2096,6 +2239,14 @@ def compile_manifest_to_workflow(
             "mirror": eff_mirror,
             "expanded_patterns": expanded_counts,
             "has_truth_set": bool(manifest.truth_somatic_vcf or manifest.truth_sv_vcf),
+            **(
+                {
+                    "hmf_bundle": resolved_hmf_bundle.to_dict(),
+                    "hmf_manifests": [m.to_dict() for m in hmf_output_manifests],
+                }
+                if resolved_hmf_bundle is not None and hmf_output_manifests
+                else {}
+            ),
         },
     )
 

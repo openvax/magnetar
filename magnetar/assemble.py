@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
+from .hmf import HmfOutputManifest, purple_outputs_to_purity_estimate
 from .longitudinal import CrossPatientError
 from .purity import (
     PurityEstimate,
@@ -753,15 +754,32 @@ def assemble_vaxrank_inputs(
 
         for ptsv in purple_tsvs:
             try:
-                est = purity_estimate_from_purple_tsv(
-                    ptsv,
-                    specimen=SpecimenIdentity(specimen_id=record_specimen_id, aliquot_id=effective_aliquot_id),
-                )
+                sibling_manifest = ptsv.parent / "hmf_output_manifest.json"
+                if sibling_manifest.is_file():
+                    hmf_m = HmfOutputManifest.from_dict(json.loads(sibling_manifest.read_text(encoding="utf-8")))
+                    est = purple_outputs_to_purity_estimate(hmf_m)
+                else:
+                    derived_aliquot = effective_aliquot_id
+                    if derived_aliquot is None and len(purple_tsvs) > 1:
+                        derived_aliquot = ptsv.name[: -len(".purple.purity.tsv")] or ptsv.parent.name
+                    est = purity_estimate_from_purple_tsv(
+                        ptsv,
+                        specimen=SpecimenIdentity(specimen_id=record_specimen_id, aliquot_id=derived_aliquot),
+                    )
+                if est.specimen.patient_id:
+                    if expected_patient_id is not None and est.specimen.patient_id != expected_patient_id:
+                        raise CrossPatientError(
+                            f"PURPLE purity estimate {est.estimate_id!r} in {ptsv.name} declares "
+                            f"patient_id={est.specimen.patient_id!r}, expected {expected_patient_id!r}"
+                        )
+                    observed_patient_ids.add(est.specimen.patient_id)
                 ekey = (est.specimen.specimen_id, est.estimate_id)
                 if ekey not in seen_eids:
                     seen_eids.add(ekey)
                     merged_estimates.append(est)
-            except (OSError, ValueError) as exc:
+            except CrossPatientError:
+                raise
+            except (OSError, ValueError, TypeError) as exc:
                 warnings_list.append(f"Could not parse PURPLE purity table {ptsv.name}: {exc}")
 
         distinct_specimens = {e.specimen.specimen_id for e in merged_estimates}

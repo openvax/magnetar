@@ -255,10 +255,16 @@ class AssayInput:
     platform: str
     assay_type: str
     role: str = "tumor"
+    specimen_id: str | None = None
     aliquot_id: str | None = None
     specimen_type: str | None = None
     site: str | None = None
     timepoint: str | None = None
+    collection_order: int | None = None
+    fraction: str | None = None
+    library_id: str | None = None
+    source_run_id: str | None = None
+    matched_normal_id: str | None = None
     cancer_type: str | None = None
     tumor_purity: float | None = None
     fastq_1: str | None = None
@@ -287,6 +293,19 @@ class AssayInput:
         object.__setattr__(self, "assay_type", normalize_assay_type(self.assay_type))
         if self.specimen_type is not None:
             object.__setattr__(self, "specimen_type", normalize_specimen_type(self.specimen_type))
+        if self.collection_order is not None and (
+            isinstance(self.collection_order, bool)
+            or not isinstance(self.collection_order, int)
+            or self.collection_order < 0
+        ):
+            raise ValueError(
+                f"Assay {self.assay_id!r} collection_order must be a non-negative integer; got {self.collection_order!r}"
+            )
+        for opt_field in ("specimen_id", "aliquot_id", "site", "timepoint", "fraction", "library_id", "source_run_id", "matched_normal_id"):
+            raw_opt = getattr(self, opt_field)
+            if raw_opt is not None:
+                cleaned_opt = str(raw_opt).strip()
+                object.__setattr__(self, opt_field, cleaned_opt or None)
         if self.tumor_purity is not None and not (0.0 <= float(self.tumor_purity) <= 1.0):
             raise ValueError(f"Assay {self.assay_id!r} tumor_purity must be in [0.0, 1.0]; got {self.tumor_purity!r}")
         if self.reference_build:
@@ -424,10 +443,16 @@ class AssayInput:
             platform=str(payload["platform"]),
             assay_type=str(payload["assay_type"]),
             role=str(payload.get("role", "tumor")),
+            specimen_id=payload.get("specimen_id"),
             aliquot_id=payload.get("aliquot_id"),
             specimen_type=payload.get("specimen_type"),
             site=payload.get("site"),
             timepoint=payload.get("timepoint"),
+            collection_order=payload.get("collection_order"),
+            fraction=payload.get("fraction"),
+            library_id=payload.get("library_id"),
+            source_run_id=payload.get("source_run_id"),
+            matched_normal_id=payload.get("matched_normal_id"),
             cancer_type=payload.get("cancer_type"),
             tumor_purity=payload.get("tumor_purity"),
             fastq_1=f1,
@@ -544,6 +569,7 @@ class PatientManifest:
 
     def dna_pairs(self) -> tuple[tuple[str, AssayInput, AssayInput | None], ...]:
         """Group tumor DNA assays with their platform/assay-matched normal when available."""
+        by_id: dict[str, AssayInput] = {a.assay_id: a for a in self.assays}
         by_mod: dict[str, dict[str, list[AssayInput]]] = defaultdict(lambda: {"tumor": [], "normal": []})
         for assay in self.assays:
             if assay.is_dna:
@@ -553,7 +579,14 @@ class PatientManifest:
         for mod_key, bucket in by_mod.items():
             normals = bucket["normal"]
             for idx, tum in enumerate(bucket["tumor"]):
-                matched_norm = normals[idx] if idx < len(normals) else (normals[0] if normals else None)
+                if tum.matched_normal_id:
+                    matched_norm = by_id.get(tum.matched_normal_id)
+                    if matched_norm is None:
+                        raise ValueError(
+                            f"Tumor assay {tum.assay_id!r} references unknown matched_normal_id={tum.matched_normal_id!r}."
+                        )
+                else:
+                    matched_norm = normals[idx] if idx < len(normals) else (normals[0] if normals else None)
                 pairs.append((mod_key, tum, matched_norm))
         return tuple(pairs)
 
@@ -652,10 +685,16 @@ class PatientManifest:
                     platform=a.platform,
                     assay_type=a.assay_type,
                     role=a.role,
+                    specimen_id=a.specimen_id,
                     aliquot_id=a.aliquot_id,
                     specimen_type=a.specimen_type,
                     site=a.site,
                     timepoint=a.timepoint,
+                    collection_order=a.collection_order,
+                    fraction=a.fraction,
+                    library_id=a.library_id,
+                    source_run_id=a.source_run_id,
+                    matched_normal_id=a.matched_normal_id,
                     cancer_type=a.cancer_type,
                     tumor_purity=a.tumor_purity,
                     fastq_1=f1,
@@ -964,7 +1003,7 @@ class PatientManifest:
         patient_specimen_fallback = pat.get("specimen_type") or payload.get("specimen_type")
 
         # Group fragments/lanes by logical library key so multi-lane L001+L002 merge automatically
-        grouped: dict[tuple[str, str, str, str | None, str | None, str | None, str | None], dict[str, Any]] = {}
+        grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
         section_batches: list[tuple[str, str, str, list[Any]]] = []
         if smp_list:
             section_batches.append(("sample", "tumor", "wgs", list(smp_list)))
@@ -995,8 +1034,14 @@ class PatientManifest:
                 atype = normalize_assay_type(str(assay_raw))
                 role_norm = _normalize_role(str(role_raw))
                 spec_type = normalize_specimen_type(str(item["specimen_type"])) if item.get("specimen_type") else None
+                specimen_id = str(item["specimen_id"]).strip() if item.get("specimen_id") else None
                 site = str(item["site"]).strip() if item.get("site") else None
                 timepoint = str(item["timepoint"]).strip() if item.get("timepoint") else None
+                collection_order = item.get("collection_order")
+                fraction = str(item["fraction"]).strip() if item.get("fraction") else None
+                library_id = str(item["library_id"]).strip() if item.get("library_id") else None
+                source_run_id = str(item["source_run_id"]).strip() if item.get("source_run_id") else None
+                matched_normal_id = str(item["matched_normal_id"]).strip() if item.get("matched_normal_id") else None
                 aliquot = str(item["aliquot_id"]).strip() if item.get("aliquot_id") else None
                 frag_id = str(
                     item.get("assay_id")
@@ -1017,7 +1062,21 @@ class PatientManifest:
                 ub_p, ub_ex = _split_uri_field(ubam_raw)
 
                 # Merge multi-lane fragments sharing the same library identity (unless distinct vdj_dir/gex_dir)
-                merge_key = (plat, atype, role_norm, site, timepoint, aliquot, spec_type)
+                merge_key = (
+                    plat,
+                    atype,
+                    role_norm,
+                    specimen_id,
+                    site,
+                    timepoint,
+                    collection_order,
+                    fraction,
+                    library_id,
+                    source_run_id,
+                    matched_normal_id,
+                    aliquot,
+                    spec_type,
+                )
                 can_merge = not item.get("vdj_dir") and not item.get("gex_dir") and not item.get("sra_url")
                 if can_merge and merge_key in grouped and not grouped[merge_key].get("no_merge"):
                     bucket = grouped[merge_key]
@@ -1034,15 +1093,21 @@ class PatientManifest:
                         bucket["ubam"].append(ub_p)
                     bucket["ubam"].extend(ub_ex)
                 else:
-                    uniq_key = merge_key if can_merge else (*merge_key[:6], f"{spec_type or ''}:{frag_id}:{idx}")
+                    uniq_key = merge_key if can_merge else (*merge_key, f"{spec_type or ''}:{frag_id}:{idx}")
                     grouped[uniq_key] = {
                         "assay_id": frag_id,
                         "platform": plat,
                         "assay_type": atype,
                         "role": role_norm,
+                        "specimen_id": specimen_id,
                         "specimen_type": spec_type,
                         "site": site,
                         "timepoint": timepoint,
+                        "collection_order": collection_order,
+                        "fraction": fraction,
+                        "library_id": library_id,
+                        "source_run_id": source_run_id,
+                        "matched_normal_id": matched_normal_id,
                         "aliquot_id": aliquot,
                         "cancer_type": str(item["cancer_type"]).strip() if item.get("cancer_type") else (
                             str(item["histology"]).strip() if item.get("histology") else None
@@ -1083,10 +1148,16 @@ class PatientManifest:
                     platform=bucket["platform"],
                     assay_type=bucket["assay_type"],
                     role=bucket["role"],
+                    specimen_id=bucket["specimen_id"],
                     aliquot_id=bucket["aliquot_id"],
                     specimen_type=bucket["specimen_type"],
                     site=bucket["site"],
                     timepoint=bucket["timepoint"],
+                    collection_order=bucket["collection_order"],
+                    fraction=bucket["fraction"],
+                    library_id=bucket["library_id"],
+                    source_run_id=bucket["source_run_id"],
+                    matched_normal_id=bucket["matched_normal_id"],
                     cancer_type=bucket["cancer_type"],
                     tumor_purity=bucket["tumor_purity"],
                     fastq_1=f1_list[0] if f1_list else None,
@@ -1181,6 +1252,8 @@ class PatientManifest:
         }
         for a in self.assays:
             row: dict[str, Any] = {"id": a.assay_id}
+            if a.specimen_id:
+                row["specimen_id"] = a.specimen_id
             if a.aliquot_id:
                 row["aliquot_id"] = a.aliquot_id
             if a.specimen_type:
@@ -1189,6 +1262,16 @@ class PatientManifest:
                 row["site"] = a.site
             if a.timepoint:
                 row["timepoint"] = a.timepoint
+            if a.collection_order is not None:
+                row["collection_order"] = a.collection_order
+            if a.fraction:
+                row["fraction"] = a.fraction
+            if a.library_id:
+                row["library_id"] = a.library_id
+            if a.source_run_id:
+                row["source_run_id"] = a.source_run_id
+            if a.matched_normal_id:
+                row["matched_normal_id"] = a.matched_normal_id
             if a.cancer_type:
                 row["cancer_type"] = a.cancer_type
             if a.tumor_purity is not None:

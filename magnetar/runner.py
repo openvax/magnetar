@@ -18,6 +18,7 @@ and direct cloud output synchronization (``s3://`` and ``gs://``) from remote wo
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -36,6 +37,23 @@ from .assemble import (
     assemble_vaxrank_inputs,
     build_vaxrank_command,
     run_vaxrank,
+)
+from .hmf import (
+    HMF_OUTPUT_MANIFEST_SCHEMA,
+    HMF_RUN_RECEIPT_SCHEMA,
+    VALID_HMF_SOMATIC_MODES,
+    HmfToolVersions,
+    _detect_vcf_caller_profile,
+    _normalize_hmf_ref_version,
+    _normalize_lilac_ref_version,
+    _parse_ad_field,
+    _parse_int_field,
+    _require_nonempty,
+    _safe_java_xmx_gb,
+    build_amber_command,
+    build_cobalt_command,
+    build_lilac_command,
+    build_purple_command,
 )
 from .planner import PipelinePlan
 from .registry import TOOL_RESOURCE_URLS, VALID_BACKENDS
@@ -1387,67 +1405,224 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
 
     if "purple" in tools:
         blocks.append('''
-    # --- Stage: Hartwig AMBER + COBALT + PURPLE purity/ploidy/copy-number (feeds LILAC & purity_evidence.json) ---
+    # --- Stage: Hartwig AMBER + COBALT (concurrent under one budget) + PURPLE purity/ploidy/copy-number ---
     if "purple" in stages and tum_full_bam is not None and norm_full_bam is not None and not stage_already_done("purple"):
         st_t0 = time.time()
         try:
+            if genome_build not in ("GRCh37", "GRCh38"):
+                raise RuntimeError(f"HMF AMBER/COBALT/PURPLE requires GRCh37 or GRCh38; got {genome_build!r}")
             ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+            ref_dict = ref_fa.with_suffix(".dict")
+            if not ref_dict.is_file() and shutil.which("samtools"):
+                run_cmd(["samtools", "dict", "-o", str(ref_dict), str(ref_fa)])
             amber_jar = download_file(RESOURCE_URLS["amber_jar"], work_dir / "amber.jar")
             cobalt_jar = download_file(RESOURCE_URLS["cobalt_jar"], work_dir / "cobalt.jar")
             purple_jar = download_file(RESOURCE_URLS["purple_jar"], work_dir / "purple.jar")
-            hmf_res = ensure_hmf_resources(work_dir, genome_build, ("amber", "cobalt", "purple", "ensembl"))
+            hmf_res = (
+                Path(inputs["hmf_resources_dir"]).expanduser().resolve()
+                if inputs.get("hmf_resources_dir")
+                else ensure_hmf_resources(work_dir, genome_build, ("amber", "cobalt", "purple", "ensembl"))
+            )
             ref_ver = "37" if genome_build == "GRCh37" else "38"
             amber_loci = next((p for p in hmf_res.rglob("*GermlineHetPon*.vcf.gz") if p.is_file()), None)
             gc_profile = next((p for p in hmf_res.rglob("*GC_profile*.cnp*") if p.is_file()), None)
             ensembl_dir = next((p.parent for p in hmf_res.rglob("ensembl_gene_data.csv") if p.is_file()), None)
             driver_panel = next((p for p in hmf_res.rglob("*DriverGenePanel*.tsv") if p.is_file()), None)
             somatic_hotspots = next((p for p in hmf_res.rglob("*KnownHotspots.somatic*.vcf*") if p.is_file()), None)
-            if amber_loci is None or gc_profile is None or ensembl_dir is None:
-                raise RuntimeError(f"Required HMF AMBER/COBALT/PURPLE resources missing under {hmf_res}")
+            missing_hmf = [
+                k for k, v in (
+                    ("reference_fai", Path(str(ref_fa) + ".fai") if Path(str(ref_fa) + ".fai").is_file() else None),
+                    ("amber_loci", amber_loci),
+                    ("gc_profile", gc_profile),
+                    ("ensembl_data_dir", ensembl_dir),
+                )
+                if v is None
+            ]
+            if missing_hmf:
+                raise RuntimeError(
+                    f"Incomplete HMF setup before execution: missing {missing_hmf} under {hmf_res}"
+                )
             tum_label = read_bam_sample_name(tum_full_bam) or f"{sample}_tumor"
             norm_label = read_bam_sample_name(norm_full_bam) or f"{sample}_normal"
-            amber_out = work_dir / "amber_out"
-            cobalt_out = work_dir / "cobalt_out"
+            if tum_label == norm_label:
+                raise RuntimeError(
+                    f"Tumor and normal BAMs resolve to the same @RG SM identity {tum_label!r}; refusing self-paired PURPLE run."
+                )
+            amber_out = out_dir / "amber"
+            cobalt_out = out_dir / "cobalt"
             purple_out = out_dir / "purple"
             amber_out.mkdir(exist_ok=True)
             cobalt_out.mkdir(exist_ok=True)
             purple_out.mkdir(exist_ok=True)
-            run_cmd([
-                "java", "-Xmx8G", "-jar", str(amber_jar),
-                "-reference", norm_label, "-reference_bam", str(norm_full_bam),
-                "-tumor", tum_label, "-tumor_bam", str(tum_full_bam),
-                "-ref_genome", str(ref_fa),
-                "-loci", str(amber_loci), "-ref_genome_version", ref_ver,
-                "-output_dir", str(amber_out), "-threads", str(ncpu),
-            ])
-            run_cmd([
-                "java", "-Xmx8G", "-jar", str(cobalt_jar),
-                "-reference", norm_label, "-reference_bam", str(norm_full_bam),
-                "-tumor", tum_label, "-tumor_bam", str(tum_full_bam),
-                "-ref_genome", str(ref_fa),
-                "-gc_profile", str(gc_profile), "-ref_genome_version", ref_ver,
-                "-output_dir", str(cobalt_out), "-threads", str(ncpu),
-            ])
-            purple_cmd = [
-                "java", "-Xmx8G", "-jar", str(purple_jar),
-                "-reference", norm_label, "-tumor", tum_label,
-                "-amber", str(amber_out), "-cobalt", str(cobalt_out),
-                "-gc_profile", str(gc_profile), "-ref_genome", str(ref_fa),
-                "-ref_genome_version", ref_ver, "-ensembl_data_dir", str(ensembl_dir),
-                "-no_charts",
-                "-output_dir", str(purple_out), "-threads", str(ncpu),
-            ]
-            if driver_panel is not None:
-                purple_cmd.extend(["-driver_gene_panel", str(driver_panel)])
-            if somatic_hotspots is not None:
-                purple_cmd.extend(["-somatic_hotspots", str(somatic_hotspots)])
+
+            # Share ONE CPU/RAM/I/O budget across concurrent AMBER + COBALT runs.
+            total_ram_gb = max(8, int(PLAN.get("recommended_ram_gb") or 16))
+            amber_cpus = max(1, ncpu // 2)
+            cobalt_cpus = max(1, ncpu - amber_cpus)
+            half_ram_gb = max(4, total_ram_gb // 2)
+            amber_xmx_gb = _safe_java_xmx_gb(half_ram_gb)
+            cobalt_xmx_gb = _safe_java_xmx_gb(max(4, total_ram_gb - half_ram_gb))
+            purple_xmx_gb = _safe_java_xmx_gb(total_ram_gb)
+
+            amber_cmd = list(build_amber_command(
+                tumor_name=tum_label,
+                normal_name=norm_label,
+                tumor_bam=str(tum_full_bam),
+                normal_bam=str(norm_full_bam),
+                ref_genome=str(ref_fa),
+                ref_genome_version=ref_ver,
+                loci=str(amber_loci),
+                output_dir=str(amber_out),
+                threads=amber_cpus,
+                java_xmx_gb=amber_xmx_gb,
+                jar_path=str(amber_jar),
+            ))
+            cobalt_cmd = list(build_cobalt_command(
+                tumor_name=tum_label,
+                normal_name=norm_label,
+                tumor_bam=str(tum_full_bam),
+                normal_bam=str(norm_full_bam),
+                ref_genome=str(ref_fa),
+                ref_genome_version=ref_ver,
+                gc_profile=str(gc_profile),
+                output_dir=str(cobalt_out),
+                threads=cobalt_cpus,
+                java_xmx_gb=cobalt_xmx_gb,
+                jar_path=str(cobalt_jar),
+            ))
+
+            def _timed_run(label: str, argv: list[str]) -> float:
+                t_sub = time.time()
+                run_cmd(argv)
+                return round(time.time() - t_sub, 2)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as hmf_pool:
+                f_amber = hmf_pool.submit(_timed_run, "amber", amber_cmd)
+                f_cobalt = hmf_pool.submit(_timed_run, "cobalt", cobalt_cmd)
+                amber_s = f_amber.result()
+                cobalt_s = f_cobalt.result()
+
+            # Barrier verification: require non-empty AMBER and COBALT outputs before launching PURPLE.
+            amber_baf = amber_out / f"{tum_label}.amber.baf.tsv.gz"
+            cobalt_ratio = cobalt_out / f"{tum_label}.cobalt.ratio.tsv.gz"
+            if not any(amber_out.glob("*.amber.baf.tsv*")) or not any(cobalt_out.glob("*.cobalt.ratio.tsv*")):
+                raise RuntimeError(
+                    f"AMBER/COBALT barrier failed: missing expected outputs under {amber_out} / {cobalt_out}"
+                )
+
+            # Validate somatic VCF actual AD/DP fields (never inventing missing normal depths).
+            selected_somatic_vcf: str | None = None
+            somatic_mode = "no_small_variant"
+            somatic_depth_report: dict | None = None
+            allow_no_sv = bool(inputs.get("allow_hmf_no_small_variant", False))
             if somatic_vcf_path is not None and somatic_vcf_path.is_file():
-                purple_cmd.extend(["-somatic_vcf", str(somatic_vcf_path)])
-            if sv_vcf_path is not None and sv_vcf_path.is_file():
-                purple_cmd.extend(["-somatic_sv_vcf", str(sv_vcf_path)])
-            run_cmd(purple_cmd)
+                somatic_depth_report = validate_somatic_vcf_depths_inline(
+                    somatic_vcf_path,
+                    tumor_sample=tum_label,
+                    normal_sample=norm_label,
+                )
+                if somatic_depth_report["usable_for_purple_somatic"]:
+                    selected_somatic_vcf = str(somatic_vcf_path)
+                    somatic_mode = "with_somatic_vcf"
+                elif allow_no_sv and somatic_depth_report["missing_tumor_depth_records"] == 0:
+                    somatic_mode = "no_small_variant"
+                    _log_event(
+                        "hmf_no_small_variant_mode",
+                        f"Omitting -somatic_vcf for PURPLE (never inventing missing normal depths): {somatic_depth_report['errors']}",
+                        level="WARN",
+                    )
+                else:
+                    raise RuntimeError(
+                        f"Somatic VCF {somatic_vcf_path} failed HMF depth/AD validation: {somatic_depth_report['errors']}"
+                    )
+
+            selected_sv_vcf = str(sv_vcf_path) if (sv_vcf_path is not None and sv_vcf_path.is_file()) else None
+            purple_cmd = list(build_purple_command(
+                tumor_name=tum_label,
+                normal_name=norm_label,
+                amber_dir=str(amber_out),
+                cobalt_dir=str(cobalt_out),
+                gc_profile=str(gc_profile),
+                ref_genome=str(ref_fa),
+                ref_genome_version=ref_ver,
+                ensembl_data_dir=str(ensembl_dir),
+                output_dir=str(purple_out),
+                threads=ncpu,
+                java_xmx_gb=purple_xmx_gb,
+                jar_path=str(purple_jar),
+                driver_gene_panel=str(driver_panel) if driver_panel is not None else None,
+                somatic_hotspots=str(somatic_hotspots) if somatic_hotspots is not None else None,
+                somatic_vcf=selected_somatic_vcf,
+                somatic_sv_vcf=selected_sv_vcf,
+                no_charts=True,
+                somatic_mode=somatic_mode,
+            ))
+            purple_s = _timed_run("purple", purple_cmd)
+
+            hmf_out_manifest = {
+                "schema": HMF_OUTPUT_MANIFEST_SCHEMA,
+                "pair_id": f"{sample}_purple",
+                "specimen": {
+                    "specimen_id": sample,
+                    "aliquot_id": inputs.get("purity_aliquot_id"),
+                    "fraction": None,
+                    "collection_timepoint": None,
+                    "anatomic_region": None,
+                    "patient_id": sample,
+                    "preservation": None,
+                },
+                "tumor_sample": tum_label,
+                "normal_sample": norm_label,
+                "output_dir": str(purple_out),
+                "somatic_mode": somatic_mode,
+                "files": {
+                    "purity_tsv": str(purple_out / f"{tum_label}.purple.purity.tsv"),
+                    "purity_range_tsv": str(purple_out / f"{tum_label}.purple.purity.range.tsv"),
+                    "qc_file": str(purple_out / f"{tum_label}.purple.qc"),
+                    "cnv_somatic_tsv": str(purple_out / f"{tum_label}.purple.cnv.somatic.tsv"),
+                    "cnv_gene_tsv": str(purple_out / f"{tum_label}.purple.cnv.gene.tsv"),
+                    "somatic_vcf_gz": str(purple_out / f"{tum_label}.purple.somatic.vcf.gz") if somatic_mode != "no_small_variant" else None,
+                    "sv_vcf_gz": str(purple_out / f"{tum_label}.purple.sv.vcf.gz") if selected_sv_vcf else None,
+                    "driver_catalog_tsv": str(purple_out / f"{tum_label}.driver.catalog.somatic.tsv"),
+                    "amber_baf_tsv": str(amber_baf),
+                    "cobalt_ratio_tsv": str(cobalt_ratio),
+                },
+                "assay": "dna_long_read" if inputs.get("long_reads") else "dna_wgs",
+                "platform": "pacbio_hifi" if inputs.get("minimap2_preset") == "map-hifi" else ("ont" if inputs.get("long_reads") else "illumina"),
+                "collection_order": None,
+                "library_id": None,
+                "source_run_id": PLAN.get("run_id"),
+                "genome_build": genome_build,
+                "tool_versions": HMF_TOOL_VERSIONS,
+            }
+            (purple_out / "hmf_output_manifest.json").write_text(json.dumps(hmf_out_manifest, indent=2) + "\\n", encoding="utf-8")
+            hmf_receipt = {
+                "schema": HMF_RUN_RECEIPT_SCHEMA,
+                "pair_id": f"{sample}_purple",
+                "specimen_id": sample,
+                "tumor_sample": tum_label,
+                "normal_sample": norm_label,
+                "genome_build": genome_build,
+                "somatic_mode": somatic_mode,
+                "stage_timings_s": {"amber": amber_s, "cobalt": cobalt_s, "purple": purple_s},
+                "total_wall_time_s": round(time.time() - st_t0, 2),
+                "peak_rss_mb": _peak_rss_mb(),
+                "peak_cpus": ncpu,
+                "outputs": hmf_out_manifest,
+                "tool_versions": HMF_TOOL_VERSIONS,
+                "status": "ok",
+                "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            }
+            (purple_out / "hmf_run_receipt.json").write_text(json.dumps(hmf_receipt, indent=2) + "\\n", encoding="utf-8")
             produced = [str(p.relative_to(out_dir)) for p in sorted(purple_out.glob("*")) if p.is_file()]
-            manifest["stages"]["purple"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            manifest["stages"]["purple"] = {
+                "status": "ok",
+                "elapsed_s": round(time.time() - st_t0, 1),
+                "somatic_mode": somatic_mode,
+                "stage_timings_s": {"amber": amber_s, "cobalt": cobalt_s, "purple": purple_s},
+                "somatic_depth_report": somatic_depth_report,
+                "outputs": produced,
+            }
         except Exception as exc:
             record_stage_error("purple", exc)
 ''')
@@ -1474,7 +1649,11 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         try:
             ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
             lilac_jar = download_file(RESOURCE_URLS["lilac_jar"], work_dir / "lilac_v2.0.1.jar")
-            hmf_dir = ensure_hmf_resources(work_dir, genome_build, ("lilac",))
+            hmf_dir = (
+                Path(inputs["hmf_resources_dir"]).expanduser().resolve()
+                if inputs.get("hmf_resources_dir")
+                else ensure_hmf_resources(work_dir, genome_build, ("lilac",))
+            )
             flat_res = work_dir / "lilac_resource_dir"
             flat_res.mkdir(exist_ok=True)
             csvs = [p for p in sorted(hmf_dir.rglob("*.csv")) if p.is_file()]
@@ -1486,22 +1665,32 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 shutil.copy2(p, flat_res / p.name)
             lilac_out = out_dir / "lilac"
             lilac_out.mkdir(exist_ok=True)
-            cmd = [
-                "java", "-Xmx6G", "-jar", str(lilac_jar),
-                "-sample", sample, "-ref_genome", str(ref_fa),
-                "-ref_genome_version", "V37" if genome_build == "GRCh37" else "V38",
-                "-resource_dir", str(flat_res), "-output_dir", str(lilac_out),
-                "-write_types", "SUMMARY", "-threads", str(ncpu),
-            ]
-            if norm_slice is not None:
-                cmd.extend(["-reference_bam", str(norm_slice)])
-            if tum_slice is not None:
-                cmd.extend(["-tumor_bam", str(tum_slice)])
-            if norm_slice is None and tum_slice is not None:
-                cmd.extend(["-reference_bam", str(tum_slice)])
-            purple_cn = next(iter(out_dir.rglob("*.purple.cnv.gene.tsv")), None)
-            if purple_cn is not None:
-                cmd.extend(["-gene_copy_number", str(purple_cn)])
+            purple_cn: Path | None = None
+            hmf_manifest_p = out_dir / "purple" / "hmf_output_manifest.json"
+            if hmf_manifest_p.is_file():
+                try:
+                    hmf_m = json.loads(hmf_manifest_p.read_text(encoding="utf-8"))
+                    cand_cn = Path(hmf_m.get("files", {}).get("cnv_gene_tsv") or "")
+                    if cand_cn.is_file():
+                        purple_cn = cand_cn
+                except (OSError, ValueError):
+                    purple_cn = None
+            if purple_cn is None:
+                purple_cn = next(iter(out_dir.rglob("*.purple.cnv.gene.tsv")), None)
+            cmd = list(build_lilac_command(
+                sample_name=sample,
+                ref_genome=str(ref_fa),
+                ref_genome_version="V37" if genome_build == "GRCh37" else "V38",
+                resource_dir=str(flat_res),
+                output_dir=str(lilac_out),
+                threads=ncpu,
+                reference_bam=str(norm_slice) if norm_slice is not None else None,
+                tumor_bam=str(tum_slice) if tum_slice is not None else None,
+                gene_copy_number=str(purple_cn) if purple_cn is not None else None,
+                write_types="SUMMARY",
+                java_xmx_gb=6,
+                jar_path=str(lilac_jar),
+            ))
             run_cmd(cmd)
             for a in parse_lilac_alleles(lilac_out / f"{sample}.lilac.tsv"):
                 if a not in discovered_alleles:
@@ -2369,6 +2558,115 @@ def render_runplz_script(plan: PipelinePlan) -> str:
     app_slug = re.sub(r"[^a-z0-9-]+", "-", f"magnetar-{plan.inputs.sample.lower()}").strip("-") or "magnetar"
     pip_chain = f"\n        .pip_install({', '.join(repr(p) for p in pip_pkgs)})" if pip_pkgs else ""
     stage_code = _stage_blocks_for_plan(tools)
+    hmf_helper_code = ""
+    if tools & {"purple", "lilac"}:
+        hmf_versions_json = json.dumps(HmfToolVersions().to_dict(), indent=2, sort_keys=True)
+        shared_hmf_src = "\n\n".join(
+            inspect.getsource(fn)
+            for fn in (
+                _require_nonempty,
+                _normalize_hmf_ref_version,
+                _normalize_lilac_ref_version,
+                _safe_java_xmx_gb,
+                _detect_vcf_caller_profile,
+                _parse_int_field,
+                _parse_ad_field,
+                build_amber_command,
+                build_cobalt_command,
+                build_purple_command,
+                build_lilac_command,
+            )
+        )
+        hmf_helper_code = f'''
+HMF_OUTPUT_MANIFEST_SCHEMA = {HMF_OUTPUT_MANIFEST_SCHEMA!r}
+HMF_RUN_RECEIPT_SCHEMA = {HMF_RUN_RECEIPT_SCHEMA!r}
+VALID_HMF_SOMATIC_MODES = {VALID_HMF_SOMATIC_MODES!r}
+HMF_TOOL_VERSIONS = json.loads({hmf_versions_json!r})
+
+{shared_hmf_src}
+
+
+def validate_somatic_vcf_depths_inline(
+    vcf_path: Path,
+    *,
+    tumor_sample: str | None = None,
+    normal_sample: str | None = None,
+    max_records: int = 5000,
+) -> dict:
+    opener = gzip.open if vcf_path.name.lower().endswith(".gz") else open
+    meta_lines: list[str] = []
+    samples: tuple[str, ...] = ()
+    errors: list[str] = []
+    t_idx: int | None = None
+    n_idx: int | None = None
+    pass_count = 0
+    missing_tumor = 0
+    missing_normal = 0
+    with opener(vcf_path, "rt", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.rstrip("\\r\\n")
+            if not line:
+                continue
+            if line.startswith("##"):
+                meta_lines.append(line)
+                continue
+            if line.startswith("#CHROM"):
+                cols = line.split("\\t")
+                samples = tuple(cols[9:]) if len(cols) > 9 else ()
+                if not samples:
+                    errors.append("Somatic VCF has 0 sample columns.")
+                    break
+                if tumor_sample and tumor_sample in samples:
+                    t_idx = samples.index(tumor_sample)
+                elif len(samples) >= 2 and normal_sample and samples[0] == normal_sample:
+                    t_idx = 1
+                else:
+                    t_idx = 0
+                if normal_sample and normal_sample in samples:
+                    n_idx = samples.index(normal_sample)
+                elif len(samples) >= 2:
+                    others = [i for i in range(len(samples)) if i != t_idx]
+                    n_idx = others[0] if len(others) == 1 else None
+                continue
+            if not samples or t_idx is None or pass_count >= max_records:
+                continue
+            fields = line.split("\\t")
+            if len(fields) < 10 or fields[6].strip() not in ("PASS", "."):
+                continue
+            pass_count += 1
+            fpos = {{k: i for i, k in enumerate(fields[8].split(":"))}}
+            ad_i, dp_i = fpos.get("AD"), fpos.get("DP")
+            t_vals = fields[9 + t_idx].split(":") if (9 + t_idx) < len(fields) else []
+            t_ad = _parse_ad_field(t_vals[ad_i]) if (ad_i is not None and ad_i < len(t_vals)) else None
+            t_dp = _parse_int_field(t_vals[dp_i]) if (dp_i is not None and dp_i < len(t_vals)) else None
+            if t_ad is None or t_dp is None or t_dp <= 0:
+                missing_tumor += 1
+            if n_idx is not None:
+                n_vals = fields[9 + n_idx].split(":") if (9 + n_idx) < len(fields) else []
+                n_ad = _parse_ad_field(n_vals[ad_i]) if (ad_i is not None and ad_i < len(n_vals)) else None
+                n_dp = _parse_int_field(n_vals[dp_i]) if (dp_i is not None and dp_i < len(n_vals)) else None
+                if n_ad is None or n_dp is None or n_dp <= 0:
+                    missing_normal += 1
+    caller = _detect_vcf_caller_profile(meta_lines)
+    if pass_count == 0:
+        errors.append("Somatic VCF has 0 PASS/. records.")
+    if missing_tumor > 0:
+        errors.append(f"Missing tumor FORMAT/AD or FORMAT/DP on {{missing_tumor}}/{{pass_count}} PASS records.")
+    if n_idx is None:
+        errors.append(f"Caller {{caller!r}} VCF omits matched normal sample column; refusing to invent normal depths.")
+    elif missing_normal > 0:
+        errors.append(f"Missing normal FORMAT/AD or FORMAT/DP on {{missing_normal}}/{{pass_count}} PASS records.")
+    return {{
+        "caller_profile": caller,
+        "sample_columns": list(samples),
+        "pass_records_inspected": pass_count,
+        "normal_column_present": n_idx is not None,
+        "missing_tumor_depth_records": missing_tumor,
+        "missing_normal_depth_records": missing_normal,
+        "usable_for_purple_somatic": len(errors) == 0,
+        "errors": errors,
+    }}
+'''
     gpu_val = plan.gpu_type if plan.runtime_profile == "gpu" else None
     profile_banner = f"GPU ({gpu_val})" if gpu_val else "CPU-only"
     gpu_note = f"gpu={gpu_val!r}" if gpu_val else "CPU-only, gpu=None"
@@ -2394,6 +2692,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 import concurrent.futures
+from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
 import csv
 from datetime import datetime, timezone
@@ -2423,6 +2722,7 @@ except ImportError:
 PLAN = json.loads({plan_json!r})
 RESOURCE_URLS = json.loads({urls_json!r})
 ENSEMBL_NUM_VER_RE = re.compile(r"^(ENS[A-Z0-9]*?)\\.\\d+(?=$|_)", re.IGNORECASE)
+{hmf_helper_code}
 
 if HAS_RUNPLZ:
     app = App(

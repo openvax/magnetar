@@ -379,17 +379,23 @@ class CopyNumberPurityPurple(Stage):
     stage_id: str = "cn_purity_purple"
     tool: str = "purple"
     category: str = "cn_purity"
-    summary: str = "Intended AMBER, COBALT and PURPLE analysis of matched DNA for allele-specific copy number, purity and ploidy. The generated workflow still needs per-specimen validation."
+    summary: str = "Specimen-scoped Hartwig AMBER, COBALT (concurrent under one budget) and PURPLE purity, ploidy, QC, segment, gene and variant copy-number profiling feeding LILAC and purity_evidence.v1."
     modalities: tuple[str, ...] = ("illumina_wgs", "pacbio_hifi_wgs", "ont_wgs")
     implementation: str = "Java"
     container: str = TOOL_CONTAINER_IMAGES["purple"]
     streaming_mode: str = "local_nvme"
-    cram_native: bool = False
+    cram_native: bool = True
     default_cpus: int = 16
     default_ram_gb: int = 32
     typical_runtime: str = "~25-45 min (WGS)"
     consumes: tuple[str, ...] = ("tumor_dna_bam", "normal_dna_bam", "somatic_vcf", "sv_vcf")
-    produces: tuple[str, ...] = ("purity/{sample}.purple.purity.tsv", "purity/{sample}.purple.cnv.somatic.tsv")
+    produces: tuple[str, ...] = (
+        "purity/{sample}.purple.purity.tsv",
+        "purity/{sample}.purple.purity.range.tsv",
+        "purity/{sample}.purple.qc",
+        "purity/{sample}.purple.cnv.somatic.tsv",
+        "purity/{sample}.purple.cnv.gene.tsv",
+    )
     repo_url: str = TOOL_RESOURCE_URLS.get("purple", ("",))[0]
     paper_url: str = "https://doi.org/10.1038/s41586-019-1689-y"
 

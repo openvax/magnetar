@@ -12,9 +12,11 @@ READ_ACCESS = {
     "tee_first_pass": TEE_STREAMABLE_TOOLS,
     "indexed_alignment": frozenset(
         {
+            "amber",
             "bcftools-germline",
             "cellsnp-lite",
             "clairs",
+            "cobalt",
             "deepvariant",
             "deepsomatic",
             "delly",
