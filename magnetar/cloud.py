@@ -11,9 +11,14 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
+import shlex
 import subprocess
-from collections.abc import Mapping, Sequence
+import tempfile
+import uuid
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -534,3 +539,406 @@ def check_gcs_soft_delete(bucket_uri: str) -> int:
         timeout=30,
     ).strip()
     return int(raw) if raw.isdigit() else 0
+
+
+_DISALLOWED_CONTROLLER_MACHINE_PREFIXES: tuple[str, ...] = ("a2-", "a3-", "a4-", "g2-", "g4-")
+_MIN_CONTROLLER_LIFETIME_S = 300
+_MAX_CONTROLLER_LIFETIME_S = 24 * 3600
+_MIN_CONTROLLER_DISK_GB = 20
+_MAX_CONTROLLER_DISK_GB = 2000
+_GCP_PROJECT_RE = re.compile(r"^[a-z][a-z0-9-]{1,62}$")
+_GCP_ZONE_RE = re.compile(r"^[a-z]+-[a-z0-9]+-[a-z]$")
+_GCP_MACHINE_RE = re.compile(r"^[a-z][a-z0-9-]{2,62}$")
+_GCP_INSTANCE_RE = re.compile(r"^[a-z](?:[-a-z0-9]{0,61}[a-z0-9])?$")
+_GCP_LABEL_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,62}$")
+_GCP_LABEL_VAL_RE = re.compile(r"^[a-z0-9_-]{0,63}$")
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_POSIX_PATH_RE = re.compile(r"^/[A-Za-z0-9._/@:+-]+(?:/[A-Za-z0-9._/@:+-]+)*$")
+_SAFE_INPUT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+@dataclass(frozen=True)
+class RemoteControllerSpec:
+    """Configuration for a self-terminating remote GCE controller VM (zero laptop dependency).
+
+    Provisions a lightweight CPU controller VM with provider-enforced ``--max-run-duration``
+    and ``--instance-termination-action=DELETE``, launches the target workflow command on the
+    remote VM, and serves the live Magnetar progress console via ``magnetar status --serve``
+    (accessible over IAP SSH port-forwarding and optional GCS snapshot publishing).
+    """
+
+    project: str
+    workflow_command: str
+    zone: str = "us-east1-b"
+    subnet: str | None = None
+    instance_name: str | None = None
+    machine_type: str = "e2-standard-4"
+    boot_disk_gb: int = 100
+    boot_disk_type: str = "pd-ssd"
+    image_family: str = "ubuntu-2404-lts-amd64"
+    image_project: str = "ubuntu-os-cloud"
+    max_run_duration_seconds: int = 4 * 3600
+    console_port: int = 8765
+    remote_run_dir: str = "/var/tmp/magnetar-controller/run"
+    gcs_console_uri: str | None = None
+    gcs_log_uri: str | None = None
+    gcs_input_files: Mapping[str, str] = field(default_factory=dict)
+    repo_url: str = "https://github.com/openvax/magnetar.git"
+    repo_ref: str = "main"
+    install_runplz_spec: str = "runplz==5.21.0"
+    extra_pip_packages: tuple[str, ...] = ("google-crc32c==1.9.1",)
+    service_account: str | None = None
+    scopes: str = "cloud-platform"
+    no_address: bool = True
+    iap_tunnel: bool = True
+    delete_on_finish: bool = True
+    keep_console_seconds_after_finish: int = 900
+    env: Mapping[str, str] = field(default_factory=dict)
+    labels: Mapping[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.project, str) or not _GCP_PROJECT_RE.fullmatch(self.project):
+            raise ValueError(f"Invalid GCP project ID: {self.project!r}")
+        if not isinstance(self.zone, str) or not _GCP_ZONE_RE.fullmatch(self.zone):
+            raise ValueError(f"Invalid GCE zone: {self.zone!r}")
+        if not isinstance(self.workflow_command, str) or not self.workflow_command.strip():
+            raise ValueError("workflow_command must be a non-empty shell command")
+        if not isinstance(self.machine_type, str) or not _GCP_MACHINE_RE.fullmatch(self.machine_type):
+            raise ValueError(f"Invalid GCE controller machine_type: {self.machine_type!r}")
+        if self.machine_type.startswith(_DISALLOWED_CONTROLLER_MACHINE_PREFIXES):
+            raise ValueError(
+                f"Controller VM machine_type {self.machine_type!r} is a GPU family; "
+                "use a lightweight CPU machine type such as 'e2-standard-4' or 'n2-standard-4'"
+            )
+        if type(self.max_run_duration_seconds) is not int or not (
+            _MIN_CONTROLLER_LIFETIME_S <= self.max_run_duration_seconds <= _MAX_CONTROLLER_LIFETIME_S
+        ):
+            raise ValueError(
+                f"max_run_duration_seconds must be an integer between {_MIN_CONTROLLER_LIFETIME_S} "
+                f"and {_MAX_CONTROLLER_LIFETIME_S} (got {self.max_run_duration_seconds!r})"
+            )
+        if type(self.boot_disk_gb) is not int or not (
+            _MIN_CONTROLLER_DISK_GB <= self.boot_disk_gb <= _MAX_CONTROLLER_DISK_GB
+        ):
+            raise ValueError(
+                f"boot_disk_gb must be an integer between {_MIN_CONTROLLER_DISK_GB} "
+                f"and {_MAX_CONTROLLER_DISK_GB} (got {self.boot_disk_gb!r})"
+            )
+        if type(self.console_port) is not int or not (1024 <= self.console_port <= 65535):
+            raise ValueError(f"console_port must be an integer in 1024..65535 (got {self.console_port!r})")
+        if type(self.keep_console_seconds_after_finish) is not int or not (
+            0 <= self.keep_console_seconds_after_finish <= 7200
+        ):
+            raise ValueError(
+                "keep_console_seconds_after_finish must be an integer in 0..7200 "
+                f"(got {self.keep_console_seconds_after_finish!r})"
+            )
+        if self.instance_name is not None and (
+            not isinstance(self.instance_name, str) or not _GCP_INSTANCE_RE.fullmatch(self.instance_name)
+        ):
+            raise ValueError(f"Invalid GCE instance_name: {self.instance_name!r}")
+        if not isinstance(self.remote_run_dir, str) or not _SAFE_POSIX_PATH_RE.fullmatch(self.remote_run_dir):
+            raise ValueError(f"remote_run_dir must be a safe absolute POSIX path: {self.remote_run_dir!r}")
+        if not isinstance(self.scopes, str) or not self.scopes.strip():
+            raise ValueError("scopes must be non-empty (e.g. 'cloud-platform')")
+        for uri_field in ("gcs_console_uri", "gcs_log_uri"):
+            val = getattr(self, uri_field)
+            if val is not None and (not isinstance(val, str) or not val.startswith("gs://")):
+                raise ValueError(f"{uri_field} must be a gs:// URI (got {val!r})")
+        for fname, uri in self.gcs_input_files.items():
+            if (
+                not isinstance(fname, str)
+                or fname in (".", "..")
+                or not _SAFE_INPUT_NAME_RE.fullmatch(fname)
+            ):
+                raise ValueError(f"Invalid gcs_input_files filename: {fname!r}")
+            if not isinstance(uri, str) or not uri.startswith("gs://"):
+                raise ValueError(f"gcs_input_files[{fname!r}] must be a gs:// URI (got {uri!r})")
+        for key in self.env:
+            if not isinstance(key, str) or not _ENV_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid environment variable name: {key!r}")
+        for key, val in self.labels.items():
+            if not isinstance(key, str) or not _GCP_LABEL_KEY_RE.fullmatch(key):
+                raise ValueError(f"Invalid GCE label key: {key!r}")
+            if not isinstance(val, str) or not _GCP_LABEL_VAL_RE.fullmatch(val):
+                raise ValueError(f"Invalid GCE label value for {key!r}: {val!r}")
+
+    def resolved_labels(self) -> dict[str, str]:
+        merged = dict(self.labels)
+        merged["magnetar-role"] = "controller"
+        return dict(sorted(merged.items()))
+
+
+@dataclass(frozen=True)
+class RemoteControllerHandle:
+    """Connection, tunnel, log, and console details for a launched remote GCE controller VM."""
+
+    instance_name: str
+    zone: str
+    project: str
+    remote_run_dir: str
+    ssh_tunnel_command: str
+    console_url: str
+    log_command: str
+    gcs_console_uri: str | None = None
+    gcs_log_uri: str | None = None
+    max_run_duration_seconds: int = 4 * 3600
+    gcloud_create_command: tuple[str, ...] = ()
+    startup_script_path: str | None = None
+    dry_run: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "instance_name": self.instance_name,
+            "zone": self.zone,
+            "project": self.project,
+            "remote_run_dir": self.remote_run_dir,
+            "ssh_tunnel_command": self.ssh_tunnel_command,
+            "console_url": self.console_url,
+            "log_command": self.log_command,
+            "gcs_console_uri": self.gcs_console_uri,
+            "gcs_log_uri": self.gcs_log_uri,
+            "max_run_duration_seconds": self.max_run_duration_seconds,
+            "gcloud_create_command": list(self.gcloud_create_command),
+            "startup_script_path": self.startup_script_path,
+            "dry_run": self.dry_run,
+        }
+
+
+def _default_controller_name() -> str:
+    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+    return f"magnetar-ctrl-{stamp}-{uuid.uuid4().hex[:6]}"
+
+
+def build_remote_controller_startup_script(
+    spec: RemoteControllerSpec,
+    *,
+    instance_name: str | None = None,
+) -> str:
+    """Render an autonomous startup script that runs the workflow and live web console on GCE."""
+    resolved_name = instance_name or spec.instance_name or ""
+    run_dir_q = shlex.quote(spec.remote_run_dir)
+    repo_url_q = shlex.quote(spec.repo_url)
+    repo_ref_q = shlex.quote(spec.repo_ref)
+    pip_specs = " ".join(
+        shlex.quote(pkg) for pkg in (spec.install_runplz_spec, *spec.extra_pip_packages) if pkg
+    )
+    project_q = shlex.quote(spec.project)
+    zone_q = shlex.quote(spec.zone)
+    publish_flag = f" --publish-uri {shlex.quote(spec.gcs_console_uri)}" if spec.gcs_console_uri else ""
+    env_exports = "\n".join(
+        f"export {key}={shlex.quote(str(val))}" for key, val in sorted(spec.env.items())
+    )
+    stage_inputs_lines: list[str] = []
+    if spec.gcs_input_files:
+        stage_inputs_lines.append('mkdir -p "$RUN_DIR/inputs"')
+        for fname, uri in sorted(spec.gcs_input_files.items()):
+            stage_inputs_lines.append(
+                f'gcloud storage cp {shlex.quote(uri)} "$RUN_DIR/inputs/{fname}"'
+            )
+    stage_inputs_block = "\n".join(stage_inputs_lines)
+    upload_log_block = ""
+    if spec.gcs_log_uri:
+        upload_log_block = (
+            f'gcloud storage cp "$RUN_DIR/controller.log" {shlex.quote(spec.gcs_log_uri)} '
+            ">/dev/null 2>&1 || true"
+        )
+    delete_block = ""
+    if spec.delete_on_finish:
+        grace = spec.keep_console_seconds_after_finish
+        grace_cmd = (
+            f'echo "Keeping live console up for {grace}s before self-deletion..."\nsleep {grace}\n'
+            if grace > 0
+            else ""
+        )
+        name_expr = shlex.quote(resolved_name) if resolved_name else '"$(hostname)"'
+        delete_block = (
+            f"{grace_cmd}"
+            f'gcloud compute instances delete {name_expr} '
+            f"--project={project_q} --zone={zone_q} --quiet || true"
+        )
+    return f"""#!/usr/bin/env bash
+# Autonomous Magnetar GCE Controller VM startup script (zero laptop dependency).
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+export HOME="${{HOME:-/root}}"
+export PATH="$PATH:/snap/bin:/usr/local/bin:$HOME/.local/bin"
+
+RUN_DIR={run_dir_q}
+CTRL_DIR="/opt/magnetar-controller"
+VENV_DIR="$CTRL_DIR/venv"
+SRC_DIR="$CTRL_DIR/src"
+CONSOLE_PORT={spec.console_port}
+export MAGNETAR_CONTROLLER_RUN_DIR="$RUN_DIR"
+export MAGNETAR_CONSOLE_PORT="$CONSOLE_PORT"
+export PREBAKE_PROGRESS_FILE="$RUN_DIR/prebake-progress.json"
+{env_exports}
+
+mkdir -p "$RUN_DIR" "$CTRL_DIR"
+exec > >(tee -a "$RUN_DIR/controller.log") 2>&1
+
+_upload_controller_log() {{
+  {upload_log_block or ":"}
+}}
+trap _upload_controller_log EXIT
+
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Bootstrapping Magnetar remote controller in $RUN_DIR"
+for _i in $(seq 1 30); do
+  if ! fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
+    break
+  fi
+  sleep 4
+done
+apt-get update -qq
+apt-get install -y -q git python3-venv curl rsync openssh-client
+
+if [[ ! -d "$SRC_DIR/.git" ]]; then
+  if ! git clone --depth 1 --branch {repo_ref_q} {repo_url_q} "$SRC_DIR" 2>/dev/null; then
+    rm -rf "$SRC_DIR"
+    git clone {repo_url_q} "$SRC_DIR"
+    git -C "$SRC_DIR" checkout -q {repo_ref_q}
+  fi
+else
+  git -C "$SRC_DIR" fetch --depth 1 origin {repo_ref_q}
+  git -C "$SRC_DIR" checkout -q FETCH_HEAD
+fi
+
+if [[ ! -x "$VENV_DIR/bin/python" ]]; then
+  /usr/bin/python3 -m venv "$VENV_DIR"
+fi
+"$VENV_DIR/bin/pip" install --upgrade -q pip
+"$VENV_DIR/bin/pip" install -q -e "$SRC_DIR" {pip_specs}
+export PATH="$VENV_DIR/bin:$PATH"
+export PYTHONPATH="$SRC_DIR"
+
+{stage_inputs_block}
+
+# Launch live web console immediately so prebake + DAG progress are visible from second 0.
+nohup "$VENV_DIR/bin/magnetar" status "$RUN_DIR" --serve --host 127.0.0.1 --port "$CONSOLE_PORT"{publish_flag} \
+  >"$RUN_DIR/console-server.log" 2>&1 &
+CONSOLE_PID=$!
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Live console listening on http://127.0.0.1:$CONSOLE_PORT (pid=$CONSOLE_PID)"
+_upload_controller_log
+
+cd "$SRC_DIR"
+set +e
+(
+  {spec.workflow_command}
+)
+WORKFLOW_RC=$?
+set -e
+echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Workflow exited with status $WORKFLOW_RC"
+_upload_controller_log
+{delete_block}
+exit "$WORKFLOW_RC"
+"""
+
+
+def build_remote_controller_command(
+    spec: RemoteControllerSpec,
+    *,
+    startup_script_path: str | Path | None = None,
+    instance_name: str | None = None,
+) -> list[str]:
+    """Build the ``gcloud compute instances create`` command for a remote GCE controller VM."""
+    name = instance_name or spec.instance_name or _default_controller_name()
+    if not _GCP_INSTANCE_RE.fullmatch(name):
+        raise ValueError(f"Invalid GCE instance_name: {name!r}")
+    labels_arg = ",".join(f"{k}={v}" for k, v in spec.resolved_labels().items())
+    cmd: list[str] = [
+        "gcloud",
+        "compute",
+        "instances",
+        "create",
+        name,
+        f"--project={spec.project}",
+        f"--zone={spec.zone}",
+        f"--machine-type={spec.machine_type}",
+        f"--boot-disk-size={spec.boot_disk_gb}GB",
+        f"--boot-disk-type={spec.boot_disk_type}",
+        "--boot-disk-auto-delete",
+        f"--image-family={spec.image_family}",
+        f"--image-project={spec.image_project}",
+        f"--scopes={spec.scopes}",
+        f"--max-run-duration={spec.max_run_duration_seconds}s",
+        "--instance-termination-action=DELETE",
+        f"--labels={labels_arg}",
+    ]
+    if spec.no_address:
+        cmd.append("--no-address")
+    if spec.subnet:
+        cmd.append(f"--subnet={spec.subnet}")
+    if spec.service_account:
+        cmd.append(f"--service-account={spec.service_account}")
+    if startup_script_path is not None:
+        cmd.append(f"--metadata-from-file=startup-script={startup_script_path}")
+    return cmd
+
+
+def launch_remote_controller(
+    spec: RemoteControllerSpec,
+    *,
+    dry_run: bool = False,
+    script_dir: str | Path | None = None,
+    runner: Callable[..., Any] | None = None,
+) -> RemoteControllerHandle:
+    """Provision (or dry-run plan) an autonomous GCE controller VM and return connection details."""
+    instance_name = spec.instance_name or _default_controller_name()
+    startup_script = build_remote_controller_startup_script(spec, instance_name=instance_name)
+    temp_script: Path | None = None
+    if script_dir is not None:
+        target_dir = Path(script_dir)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        script_path = target_dir / f"{instance_name}.startup.sh"
+        script_path.write_text(startup_script, encoding="utf-8")
+    elif dry_run:
+        script_path = Path(tempfile.gettempdir()) / f"{instance_name}.startup.sh"
+    else:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            prefix=f"{instance_name}-",
+            suffix=".startup.sh",
+            encoding="utf-8",
+            delete=False,
+        ) as fh:
+            fh.write(startup_script)
+            temp_script = Path(fh.name)
+            script_path = temp_script
+
+    cmd = build_remote_controller_command(
+        spec,
+        startup_script_path=script_path,
+        instance_name=instance_name,
+    )
+    try:
+        if not dry_run:
+            exec_fn = runner or subprocess.run
+            exec_fn(cmd, check=True)
+    finally:
+        if temp_script is not None:
+            temp_script.unlink(missing_ok=True)
+
+    tunnel_flag = " --tunnel-through-iap" if spec.iap_tunnel else ""
+    ssh_tunnel_command = (
+        f"gcloud compute ssh {instance_name} --project={spec.project} --zone={spec.zone}"
+        f"{tunnel_flag} -- -L {spec.console_port}:localhost:{spec.console_port}"
+    )
+    log_command = (
+        f"gcloud compute ssh {instance_name} --project={spec.project} --zone={spec.zone}"
+        f"{tunnel_flag} -- tail -n 100 -f {shlex.quote(spec.remote_run_dir + '/controller.log')}"
+    )
+    return RemoteControllerHandle(
+        instance_name=instance_name,
+        zone=spec.zone,
+        project=spec.project,
+        remote_run_dir=spec.remote_run_dir,
+        ssh_tunnel_command=ssh_tunnel_command,
+        console_url=f"http://127.0.0.1:{spec.console_port}",
+        log_command=log_command,
+        gcs_console_uri=spec.gcs_console_uri,
+        gcs_log_uri=spec.gcs_log_uri,
+        max_run_duration_seconds=spec.max_run_duration_seconds,
+        gcloud_create_command=tuple(cmd),
+        startup_script_path=str(script_path) if (script_dir is not None or dry_run) else None,
+        dry_run=dry_run,
+    )

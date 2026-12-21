@@ -84,9 +84,22 @@ def build_parser() -> argparse.ArgumentParser:
     status = sub.add_parser("status", help="Inspect a generated workflow directory.")
     status.add_argument("--html", action="store_true", help="Write a local status.html timeline.")
     status.add_argument("--stage", help="Show one stage and its decisions, keeping the overall run state.")
+    status.add_argument("--host", default="127.0.0.1", help="Bind host when --serve is enabled (default: 127.0.0.1).")
+    status.add_argument("--port", type=int, default=8765, help="Bind port when --serve is enabled (default: 8765).")
+    status.add_argument(
+        "--publish-uri",
+        default=None,
+        help="Optional local directory or gs:// URI to periodically publish index.html and status.json during --serve.",
+    )
+    status.add_argument(
+        "--prebake-progress",
+        default=None,
+        help="Optional explicit path to prebake-progress.json or prebake-progress.jsonl.",
+    )
     clock = status.add_mutually_exclusive_group()
     clock.add_argument("--at", metavar="TIMESTAMP", help="Replay dispatch at an ISO 8601 time with zone (HTML writes status-at.html).")
     clock.add_argument("--watch", action="store_true", help="Refresh until success or failure.")
+    clock.add_argument("--serve", action="store_true", help="Serve a live HTTP progress console with auto-updating JSON API.")
     estimate = sub.add_parser("estimate", help="Simulate a workflow using offline rates and timings.")
     estimate.add_argument("--rates", help="Site rate card JSON.")
     for command in (status, estimate):

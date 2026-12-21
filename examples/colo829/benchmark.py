@@ -791,12 +791,17 @@ def bake_colo829_native_image(
     pull_parabricks: bool = True,
     vaxrank_pip_spec: str | None = None,
     diag_gcs_uri: str | None = None,
+    prebake_progress_gcs_uri: str | None = None,
+    pyensembl_cache_gcs_uri: str | None = None,
     python: str = "/opt/magnetar-venv/bin/python",
     lifetime_seconds: int = 3600,
     profile=None,
 ):
     """Bake a verified COLO829 GCE NativeEnvironment image via stable ``magnetar.cloud.bake_native_image``."""
-    env = {"PULL_PARABRICKS": "1" if pull_parabricks else "0"}
+    env = {
+        "PULL_PARABRICKS": "1" if pull_parabricks else "0",
+        "PREBAKE_IMAGE_NAME": image,
+    }
     if ref_gcs_uri:
         env["REF_GCS_URI"] = ref_gcs_uri
     if gtf_gcs_uri:
@@ -807,6 +812,10 @@ def bake_colo829_native_image(
         env["VAXRANK_PIP_SPEC"] = vaxrank_pip_spec
     if diag_gcs_uri:
         env["BAKE_DIAG_GCS_URI"] = diag_gcs_uri
+    if prebake_progress_gcs_uri:
+        env["PREBAKE_PROGRESS_GCS_URI"] = prebake_progress_gcs_uri
+    if pyensembl_cache_gcs_uri:
+        env["PYENSEMBL_CACHE_GCS_URI"] = pyensembl_cache_gcs_uri
     return bake_native_image(
         cfg,
         image=image,
