@@ -655,7 +655,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     assert spec.stage_map()["rna"].params["shape"] == "c3-standard-88-lssd"
     assert spec.stage_map()["phase"].params["shape"] == "c3-standard-176-lssd"
     # Wave 1 C3_CPUS total (176 + 176 + 88 = 440) fits within the 500 regional C3_CPUS quota.
-    wave1_c3 = sum(spec.stage_map()[r].resources.min_cpu for r in ("normal", "tumor", "rna"))
+    wave1_c3 = sum(spec.stage_map()[r].resources.desired_cpu or 0 for r in ("normal", "tumor", "rna"))
     assert wave1_c3 == 440
     assert wave1_c3 <= 500
     assert spec.stage_map()["somatic_shard_00"].params["shape"] == "g4-standard-96"
@@ -1077,3 +1077,135 @@ def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):
     benchmark.bind_stage(root / "code", spec, spec.stage_map()["somatic"], args, data, links, stages)
     somatic_plan = json.loads((root / "somatic.plan.json").read_text())
     assert somatic_plan["candidates"][0]["native_image_id"] == "555444333222111"
+
+
+def test_property_driven_gpu_equivalence_and_auto_placement_pool(tmp_path):
+    """Scheduler reasons over VRAM, Tensor Cores, TFLOPS, RAM, vCPUs, and soft preferred_gpu."""
+    import json
+
+    from magnetar.cloud import GcpSite, resolve_gcp_candidates
+    from magnetar.matching import evaluate_property_equivalence
+    from magnetar.workflow import ResourceProfile, WorkflowSpec
+
+    # 1. ResourceProfile serializes/deserializes all property-based fields cleanly.
+    prof = ResourceProfile(
+        min_cpu=48,
+        desired_cpu=96,
+        min_memory_gb=340,
+        desired_memory_gb=360,
+        min_gpus=2,
+        desired_gpus=2,
+        min_gpu_memory_gb=16,
+        desired_gpu_memory_gb=80,
+        min_total_vram_gb=64,
+        min_tensor_cores=640,
+        min_tensor_core_gen=2,
+        min_gpu_tflops=250.0,
+        min_vcpu_per_gpu=12.0,
+        max_hourly_usd=16.0,
+        preferred_gpu="G4",
+        bottleneck="cpu_bound",
+    )
+    assert ResourceProfile.from_dict(prof.to_dict()) == prof
+    wf = (
+        Pipeline("equiv", output_uri=str(tmp_path), backend="gcp", gpu=True)
+        .stage(
+            "somatic",
+            tool="deepsomatic",
+            cpu=48,
+            desired_cpu=96,
+            ram_gb=340,
+            desired_ram_gb=360,
+            vram_gb=16,
+            desired_vram_gb=80,
+            min_gpus=2,
+            min_total_vram_gb=64,
+            min_tensor_cores=640,
+            min_tensor_core_gen=2,
+            min_gpu_tflops=250.0,
+            min_vcpu_per_gpu=12.0,
+            max_hourly_usd=16.0,
+            preferred_gpu="G4",
+            bottleneck="cpu_bound",
+            command=("echo", "call"),
+        )
+        .build()
+    )
+    assert WorkflowSpec.from_dict(wf.to_dict()).stage_map()["somatic"].resources.preferred_gpu == "G4"
+
+    # 2. resolve_gcp_candidates discovers G4 + property-equivalent L4/A100/T4 (+ remote H100) without hardcoded lists.
+    home = GcpSite("example", "us-east1", ("us-east1-b", "us-east1-c", "us-east1-d"), "home", is_home=True)
+    remote = GcpSite("example", "us-central1", ("us-central1-a", "us-central1-b", "us-central1-c"), "remote", is_home=False)
+    cands, excluded = resolve_gcp_candidates(prof, [home, remote])
+    machines = [c.offering.name for c in cands]
+    assert machines[0] == "g4-standard-96"
+    assert cands[0].equivalence["preferred_match"] is True
+    assert set(machines) >= {"g4-standard-96", "g2-standard-96", "a2-highgpu-4g", "n1-highmem-64", "a3-highgpu-2g"}
+    # Oversized/expensive offerings are excluded with explicit property reasons.
+    assert any(e["machine"] == "a2-highgpu-8g" and "hourly rate" in e["reason"] for e in excluded)
+    assert any(e["machine"] == "g4-standard-48" and "RAM 180 GiB < min 340 GiB" in e["reason"] for e in excluded)
+
+    # Raising min_tensor_core_gen to 3 (Ampere+) and min_total_vram_gb to 128 excludes T4 automatically.
+    ampere_prof = ResourceProfile(
+        min_cpu=48,
+        desired_cpu=96,
+        min_memory_gb=340,
+        min_gpus=2,
+        min_gpu_memory_gb=24,
+        min_total_vram_gb=128,
+        min_tensor_core_gen=3,
+        max_hourly_usd=16.0,
+        preferred_gpu="A100",
+        bottleneck="cpu_bound",
+    )
+    amp_cands, amp_excl = resolve_gcp_candidates(ampere_prof, [home])
+    assert [c.offering.gpu for c in amp_cands] == ["G4", "L4", "A100"] or "T4" not in [c.offering.gpu for c in amp_cands]
+    assert all(c.offering.gpu != "T4" for c in amp_cands)
+    assert any(e["gpu"] == "T4" and ("VRAM" in e["reason"] or "tensor core gen" in e["reason"]) for e in amp_excl)
+    # Equivalence summary explains why an equivalent GPU qualifies relative to preferred_gpu.
+    l4_equiv = evaluate_property_equivalence(
+        ampere_prof,
+        {"machine": "g2-standard-96", "vcpus": 96, "memory_gb": 384, "gpu": "L4", "gpu_count": 8, "gpu_memory_gb": 24, "hourly_usd": 8.01},
+    )
+    assert l4_equiv["eligible"] and not l4_equiv["preferred_match"]
+    assert "equivalent to A100" in l4_equiv["summary"]
+
+    # 3. COLO829 fast profile with --accelerator auto --preferred-gpu G4 compiles full multi-GPU PlacementPools live!
+    rp = pytest.importorskip("runplz")
+    assert rp.__version__
+    root = tmp_path / "auto_fast"
+    root.mkdir()
+    roles = benchmark.fast_roles(6)
+    cap = benchmark.budget(roles, "auto", 0, 200, pipeline_profile="fast", preferred_gpu="G4")
+    assert cap["planned_upper_usd"] < 200
+    args = Namespace(
+        mode="plan",
+        project="example",
+        subnet="private",
+        storage="gs://example/results",
+        zone="us-east1-b",
+        accelerator="auto",
+        preferred_gpu="G4",
+        pipeline_profile="fast",
+        somatic_shards=6,
+        coding_first_shard=False,
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+    )
+    spec = benchmark.build(root, roles, args, {"run_id": "autofast"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    links = benchmark.handoffs(stages, spec, args)
+    data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
+    benchmark.prepare_code(root / "code")
+    shard_pool = benchmark.bind_stage(root / "code", spec, spec.stage_map()["somatic_shard_00"], args, data, links, stages)
+    assert isinstance(shard_pool, PlacementPool)
+    pool_machines = [plan["candidates"][0]["machine"] for _, plan in shard_pool.remaining]
+    assert pool_machines[0] == "g4-standard-96"
+    assert {"g4-standard-96", "g2-standard-96", "a2-highgpu-4g", "n1-highmem-64"}.issubset(set(pool_machines))
+    # Every plan carries its structured equivalence proof for live/replay inspection.
+    g4_plan = json.loads((root / "somatic_shard_00_g4-standard-96.plan.json").read_text())
+    assert g4_plan["equivalence"]["preferred_match"] is True
+    assert g4_plan["candidates"][0]["provisioning"] == "flex_start"
+    l4_plan = json.loads((root / "somatic_shard_00_g2-standard-96.plan.json").read_text())
+    assert "equivalent to G4" in l4_plan["equivalence"]["summary"]
+    assert l4_plan["candidates"][0]["provisioning"] == "on_demand"

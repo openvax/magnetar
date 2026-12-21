@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import math
@@ -23,6 +22,14 @@ from runplz.storage import publication
 
 import magnetar
 from examples.colo829 import evidence, sharding, worker
+from magnetar.cloud import (
+    GcpSite,
+    bake_native_image,
+    check_gcs_soft_delete,
+    gpu_vram_gb,
+    load_baked_environment,
+    resolve_gcp_candidates,
+)
 from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
@@ -200,9 +207,211 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
     }
 
 
-def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_remote=False, pipeline_profile="legacy"):
+def fast_stage_profile(
+    role: str,
+    *,
+    preferred_gpu: str | None = "G4",
+    pinned_gpu: str | None = None,
+) -> ResourceProfile:
+    """Declarative property-driven ResourceProfile for each stage of the fast COLO829 DAG.
+
+    Declares min/desired cores, host RAM, local NVMe, per-GPU & total VRAM, Tensor Cores,
+    TFLOPS, and vCPU/GPU feeding ratio — plus an optional soft ``preferred_gpu`` — letting
+    ``magnetar.cloud.resolve_gcp_candidates()`` reason over all property-equivalent machines.
+    """
+    pkey = _profile_key(role)
+    wl_key = f"colo829.{pkey}.v2"
+    if pkey in ("normal", "tumor", "phase"):
+        return ResourceProfile(
+            min_cpu=128,
+            desired_cpu=176,
+            min_memory_gb=512,
+            desired_memory_gb=704,
+            local_nvme_gb=3000,
+            min_disk_gb=1000,
+            timeout_seconds=45 * 60,
+            bottleneck="cpu_bound",
+            workload_key=wl_key,
+        )
+    if pkey == "rna":
+        # 88-vCPU C3-LSSD keeps Wave 1 C3_CPUS at 176 + 176 + 88 = 440 <= 500 regional quota.
+        return ResourceProfile(
+            min_cpu=64,
+            desired_cpu=88,
+            min_memory_gb=256,
+            desired_memory_gb=352,
+            local_nvme_gb=3000,
+            min_disk_gb=1000,
+            timeout_seconds=45 * 60,
+            bottleneck="cpu_bound",
+            workload_key=wl_key,
+        )
+    if pkey == "somatic_gather":
+        return ResourceProfile(
+            min_cpu=16,
+            desired_cpu=16,
+            min_memory_gb=64,
+            desired_memory_gb=64,
+            max_hourly_usd=1.5,
+            min_disk_gb=1000,
+            timeout_seconds=15 * 60,
+            bottleneck="balanced",
+            workload_key=wl_key,
+        )
+    if pkey == "germline":
+        # DeepVariant 2-partition PacBio caller needs >=384 GiB host RAM and >=2 Tensor Core GPUs.
+        return ResourceProfile(
+            min_cpu=48,
+            desired_cpu=192,
+            min_memory_gb=384,
+            desired_memory_gb=720,
+            min_gpus=2,
+            desired_gpus=4,
+            min_gpu_memory_gb=16,
+            desired_gpu_memory_gb=96,
+            min_total_vram_gb=64,
+            min_tensor_cores=640,
+            min_tensor_core_gen=2,
+            min_gpu_tflops=250.0,
+            min_vcpu_per_gpu=12.0,
+            max_hourly_usd=20.0,
+            gpu=pinned_gpu,
+            preferred_gpu=None if pinned_gpu else preferred_gpu,
+            bottleneck="cpu_bound",
+            min_disk_gb=1000,
+            timeout_seconds=60 * 60,
+            workload_key=wl_key,
+        )
+    if pkey in ("somatic", "somatic_shard", "probe"):
+        # DeepSomatic PacBio caller is CPU-feeding sensitive (92% CPU on Dec 20) and needs >=340 GiB host RAM.
+        is_shard = pkey == "somatic_shard"
+        timeout_min = 25 if pkey == "probe" else (45 if is_shard else 210)
+        return ResourceProfile(
+            min_cpu=48,
+            desired_cpu=96 if is_shard else 192,
+            min_memory_gb=340,
+            desired_memory_gb=360 if is_shard else 720,
+            min_gpus=2,
+            desired_gpus=2 if is_shard else 4,
+            min_gpu_memory_gb=16,
+            desired_gpu_memory_gb=80,
+            min_total_vram_gb=64,
+            min_tensor_cores=640,
+            min_tensor_core_gen=2,
+            min_gpu_tflops=250.0,
+            min_vcpu_per_gpu=12.0,
+            max_hourly_usd=16.0 if is_shard else 20.0,
+            gpu=pinned_gpu,
+            preferred_gpu=None if pinned_gpu else preferred_gpu,
+            bottleneck="cpu_bound",
+            min_disk_gb=1000,
+            timeout_seconds=timeout_min * 60,
+            workload_key=wl_key,
+        )
+    if pkey == "rank_unified":
+        # MHCflurry batch scoring + 16-worker Isovar extraction needs >=16 vCPU, >=64 GiB RAM, >=1 Tensor Core GPU.
+        rank_pin = ("T4" if pinned_gpu == "T4" else "L4") if pinned_gpu else None
+        rank_pref = "L4"
+        return ResourceProfile(
+            min_cpu=16,
+            desired_cpu=24,
+            min_memory_gb=64,
+            desired_memory_gb=96,
+            min_gpus=1,
+            desired_gpus=2,
+            min_gpu_memory_gb=16,
+            desired_gpu_memory_gb=24,
+            min_tensor_core_gen=2,
+            max_hourly_usd=5.0,
+            gpu=rank_pin,
+            preferred_gpu=None if rank_pin else rank_pref,
+            bottleneck="balanced",
+            min_disk_gb=1000,
+            timeout_seconds=45 * 60,
+            workload_key=wl_key,
+        )
+    raise ValueError(f"Unknown fast stage role: {role!r}")
+
+
+def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
+    """Build approved GcpSite list for a stage from CLI arguments."""
+    zone = getattr(args, "zone", "us-east1-b") or "us-east1-b"
+    home_zones = (zone, *(z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != zone))
+    prov_map = {
+        "G4": getattr(args, "g4_provisioning", "flex_start"),
+        "H100": getattr(args, "h100_provisioning", "flex_start"),
+    }
+    home_site = GcpSite(
+        project=args.project or "example",
+        region="us-east1",
+        zones=home_zones,
+        subnet=args.subnet or "private",
+        provisioning_by_gpu=prov_map,
+        is_home=True,
+    )
+    h100_subnet = getattr(args, "h100_subnet", None)
+    if not h100_subnet:
+        return [home_site]
+    pkey = _profile_key(role)
+    colocate_dna = bool(getattr(args, "colocate_dna_region", False)) and getattr(args, "pipeline_profile", "legacy") == "fast"
+    remote_site = GcpSite(
+        project=args.project or "example",
+        region="us-central1",
+        zones=("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+        subnet=h100_subnet,
+        provisioning_by_gpu=prov_map,
+        is_home=False,
+    )
+    if colocate_dna and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_somatic_shard(role)):
+        # Colocated DNA stages prefer us-central1 to eliminate cross-region BAM transfer.
+        return [replace(remote_site, is_home=True)]
+    if pkey in ("somatic", "somatic_shard", "probe"):
+        if getattr(args, "accelerator", "auto") == "H100":
+            return [remote_site]
+        return [home_site, remote_site]
+    return [home_site]
+
+
+def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_remote=False, pipeline_profile="legacy", preferred_gpu="G4"):
     if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
         raise ValueError("Invalid spending limit")
+    if pipeline_profile == "fast":
+        home_site = GcpSite(
+            project="budget",
+            region="us-east1",
+            zones=("us-east1-b", "us-east1-c", "us-east1-d"),
+            subnet="home",
+            is_home=True,
+        )
+        remote_site = GcpSite(
+            project="budget",
+            region="us-central1",
+            zones=("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+            subnet="remote",
+            is_home=False,
+        )
+        pinned = None if accelerator == "auto" else accelerator
+        costs = {}
+        for role in roles:
+            pkey = _profile_key(role)
+            prof = fast_stage_profile(role, preferred_gpu=preferred_gpu, pinned_gpu=pinned)
+            sites = [home_site, remote_site] if (allow_remote and pkey in ("somatic", "somatic_shard", "probe")) else [home_site]
+            if pinned == "H100" and pkey in ("somatic", "somatic_shard", "probe"):
+                sites = [remote_site]
+            cands, _ = resolve_gcp_candidates(prof, sites)
+            if not cands:
+                raise ValueError(f"No eligible GCP offering satisfies {role} resource requirements")
+            costs[role] = max(c.upper_usd(prof.timeout_seconds) for c in cands)
+        total = round(sum(costs.values()) + prior + 25, 2)
+        if total > limit:
+            raise ValueError(f"Plan including earlier spend and reserve exceeds limit ({total:.2f} USD)")
+        return {
+            "workers_usd": costs,
+            "prior_usd": prior,
+            "storage_network_and_contingency_usd": 25,
+            "planned_upper_usd": total,
+            "limit_usd": limit,
+        }
     sizes = allocations(accelerator, deepvariant_t4_cpus=deepvariant_t4_cpus, pipeline_profile=pipeline_profile)
 
     def upper(shape, minutes):
@@ -343,10 +552,9 @@ def build(root, roles, args, metadata):
         else:
             outputs_by_role[role] = READS[role] if local and role in ALIGN else FILES[role]
     stages = []
+    preferred_gpu = getattr(args, "preferred_gpu", "G4") or "G4"
     for role in roles:
         pkey = _profile_key(role)
-        shape, minutes = sizes[pkey]
-        cpu, memory, model, n, _ = SHAPES[shape]
         if is_somatic_shard(role):
             deps: tuple[str, ...] = ("normal", "tumor")
         elif role == "somatic_gather":
@@ -363,33 +571,45 @@ def build(root, roles, args, metadata):
                 inputs.extend(worker.PHASE_INPUTS)
             else:
                 inputs.extend(READS[parent] if local else outputs_by_role[parent])
-        if model == "H100" and not local and (
-            pkey not in ("somatic", "somatic_shard", "probe") or not getattr(args, "h100_subnet", None)
-        ):
-            raise ValueError("A remote H100 needs an approved private subnet")
-        wl_key = f"colo829.{pkey}.v2" if fast else None
-        resources = ResourceProfile(
-            min_cpu=2 if local else cpu,
-            min_memory_gb=2 if local else memory,
-            gpu=model,
-            min_gpus=max(1, n),
-            min_disk_gb=1000,
-            timeout_seconds=minutes * 60,
-            workload_key=wl_key,
-        )
-        params = {"shape": shape}
+        if fast:
+            pinned = None if args.accelerator == "auto" else args.accelerator
+            if pinned == "H100" and (pkey not in ("somatic", "somatic_shard", "probe") or not getattr(args, "h100_subnet", None)):
+                raise ValueError("A remote H100 needs an approved private subnet")
+            resources = fast_stage_profile(role, preferred_gpu=preferred_gpu, pinned_gpu=pinned)
+            sites = gcp_sites_for_stage(role, args)
+            resolved, _ = resolve_gcp_candidates(resources, sites)
+            if not resolved:
+                raise ValueError(f"No GCP offering satisfies {role} property profile")
+            primary = resolved[0]
+            params = {"shape": primary.offering.name}
+            if len(resolved) > 1:
+                params["placement_shapes"] = ",".join(c.offering.name for c in resolved)
+            if primary.site.region != "us-east1":
+                params["compute_region"] = primary.site.region
+        else:
+            shape, minutes = sizes[pkey]
+            cpu, memory, model, n, _ = SHAPES[shape]
+            if model == "H100" and not local and (
+                pkey not in ("somatic", "somatic_shard", "probe") or not getattr(args, "h100_subnet", None)
+            ):
+                raise ValueError("A remote H100 needs an approved private subnet")
+            resources = ResourceProfile(
+                min_cpu=2 if local else cpu,
+                min_memory_gb=2 if local else memory,
+                gpu=model,
+                min_gpus=max(1, n),
+                min_disk_gb=1000,
+                timeout_seconds=minutes * 60,
+            )
+            params = {"shape": shape}
+            if model == "H100" and not local:
+                params["compute_region"] = "us-central1"
+            if args.accelerator == "auto" and not local and pkey in PROFILES:
+                options = profiles(role, bool(getattr(args, "h100_subnet", None)))
+                params["placement_shapes"] = ",".join(allocations(g, pipeline_profile=profile)[pkey][0] for g in options)
         if role in shard_map:
             params["shard_id"] = shard_map[role].shard_id
             params["shard_regions_json"] = json.dumps(shard_map[role].regions)
-        colocate_dna = bool(getattr(args, "colocate_dna_region", False)) and fast and bool(getattr(args, "h100_subnet", None))
-        if (
-            (colocate_dna and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_somatic_shard(role)))
-            or (model == "H100" and not local)
-        ):
-            params["compute_region"] = "us-central1"
-        if args.accelerator == "auto" and not local and pkey in PROFILES:
-            options = profiles(role, bool(getattr(args, "h100_subnet", None)))
-            params["placement_shapes"] = ",".join(allocations(g, pipeline_profile=profile)[pkey][0] for g in options)
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
         stages.append(
@@ -570,79 +790,26 @@ def bake_colo829_native_image(
     lifetime_seconds: int = 3600,
     profile=None,
 ):
-    """Bake a verified GCE NativeEnvironment image via runplz 5.21+ readiness.bake_native_environment."""
-    from runplz import readiness
-
-    asset_lines = [
-        'MAGNETAR_BAKE_ASSET_DIR="$(mktemp -d)"',
-        'trap \'rm -rf "$MAGNETAR_BAKE_ASSET_DIR"\' EXIT',
-        'export MAGNETAR_BAKE_ASSET_DIR',
-    ]
-    for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh"):
-        encoded = base64.b64encode((HERE / name).read_bytes()).decode("ascii")
-        asset_lines.append(f'printf "%s" "{encoded}" | base64 -d > "$MAGNETAR_BAKE_ASSET_DIR/{name}"')
-    env_lines = [f"export PULL_PARABRICKS={'1' if pull_parabricks else '0'}"]
+    """Bake a verified COLO829 GCE NativeEnvironment image via stable ``magnetar.cloud.bake_native_image``."""
+    env = {"PULL_PARABRICKS": "1" if pull_parabricks else "0"}
     if ref_gcs_uri:
-        env_lines.append(f"export REF_GCS_URI={json.dumps(ref_gcs_uri)}")
+        env["REF_GCS_URI"] = ref_gcs_uri
     if gtf_gcs_uri:
-        env_lines.append(f"export GTF_GCS_URI={json.dumps(gtf_gcs_uri)}")
+        env["GTF_GCS_URI"] = gtf_gcs_uri
     if vaxrank_pip_spec:
-        env_lines.append(f"export VAXRANK_PIP_SPEC={json.dumps(vaxrank_pip_spec)}")
-    prebake_script = (HERE / "prebake.sh").read_text(encoding="utf-8")
-    setup = "\n".join(["set -euo pipefail", *asset_lines, *env_lines]) + "\n" + prebake_script
-    baked = readiness.bake_native_environment(
+        env["VAXRANK_PIP_SPEC"] = vaxrank_pip_spec
+    return bake_native_image(
         cfg,
         image=image,
-        setup=setup,
+        setup_script=(HERE / "prebake.sh").read_text(encoding="utf-8"),
         python=python,
         imports=COLO829_PREBAKED_IMPORTS,
+        assets={name: HERE / name for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh")},
+        env=env,
+        output_path=output_path,
         lifetime_seconds=lifetime_seconds,
         profile=profile,
     )
-    if output_path is not None:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(baked.to_json() + "\n", encoding="utf-8")
-    return baked
-
-
-def load_baked_environment(path: Path):
-    """Load a runplz 5.21+ BakedEnvironment JSON produced by bake_colo829_native_image."""
-    from runplz.readiness import BakedEnvironment, NativeEnvironment, Receipt
-
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
-    native_raw = raw["native_environment"]
-    native = NativeEnvironment(
-        image=native_raw["image"],
-        image_id=str(native_raw["image_id"]),
-        python=native_raw["python"],
-        imports=tuple(native_raw.get("imports") or ()),
-    )
-    receipt_raw = raw.get("readiness_receipt")
-    receipt = (
-        Receipt(
-            scope=receipt_raw["scope"],
-            observed_at=receipt_raw["observed_at"],
-            checks=tuple((k, bool(v)) for k, v in receipt_raw["checks"]),
-        )
-        if receipt_raw
-        else None
-    )
-    return BakedEnvironment(
-        image_project=raw["image_project"],
-        native_environment=native,
-        readiness_receipt=receipt,
-    )
-
-
-def check_gcs_soft_delete(bucket_uri: str) -> int:
-    """Return GCS bucket soft-delete retention in seconds (0 = safe for parallel composite uploads)."""
-    bucket = bucket_uri.split("/")[2]
-    raw = subprocess.check_output(
-        ["gcloud", "storage", "buckets", "describe", "gs://" + bucket, "--format=value(softDeletePolicy.retentionDurationSeconds)"],
-        text=True,
-        timeout=30,
-    ).strip()
-    return int(raw) if raw.isdigit() else 0
 
 
 def result_prefix(spec, args, role):
@@ -683,12 +850,93 @@ def handoffs(stages, spec, args):
 
 
 def bind_stage(folder, spec, stage, args, data, links, stages):
-    """Compile independent jobs, then admit a single placement at a time."""
-    if "placement_shapes" not in stage.params:
-        return bind(folder, spec, stage, args, data, links)
+    """Compile independent jobs across property-equivalent shapes, then admit one placement at a time."""
     role = stage.stage_id
     pkey = _profile_key(role)
     profile = getattr(args, "pipeline_profile", "legacy")
+    fast_profile = profile == "fast" and spec.runtime.backend != "local"
+    if fast_profile:
+        sites = gcp_sites_for_stage(role, args)
+        resolved, _ = resolve_gcp_candidates(stage.resources, sites)
+        if not resolved:
+            raise ValueError(f"No GCP offering satisfies {role} property requirements")
+        def concrete_resources(cand):
+            return replace(
+                stage.resources,
+                min_cpu=cand.offering.vcpus,
+                min_memory_gb=cand.offering.memory_gb,
+                gpu=cand.offering.gpu,
+                min_gpus=max(1, cand.offering.gpu_count),
+                desired_cpu=None,
+                desired_memory_gb=None,
+                desired_gpu_memory_gb=None,
+                desired_gpus=None,
+                preferred_gpu=None,
+            )
+
+        if len(resolved) == 1:
+            cand = resolved[0]
+            variant = replace(
+                stage,
+                params={**stage.params, "shape": cand.offering.name, **({"compute_region": cand.site.region} if cand.site.region != "us-east1" else {})},
+                resources=concrete_resources(cand),
+            )
+            return bind(folder, spec, variant, args, data, links, resolved=cand)
+        choices = []
+        request = stages[role]["resources"]
+        has_remote = False
+        for cand in resolved:
+            suffix = f"_{cand.offering.name}"
+            params = {**stage.params, "shape": cand.offering.name}
+            if cand.site.region != "us-east1":
+                params["compute_region"] = cand.site.region
+                has_remote = True
+            variant = replace(
+                stage,
+                params=params,
+                resources=concrete_resources(cand),
+            )
+            fn = bind(folder, spec, variant, args, data, links, suffix=suffix, resolved=cand)
+            plan = json.loads((folder.parent / f"{role}{suffix}.plan.json").read_text())
+            choices.append((fn, plan))
+            for key in ("min_cpu", "min_memory_gb", "min_gpus"):
+                request[key] = max(request[key], getattr(variant.resources, key))
+        path = folder.parent / f"{role}.placements.jsonl"
+        discover = args.mode in ("probe", "full")
+        rank_key = lambda candidate, _plan: capability_rank_key(candidate, profile=stage.resources)
+        allow_spot = any(c.provisioning == "spot" for c in resolved)
+        if not has_remote:
+            return PlacementPool(
+                choices, path, discover=discover, rank_key=rank_key, allow_flex_start=True, allow_spot=allow_spot,
+            )
+        home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
+        output_limit = 10 << 30
+        policy = Locality(
+            (home, remote), (Route(home, remote, 0.02), Route(remote, home, 0.02)),
+            REMOTE_LIMIT + output_limit, 5.32,
+        )
+
+        def inventory(bindings):
+            yield Flow(home, data["ref"]["size"])
+            for item in bindings.values():
+                yield Flow(home, item["size"])
+            yield Flow(home, output_limit, "write")
+
+        def authorize(plan, bindings):
+            if plan["candidates"][0]["region"] == "us-central1":
+                if "regional_transfer" not in plan:
+                    raise ValueError("Missing remote data contract")
+                if pkey in ("somatic", "somatic_shard"):
+                    record_transfer(folder.parent, bindings, data["ref"])
+                elif bindings or not data["ref"].get("version"):
+                    raise ValueError("Unexpected probe inputs")
+
+        return PlacementPool(
+            choices, path, locality=policy, flows=inventory, before_submit=authorize,
+            discover=discover, rank_key=rank_key, allow_flex_start=True, allow_spot=allow_spot,
+        )
+    if "placement_shapes" not in stage.params:
+        return bind(folder, spec, stage, args, data, links)
     choices = []
     request = stages[role]["resources"]
     options = profiles(role, bool(getattr(args, "h100_subnet", None)))
@@ -712,14 +960,8 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
             request[key] = max(request[key], getattr(variant.resources, key))
     path = folder.parent / f"{role}.placements.jsonl"
     discover = args.mode in ("probe", "full")
-    fast_profile = profile == "fast"
-    rank_key = (
-        (lambda candidate, _plan: capability_rank_key(candidate, bottleneck="cpu_bound"))
-        if fast_profile and pkey in ("somatic", "somatic_shard", "probe")
-        else None
-    )
     if "H100" not in options:
-        return PlacementPool(choices, path, discover=discover, rank_key=rank_key)
+        return PlacementPool(choices, path, discover=discover)
     home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
     # Bound return traffic using the worker's publication ceiling. Reserve
     # the same conservative per-GiB allowance in both directions.
@@ -739,17 +981,17 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
         if plan["candidates"][0]["region"] == "us-central1":
             if "regional_transfer" not in plan:
                 raise ValueError("Missing remote data contract")
-            if role == "somatic":
+            if pkey in ("somatic", "somatic_shard"):
                 record_transfer(folder.parent, bindings, data["ref"])
             elif bindings or not data["ref"].get("version"):
                 raise ValueError("Unexpected probe inputs")
 
     return PlacementPool(
-        choices, path, locality=policy, flows=inventory, before_submit=authorize, discover=discover, rank_key=rank_key,
+        choices, path, locality=policy, flows=inventory, before_submit=authorize, discover=discover,
     )
 
 
-def bind(folder, spec, stage, args, data, links, *, suffix=""):
+def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     role = stage.stage_id
     pkey = _profile_key(role)
     is_shard = is_somatic_shard(role)
@@ -758,39 +1000,6 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
     uses_gpu = stage.resources.uses_gpu
     shape = stage.params.get("shape", "")
     is_g4 = gpu == "G4" or shape.startswith("g4-")
-    family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if uses_gpu else "ubuntu-2404-lts-amd64"
-    g4_local_zones = ("us-east1-b", "us-east1-d")
-    zone = "us-east1-b" if gpu == "A100" else (args.zone if not is_g4 or args.zone in g4_local_zones else "us-east1-b")
-    if gpu == "A100":
-        fallbacks: tuple[str, ...] = ()
-    elif is_g4:
-        fallbacks = tuple(z for z in g4_local_zones if z != zone)
-    else:
-        fallbacks = tuple(z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != zone)
-    g4_provision = getattr(args, "g4_provisioning", "flex_start")
-    if is_g4 and g4_provision not in ("flex_start", "spot", "on_demand"):
-        raise ValueError("Unsupported G4 provisioning")
-    gcp = {
-        "project": args.project,
-        "zone": zone,
-        "subnet": args.subnet,
-        "no_address": True,
-        "iap_tunnel": True,
-        "scopes": "storage-rw",
-        "machine_type": shape or None,
-        "image_family": family,
-        "image_project": "ubuntu-os-accelerator-images" if uses_gpu else "ubuntu-os-cloud",
-        "use_docker": False,
-        "boot_disk_type": "hyperdisk-balanced" if is_g4 else "pd-ssd",
-        "boot_disk_gb": 1000,
-        # Retry confirmed placement shortages only, never a started job.
-        "capacity_wait_seconds": 0 if is_g4 and g4_provision == "flex_start" else (120 if uses_gpu and role != "probe" and not suffix else 0),
-        "fallback_zones": fallbacks,
-    }
-    if is_g4 and g4_provision == "flex_start":
-        gcp["flex_start"] = FlexStart(660, stage.resources.timeout_seconds)
-    elif is_g4 and g4_provision == "spot":
-        gcp["spot"] = True
     baked_env_path = getattr(args, "baked_env", None)
     native_image = getattr(args, "native_image", None)
     native_image_id = getattr(args, "native_image_id", None)
@@ -798,54 +1007,100 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         raise ValueError("Use --baked-env instead of --native-image / --native-image-id")
     if bool(native_image) != bool(native_image_id):
         raise ValueError("Specify both --native-image and --native-image-id for NativeEnvironment")
-    has_native = False
-    if baked_env_path and not local:
-        baked = load_baked_environment(Path(baked_env_path))
-        gcp["image_project"] = baked.image_project
-        gcp["native_environment"] = baked.native_environment
-        if baked.readiness_receipt is not None and gcp.get("readiness") is not None:
-            gcp["readiness_receipt"] = baked.readiness_receipt
-        has_native = True
-    elif native_image and native_image_id and not local:
-        from runplz.readiness import NativeEnvironment
-
-        gcp["native_environment"] = NativeEnvironment(
-            image=native_image,
-            image_id=native_image_id,
-            python=getattr(args, "native_python", "/opt/magnetar-venv/bin/python"),
-        )
-        has_native = True
+    baked = load_baked_environment(Path(baked_env_path)) if (baked_env_path and not local) else None
+    has_native = bool(baked or (native_image and native_image_id and not local))
     remote = stage.params.get("compute_region")
     colocated_remote = bool(getattr(args, "colocate_dna_region", False)) and getattr(args, "pipeline_profile", "legacy") == "fast"
-    if remote:
-        allowed_remote = (
-            pkey in ("somatic", "somatic_shard", "probe") and gpu == "H100"
-        ) or (
-            colocated_remote and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_shard)
+    provision = "on_demand"
+    if resolved is not None and not local:
+        provision = resolved.provisioning
+        gcp = resolved.gcp_config_kwargs(
+            timeout_seconds=stage.resources.timeout_seconds,
+            baked_env=baked,
+            native_image=native_image,
+            native_image_id=native_image_id,
+            native_python=getattr(args, "native_python", "/opt/magnetar-venv/bin/python"),
+            capacity_wait_seconds=0 if (suffix or role == "probe" or resolved.provisioning != "on_demand") else (120 if uses_gpu else 0),
         )
-        if local or remote != "us-central1" or not allowed_remote or not getattr(args, "h100_subnet", None):
-            raise ValueError("Unapproved regional worker")
-        if gpu == "H100":
-            provision = getattr(args, "h100_provisioning", "flex_start")
-            if provision not in ("spot", "flex_start"):
-                raise ValueError("Unsupported H100 provisioning")
-            gcp.update(
-                zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
-                subnet=args.h100_subnet, spot=provision == "spot", capacity_wait_seconds=0,
-                flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
-            )
+    else:
+        family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if uses_gpu else "ubuntu-2404-lts-amd64"
+        g4_local_zones = ("us-east1-b", "us-east1-d")
+        zone = "us-east1-b" if gpu == "A100" else (args.zone if not is_g4 or args.zone in g4_local_zones else "us-east1-b")
+        if gpu == "A100":
+            fallbacks: tuple[str, ...] = ()
         elif is_g4:
-            gcp.update(
-                zone="us-central1-b", fallback_zones=("us-central1-c", "us-central1-f"),
-                subnet=args.h100_subnet, spot=g4_provision == "spot", capacity_wait_seconds=0,
-                flex_start=FlexStart(660, stage.resources.timeout_seconds) if g4_provision == "flex_start" else None,
-            )
+            fallbacks = tuple(z for z in g4_local_zones if z != zone)
         else:
-            provision = "on_demand"
-            gcp.update(
-                zone="us-central1-b", fallback_zones=("us-central1-a", "us-central1-c"),
-                subnet=args.h100_subnet, spot=False, capacity_wait_seconds=0,
+            fallbacks = tuple(z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != zone)
+        g4_provision = getattr(args, "g4_provisioning", "flex_start")
+        if is_g4 and g4_provision not in ("flex_start", "spot", "on_demand"):
+            raise ValueError("Unsupported G4 provisioning")
+        gcp = {
+            "project": args.project,
+            "zone": zone,
+            "subnet": args.subnet,
+            "no_address": True,
+            "iap_tunnel": True,
+            "scopes": "storage-rw",
+            "machine_type": shape or None,
+            "image_family": family,
+            "image_project": "ubuntu-os-accelerator-images" if uses_gpu else "ubuntu-os-cloud",
+            "use_docker": False,
+            "boot_disk_type": "hyperdisk-balanced" if is_g4 else "pd-ssd",
+            "boot_disk_gb": 1000,
+            # Retry confirmed placement shortages only, never a started job.
+            "capacity_wait_seconds": 0 if is_g4 and g4_provision == "flex_start" else (120 if uses_gpu and role != "probe" and not suffix else 0),
+            "fallback_zones": fallbacks,
+        }
+        if is_g4 and g4_provision == "flex_start":
+            gcp["flex_start"] = FlexStart(660, stage.resources.timeout_seconds)
+            provision = "flex_start"
+        elif is_g4 and g4_provision == "spot":
+            gcp["spot"] = True
+            provision = "spot"
+        if baked is not None:
+            gcp["image_project"] = baked.image_project
+            gcp["native_environment"] = baked.native_environment
+            if baked.readiness_receipt is not None and gcp.get("readiness") is not None:
+                gcp["readiness_receipt"] = baked.readiness_receipt
+        elif native_image and native_image_id and not local:
+            from runplz.readiness import NativeEnvironment
+
+            gcp["native_environment"] = NativeEnvironment(
+                image=native_image,
+                image_id=native_image_id,
+                python=getattr(args, "native_python", "/opt/magnetar-venv/bin/python"),
             )
+        if remote:
+            allowed_remote = (
+                pkey in ("somatic", "somatic_shard", "probe") and gpu == "H100"
+            ) or (
+                colocated_remote and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_shard)
+            )
+            if local or remote != "us-central1" or not allowed_remote or not getattr(args, "h100_subnet", None):
+                raise ValueError("Unapproved regional worker")
+            if gpu == "H100":
+                provision = getattr(args, "h100_provisioning", "flex_start")
+                if provision not in ("spot", "flex_start"):
+                    raise ValueError("Unsupported H100 provisioning")
+                gcp.update(
+                    zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
+                    subnet=args.h100_subnet, spot=provision == "spot", capacity_wait_seconds=0,
+                    flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
+                )
+            elif is_g4:
+                provision = g4_provision
+                gcp.update(
+                    zone="us-central1-b", fallback_zones=("us-central1-c", "us-central1-f"),
+                    subnet=args.h100_subnet, spot=g4_provision == "spot", capacity_wait_seconds=0,
+                    flex_start=FlexStart(660, stage.resources.timeout_seconds) if g4_provision == "flex_start" else None,
+                )
+            else:
+                provision = "on_demand"
+                gcp.update(
+                    zone="us-central1-b", fallback_zones=("us-central1-a", "us-central1-c"),
+                    subnet=args.h100_subnet, spot=False, capacity_wait_seconds=0,
+                )
     results = result_prefix(spec, args, role)
     primary = links[role]["prefix"] if role in links else results
     if is_temp_role(role):
@@ -870,7 +1125,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         "required": list(stage.outputs.values()),
         "devices": stage.resources.min_gpus if gpu else 0,
         "gpu": gpu,
-        "gpu_gib": {"T4": 15, "L4": 22, "A100": 40, "H100": 80, "G4": 96, None: 0}[gpu],
+        "gpu_gib": gpu_vram_gb(gpu),
         "cpus": stage.resources.min_cpu,
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
@@ -961,12 +1216,17 @@ def execute(bindings):
             raise ValueError(str(plan["worker"]))
         # runplz may leave CPU and RAM unknown for pinned N1 highmem.
         # Fill only from the exact shape after confirming the machine ID.
-        cpu, ram, _, _, _ = SHAPES[stage.params["shape"]]
+        if resolved is not None:
+            cpu, ram = resolved.offering.vcpus, resolved.offering.memory_gb
+        else:
+            cpu, ram, _, _, _ = SHAPES[stage.params["shape"]]
         for c in plan["candidates"]:
             if c["vcpus"] not in (None, cpu) or c["memory_gb"] not in (None, ram):
                 raise ValueError("Pinned shape disagrees with runplz")
             if c["vcpus"] is None or c["memory_gb"] is None:
                 c.update(vcpus=cpu, memory_gb=ram, hardware_source="recipe")
+        if resolved is not None:
+            plan["equivalence"] = resolved.equivalence
         if "phase_checkpoint" in config:
             consumer = config["phase_checkpoint"].get("consumer", "evidence")
             plan["checkpoint"] = {"consumer": consumer, "files": list(worker.PHASE_INPUTS)}
@@ -1162,6 +1422,10 @@ def main():
     parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
     parser.add_argument("--accelerator", choices=("auto", "G4", "L4", "A100", "T4", "H100"), default="auto")
     parser.add_argument(
+        "--preferred-gpu", choices=("G4", "A100", "L4", "T4", "H100"), default="G4",
+        help="Soft GPU preference for fast property-driven scheduling (does not exclude property-equivalent GPUs when --accelerator auto).",
+    )
+    parser.add_argument(
         "--pipeline-profile", choices=("legacy", "fast"), default="legacy",
         help="legacy preserves Dec 20 split evidence/rank pins; fast enables sharded somatic, NVMe align/phase, Workload tracking, telemetry, and unified rank.",
     )
@@ -1261,6 +1525,7 @@ def main():
         cap = budget(
             roles, args.accelerator, args.prior_usd, args.limit_usd, deepvariant_t4_cpus=args.deepvariant_t4_cpus,
             allow_remote=bool(args.h100_subnet), pipeline_profile=args.pipeline_profile,
+            preferred_gpu=args.preferred_gpu,
         )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))
@@ -1278,6 +1543,16 @@ def main():
     (root / "inputs.json").write_text(json.dumps(data, indent=2))
     spec = build(root, roles, args, meta)
     save_workflow_spec(spec, root / "workflow_spec.json")
+    if not local and args.pipeline_profile == "fast" and args.mode in ("plan", "full"):
+        equiv_report = {}
+        for st in spec.stages:
+            cands, excl = resolve_gcp_candidates(st.resources, gcp_sites_for_stage(st.stage_id, args))
+            equiv_report[st.stage_id] = {
+                "demand": st.resources.to_dict(),
+                "candidates": [c.to_metadata() for c in cands],
+                "excluded": excl,
+            }
+        (root / "equivalence-plan.json").write_text(json.dumps(equiv_report, indent=2))
     if not local and args.pipeline_profile == "fast" and args.h100_subnet and args.mode in ("plan", "full"):
         locality_plan = plan_colo829_locality(spec, data)
         (root / "locality-plan.json").write_text(json.dumps(locality_plan, indent=2))

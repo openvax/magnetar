@@ -31,6 +31,8 @@ class PlacementPool:
         allow_multi_provider=False,
         allow_launcher_bound_expiry=False,
         allow_capability_fallback=False,
+        allow_flex_start=True,
+        allow_spot=False,
         rank_key=None,
         check_readiness=False,
     ):
@@ -41,6 +43,8 @@ class PlacementPool:
         self.allow_multi_provider = allow_multi_provider
         self.allow_launcher_bound_expiry = allow_launcher_bound_expiry
         self.allow_capability_fallback = allow_capability_fallback
+        self.allow_flex_start = allow_flex_start
+        self.allow_spot = allow_spot
         self.rank_key = rank_key
         self.check_readiness = check_readiness
         if (locality is None) != (flows is None):
@@ -82,11 +86,15 @@ class PlacementPool:
             )
             for c in plan["candidates"]:
                 scopes.add((c["provider"], c.get("project"), c.get("region")))
-                models = (
-                    ("on_demand", "spot", "flex_start", None)
-                    if (locality or allow_multi_provider)
-                    else ("on_demand",)
-                )
+                if locality or allow_multi_provider:
+                    models: tuple[str | None, ...] = ("on_demand", "spot", "flex_start", None)
+                else:
+                    allowed_models: list[str | None] = ["on_demand"]
+                    if allow_flex_start:
+                        allowed_models.append("flex_start")
+                    if allow_spot:
+                        allowed_models.append("spot")
+                    models = tuple(allowed_models)
                 if c["provider"] not in allowed_providers or c["provisioning"] not in models or any(
                     c.get(k) != first.get(k) for k in uniform_keys
                 ):
@@ -240,6 +248,16 @@ class PlacementPool:
                     eligible=True,
                     devices=[d.get("name") for d in worker.get("devices", ())],
                     excluded_accelerators=worker.get("excluded_accelerators") or {},
+                )
+            equiv = plan.get("equivalence")
+            if isinstance(equiv, dict) and equiv.get("summary"):
+                self.record(
+                    equiv["summary"],
+                    region=region,
+                    provisioning=candidate.get("provisioning"),
+                    eligible=True,
+                    preferred_match=equiv.get("preferred_match"),
+                    meets_desired=equiv.get("meets_desired"),
                 )
             scope_key = (provider, candidate.get("project"), region)
             priority = self.priorities[id(plan)] if self.locality else (0, 0)

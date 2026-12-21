@@ -67,9 +67,17 @@ def _slug_id(raw: str) -> str:
     return cleaned
 
 
+_VALID_BOTTLENECKS = ("balanced", "cpu_bound", "gpu_bound", "memory_bound", "io_bound", "empirical")
+
+
 @dataclass(frozen=True)
 class ResourceProfile:
-    """Capability-based compute budget for one workflow stage (CPU, RAM, VRAM, accelerator capabilities)."""
+    """Capability-based compute budget for one workflow stage.
+
+    Distinguishes hard hardware floors (``min_*``) from soft targets (``desired_*``)
+    and soft accelerator preference (``preferred_gpu``) so the scheduler can reason
+    across property-equivalent GPUs and machine shapes instead of rigid SKU allowlists.
+    """
 
     min_cpu: int = 8
     min_memory_gb: int = 16
@@ -79,6 +87,18 @@ class ResourceProfile:
     min_disk_gb: int | None = None
     local_nvme_gb: int | None = None
     timeout_seconds: int = 7200
+    desired_cpu: int | None = None
+    desired_memory_gb: int | None = None
+    desired_gpu_memory_gb: int | None = None
+    desired_gpus: int | None = None
+    min_total_vram_gb: int | None = None
+    min_tensor_cores: int | None = None
+    min_tensor_core_gen: int | None = None
+    min_gpu_tflops: float | None = None
+    min_vcpu_per_gpu: float | None = None
+    max_hourly_usd: float | None = None
+    preferred_gpu: str | None = None
+    bottleneck: str = "balanced"
     accelerator_kind: str | None = None
     accelerator_runtimes: tuple[str, ...] = ()
     accelerator_features: tuple[str, ...] = ()
@@ -90,6 +110,11 @@ class ResourceProfile:
     def __post_init__(self) -> None:
         non_int_fields = {
             "gpu",
+            "preferred_gpu",
+            "bottleneck",
+            "min_gpu_tflops",
+            "min_vcpu_per_gpu",
+            "max_hourly_usd",
             "accelerator_kind",
             "accelerator_runtimes",
             "accelerator_features",
@@ -102,6 +127,18 @@ class ResourceProfile:
                 raise ValueError(f"{key} must be an integer")
         if self.gpu is not None and (not isinstance(self.gpu, str) or not self.gpu.strip()):
             raise ValueError("gpu must be a nonempty model name")
+        if self.preferred_gpu is not None:
+            if not isinstance(self.preferred_gpu, str) or not self.preferred_gpu.strip():
+                raise ValueError("preferred_gpu must be a nonempty model name")
+            object.__setattr__(self, "preferred_gpu", self.preferred_gpu.strip())
+        if self.bottleneck not in _VALID_BOTTLENECKS:
+            raise ValueError(f"bottleneck must be one of {_VALID_BOTTLENECKS}; got {self.bottleneck!r}")
+        for float_key in ("min_gpu_tflops", "min_vcpu_per_gpu", "max_hourly_usd"):
+            fval = getattr(self, float_key)
+            if fval is not None:
+                if isinstance(fval, bool) or not isinstance(fval, (int, float)) or float(fval) <= 0:
+                    raise ValueError(f"{float_key} must be a positive number; got {fval!r}")
+                object.__setattr__(self, float_key, float(fval))
         if self.workload_key is not None:
             if not isinstance(self.workload_key, str) or not re.fullmatch(
                 r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", self.workload_key.strip()
@@ -159,18 +196,36 @@ class ResourceProfile:
             raise ValueError(f"min_cpu must be >= 1; got {self.min_cpu!r}")
         if isinstance(self.min_memory_gb, bool) or self.min_memory_gb < 1:
             raise ValueError(f"min_memory_gb must be >= 1; got {self.min_memory_gb!r}")
-        if self.min_gpu_memory_gb is not None and (
-            isinstance(self.min_gpu_memory_gb, bool) or self.min_gpu_memory_gb < 1
+        for pos_key in (
+            "min_gpu_memory_gb",
+            "min_gpus",
+            "min_disk_gb",
+            "local_nvme_gb",
+            "desired_cpu",
+            "desired_memory_gb",
+            "desired_gpu_memory_gb",
+            "desired_gpus",
+            "min_total_vram_gb",
+            "min_tensor_cores",
+            "min_tensor_core_gen",
         ):
-            raise ValueError(f"min_gpu_memory_gb must be >= 1; got {self.min_gpu_memory_gb!r}")
-        if isinstance(self.min_gpus, bool) or self.min_gpus < 1:
-            raise ValueError(f"min_gpus must be >= 1; got {self.min_gpus!r}")
+            pval = getattr(self, pos_key)
+            if pval is not None and (isinstance(pval, bool) or pval < 1):
+                raise ValueError(f"{pos_key} must be >= 1; got {pval!r}")
+        if self.desired_cpu is not None and self.desired_cpu < self.min_cpu:
+            raise ValueError("desired_cpu must be >= min_cpu")
+        if self.desired_memory_gb is not None and self.desired_memory_gb < self.min_memory_gb:
+            raise ValueError("desired_memory_gb must be >= min_memory_gb")
+        if (
+            self.desired_gpu_memory_gb is not None
+            and self.min_gpu_memory_gb is not None
+            and self.desired_gpu_memory_gb < self.min_gpu_memory_gb
+        ):
+            raise ValueError("desired_gpu_memory_gb must be >= min_gpu_memory_gb")
+        if self.desired_gpus is not None and self.desired_gpus < self.min_gpus:
+            raise ValueError("desired_gpus must be >= min_gpus")
         if isinstance(self.timeout_seconds, bool) or self.timeout_seconds < 60:
             raise ValueError(f"timeout_seconds must be >= 60; got {self.timeout_seconds!r}")
-        if self.min_disk_gb is not None and (isinstance(self.min_disk_gb, bool) or self.min_disk_gb < 1):
-            raise ValueError(f"min_disk_gb must be >= 1; got {self.min_disk_gb!r}")
-        if self.local_nvme_gb is not None and (isinstance(self.local_nvme_gb, bool) or self.local_nvme_gb < 1):
-            raise ValueError(f"local_nvme_gb must be >= 1; got {self.local_nvme_gb!r}")
 
     @property
     def uses_accelerator_spec(self) -> bool:
@@ -183,7 +238,17 @@ class ResourceProfile:
 
     @property
     def uses_accelerator(self) -> bool:
-        return bool(self.gpu or self.min_gpu_memory_gb or self.uses_accelerator_spec)
+        return bool(
+            self.gpu
+            or self.min_gpu_memory_gb
+            or self.desired_gpu_memory_gb
+            or self.min_total_vram_gb
+            or self.min_tensor_cores
+            or self.min_tensor_core_gen
+            or self.min_gpu_tflops
+            or self.preferred_gpu
+            or self.uses_accelerator_spec
+        )
 
     @property
     def uses_gpu(self) -> bool:
@@ -256,6 +321,24 @@ class ResourceProfile:
             "local_nvme_gb": self.local_nvme_gb,
             "timeout_seconds": self.timeout_seconds,
         }
+        for opt_key in (
+            "desired_cpu",
+            "desired_memory_gb",
+            "desired_gpu_memory_gb",
+            "desired_gpus",
+            "min_total_vram_gb",
+            "min_tensor_cores",
+            "min_tensor_core_gen",
+            "min_gpu_tflops",
+            "min_vcpu_per_gpu",
+            "max_hourly_usd",
+            "preferred_gpu",
+        ):
+            val = getattr(self, opt_key)
+            if val is not None:
+                out[opt_key] = val
+        if self.bottleneck != "balanced":
+            out["bottleneck"] = self.bottleneck
         if self.accelerator_kind is not None:
             out["accelerator_kind"] = self.accelerator_kind
         if self.accelerator_runtimes:
@@ -768,6 +851,18 @@ class Pipeline:
         vram_gb: int | None = None,
         gpu: str | None = None,
         min_gpus: int = 1,
+        desired_cpu: int | None = None,
+        desired_ram_gb: int | None = None,
+        desired_vram_gb: int | None = None,
+        desired_gpus: int | None = None,
+        min_total_vram_gb: int | None = None,
+        min_tensor_cores: int | None = None,
+        min_tensor_core_gen: int | None = None,
+        min_gpu_tflops: float | None = None,
+        min_vcpu_per_gpu: float | None = None,
+        max_hourly_usd: float | None = None,
+        preferred_gpu: str | None = None,
+        bottleneck: str = "balanced",
         accelerator_kind: str | None = None,
         accelerator_runtimes: Sequence[str] = (),
         accelerator_features: Sequence[str] = (),
@@ -799,6 +894,18 @@ class Pipeline:
                     min_gpu_memory_gb=vram_gb,
                     gpu=gpu,
                     min_gpus=min_gpus,
+                    desired_cpu=desired_cpu,
+                    desired_memory_gb=desired_ram_gb,
+                    desired_gpu_memory_gb=desired_vram_gb,
+                    desired_gpus=desired_gpus,
+                    min_total_vram_gb=min_total_vram_gb,
+                    min_tensor_cores=min_tensor_cores,
+                    min_tensor_core_gen=min_tensor_core_gen,
+                    min_gpu_tflops=min_gpu_tflops,
+                    min_vcpu_per_gpu=min_vcpu_per_gpu,
+                    max_hourly_usd=max_hourly_usd,
+                    preferred_gpu=preferred_gpu,
+                    bottleneck=bottleneck,
                     accelerator_kind=accelerator_kind,
                     accelerator_runtimes=tuple(accelerator_runtimes),
                     accelerator_features=tuple(accelerator_features),
