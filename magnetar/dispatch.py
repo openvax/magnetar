@@ -110,8 +110,9 @@ class PlacementTrace:
     Keep provider time and omit arguments, IDs and raw errors.
     """
 
-    def __init__(self, decide, stages):
+    def __init__(self, decide, stages, *, on_publication=None):
         self.decide = decide
+        self.on_publication = on_publication
         self.cursors = {}
         self.obs_cursors = {}
         self.ordinals = {
@@ -174,6 +175,8 @@ class PlacementTrace:
             if type(retries) is int and retries >= 0:
                 fields["retries"] = retries
             self.decide(key, "publication", "live upload progress", **fields)
+            if callable(self.on_publication):
+                self.on_publication(key, shard, fields)
             return
         task = row.get("task")
         if not isinstance(task, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,47}", task):

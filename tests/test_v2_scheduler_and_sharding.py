@@ -17,7 +17,7 @@ from magnetar.dispatch import PlacementTrace, dispatch_ready, observe_run
 from magnetar.locality import Route, Site
 from magnetar.matching import capability_rank_key, match_workflow, plan_dag_locality
 from magnetar.operations import read_decisions, render_status, telemetry_alerts
-from magnetar.placement import PlacementPool, expand_accelerator_plans
+from magnetar.placement import PlacementPool, PrewarmController, expand_accelerator_plans
 from magnetar.providers import order_zones, safe_to_delete_network
 
 rp = pytest.importorskip("runplz", minversion="5.14.0")
@@ -663,7 +663,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
 
     data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
     benchmark.prepare_code(root / "code")
-    assert "runplz==5.19.0" in (root / "code/pyproject.toml").read_text()
+    assert "runplz==5.21.0" in (root / "code/pyproject.toml").read_text()
     for s in spec.stages:
         benchmark.bind_stage(root / "code", spec, s, args, data, links, stages)
     shard_plan = json.loads((root / "somatic_shard_00.plan.json").read_text())
@@ -959,3 +959,92 @@ def test_sharded_fast_worker_runtime_slice_gather_and_rank_unified(tmp_path, mon
     assert audit["early"] == "PASS" and audit["final"] == "PASS"
     assert audit["all-five/epitopes.tsv"]["peptides"] == ["AELLLLHGGAQL"]
     assert audit["unc-loh/ranked.csv"]["rows"] == 1
+
+
+def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):
+    """PlacementTrace + PrewarmController triggers pool.warm once on upload; BakedEnvironment loads into bind()."""
+    import json
+
+    # 1. PrewarmController warms Wave 2 once on Wave 1 publication and handles concurrency caps safely.
+    warmed_calls = []
+
+    class FakePool:
+        def warm(self, fn):
+            if fn == "capped_fn":
+                raise ValueError("Worker warm-up limit reached")
+            warmed_calls.append(fn)
+            return f"future:{fn}"
+
+    recorded = []
+    ctrl = PrewarmController(
+        FakePool(),
+        {"normal": [("germline", "dv_fn"), ("somatic_shard_00", "capped_fn")]},
+        record=lambda stage, action, reason: recorded.append((stage, action, reason)),
+    )
+    decisions = []
+    trace = PlacementTrace(
+        lambda stage, decision, reason, **kw: decisions.append((stage, decision, reason)),
+        {"normal": {}},
+        on_publication=ctrl.on_publication,
+    )
+    pub_event = {"kind": "publication", "observed_at": time.time(), "uploaded_bytes": 1 << 30, "upload_seconds": 4.0}
+    trace.observation("normal", None, pub_event)
+    # Second upload tick must NOT warm germline a second time.
+    trace.observation("normal", None, pub_event)
+    assert warmed_calls == ["dv_fn"]
+    assert ("germline", "prewarm", "triggered by normal publication") in recorded
+    assert ("somatic_shard_00", "prewarm skipped", "Worker warm-up limit reached") in recorded
+
+    # 2. bake_colo829_native_image saves runplz 5.21 BakedEnvironment JSON and bind() loads it via --baked-env.
+    fake_baked = readiness.BakedEnvironment(
+        image_project="example",
+        native_environment=readiness.NativeEnvironment(
+            image="magnetar-colo829-521",
+            image_id="555444333222111",
+            python="/opt/magnetar-venv/bin/python",
+            imports=benchmark.COLO829_PREBAKED_IMPORTS,
+        ),
+        readiness_receipt=readiness.Receipt("scope-hash", time.time(), (("return_path", True),)),
+    )
+    captured_bake = {}
+
+    def fake_bake(cfg, **kw):
+        captured_bake.update(kw)
+        return fake_baked
+
+    monkeypatch.setattr(readiness, "bake_native_environment", fake_bake)
+    baked_json = tmp_path / "baked-environment.json"
+    result = benchmark.bake_colo829_native_image(
+        rp.GcpConfig(project="example", zone="us-east1-b"),
+        image="magnetar-colo829-521",
+        output_path=baked_json,
+        ref_gcs_uri="gs://example/ref.fa",
+    )
+    assert result == fake_baked
+    assert "REF_GCS_URI" in captured_bake["setup"]
+    assert captured_bake["imports"] == benchmark.COLO829_PREBAKED_IMPORTS
+
+    reloaded = benchmark.load_baked_environment(baked_json)
+    assert reloaded == fake_baked
+
+    root = tmp_path / "baked_plan"
+    root.mkdir()
+    roles = benchmark.fast_roles(1)
+    args = Namespace(
+        mode="plan",
+        project="example",
+        subnet="private",
+        storage="gs://example/results",
+        zone="us-east1-b",
+        accelerator="G4",
+        pipeline_profile="fast",
+        baked_env=baked_json,
+    )
+    spec = benchmark.build(root, roles, args, {"run_id": "bakeddemo"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    links = benchmark.handoffs(stages, spec, args)
+    data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
+    benchmark.prepare_code(root / "code")
+    benchmark.bind_stage(root / "code", spec, spec.stage_map()["somatic"], args, data, links, stages)
+    somatic_plan = json.loads((root / "somatic.plan.json").read_text())
+    assert somatic_plan["candidates"][0]["native_image_id"] == "555444333222111"

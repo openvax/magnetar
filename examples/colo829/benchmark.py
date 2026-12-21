@@ -415,7 +415,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.19.0"]
+    deps = ["runplz==5.21.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -539,6 +539,84 @@ def plan_colo829_locality(
         final_writes=final_writes,
         routes=routes,
         max_usd=max_usd,
+    )
+
+
+COLO829_PREBAKED_IMPORTS = (
+    "vaxrank",
+    "isovar",
+    "topiary",
+    "varcode",
+    "pyensembl",
+    "mhcflurry",
+    "pirlygenes",
+    "google_crc32c",
+)
+
+
+def bake_colo829_native_image(
+    cfg,
+    *,
+    image: str,
+    output_path: Path | None = None,
+    ref_gcs_uri: str | None = None,
+    gtf_gcs_uri: str | None = None,
+    pull_parabricks: bool = True,
+    python: str = "/opt/magnetar-venv/bin/python",
+    lifetime_seconds: int = 3600,
+    profile=None,
+):
+    """Bake a verified GCE NativeEnvironment image via runplz 5.21+ readiness.bake_native_environment."""
+    from runplz import readiness
+
+    env_lines = [f"export PULL_PARABRICKS={'1' if pull_parabricks else '0'}"]
+    if ref_gcs_uri:
+        env_lines.append(f"export REF_GCS_URI={json.dumps(ref_gcs_uri)}")
+    if gtf_gcs_uri:
+        env_lines.append(f"export GTF_GCS_URI={json.dumps(gtf_gcs_uri)}")
+    prebake_script = (HERE / "prebake.sh").read_text(encoding="utf-8")
+    setup = "\n".join(env_lines) + "\n" + prebake_script
+    baked = readiness.bake_native_environment(
+        cfg,
+        image=image,
+        setup=setup,
+        python=python,
+        imports=COLO829_PREBAKED_IMPORTS,
+        lifetime_seconds=lifetime_seconds,
+        profile=profile,
+    )
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(baked.to_json() + "\n", encoding="utf-8")
+    return baked
+
+
+def load_baked_environment(path: Path):
+    """Load a runplz 5.21+ BakedEnvironment JSON produced by bake_colo829_native_image."""
+    from runplz.readiness import BakedEnvironment, NativeEnvironment, Receipt
+
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    native_raw = raw["native_environment"]
+    native = NativeEnvironment(
+        image=native_raw["image"],
+        image_id=str(native_raw["image_id"]),
+        python=native_raw["python"],
+        imports=tuple(native_raw.get("imports") or ()),
+    )
+    receipt_raw = raw.get("readiness_receipt")
+    receipt = (
+        Receipt(
+            scope=receipt_raw["scope"],
+            observed_at=receipt_raw["observed_at"],
+            checks=tuple((k, bool(v)) for k, v in receipt_raw["checks"]),
+        )
+        if receipt_raw
+        else None
+    )
+    return BakedEnvironment(
+        image_project=raw["image_project"],
+        native_environment=native,
+        readiness_receipt=receipt,
     )
 
 
@@ -686,11 +764,22 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
             z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != args.zone and gpu != "A100"
         ),
     }
+    baked_env_path = getattr(args, "baked_env", None)
     native_image = getattr(args, "native_image", None)
     native_image_id = getattr(args, "native_image_id", None)
+    if baked_env_path and (native_image or native_image_id):
+        raise ValueError("Use --baked-env instead of --native-image / --native-image-id")
     if bool(native_image) != bool(native_image_id):
         raise ValueError("Specify both --native-image and --native-image-id for NativeEnvironment")
-    if native_image and native_image_id and not local:
+    has_native = False
+    if baked_env_path and not local:
+        baked = load_baked_environment(Path(baked_env_path))
+        gcp["image_project"] = baked.image_project
+        gcp["native_environment"] = baked.native_environment
+        if baked.readiness_receipt is not None and gcp.get("readiness") is not None:
+            gcp["readiness_receipt"] = baked.readiness_receipt
+        has_native = True
+    elif native_image and native_image_id and not local:
         from runplz.readiness import NativeEnvironment
 
         gcp["native_environment"] = NativeEnvironment(
@@ -698,6 +787,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
             image_id=native_image_id,
             python=getattr(args, "native_python", "/opt/magnetar-venv/bin/python"),
         )
+        has_native = True
     remote = stage.params.get("compute_region")
     colocated_remote = bool(getattr(args, "colocate_dna_region", False)) and getattr(args, "pipeline_profile", "legacy") == "fast"
     if remote:
@@ -758,7 +848,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
     if role in ("rank", "evidence", "rank_unified"):
         use_latest = getattr(args, "pipeline_profile", "legacy") == "fast"
         config["pins"] = evidence.LATEST_PINS if use_latest else evidence.PINS
-    if native_image and native_image_id:
+    if has_native:
         config["native_prebaked"] = True
     worker_env = {}
     if getattr(args, "pipeline_profile", "legacy") == "fast":
@@ -783,7 +873,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix=""):
         fn_options["env"] = worker_env
     entry = folder / ("job_" + role + suffix + ".py")
     entry.write_text(f"""from runplz import Accelerator, App, FlexStart, GcpConfig, Image, Workload, storage
-from runplz.readiness import NativeEnvironment
+from runplz.readiness import NativeEnvironment, Receipt
 app = App("magnetar-{role}",gcp_config={("GcpConfig(**" + repr(gcp) + ")") if not local else "None"})
 outputs = [storage.OutputDestination.from_dict(d) for d in {[d.to_dict() for d in outputs]!r}]
 @app.function(image=Image.from_registry({stage.container_image!r}), stage={role!r}, outputs=outputs,
@@ -1058,6 +1148,7 @@ def main():
         "--gcs-composite-parts", type=int, default=0,
         help="Enable runplz 5.13 parallel GCS composite uploads (2-32) when scratch bucket soft-delete is 0.",
     )
+    parser.add_argument("--baked-env", type=Path, help="Path to runplz 5.21 BakedEnvironment JSON from bake_colo829_native_image.")
     parser.add_argument("--native-image", help="Pre-baked GCE NativeEnvironment image name (runplz 5.12+).")
     parser.add_argument("--native-image-id", help="Immutable numeric GCE source image ID for NativeEnvironment.")
     parser.add_argument("--native-python", default="/opt/magnetar-venv/bin/python", help="Interpreter path inside NativeEnvironment.")

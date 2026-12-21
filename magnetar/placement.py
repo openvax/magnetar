@@ -320,3 +320,38 @@ def expand_accelerator_plans(
                 "excluded_accelerators": plan["worker"].get("excluded_accelerators") or {},
             })
     return choices, excluded
+
+
+class PrewarmController:
+    """Trigger bounded runplz 5.20+ ``pool.warm(fn)`` calls when upstream stages begin uploading.
+
+    Each downstream target is warmed at most once so Wave 2 GPU VM provisioning
+    overlaps with Wave 1 upload tails without exceeding pool concurrency caps.
+    """
+
+    def __init__(self, pool, triggers, *, record=None):
+        self.pool = pool
+        self.triggers = {k: tuple(v) for k, v in triggers.items()}
+        self.record = record
+        self.warmed: dict[str, object] = {}
+
+    def on_publication(self, upstream_stage: str, shard=None, fields=None):
+        """Callback suitable for ``PlacementTrace(..., on_publication=ctrl.on_publication)``."""
+        targets = self.triggers.get(upstream_stage)
+        if not targets:
+            return []
+        started = []
+        for target_stage, fn in targets:
+            if target_stage in self.warmed:
+                continue
+            try:
+                future = self.pool.warm(fn)
+            except ValueError as exc:
+                if self.record:
+                    self.record(target_stage, "prewarm skipped", str(exc))
+                continue
+            self.warmed[target_stage] = future
+            started.append((target_stage, future))
+            if self.record:
+                self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
+        return started
