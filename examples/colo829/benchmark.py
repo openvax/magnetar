@@ -341,11 +341,13 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
         "G4": getattr(args, "g4_provisioning", "flex_start"),
         "H100": getattr(args, "h100_provisioning", "flex_start"),
     }
+    use_iap = not getattr(args, "internal_ssh", False)
     home_site = GcpSite(
         project=args.project or "example",
         region="us-east1",
         zones=home_zones,
         subnet=args.subnet or "private",
+        iap_tunnel=use_iap,
         provisioning_by_gpu=prov_map,
         is_home=True,
     )
@@ -359,6 +361,7 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
         region="us-central1",
         zones=("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
         subnet=h100_subnet,
+        iap_tunnel=use_iap,
         provisioning_by_gpu=prov_map,
         is_home=False,
     )
