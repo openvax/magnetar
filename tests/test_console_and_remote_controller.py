@@ -668,7 +668,7 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
     assert "PREBAKE_PROGRESS_GCS_URI" in text
     assert "PYENSEMBL_CACHE_GCS_URI" in text
     for pin in (
-        "runplz==5.21.0",
+        "runplz==5.21.1",
         "google-crc32c==1.9.1",
         "vaxrank==3.140.1",
         "isovar==2.19.0",

@@ -147,7 +147,6 @@ _TOOL_KIND_TO_MODALITY: dict[str, str] = {
     "rna_fusion": "splicing",
     "fusion": "splicing",
     "star": "splicing",
-    "star-fusion": "splicing",
     "starsolo": "splicing",
     "arriba": "splicing",
     "pbfusion": "splicing",

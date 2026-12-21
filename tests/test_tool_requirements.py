@@ -39,6 +39,7 @@ from magnetar import (
     WorkerNodeSpec,
     WorkUnit,
     analyze_command_resources,
+    audit_default_preset_runtime_stacks,
     audit_registry_coverage,
     audit_workflow_stages,
     build_native_thread_env,
@@ -90,6 +91,9 @@ def test_100_percent_registry_targets_stages_and_helper_coverage():
         "deepsomatic",
         "clairs",
         "mutect2",
+        "strelka2",
+        "parakeet_clonality",
+        "pyclone_vi",
         "amber",
         "cobalt",
         "purple",
@@ -157,6 +161,14 @@ def test_ci_fails_if_registry_tool_lacks_requirement_spec_or_mismatches_mode():
     mismatch_report = audit_registry_coverage(mismatched, include_targets=False, include_stage_classes=False)
     assert mismatch_report.ok is False
     assert mismatch_report.mode_mismatches == ("minimap2",)
+
+
+def test_default_presets_have_zero_r_perl_or_java_tools():
+    findings = audit_default_preset_runtime_stacks()
+    assert findings == [], f"Default/auto presets contain R/Perl/Java tools: {findings}"
+    # Verify the audit catches a Java/R preset if ever reintroduced
+    clinical_findings = audit_default_preset_runtime_stacks(presets=("openvax-clinical",))
+    assert any(f.tool_id in ("purple", "lilac") and f.code == "disallowed_default_runtime" for f in clinical_findings)
 
 
 def test_tool_requirement_spec_invariants_and_conservative_fallbacks():

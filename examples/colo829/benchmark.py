@@ -643,7 +643,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.21.0"]
+    deps = ["runplz==5.21.1"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(

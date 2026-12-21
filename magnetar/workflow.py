@@ -1133,6 +1133,7 @@ def compile_manifest_to_workflow(
     hmf_compute_budget: HmfComputeBudget | None = None,
     hmf_alignment_headers: Mapping[str, AlignmentHeaderSummary] | None = None,
     hmf_sample_identities: Mapping[str, Mapping[str, str]] | None = None,
+    use_mutect2_cpu: bool = False,
 ) -> WorkflowSpec:
     """Compile a multi-modality :class:`PatientManifest` into a multi-container :class:`WorkflowSpec` DAG.
 
@@ -1143,7 +1144,8 @@ def compile_manifest_to_workflow(
       ``MM``/``ML`` + ``@RG`` tag preservation, and gated ``realign: true`` (requires ``allow_realign=True``)
     - GPU stages declare minimum VRAM (``min_gpu_memory_gb``) for backend-specific
       selection unless ``runtime.gpu_model`` explicitly pins a card SKU
-    - Chromosome-scattered ``mutect2`` on CPU so WGS never hits 24-36h single-threaded runtimes
+    - Multicore C++ ``strelka2`` (paired) / ``deepsomatic`` (GPU or tumor-only) on Illumina DNA,
+      with chromosome-scattered ``mutect2`` available via ``use_mutect2_cpu=True``
     - Lightweight Rust ``simpleaf`` (~8 GB) or opt-in ``STARsolo`` + ``cellsnp-lite`` for 10x scRNA
     - PacBio Kinnex ``skera`` -> isolated 80 GB ``isoseq`` -> parallel ``pbfusion`` + ``oarfish`` + ``longcallR``
     - Paired 10x V(D)J + GEX TIL / T-cell repertoire pipeline converging into ``tcrsift`` when present
@@ -1359,10 +1361,21 @@ def compile_manifest_to_workflow(
             tum_bam_ref = f"{mod_slug}/tumor.markdup.bam" if aln_stage_id else (tum.bam or "")
             norm_bam_ref = (f"{mod_slug}/normal.markdup.bam" if (aln_stage_id and norm) else (norm.bam if norm else "")) or ""
 
-            # Somatic SNVs/indels: GPU DeepSomatic if GPU enabled, else chrom-scattered Mutect2
+            # Somatic SNVs/indels: GPU DeepSomatic if GPU enabled, else multicore C++ Strelka2
+            # (or DeepSomatic tumor-only if no matched normal; opt-in chrom-scattered Mutect2 via use_mutect2_cpu=True)
             snv_id = f"snv_{mod_slug}"
-            if rt.use_gpu:
-                ds_model = "WES" if tum.assay_type == "wes" else "WGS"
+            if rt.use_gpu or (not use_mutect2_cpu and not norm):
+                ds_base = "WES" if tum.assay_type == "wes" else "WGS"
+                ds_model = ds_base if norm else f"{ds_base}_TUMOR_ONLY"
+                ds_cmd: tuple[str, ...] = (
+                    "run_deepsomatic",
+                    f"--model_type={ds_model}",
+                    "--ref={ref}",
+                    "--reads_tumor={tumor_bam}",
+                    *(("--reads_normal={normal_bam}",) if norm else ()),
+                    "--output_vcf={somatic_vcf}",
+                    "--num_shards={cpus}",
+                )
                 stages.append(
                     StageSpec(
                         stage_id=snv_id,
@@ -1372,21 +1385,18 @@ def compile_manifest_to_workflow(
                         resources=ResourceProfile(
                             min_cpu=12,
                             min_memory_gb=32,
-                            min_gpu_memory_gb=16,
-                            gpu=rt.gpu_model,
-                            timeout_seconds=7200,
+                            min_gpu_memory_gb=16 if rt.use_gpu else None,
+                            gpu=rt.gpu_model if rt.use_gpu else None,
+                            timeout_seconds=7200 if rt.use_gpu else 28800,
                         ),
                         depends_on=aln_deps,
-                        inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                        inputs={"tumor_bam": tum_bam_ref, **({"normal_bam": norm_bam_ref} if norm else {}), "ref": ref_fa},
                         outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
-                        command_template=(
-                            "run_deepsomatic", f"--model_type={ds_model}", "--ref={ref}",
-                            "--reads_tumor={tumor_bam}", "--reads_normal={normal_bam}", "--output_vcf={somatic_vcf}",
-                        ),
-                        notes=f"GPU DeepSomatic ({ds_model}) somatic SNV/indel calling.",
+                        command_template=ds_cmd,
+                        notes=f"{'GPU' if rt.use_gpu else 'CPU'} DeepSomatic ({ds_model}) somatic SNV/indel calling.",
                     )
                 )
-            else:
+            elif use_mutect2_cpu:
                 stages.append(
                     StageSpec(
                         stage_id=snv_id,
@@ -1403,7 +1413,31 @@ def compile_manifest_to_workflow(
                             "gatk", "Mutect2", "-R", "{ref}", "-I", "{tumor_bam}", "-L", "{chromosome}",
                             "-O", "{somatic_vcf}",
                         ),
-                        notes="Chromosome-scattered GATK Mutect2 avoiding single-threaded WGS CPU bottlenecks.",
+                        notes="Opt-in chromosome-scattered GATK Mutect2 avoiding single-threaded WGS CPU bottlenecks.",
+                    )
+                )
+            else:
+                exome_flag = " --exome" if tum.assay_type == "wes" else ""
+                stages.append(
+                    StageSpec(
+                        stage_id=snv_id,
+                        tool="strelka2",
+                        modality=mod_key,
+                        container_image=_container_for("strelka2"),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=16, timeout_seconds=10800),
+                        depends_on=aln_deps,
+                        inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
+                        outputs={"somatic_vcf": f"{mod_slug}/strelka2.somatic.vcf.gz"},
+                        shell=(
+                            f"configureStrelkaSomaticWorkflow.py --tumorBam {{tumor_bam}} --normalBam {{normal_bam}} "
+                            f"--referenceFasta {{ref}}{exome_flag} --runDir \"$MAGNETAR_SCRATCH_DIR/strelka2\"\n"
+                            "\"$MAGNETAR_SCRATCH_DIR/strelka2/runWorkflow.py\" -m local -j {cpus}\n"
+                            "bcftools concat -a -Oz -o {somatic_vcf} "
+                            "\"$MAGNETAR_SCRATCH_DIR/strelka2/results/variants/somatic.snvs.vcf.gz\" "
+                            "\"$MAGNETAR_SCRATCH_DIR/strelka2/results/variants/somatic.indels.vcf.gz\"\n"
+                            "tabix -p vcf {somatic_vcf}"
+                        ),
+                        notes="Multicore C++ Illumina Strelka2 paired somatic SNV/indel calling (zero-Java CPU default).",
                     )
                 )
             snv_stage_ids.append(snv_id)
@@ -1466,7 +1500,15 @@ def compile_manifest_to_workflow(
                 somatic_vcf_ref = (
                     None
                     if eff_somatic_mode == "no_small_variant"
-                    else (f"{mod_slug}/deepsomatic.somatic.vcf.gz" if rt.use_gpu else f"{mod_slug}/mutect2.somatic.vcf.gz")
+                    else (
+                        f"{mod_slug}/deepsomatic.somatic.vcf.gz"
+                        if rt.use_gpu
+                        else (
+                            f"{mod_slug}/mutect2.somatic.vcf.gz"
+                            if use_mutect2_cpu
+                            else f"{mod_slug}/strelka2.somatic.vcf.gz"
+                        )
+                    )
                 )
                 hmf_stages, hmf_out = build_hmf_workflow_stages(
                     hmf_pair,

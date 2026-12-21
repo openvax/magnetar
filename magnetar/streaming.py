@@ -82,7 +82,6 @@ STREAMABLE_TOOLS: frozenset[str] = frozenset(
 TEE_STREAMABLE_TOOLS: frozenset[str] = frozenset({"star"})
 
 RANDOM_ACCESS_TOOL_REASONS: dict[str, str] = {
-    "star-fusion": "STAR-Fusion runs multi-pass chimeric extraction requiring local files.",
     "hifiasm": "hifiasm runs multi-pass all-vs-all error correction over the full read set.",
     "parabricks": "Clara Parabricks GPU fq2bam/rna_fq2bam/minimap2 expects local NVMe files for maximum GPU saturation.",
     "isoseq": "PacBio isoseq demux/correct performs multi-pass clustering over local BAM files.",

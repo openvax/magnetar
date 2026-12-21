@@ -12,13 +12,15 @@
 
 """Curated optional bioinformatics tool registry and presets for ``magnetar``.
 
-Modern 2026 CPU-first defaults:
-- Short-read DNA alignment: ``minibwa`` (Heng Li, lh3/minibwa) with ``bwa-mem2`` opt-in
-- Long-read DNA alignment & somatic SVs: ``minimap2`` + ``severus`` (with ``savana``, ``nanomonsv``, ``sniffles2`` opt-in)
-- Short-read somatic SNVs/indels, germline & SVs: ``mutect2`` / ``strelka2``, ``bcftools-germline``, ``manta`` / ``delly``
-- Chimeric RNA alignment & fusions: ``star`` (2-pass chimeric) + ``arriba`` (wired to DNA SVs via ``-d``)
-- MHC typing, DNA LOH, BAF & RNA ASE/APM: ``lilac``, ``mhc-baf``, ``t1k-dna``, ``t1k-rna``
-- Fast Rust bulk RNA quantification: ``piscem`` + ``piscem-infer`` (short-read), ``oarfish`` (long-read), plus ``kallisto`` / ``salmon`` opt-in
+Modern 2026 C++/Rust/GPU-first defaults (zero R, Perl, or Java in default/auto presets):
+- Short-read DNA alignment: ``minibwa`` (C/SIMD) on CPU, ``parabricks`` (CUDA) on GPU, ``bwa-mem2`` opt-in
+- Long-read DNA alignment, phasing & somatic SVs: ``minimap2`` + ``hiphase`` (Rust) + ``severus`` (``savana``, ``nanomonsv``, ``sniffles2`` opt-in)
+- Somatic SNVs/indels & germline: ``strelka2`` (multicore C++, paired CPU), ``deepsomatic`` (C++/TF-GPU, short & long reads + tumor-only), ``clairs`` (PyTorch-GPU, ONT), ``bcftools-germline`` (C/htslib)
+- Short-read somatic SVs: ``manta`` (C++, wired to Strelka2 & Arriba ``-d``) with ``delly`` opt-in
+- Chimeric RNA alignment & fusions: ``star`` (C++ 2-pass chimeric) + ``arriba`` (C++), ``pbfusion`` (Rust, long-read)
+- MHC typing, DNA BAF & RNA ASE: ``t1k-dna`` (C++), ``mhc-baf`` (C/Python), ``t1k-rna`` (C++) (Hartwig ``purple`` + ``lilac`` opt-in via ``openvax-clinical``)
+- Fast Rust bulk/single-cell RNA quantification: ``piscem`` + ``piscem-infer`` (short-read), ``oarfish`` (long-read), ``simpleaf`` (10x scRNA)
+- Multi-sample clonal deconvolution: ``parakeet_clonality`` (Parakeet GPU/OpenMP/Metal variational clustering, zero-dep core) with ``pyclone_vi`` opt-in
 """
 
 from __future__ import annotations
@@ -70,19 +72,17 @@ TOOL_TARGETS: dict[str, ToolTarget] = {
     "longphase": _release("ajslee/longphase", "2.0.1"),
     "modkit": ToolTarget("ubuntu:22.04"),
     "trgt": _release("ajslee/trgt", "4.0.0"),
-    "facets": ToolTarget("ubuntu:22.04"),
-    "sequenza": _release("ajslee/sequenza", "3.0.0"),
     "amber": _release("quay.io/biocontainers/hmftools-amber", "4.0.1", suffix="--hdfd78af_0"),
     "cobalt": _release("quay.io/biocontainers/hmftools-cobalt", "1.16", suffix="--hdfd78af_0"),
     "purple": _release("quay.io/biocontainers/hmftools-purple", "4.0.2", suffix="--hdfd78af_0"),
+    "parakeet_clonality": ToolTarget("python:3.12-slim"),
+    "parakeet_profiler": ToolTarget("python:3.12-slim"),
     "pyclone_vi": _release("quay.io/biocontainers/pyclone-vi", "0.1.6", suffix="--pyhdfd78af_0"),
     "lilac": _release("quay.io/biocontainers/hmftools-lilac", "2.0.1", suffix="--hdfd78af_0"),
     "t1k-dna": ToolTarget("ubuntu:22.04"),
     "mhc-baf": ToolTarget("ubuntu:22.04"),
-    "lohhla": ToolTarget("ubuntu:22.04"),
     "star": _release("ajslee/star", "2.7.11b"),
     "arriba": _release("ajslee/arriba", "2.4.0"),
-    "star-fusion": _release("trinityctat/starfusion", "1.15.1"),
     "t1k-rna": ToolTarget("ubuntu:22.04"),
     "arcashla": _release("ajslee/arcashla", "0.6.0"),
     "piscem": ToolTarget("ubuntu:22.04"),
@@ -394,18 +394,18 @@ TOOLS: dict[str, ToolSpec] = {
     ),
     "mutect2": ToolSpec(
         name="mutect2",
-        display_name="GATK Mutect2 (v4.5.0.0)",
+        display_name="GATK Mutect2 (v4.5.0.0, opt-in)",
         category="somatic_snv_indel",
         produces=("vcf",),
         provides_slots=("somatic_vcf",),
         requires_any=(("tumor_dna_bam",),),
         preferred_inputs=("tumor_dna_bam", "normal_dna_bam"),
         species_support="cross_species",
-        default_in_auto=True,
+        default_in_auto=False,
         runtime_profile="gpu_optional",
         execution_order=12,
         recommended_ram_gb=16,
-        summary="Paired tumor/normal (or tumor-only) somatic SNV + indel calling (supports BAM/CRAM, chromosome scatter-gather, and GPU Parabricks) -> --vcf.",
+        summary="Opt-in paired tumor/normal (or tumor-only) GATK Mutect2 somatic SNV + indel calling (supports BAM/CRAM, chromosome scatter-gather, and GPU Parabricks) -> --vcf.",
         upstream_url="https://gatk.broadinstitute.org/",
     ),
     "clairs": ToolSpec(
@@ -426,17 +426,17 @@ TOOLS: dict[str, ToolSpec] = {
     ),
     "strelka2": ToolSpec(
         name="strelka2",
-        display_name="Illumina Strelka2 (v2.9.10, opt-in)",
+        display_name="Illumina Strelka2 (v2.9.10, multicore C++)",
         category="somatic_snv_indel",
         produces=("vcf",),
         provides_slots=("somatic_vcf",),
         requires_any=(("tumor_dna_bam", "normal_dna_bam"),),
         preferred_inputs=("tumor_dna_bam", "normal_dna_bam"),
         species_support="cross_species",
-        default_in_auto=False,
+        default_in_auto=True,
         execution_order=14,
         recommended_ram_gb=16,
-        summary="Fast paired tumor/normal somatic SNV + indel calling (ingests Manta candidateSmallIndels when present) -> --vcf.",
+        summary="Fast multicore C++ paired tumor/normal somatic SNV + indel calling (ingests Manta candidateSmallIndels when present) -> --vcf.",
         upstream_url="https://github.com/Illumina/strelka",
     ),
     # --- 3. Matched Germline Calling (for Isovar cis-phasing) ---
@@ -608,39 +608,9 @@ TOOLS: dict[str, ToolSpec] = {
         upstream_url="https://github.com/fritzsedlazeck/Sniffles",
     ),
     # --- 5. Purity / Ploidy / CN / Clonality ---
-    "facets": ToolSpec(
-        name="facets",
-        display_name="FACETS (opt-in CN/purity)",
-        category="clonality_cn",
-        produces=("clonality_input",),
-        provides_slots=("clonality_input",),
-        requires_any=(("tumor_dna_bam", "normal_dna_bam"),),
-        preferred_inputs=("tumor_dna_bam", "normal_dna_bam"),
-        species_support="human",
-        default_in_auto=False,
-        execution_order=19,
-        recommended_ram_gb=16,
-        summary="Allele-specific copy number, tumor purity, and ploidy -> --clonality-input (requires --snp-panel-vcf).",
-        upstream_url="https://github.com/mskcc/facets",
-    ),
-    "sequenza": ToolSpec(
-        name="sequenza",
-        display_name="Sequenza (opt-in cross-species CN/purity)",
-        category="clonality_cn",
-        produces=("cn_segments", "purity_evidence"),
-        provides_slots=("cn_segments",),
-        requires_any=(("tumor_dna_bam", "normal_dna_bam"),),
-        preferred_inputs=("tumor_dna_bam", "normal_dna_bam"),
-        species_support="cross_species",
-        default_in_auto=False,
-        execution_order=19,
-        recommended_ram_gb=12,
-        summary="Cross-species allele-specific copy-number segments (*_segments.txt) and cellularity (*_confints_CP.txt) -> --cn-segments.",
-        upstream_url="https://sequenza-utils.readthedocs.io/",
-    ),
     "purple": ToolSpec(
         name="purple",
-        display_name="Hartwig AMBER + COBALT + PURPLE (opt-in CN/purity/LILAC CN)",
+        display_name="Hartwig AMBER + COBALT + PURPLE (opt-in clinical CN/purity/LILAC CN)",
         category="clonality_cn",
         produces=("clonality_input", "purity_evidence"),
         provides_slots=("clonality_input", "purple_gene_cn", "purity_evidence"),
@@ -650,8 +620,40 @@ TOOLS: dict[str, ToolSpec] = {
         default_in_auto=False,
         execution_order=19,
         recommended_ram_gb=32,
-        summary="Hartwig AMBER + COBALT + PURPLE purity/ploidy/copy-number caller; wires purple.cnv.gene.tsv into LILAC and emits purity_evidence.json.",
+        summary="Opt-in Hartwig AMBER + COBALT + PURPLE purity/ploidy/copy-number caller; wires purple.cnv.gene.tsv into LILAC and emits purity_evidence.json.",
         upstream_url="https://github.com/hartwigmedical/hmftools/tree/master/purple",
+    ),
+    "parakeet_clonality": ToolSpec(
+        name="parakeet_clonality",
+        display_name="Parakeet Clonality (GPU/multicore variational SNV clustering)",
+        category="clonality_cn",
+        produces=("clonality_input",),
+        provides_slots=("clonality_input",),
+        requires_any=(("somatic_vcf", "tumor_dna_bam"),),
+        preferred_inputs=("somatic_vcf", "tumor_dna_bam", "cn_segments", "purity_evidence"),
+        species_support="cross_species",
+        default_in_auto=False,
+        runtime_profile="gpu_optional",
+        execution_order=20,
+        recommended_ram_gb=8,
+        summary="First-party Parakeet GPU (CUDA/Metal) and multicore (OpenMP/GCD) multi-sample variational clonal deconstructor with PyClone-VI-compatible --clonality-input output.",
+        upstream_url="https://github.com/openvax/magnetar",
+    ),
+    "parakeet_profiler": ToolSpec(
+        name="parakeet_profiler",
+        display_name="Parakeet Unified Tumor Profiler (CN + Purity + LOH + HLA/APM + Clonality)",
+        category="clonality_cn",
+        produces=("cn_segments", "purity_evidence", "clonality_input", "mhc_alleles", "mhc_allele_status"),
+        provides_slots=("cn_segments", "purity_evidence", "clonality_input"),
+        requires_any=(("tumor_dna_bam", "normal_dna_bam"),),
+        preferred_inputs=("tumor_dna_bam", "normal_dna_bam", "somatic_vcf", "germline_vcf", "rna_bam", "gene_expression_table"),
+        species_support="cross_species",
+        default_in_auto=False,
+        runtime_profile="gpu_optional",
+        execution_order=19,
+        recommended_ram_gb=8,
+        summary="Unified GPU/multicore Parakeet engine for genome-wide CN/purity/ploidy/LOH, HLA typing/variants/LOH/RNA-ASE, and variational clonality in one fast pass (zero R/Perl/Java).",
+        upstream_url="https://github.com/openvax/magnetar",
     ),
     "pyclone_vi": ToolSpec(
         name="pyclone_vi",
@@ -665,22 +667,22 @@ TOOLS: dict[str, ToolSpec] = {
         default_in_auto=False,
         execution_order=20,
         recommended_ram_gb=8,
-        summary="Pinned external PyClone-VI multi-sample nuclear SNV clustering with explicit callable-site exclusion accounting -> --clonality-input (tree inference optional).",
+        summary="Opt-in pinned external PyClone-VI multi-sample nuclear SNV clustering with explicit callable-site exclusion accounting -> --clonality-input (prefer parakeet_clonality for WGS throughput).",
         upstream_url="https://github.com/Roth-Lab/pyclone-vi",
     ),
     # --- 6. MHC Typing, DNA LOH & BAF ---
     "lilac": ToolSpec(
         name="lilac",
-        display_name="Hartwig LILAC (v2.0.1)",
+        display_name="Hartwig LILAC (v2.0.1, opt-in clinical HLA LOH)",
         category="mhc_typing_and_loh",
         produces=("mhc_alleles", "mhc_allele_status"),
         requires_any=(("tumor_dna_bam",), ("normal_dna_bam",)),
         preferred_inputs=("normal_dna_bam", "tumor_dna_bam"),
         species_support="human",
-        default_in_auto=True,
+        default_in_auto=False,
         execution_order=20,
         recommended_ram_gb=12,
-        summary="Class I + II HLA typing, somatic HLA mutations, and allele CN/fragment support from sliced MHC BAM/CRAM.",
+        summary="Opt-in Class I + II HLA typing, somatic HLA mutations, and allele CN/fragment support from sliced MHC BAM/CRAM (paired with PURPLE in openvax-clinical).",
         upstream_url="https://github.com/hartwigmedical/hmftools/tree/master/lilac",
     ),
     "t1k-dna": ToolSpec(
@@ -694,7 +696,7 @@ TOOLS: dict[str, ToolSpec] = {
         default_in_auto=True,
         execution_order=22,
         recommended_ram_gb=8,
-        summary="Fast cross-species MHC genotyping from MHC-sliced DNA BAM/CRAM reads.",
+        summary="Fast C++ cross-species MHC genotyping from MHC-sliced DNA BAM/CRAM reads.",
         upstream_url="https://github.com/mourisl/T1K",
     ),
     "mhc-baf": ToolSpec(
@@ -710,20 +712,6 @@ TOOLS: dict[str, ToolSpec] = {
         recommended_ram_gb=8,
         summary="Joint tumor/normal bcftools pileup germline het-SNP BAF and depth ratio across chr6p MHC and chr15q21 B2M.",
         upstream_url="https://samtools.github.io/bcftools/",
-    ),
-    "lohhla": ToolSpec(
-        name="lohhla",
-        display_name="LOHHLA (opt-in DNA HLA LOH)",
-        category="mhc_typing_and_loh",
-        produces=("mhc_allele_status",),
-        requires_any=(("tumor_dna_bam", "normal_dna_bam"),),
-        preferred_inputs=("tumor_dna_bam", "normal_dna_bam"),
-        species_support="human",
-        default_in_auto=False,
-        execution_order=28,
-        recommended_ram_gb=16,
-        summary="Classic allele-specific HLA copy-number LOH caller emitting *.HLAlossPrediction_CI.tsv.",
-        upstream_url="https://bitbucket.org/mcgranahanlab/lohhla/",
     ),
     # --- 6b. Optional Rust Long-Read Epigenetics & Tandem Repeats ---
     "modkit": ToolSpec(
@@ -781,22 +769,8 @@ TOOLS: dict[str, ToolSpec] = {
         default_in_auto=True,
         execution_order=34,
         recommended_ram_gb=16,
-        summary="Fast RNA gene-fusion detection directly on STAR chimeric BAM (wires DNA SVs via -d when available) -> fusions.tsv (--fusions).",
+        summary="Fast C++ RNA gene-fusion detection directly on STAR chimeric BAM (wires DNA SVs via -d when available) -> fusions.tsv (--fusions).",
         upstream_url="https://github.com/suhrig/arriba",
-    ),
-    "star-fusion": ToolSpec(
-        name="star-fusion",
-        display_name="STAR-Fusion (opt-in RNA fusions)",
-        category="rna_fusions",
-        produces=("fusions",),
-        requires_any=(("rna_fastq_1",), ("rna_sra_url",)),
-        preferred_inputs=("rna_fastq_1", "rna_fastq_2"),
-        species_support="human",
-        default_in_auto=False,
-        execution_order=35,
-        recommended_ram_gb=36,
-        summary="CTAT STAR-Fusion chimeric junction calling from bulk RNA-seq FASTQs -> --fusions.",
-        upstream_url="https://github.com/STAR-Fusion/STAR-Fusion",
     ),
     # --- 8. Allele-Specific MHC RNA & APM Expression ---
     "t1k-rna": ToolSpec(
@@ -1063,17 +1037,18 @@ PRESETS: dict[str, PresetSpec] = {
     "auto": PresetSpec(
         name="auto",
         summary=(
-            "Smart default: lightweight remote-sliceable MHC + RNA prep (lilac, mhc-baf, t1k-rna, piscem) "
-            "for remote BAM/CRAM URIs, or full Magnetar workflow when starting from raw DNA FASTQs."
+            "Smart C++/Rust/GPU default (zero R/Perl/Java): lightweight remote-sliceable MHC + RNA prep "
+            "(t1k-dna, mhc-baf, t1k-rna, piscem) for remote BAM/CRAM URIs, openvax-gpu when GPU is requested, "
+            "openvax-longread for long reads, or full CPU openvax workflow for raw short-read DNA FASTQs."
         ),
         tools=(),
         recommended_ram_gb=16,
     ),
     "mhc-rna": PresetSpec(
         name="mhc-rna",
-        summary="Lightweight MHC typing/LOH/BAF + RNA ASE + fast Rust TPM (lilac, mhc-baf, t1k-rna, piscem); slices remote BAM/CRAM.",
-        tools=("lilac", "mhc-baf", "t1k-rna", "piscem"),
-        recommended_ram_gb=12,
+        summary="Lightweight C++/Rust MHC typing/BAF + RNA ASE + linear TPM (t1k-dna, mhc-baf, t1k-rna, piscem); slices remote BAM/CRAM.",
+        tools=("t1k-dna", "mhc-baf", "t1k-rna", "piscem"),
+        recommended_ram_gb=8,
     ),
     "rna-quant": PresetSpec(
         name="rna-quant",
@@ -1084,16 +1059,16 @@ PRESETS: dict[str, PresetSpec] = {
     "openvax": PresetSpec(
         name="openvax",
         summary=(
-            "Full modern Magnetar short-read pipeline: minibwa (if FASTQ) + Mutect2 SNVs/indels + "
-            "bcftools matched germline + Manta somatic SVs + STAR chimeric RNA + Arriba fusions + "
-            "LILAC + mhc-baf + T1K RNA + piscem linear TPM."
+            "Full modern C++/Rust Magnetar short-read pipeline (zero R/Perl/Java): minibwa (if FASTQ) + "
+            "Strelka2 paired SNVs/indels (auto-falls back to DeepSomatic if tumor-only) + bcftools germline + "
+            "Manta somatic SVs + STAR chimeric RNA + Arriba fusions + T1K DNA/RNA + mhc-baf + piscem linear TPM."
         ),
         tools=(
             "minibwa",
-            "mutect2",
+            "strelka2",
             "bcftools-germline",
             "manta",
-            "lilac",
+            "t1k-dna",
             "mhc-baf",
             "star",
             "arriba",
@@ -1105,12 +1080,12 @@ PRESETS: dict[str, PresetSpec] = {
     "openvax-clinical": PresetSpec(
         name="openvax-clinical",
         summary=(
-            "Full clinical short-read pipeline adding AMBER+COBALT+PURPLE DNA purity/CN "
+            "Opt-in clinical short-read pipeline adding Hartwig AMBER+COBALT+PURPLE DNA purity/CN "
             "(wiring CN into LILAC) and Trufflepig bulk RNA context & purity evidence."
         ),
         tools=(
             "minibwa",
-            "mutect2",
+            "strelka2",
             "bcftools-germline",
             "manta",
             "purple",
@@ -1127,32 +1102,36 @@ PRESETS: dict[str, PresetSpec] = {
     "openvax-longread": PresetSpec(
         name="openvax-longread",
         summary=(
-            "Long-read (ONT/PacBio) somatic + RNA workflow: minimap2 (if FASTQ) + Severus breakpoint-graph somatic SVs + "
-            "bcftools matched germline + LILAC + mhc-baf + T1K RNA + oarfish coverage-aware long-read RNA TPM."
+            "Long-read (ONT/PacBio) C++/Rust/GPU somatic + RNA workflow (zero R/Perl/Java): minimap2 (if FASTQ) + "
+            "DeepSomatic SNVs/indels + bcftools germline + HiPhase phasing + Severus breakpoint-graph somatic SVs + "
+            "T1K DNA/RNA + mhc-baf + pbfusion + oarfish coverage-aware long-read RNA TPM."
         ),
         tools=(
             "minimap2",
+            "deepsomatic",
             "bcftools-germline",
+            "hiphase",
             "severus",
-            "lilac",
+            "t1k-dna",
             "mhc-baf",
+            "pbfusion",
             "t1k-rna",
             "oarfish",
         ),
-        recommended_ram_gb=24,
+        recommended_ram_gb=32,
     ),
     "openvax-bwa": PresetSpec(
         name="openvax-bwa",
         summary=(
-            "Conservative clinical short-read preset using battle-tested bwa-mem2 (instead of minibwa) + "
-            "Mutect2 + bcftools germline + Manta SVs + STAR + Arriba + LILAC + mhc-baf + T1K RNA + piscem."
+            "Short-read C++/Rust preset using bwa-mem2 (instead of minibwa) + Strelka2 + bcftools germline + "
+            "Manta SVs + T1K DNA/RNA + mhc-baf + STAR + Arriba + piscem."
         ),
         tools=(
             "bwa-mem2",
-            "mutect2",
+            "strelka2",
             "bcftools-germline",
             "manta",
-            "lilac",
+            "t1k-dna",
             "mhc-baf",
             "star",
             "arriba",
@@ -1161,39 +1140,19 @@ PRESETS: dict[str, PresetSpec] = {
         ),
         recommended_ram_gb=36,
     ),
-    "openvax-v1": PresetSpec(
-        name="openvax-v1",
-        summary=(
-            "Legacy OpenVax v1 sanity-check comparison baseline: classic bwa-mem2 + Mutect2 + Strelka2 + "
-            "bcftools germline + Manta SVs + STAR + Arriba + LILAC + T1K RNA + Kallisto TPM."
-        ),
-        tools=(
-            "bwa-mem2",
-            "mutect2",
-            "strelka2",
-            "bcftools-germline",
-            "manta",
-            "lilac",
-            "star",
-            "arriba",
-            "t1k-rna",
-            "kallisto",
-        ),
-        recommended_ram_gb=36,
-    ),
     "openvax-gpu": PresetSpec(
         name="openvax-gpu",
         summary=(
-            "GPU-accelerated clinical workflow: Clara Parabricks alignment (fq2bam/minimap2) + DeepSomatic SNVs/indels "
-            "+ bcftools germline + Manta SVs + PURPLE + LILAC + mhc-baf + STAR + Arriba + T1K RNA + piscem + Trufflepig."
+            "GPU-accelerated short-read C++/Rust/CUDA workflow (zero R/Perl/Java): Clara Parabricks alignment "
+            "+ DeepSomatic SNVs/indels + bcftools germline + Manta SVs + T1K DNA/RNA + mhc-baf + STAR + Arriba "
+            "+ piscem + Trufflepig."
         ),
         tools=(
             "parabricks",
             "deepsomatic",
             "bcftools-germline",
             "manta",
-            "purple",
-            "lilac",
+            "t1k-dna",
             "mhc-baf",
             "star",
             "arriba",

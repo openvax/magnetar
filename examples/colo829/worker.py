@@ -828,12 +828,43 @@ def phase(out, cpus, checkpoint=None):
         idx_tasks.append(lambda: run("tabix", "-p", "vcf", phased))
     if idx_tasks:
         parallel(*idx_tasks)
+    def _fast_cn_loh():
+        if not (Path("tumor.ht.bam").is_file() and Path("normal.ht.bam").is_file()):
+            return
+        try:
+            from magnetar.tumor_profiler import (
+                TumorProfilerConfig,
+                extract_depth_bins_from_idxstats_and_vcf,
+                profile_copy_number_and_loh,
+            )
+
+            prof_dir = out / "tumor_profile"
+            bins = extract_depth_bins_from_idxstats_and_vcf(
+                tumor_bam="tumor.ht.bam",
+                normal_bam="normal.ht.bam",
+                phased_germline_vcf=phased,
+                bin_size_bp=1_000_000,
+                genome_build="GRCh38",
+            )
+            if bins:
+                cn_res = profile_copy_number_and_loh(
+                    bins,
+                    patient_id="COLO829",
+                    specimen_id="COLO829",
+                    genome_build="GRCh38",
+                    config=TumorProfilerConfig(),
+                    output_dir=prof_dir,
+                )
+                (prof_dir / "cn_summary.json").write_text(json.dumps(cn_res.to_dict(), indent=2))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"[magnetar:phase] fast CN/LOH profile skipped: {exc}", file=sys.stderr, flush=True)
+
     if checkpoint:
         if not int(subprocess.check_output(["bcftools", "index", "-n", phased])):
             raise ValueError("Empty phased callset")
-        # Overlap the small publication with SV calling on the local BAMs.
-        return parallel(lambda: severus(out, cpus, phased), lambda: publish_phase(out, checkpoint))[0]
-    return severus(out, cpus, phased)
+        # Overlap the small publication and fast CN/LOH profiling with SV calling on the local BAMs.
+        return parallel(lambda: severus(out, cpus, phased), lambda: publish_phase(out, checkpoint), _fast_cn_loh)[0]
+    return parallel(lambda: severus(out, cpus, phased), _fast_cn_loh)[0]
 
 
 def severus(out, cpus, phased):
@@ -1064,6 +1095,67 @@ def rank(out, config, bindings):
             assay_somatic_vcfs={"pacbio": coding} if stage == "final" else None,
         )
         audit[stage] = result.verdict
+    try:
+        from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
+        from magnetar.tumor_profiler import (
+            CopyNumberLohResult,
+            build_clonality_matrix_from_somatic_vcf,
+            profile_hla_and_apm,
+        )
+
+        prof_dir = out / "tumor_profile"
+        cn_stub = CopyNumberLohResult(
+            patient_id="COLO829",
+            specimen_id="COLO829",
+            genome_build="GRCh38",
+            purity=1.0,
+            purity_lower=0.95,
+            purity_upper=1.0,
+            ploidy=2.0,
+            ploidy_lower=1.9,
+            ploidy_upper=2.1,
+            fit_score=0.0,
+            backend_used="auto",
+            segments=(),
+            loh_fraction=0.0,
+            wgd_detected=False,
+            wall_seconds=0.0,
+        )
+        hla_prof = profile_hla_and_apm(
+            patient_id="COLO829",
+            copy_number=cn_stub,
+            genome_build="GRCh38",
+            typed_alleles=tuple(ALLELES.split(",")),
+            typing_source="colo829_reference",
+            somatic_vcf="somatic.vcf.gz",
+            gene_expression_tsv="expression.tsv",
+            output_dir=prof_dir,
+        )
+        audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
+        audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
+        clone_mat = build_clonality_matrix_from_somatic_vcf(
+            "somatic.vcf.gz",
+            patient_id="COLO829",
+            sample_id="COLO829",
+            copy_number=cn_stub,
+            genome_build="GRCh38",
+            max_snvs=2500,
+        )
+        if clone_mat is not None:
+            clone_res = run_parakeet_clonality_fit(
+                clone_mat,
+                config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
+                output_dir=prof_dir,
+                export_vaxrank=True,
+            )
+            audit["parakeet_clonality"] = {
+                "backend_used": clone_res.backend_used,
+                "active_clusters": clone_res.active_clusters,
+                "wall_seconds": clone_res.wall_seconds,
+                "elbo": clone_res.elbo,
+            }
+    except (OSError, ValueError, RuntimeError) as exc:
+        audit["tumor_profile_note"] = str(exc)
     (out / "audit.json").write_text(json.dumps(audit, indent=2))
     return audit["all-five/ranked.csv"]["rows"]
 
@@ -1144,6 +1236,67 @@ def rank_unified(out, config, bindings):
             assay_somatic_vcfs={"pacbio": coding} if stage == "final" else None,
         )
         audit[stage] = result.verdict
+    try:
+        from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
+        from magnetar.tumor_profiler import (
+            CopyNumberLohResult,
+            build_clonality_matrix_from_somatic_vcf,
+            profile_hla_and_apm,
+        )
+
+        prof_dir = out / "tumor_profile"
+        cn_stub = CopyNumberLohResult(
+            patient_id="COLO829",
+            specimen_id="COLO829",
+            genome_build="GRCh38",
+            purity=1.0,
+            purity_lower=0.95,
+            purity_upper=1.0,
+            ploidy=2.0,
+            ploidy_lower=1.9,
+            ploidy_upper=2.1,
+            fit_score=0.0,
+            backend_used="auto",
+            segments=(),
+            loh_fraction=0.0,
+            wgd_detected=False,
+            wall_seconds=0.0,
+        )
+        hla_prof = profile_hla_and_apm(
+            patient_id="COLO829",
+            copy_number=cn_stub,
+            genome_build="GRCh38",
+            typed_alleles=tuple(ALLELES.split(",")),
+            typing_source="colo829_reference",
+            somatic_vcf="somatic.vcf.gz",
+            gene_expression_tsv="expression.tsv",
+            output_dir=prof_dir,
+        )
+        audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
+        audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
+        clone_mat = build_clonality_matrix_from_somatic_vcf(
+            "somatic.vcf.gz",
+            patient_id="COLO829",
+            sample_id="COLO829",
+            copy_number=cn_stub,
+            genome_build="GRCh38",
+            max_snvs=2500,
+        )
+        if clone_mat is not None:
+            clone_res = run_parakeet_clonality_fit(
+                clone_mat,
+                config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
+                output_dir=prof_dir,
+                export_vaxrank=True,
+            )
+            audit["parakeet_clonality"] = {
+                "backend_used": clone_res.backend_used,
+                "active_clusters": clone_res.active_clusters,
+                "wall_seconds": clone_res.wall_seconds,
+                "elbo": clone_res.elbo,
+            }
+    except (OSError, ValueError, RuntimeError) as exc:
+        audit["tumor_profile_note"] = str(exc)
     (out / "audit.json").write_text(json.dumps(audit, indent=2))
     emit_telemetry("release", "rank_unified")
     return audit["all-five/ranked.csv"]["rows"]

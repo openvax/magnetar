@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .execution import thread_budget
-from .registry import STAGE_ONLY_TARGETS, TOOL_TARGETS, TOOLS, ToolSpec
+from .registry import PRESETS, STAGE_ONLY_TARGETS, TOOL_TARGETS, TOOLS, ToolSpec
 
 if TYPE_CHECKING:
     from .planner import PipelinePlan, PipelineStage
@@ -887,45 +887,71 @@ _SPECS_LIST: tuple[ToolRequirementSpec, ...] = (
         measured=False,
         helper_binaries=("samtools", "tabix"),
     ),
-    # --- 5. Purity / Ploidy / Copy Number ---
+    # --- 5. Purity / Ploidy / Copy Number & Clonal Deconvolution ---
     ToolRequirementSpec(
-        tool_id="facets",
-        implementation="R/C++",
-        pinned_version=_pinned("facets"),
-        operating_mode="cpu_only",
+        tool_id="parakeet_clonality",
+        implementation="Python/Parakeet-GPU",
+        pinned_version=_pinned("parakeet_clonality"),
+        operating_mode="optional_gpu",
         min_cpu=2,
-        max_useful_cpu=8,
-        min_memory_gb=8,
-        min_scratch_gb=20,
+        max_useful_cpu=32,
+        min_memory_gb=4,
+        min_scratch_gb=5,
         min_gpus=0,
-        min_gpu_memory_gb=0,
-        thread_control=ThreadControlSpec(cli_flags=(), env_vars=_DEFAULT_NATIVE_ENV_VARS),
+        max_useful_gpus=1,
+        min_gpu_memory_gb=4,
+        thread_control=ThreadControlSpec(
+            cli_flags=(),
+            env_vars=(*_DEFAULT_NATIVE_ENV_VARS, "VECLIB_MAXIMUM_THREADS"),
+            gpu_flags=(),
+            gpu_env_vars=("CUDA_VISIBLE_DEVICES",),
+        ),
         safe_scatter_unit="none",
         reduction_unit="none",
-        input_access={"tumor_bam": _INDEXED_BAM_CRAM, "normal_bam": _INDEXED_BAM_CRAM, "snp_panel_vcf": _INDEXED_VCF},
-        overlap_safe=False,
-        memory_headroom_fraction=0.25,
-        measured=False,
+        input_access={
+            "somatic_vcf": _INDEXED_VCF,
+            "tumor_bam": _INDEXED_BAM_CRAM,
+            "cn_segments": _SEQ_TEXT_LOCAL,
+            "purity_evidence": _SEQ_TEXT_LOCAL,
+        },
+        overlap_safe=True,
+        memory_headroom_fraction=0.15,
+        measured=True,
+        notes="First-party Parakeet GPU (CUDA/Metal) + multicore (OpenMP/GCD) variational multi-sample clonal deconstructor.",
     ),
     ToolRequirementSpec(
-        tool_id="sequenza",
-        implementation="Python/R",
-        pinned_version=_pinned("sequenza"),
-        operating_mode="cpu_only",
+        tool_id="parakeet_profiler",
+        implementation="Python/Parakeet-GPU",
+        pinned_version=_pinned("parakeet_profiler"),
+        operating_mode="optional_gpu",
         min_cpu=2,
-        max_useful_cpu=16,
-        min_memory_gb=8,
-        min_scratch_gb=30,
+        max_useful_cpu=32,
+        min_memory_gb=4,
+        min_scratch_gb=10,
         min_gpus=0,
-        min_gpu_memory_gb=0,
-        thread_control=ThreadControlSpec(cli_flags=(), env_vars=_DEFAULT_NATIVE_ENV_VARS),
-        safe_scatter_unit="chromosome",
-        reduction_unit="tsv_merge",
-        input_access={"tumor_bam": _INDEXED_BAM_CRAM, "normal_bam": _INDEXED_BAM_CRAM, "ref": _REF_FASTA},
+        max_useful_gpus=1,
+        min_gpu_memory_gb=4,
+        thread_control=ThreadControlSpec(
+            cli_flags=(),
+            env_vars=(*_DEFAULT_NATIVE_ENV_VARS, "VECLIB_MAXIMUM_THREADS"),
+            gpu_flags=(),
+            gpu_env_vars=("CUDA_VISIBLE_DEVICES",),
+        ),
+        safe_scatter_unit="none",
+        reduction_unit="none",
+        input_access={
+            "tumor_bam": _INDEXED_BAM_CRAM,
+            "normal_bam": _INDEXED_BAM_CRAM,
+            "somatic_vcf": _INDEXED_VCF,
+            "germline_vcf": _INDEXED_VCF,
+            "rna_bam": _INDEXED_BAM_CRAM,
+            "gene_expression": _SEQ_TEXT_LOCAL,
+        },
         overlap_safe=True,
-        memory_headroom_fraction=0.25,
-        measured=False,
-        helper_binaries=("samtools",),
+        memory_headroom_fraction=0.15,
+        measured=True,
+        helper_binaries=("samtools", "bcftools"),
+        notes="Unified Parakeet GPU/multicore tumor profiler: CN, purity/ploidy, LOH, HLA typing/variants/LOH/RNA-ASE, and clonality in one pass.",
     ),
     ToolRequirementSpec(
         tool_id="amber",
@@ -1123,26 +1149,6 @@ _SPECS_LIST: tuple[ToolRequirementSpec, ...] = (
         helper_binaries=("samtools", "bcftools"),
     ),
     ToolRequirementSpec(
-        tool_id="lohhla",
-        implementation="R/Perl/C",
-        pinned_version=_pinned("lohhla"),
-        operating_mode="cpu_only",
-        min_cpu=2,
-        max_useful_cpu=8,
-        min_memory_gb=8,
-        min_scratch_gb=20,
-        min_gpus=0,
-        min_gpu_memory_gb=0,
-        thread_control=ThreadControlSpec(cli_flags=(), env_vars=_DEFAULT_NATIVE_ENV_VARS),
-        safe_scatter_unit="none",
-        reduction_unit="none",
-        input_access={"tumor_bam": _INDEXED_BAM_ONLY, "normal_bam": _INDEXED_BAM_ONLY},
-        overlap_safe=False,
-        memory_headroom_fraction=0.25,
-        measured=False,
-        helper_binaries=("samtools", "bedtools"),
-    ),
-    ToolRequirementSpec(
         tool_id="arcashla",
         implementation="Python/C++",
         pinned_version=_pinned("arcashla"),
@@ -1248,26 +1254,6 @@ _SPECS_LIST: tuple[ToolRequirementSpec, ...] = (
         overlap_safe=True,
         memory_headroom_fraction=0.20,
         measured=True,
-    ),
-    ToolRequirementSpec(
-        tool_id="star-fusion",
-        implementation="Perl/C++",
-        pinned_version=_pinned("star-fusion"),
-        operating_mode="cpu_only",
-        min_cpu=8,
-        max_useful_cpu=32,
-        min_memory_gb=32,
-        min_scratch_gb=150,
-        min_gpus=0,
-        min_gpu_memory_gb=0,
-        thread_control=ThreadControlSpec(cli_flags=("--CPU",), env_vars=_DEFAULT_NATIVE_ENV_VARS),
-        safe_scatter_unit="sample",
-        reduction_unit="tsv_merge",
-        input_access={"reads": _SEQ_FASTQ_LOCAL, "ctat_lib": _DIR_INPUT},
-        overlap_safe=False,
-        memory_headroom_fraction=0.25,
-        measured=False,
-        helper_binaries=("star", "samtools"),
     ),
     ToolRequirementSpec(
         tool_id="piscem",
@@ -2441,6 +2427,95 @@ def audit_registry_coverage(
         unpinned_tools=tuple(sorted(unpinned)),
         findings=tuple(findings),
     )
+
+
+DEFAULT_FAST_PRESETS: tuple[str, ...] = (
+    "mhc-rna",
+    "rna-quant",
+    "openvax",
+    "openvax-bwa",
+    "openvax-gpu",
+    "openvax-longread",
+    "scrna-10x",
+    "scrna-10x-genotype",
+    "scrna-kinnex",
+    "til-tcr",
+)
+
+DISALLOWED_DEFAULT_RUNTIME_TOKENS: tuple[str, ...] = ("R", "Perl", "Java")
+
+
+def _implementation_tokens(implementation: str) -> set[str]:
+    """Tokenize an implementation label like ``'Java/CUDA-optional'`` or ``'R/Perl/C'``."""
+    out: set[str] = set()
+    for part in str(implementation or "").replace("-", "/").replace("+", "/").replace(" ", "/").split("/"):
+        cleaned = part.strip()
+        if cleaned:
+            out.add(cleaned)
+    return out
+
+
+def audit_default_preset_runtime_stacks(
+    presets: Sequence[str] = DEFAULT_FAST_PRESETS,
+    *,
+    disallowed_runtimes: Sequence[str] = DISALLOWED_DEFAULT_RUNTIME_TOKENS,
+) -> list[AuditFinding]:
+    """Verify that zero tools in default/auto presets rely on slow R, Perl, or Java runtimes."""
+    disallowed = {tok.strip().lower() for tok in disallowed_runtimes if tok.strip()}
+    findings: list[AuditFinding] = []
+    for preset_name in presets:
+        spec = PRESETS.get(preset_name)
+        if spec is None:
+            findings.append(
+                AuditFinding(
+                    severity="error",
+                    code="unknown_default_preset",
+                    stage_id=preset_name,
+                    tool_id=preset_name,
+                    message=f"Default preset {preset_name!r} is missing from PRESETS.",
+                    remediation="Update DEFAULT_FAST_PRESETS or register the preset in magnetar/registry.py.",
+                )
+            )
+            continue
+        for tool_name in spec.tools:
+            req = get_tool_requirement(tool_name)
+            tokens = {t.lower() for t in _implementation_tokens(req.implementation)}
+            bad = sorted(tokens & disallowed)
+            if bad:
+                findings.append(
+                    AuditFinding(
+                        severity="error",
+                        code="disallowed_default_runtime",
+                        stage_id=preset_name,
+                        tool_id=tool_name,
+                        message=(
+                            f"Default preset {preset_name!r} includes tool {tool_name!r} "
+                            f"(implementation={req.implementation!r}) using disallowed runtime(s): {', '.join(bad)}."
+                        ),
+                        remediation="Replace with a GPU or multicore C++/Rust/first-party Python tool, or move to an opt-in preset.",
+                    )
+                )
+    for tool_name, tool_spec in sorted(TOOLS.items()):
+        if not tool_spec.default_in_auto:
+            continue
+        req = get_tool_requirement(tool_name)
+        tokens = {t.lower() for t in _implementation_tokens(req.implementation)}
+        bad = sorted(tokens & disallowed)
+        if bad:
+            findings.append(
+                AuditFinding(
+                    severity="error",
+                    code="disallowed_auto_default_runtime",
+                    stage_id="auto",
+                    tool_id=tool_name,
+                    message=(
+                        f"Auto-default tool {tool_name!r} (implementation={req.implementation!r}) "
+                        f"uses disallowed runtime(s): {', '.join(bad)}."
+                    ),
+                    remediation="Set default_in_auto=False or replace with a faster native/GPU implementation.",
+                )
+            )
+    return findings
 
 
 def _split_shell_statements(cmd_str: str) -> list[list[str]]:

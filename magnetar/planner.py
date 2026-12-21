@@ -359,13 +359,18 @@ def build_plan(
 
         if preset_norm == "auto":
             if has_dna_fq:
-                effective_preset = "openvax-longread" if inputs.long_reads else "openvax"
+                if inputs.long_reads:
+                    effective_preset = "openvax-longread"
+                elif inputs.use_gpu:
+                    effective_preset = "openvax-gpu"
+                else:
+                    effective_preset = "openvax"
             else:
                 effective_preset = "mhc-rna"
                 if has_dna_aln and inputs.has_remote_dna_alignment() and ("vcf" in missing_set or "sv_vcf" in missing_set):
                     notes.append(
                         "Auto preset selected lightweight remote-sliceable MHC + RNA prep for remote BAM/CRAM URIs; "
-                        "pass --preset openvax (or --preset openvax-longread) for full SNV/SV/STAR/Arriba calling."
+                        "pass --preset openvax (or --preset openvax-gpu / --preset openvax-longread) for full SNV/SV/STAR/Arriba calling."
                     )
         else:
             effective_preset = preset_norm
@@ -376,6 +381,14 @@ def build_plan(
         for tool_name in spec_preset.tools:
             if tool_name in skip_set:
                 continue
+            if (
+                tool_name == "strelka2"
+                and "normal_dna_bam" not in simulated
+                and "normal_dna_fastq_1" not in simulated
+                and "deepsomatic" not in skip_set
+            ):
+                # Strelka2 requires matched normal; seamlessly fall back to C++/GPU DeepSomatic for tumor-only DNA.
+                tool_name = "deepsomatic"
             if not inputs.is_human:
                 if tool_name == "lilac":
                     tool_name = "t1k-dna"
@@ -390,7 +403,7 @@ def build_plan(
             elif (
                 (tool_name == "star" and ("rna_bam" in simulated or not has_rna_reads))
                 or (tool_name == "arriba" and (not has_rna or "fusions" not in missing_set))
-                or (tool_name == "star-fusion" and "fusions" not in missing_set)
+                or (tool_name == "pbfusion" and "fusions" not in missing_set)
                 or (tool_name in _SNV_CALLER_TOOLS and "vcf" not in missing_set)
                 or (tool_name == "savana" and "sv_vcf" not in missing_set and "clonality_input" not in missing_set)
                 or (tool_name in (_SV_CALLER_TOOLS - {"savana"}) and "sv_vcf" not in missing_set)
@@ -403,7 +416,6 @@ def build_plan(
                     tool_name in ("piscem", "oarfish", "kallisto", "salmon")
                     and "gene_expression_table" not in missing_set
                 )
-                or (tool_name == "sequenza" and "cn_segments" not in missing_set and "purity_evidence" not in missing_set)
                 or (tool_name == "purple" and "clonality_input" not in missing_set and "purity_evidence" not in missing_set)
                 or (tool_name == "trufflepig" and bool(inputs.existing_purity_evidence))
                 or (tool_name in ("simpleaf", "starsolo") and "gex_dir" in simulated)
@@ -448,7 +460,7 @@ def build_plan(
         if spec.species_support == "human" and not inputs.is_human:
             raise ValueError(
                 f"Tool {spec.name!r} only supports human (HLA), not species={inputs.species!r}. "
-                f"Use cross-species tools (minibwa, minimap2, mutect2, manta, severus, savana, nanomonsv, sniffles2, star, arriba, t1k-dna, t1k-rna, piscem, oarfish, kallisto, salmon)."
+                f"Use cross-species tools (minibwa, minimap2, strelka2, deepsomatic, manta, severus, savana, nanomonsv, sniffles2, star, arriba, t1k-dna, t1k-rna, piscem, oarfish, kallisto, salmon)."
             )
         used = tool_inputs_satisfied(spec, available_slots)
         if used is None:
@@ -480,7 +492,7 @@ def build_plan(
         raise ValueError(f"Non-human species {inputs.species!r} requires --transcriptome-fasta for RNA quantification.")
     if not inputs.is_human and inputs.reference_fasta is None and (
         inputs.has_cram_input()
-        or bool(stage_set & (_DNA_ALIGNER_TOOLS | _SNV_CALLER_TOOLS | _SV_CALLER_TOOLS | {"bcftools-germline", "hiphase", "longphase", "modkit", "trgt", "sequenza", "star"}))
+        or bool(stage_set & (_DNA_ALIGNER_TOOLS | _SNV_CALLER_TOOLS | _SV_CALLER_TOOLS | {"bcftools-germline", "hiphase", "longphase", "modkit", "trgt", "star"}))
     ):
         raise ValueError(f"Non-human species {inputs.species!r} requires --reference-fasta for CRAM/alignment/calling.")
     if not inputs.is_human and inputs.annotation_gtf is None and "arriba" in stage_set:
@@ -506,8 +518,6 @@ def build_plan(
         notes.append("PURPLE DNA purity and Trufflepig RNA purity will be merged into a single multi-assay purity_evidence.json without averaging.")
     elif "trufflepig" in stage_set:
         notes.append("Trufflepig will emit RNA-derived purity evidence (*-purity-evidence.json, openvax2.purity_evidence.v1).")
-    if "sequenza" in stage_set:
-        notes.append("Sequenza allele-specific copy-number segments (*_segments.txt) will wire into Vaxrank --cn-segments.")
     if "t1k-rna" in stage_set and (bool(stage_set & {"lilac", "t1k-dna"}) or bool(inputs.existing_mhc_alleles)):
         notes.append("t1k-rna will restrict its RNA HLA reference to DNA-typed/supplied patient alleles for CPU speed.")
     req_report = plan_tool_requirements(stages, use_gpu=inputs.use_gpu)

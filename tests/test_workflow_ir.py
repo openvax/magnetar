@@ -216,7 +216,7 @@ def test_workflow_spec_dag_validation_and_cycle_rejection():
 def test_compile_seven_modalities_cpu_slurm_and_gpu_modal(tmp_path):
     manifest = _igi_multimodal_manifest()
 
-    # 1. CPU Slurm + Heng Li hifiasm/minisv: Mutect2 scattered by chromosome, realistic RAM caps
+    # 1. CPU Slurm + Heng Li hifiasm/minisv: multicore C++ Strelka2 default, opt-in Mutect2 scattered by chrom
     wf_slurm = compile_manifest_to_workflow(
         manifest,
         output="/work/users/igi/PT01",
@@ -236,9 +236,20 @@ def test_compile_seven_modalities_cpu_slurm_and_gpu_modal(tmp_path):
     assert waves[-1][0].stage_id == "assemble_vaxrank"
 
     by_id = wf_slurm.stage_map()
-    assert by_id["snv_illumina_wgs"].tool == "mutect2"
-    assert by_id["snv_illumina_wgs"].is_scattered is True
-    assert by_id["snv_illumina_wgs"].scatter_items == ("chr1", "chr17", "chr6")
+    assert by_id["snv_illumina_wgs"].tool == "strelka2"
+    assert by_id["snv_illumina_wgs"].is_scattered is False
+    # Opt-in Mutect2 CPU scatter still works cleanly when explicitly requested
+    wf_mutect2 = compile_manifest_to_workflow(
+        manifest,
+        output="/work/users/igi/PT01_m2",
+        runtime=BackendRuntimeConfig(backend="slurm", use_gpu=False),
+        scatter_chromosomes=("chr1", "chr17", "chr6"),
+        use_mutect2_cpu=True,
+    )
+    m2_stage = wf_mutect2.stage_map()["snv_illumina_wgs"]
+    assert m2_stage.tool == "mutect2"
+    assert m2_stage.is_scattered is True
+    assert m2_stage.scatter_items == ("chr1", "chr17", "chr6")
     assert by_id["snv_ont_wgs"].tool == "clairs"
     assert by_id["snv_pacbio_hifi_wgs"].tool == "deepsomatic"
     assert by_id["sv_severus_pacbio_hifi_wgs"].container_image == "ajslee/severus:1.1"
@@ -265,7 +276,7 @@ def test_compile_seven_modalities_cpu_slurm_and_gpu_modal(tmp_path):
     ast.parse(script_slurm)
     assert "SlurmConfig(runtime='apptainer', partition='general')" in script_slurm
     assert "'snv_illumina_wgs': stage_snv_illumina_wgs" in script_slurm
-    assert by_id["snv_illumina_wgs"].scatter_items == ("chr1", "chr17", "chr6")
+    assert "Image.from_registry('ajslee/strelka2:2.9.10')" in script_slurm
     assert "Image.from_registry('ajslee/severus:1.1')" in script_slurm
     assert "Image.from_registry('ajslee/hifiasm:0.25.0-r726')" in script_slurm
     assert "compute_stage_fingerprint" in script_slurm

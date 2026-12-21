@@ -401,6 +401,61 @@ class CopyNumberPurityPurple(Stage):
 
 
 @dataclass(frozen=True)
+class ClonalDeconvParakeet(Stage):
+    """First-party Parakeet GPU/multicore variational multi-sample clonal deconstructor (PyClone-VI compatible)."""
+
+    stage_id: str = "clonality_parakeet"
+    tool: str = "parakeet_clonality"
+    category: str = "clonality"
+    summary: str = "Multi-sample nuclear-SNV genotype-state variational clonal deconvolution accelerated on CUDA/Metal GPUs or OpenMP CPU cores via Parakeet (~1s for 5k WGS SNVs), emitting Vaxrank --clonality-input tables."
+    modalities: tuple[str, ...] = ("illumina_wgs", "illumina_wes", "pacbio_hifi_wgs", "ont_wgs")
+    implementation: str = "Python/Parakeet-GPU"
+    container: str = TOOL_CONTAINER_IMAGES["parakeet_clonality"]
+    gpu_accelerated: bool = True
+    min_gpu_vram_gb: int = 4
+    gpu_speedup: str = "10-50x via Parakeet CUDA/Metal/OpenMP"
+    streaming_mode: str = "in_memory"
+    cram_native: bool = True
+    default_cpus: int = 8
+    default_ram_gb: int = 8
+    typical_runtime: str = "~1-5 sec (5k-50k SNVs)"
+    consumes: tuple[str, ...] = ("somatic_vcf", "tumor_dna_bam", "cn_segments", "purity_evidence")
+    produces: tuple[str, ...] = ("clonality/{sample}.parakeet_clonality.results.tsv", "clonality/{sample}.vaxrank_clonality.tsv")
+    repo_url: str = "https://github.com/openvax/magnetar"
+
+
+@dataclass(frozen=True)
+class UnifiedTumorProfileStage(Stage):
+    """Single-pass Parakeet GPU/multicore engine for CN, purity/ploidy, LOH, HLA/APM, and clonality."""
+
+    stage_id: str = "unified_tumor_profile"
+    tool: str = "parakeet_profiler"
+    category: str = "tumor_profile"
+    summary: str = "Jointly infers genome-wide allele-specific CN, purity/ploidy, LOH, HLA typing/somatic variants/DNA-LOH/RNA-ASE, and variational clonal clusters in one zero-R/Perl/Java Parakeet pass (~5-20s)."
+    modalities: tuple[str, ...] = ("illumina_wgs", "illumina_wes", "pacbio_hifi_wgs", "ont_wgs")
+    implementation: str = "Python/Parakeet-GPU"
+    container: str = TOOL_CONTAINER_IMAGES["parakeet_profiler"]
+    gpu_accelerated: bool = True
+    min_gpu_vram_gb: int = 4
+    gpu_speedup: str = "10-50x via Parakeet CUDA/Metal/OpenMP"
+    streaming_mode: str = "local_nvme"
+    cram_native: bool = True
+    default_cpus: int = 8
+    default_ram_gb: int = 8
+    typical_runtime: str = "~5-20 sec (WGS)"
+    consumes: tuple[str, ...] = ("tumor_dna_bam", "normal_dna_bam", "phased_germline_vcf", "somatic_vcf", "rna_bam", "gene_expression_tsv")
+    produces: tuple[str, ...] = (
+        "tumor_profile/{sample}.cn_segments.tsv",
+        "tumor_profile/{sample}.loh_regions.bed",
+        "tumor_profile/{sample}.purity_evidence.json",
+        "tumor_profile/{sample}.mhc_allele_status.json",
+        "tumor_profile/{sample}.parakeet_clonality.results.tsv",
+        "tumor_profile/{sample}.tumor_profile.json",
+    )
+    repo_url: str = "https://github.com/openvax/magnetar"
+
+
+@dataclass(frozen=True)
 class MethylationModkit(Stage):
     """Rust modkit 5mC/5hmC methylation pileup across MHC/APM and driver promoters from preserved MM/ML tags."""
 
@@ -766,6 +821,8 @@ ALL_STAGE_CLASSES: tuple[type[Stage], ...] = (
     CallSomaticSVManta,
     PersonalNormalAssembly,
     CopyNumberPurityPurple,
+    ClonalDeconvParakeet,
+    UnifiedTumorProfileStage,
     MethylationModkit,
     AlignBulkShortRNA,
     QuantShortRNA,
@@ -827,9 +884,11 @@ class DefaultFastPipeline:
             stages.append(CallGermlineDeepVariant(stage_id="germline_ilmn", model_type="WGS", gpu_accelerated=gpu, after=("align_short_dna",)))
             stages.append(CallSomaticDeepSomatic(stage_id="somatic_ilmn", model_type="WGS", gpu_accelerated=gpu, after=("align_short_dna",)))
             stages.append(CallSomaticSVManta(after=("align_short_dna",)))
-            stages.append(TypeHLALilac(after=("align_short_dna",)))
             if include_purple:
                 stages.append(CopyNumberPurityPurple(after=("somatic_ilmn", "somatic_sv_manta")))
+                stages.append(TypeHLALilac(after=("align_short_dna", "cn_purity_purple")))
+            else:
+                stages.append(TypeHLAT1K(stage_id="hla_t1k_dna", after=("align_short_dna",)))
 
         if has_pb_dna:
             stages.append(AlignLongReads(stage_id="align_pacbio_dna", preset="map-hifi", after=("preflight",)))
@@ -980,6 +1039,7 @@ __all__ = [
     "CallSomaticMutect2",
     "CallSomaticSVManta",
     "CallSomaticSVSeverus",
+    "ClonalDeconvParakeet",
     "CopyNumberPurityPurple",
     "DefaultFastPipeline",
     "DetectFusionsArriba",
@@ -1000,5 +1060,6 @@ __all__ = [
     "StreamPublishArtifacts",
     "TypeHLALilac",
     "TypeHLAT1K",
+    "UnifiedTumorProfileStage",
     "render_stages_reference_markdown",
 ]

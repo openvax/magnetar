@@ -19,6 +19,8 @@ Every step in Magnetar's default fast pipeline is an instantiatable, typed Pytho
 | `CallSomaticSVManta` | `manta` | somatic_sv | C++ | CPU | `local_nvme` | BAM | — | ~30-60 min (WGS) / ~5 min (WES) | [paper](https://doi.org/10.1093/bioinformatics/btv710) |
 | `PersonalNormalAssembly` | `hifiasm+minisv` | somatic_sv | C/C++ | CPU | `local_nvme` | BAM | — | ~2-4 h (opt-in --hifiasm-minisv) | [repo](https://github.com/lh3/minisv) · [paper](https://doi.org/10.1101/2024.08.28.610150) |
 | `CopyNumberPurityPurple` | `purple` | cn_purity | Java | CPU | `local_nvme` | Yes | — | ~25-45 min (WGS) | [paper](https://doi.org/10.1038/s41586-019-1689-y) |
+| `ClonalDeconvParakeet` | `parakeet_clonality` | clonality | Python/Parakeet-GPU | 10-50x via Parakeet CUDA/Metal/OpenMP | `in_memory` | Yes | — | ~1-5 sec (5k-50k SNVs) | [repo](https://github.com/openvax/magnetar) |
+| `UnifiedTumorProfileStage` | `parakeet_profiler` | tumor_profile | Python/Parakeet-GPU | 10-50x via Parakeet CUDA/Metal/OpenMP | `local_nvme` | Yes | — | ~5-20 sec (WGS) | [repo](https://github.com/openvax/magnetar) |
 | `MethylationModkit` | `modkit` | methylation | Rust | CPU | `local_nvme` | Yes | Yes | ~15-30 sec (MHC/APM panel) | [paper](https://github.com/nanoporetech/modkit) |
 | `AlignBulkShortRNA` | `star` | rna_align | C++ / CUDA | 5-10x with Parabricks 4.6 rna_fq2bam | `stream_tee` | Yes | — | ~15-30 min (CPU) / ~4-8 min (GPU) | [paper](https://doi.org/10.1093/bioinformatics/bts635) |
 | `QuantShortRNA` | `piscem` | rna_quant | Rust | CPU | `stream_fifo` | Yes | — | ~2-5 min | [paper](https://doi.org/10.1093/bioinformatics/btad533) |
@@ -56,7 +58,6 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `deepsomatic` | 1.9.0 | `google/deepsomatic:1.9.0` | Same |
 | `deepvariant` | 1.8.0 | — | `google/deepvariant:1.8.0-gpu` |
 | `delly` | 1.2.6 | `ajslee/delly2:1.2.6` | — |
-| `facets` | — | `ubuntu:22.04` | — |
 | `hifiasm` | 0.25.0-r726 | `ajslee/hifiasm:0.25.0-r726` | — |
 | `hifiasm+minisv` | — | — | `ajslee/hifiasm:0.25.0-r726` |
 | `hiphase` | 1.6.0 | `ajslee/hiphase:1.6.0` | Same |
@@ -64,7 +65,6 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `isoseq+oarfish+longcallr` | — | — | `ajslee/isoseq:4.0.0` |
 | `kallisto` | 0.51.1 | `ajslee/kallisto:0.51.1` | — |
 | `lilac` | 2.0.1 | `quay.io/biocontainers/hmftools-lilac:2.0.1--hdfd78af_0` | Same |
-| `lohhla` | — | `ubuntu:22.04` | — |
 | `longcallr` | 2.0.0 | `ajslee/longcallr:2.0.0` | — |
 | `longphase` | 2.0.1 | `ajslee/longphase:2.0.1` | — |
 | `magnetar-consensus` | — | — | `python:3.12-slim` |
@@ -82,6 +82,8 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `nanomonsv` | 0.8.0 | `friend1ws/nanomonsv:v0.8.0` | — |
 | `oarfish` | 0.6.2 | `ajslee/oarfish:0.6.2` | — |
 | `parabricks` | 4.6.0-1 | `nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1` | Same |
+| `parakeet_clonality` | — | `python:3.12-slim` | Same |
+| `parakeet_profiler` | — | `python:3.12-slim` | Same |
 | `pbfusion` | 0.5.1 | `ajslee/pbfusion:0.5.1` | Same |
 | `piscem` | — | `ubuntu:22.04` | Same |
 | `purple` | 4.0.2 | `quay.io/biocontainers/hmftools-purple:4.0.2--hdfd78af_0` | Same |
@@ -89,13 +91,11 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `salmon` | 1.10.3 | `ajslee/salmon:1.10.3` | — |
 | `samtools` | 1.18 | `ajslee/samtools:1.18` | — |
 | `savana` | 1.3.8 | `ajslee/savana:1.3.8` | — |
-| `sequenza` | 3.0.0 | `ajslee/sequenza:3.0.0` | — |
 | `severus` | 1.1 | `ajslee/severus:1.1` | Same |
 | `simpleaf` | 0.17.3 | `quay.io/biocontainers/simpleaf:0.17.3--ha6fb395_0` | Same |
 | `skera` | 1.4.0 | `quay.io/biocontainers/pbskera:1.4.0--h9ee0642_0` | — |
 | `sniffles2` | 2.3.3 | `ajslee/sniffles2:2.3.3` | — |
 | `star` | 2.7.11b | `ajslee/star:2.7.11b` | Same |
-| `star-fusion` | 1.15.1 | `trinityctat/starfusion:1.15.1` | — |
 | `starsolo` | 2.7.11b | `ajslee/star:2.7.11b` | — |
 | `strelka2` | 2.9.10 | `ajslee/strelka2:2.9.10` | — |
 | `t1k` | 1.0.5 | — | `quay.io/biocontainers/t1k:1.0.5--h43eeafb_0` |
@@ -238,6 +238,26 @@ Specimen-scoped Hartwig AMBER, COBALT (concurrent under one budget) and PURPLE p
 - **Compute defaults**: `16 vCPU`, `32 GB RAM` (CPU-only)
 - **I/O properties**: streaming=`local_nvme`, CRAM-native=`True`, preserves 5mC MM/ML=`False`
 - **Consumes**: `tumor_dna_bam, normal_dna_bam, somatic_vcf, sv_vcf` -> **Produces**: `purity/{sample}.purple.purity.tsv, purity/{sample}.purple.purity.range.tsv, purity/{sample}.purple.qc, purity/{sample}.purple.cnv.somatic.tsv, purity/{sample}.purple.cnv.gene.tsv`
+
+### `ClonalDeconvParakeet` (`clonality_parakeet`)
+
+Multi-sample nuclear-SNV genotype-state variational clonal deconvolution accelerated on CUDA/Metal GPUs or OpenMP CPU cores via Parakeet (~1s for 5k WGS SNVs), emitting Vaxrank --clonality-input tables.
+
+- **Tool / Container**: `parakeet_clonality` (`python:3.12-slim`)
+- **Modalities**: `illumina_wgs, illumina_wes, pacbio_hifi_wgs, ont_wgs`
+- **Compute defaults**: `8 vCPU`, `8 GB RAM`, GPU >= `4 GB VRAM` (10-50x via Parakeet CUDA/Metal/OpenMP)
+- **I/O properties**: streaming=`in_memory`, CRAM-native=`True`, preserves 5mC MM/ML=`False`
+- **Consumes**: `somatic_vcf, tumor_dna_bam, cn_segments, purity_evidence` -> **Produces**: `clonality/{sample}.parakeet_clonality.results.tsv, clonality/{sample}.vaxrank_clonality.tsv`
+
+### `UnifiedTumorProfileStage` (`unified_tumor_profile`)
+
+Jointly infers genome-wide allele-specific CN, purity/ploidy, LOH, HLA typing/somatic variants/DNA-LOH/RNA-ASE, and variational clonal clusters in one zero-R/Perl/Java Parakeet pass (~5-20s).
+
+- **Tool / Container**: `parakeet_profiler` (`python:3.12-slim`)
+- **Modalities**: `illumina_wgs, illumina_wes, pacbio_hifi_wgs, ont_wgs`
+- **Compute defaults**: `8 vCPU`, `8 GB RAM`, GPU >= `4 GB VRAM` (10-50x via Parakeet CUDA/Metal/OpenMP)
+- **I/O properties**: streaming=`local_nvme`, CRAM-native=`True`, preserves 5mC MM/ML=`False`
+- **Consumes**: `tumor_dna_bam, normal_dna_bam, phased_germline_vcf, somatic_vcf, rna_bam, gene_expression_tsv` -> **Produces**: `tumor_profile/{sample}.cn_segments.tsv, tumor_profile/{sample}.loh_regions.bed, tumor_profile/{sample}.purity_evidence.json, tumor_profile/{sample}.mhc_allele_status.json, tumor_profile/{sample}.parakeet_clonality.results.tsv, tumor_profile/{sample}.tumor_profile.json`
 
 ### `MethylationModkit` (`methylation_modkit`)
 
