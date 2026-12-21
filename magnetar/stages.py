@@ -483,18 +483,18 @@ class MethylationModkit(Stage):
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class AlignBulkShortRNA(Stage):
-    """Illumina bulk RNA alignment via STAR 2-pass (Pass-1 tee-streaming) or Parabricks 4.6 GPU rna_fq2bam."""
+    """Illumina bulk RNA alignment via Parabricks GPU rna_fq2bam (default with GPU) or CPU STAR 2-pass."""
 
     stage_id: str = "align_short_rna"
-    tool: str = "star"
+    tool: str = "parabricks"
     category: str = "rna_align"
-    summary: str = "Chimeric splice-aware alignment for Illumina bulk RNA via STAR 2-pass (Pass-1 FIFO tee-cached to NVMe) or optional Parabricks GPU rna_fq2bam."
+    summary: str = "Chimeric splice-aware alignment for Illumina bulk RNA via Parabricks GPU rna_fq2bam (2-pass CUDA STAR + GPU sort/write) by default on GPU, falling back to CPU STAR 2-pass (Pass-1 FIFO tee-cached to NVMe)."
     modalities: tuple[str, ...] = ("illumina_bulk_rna",)
-    implementation: str = "C++ / CUDA"
-    container: str = TOOL_CONTAINER_IMAGES["star"]
+    implementation: str = "CUDA / C++"
+    container: str = TOOL_CONTAINER_IMAGES["parabricks"]
     gpu_accelerated: bool = True
     min_gpu_vram_gb: int = 24
-    gpu_speedup: str = "5-10x with Parabricks 4.6 rna_fq2bam"
+    gpu_speedup: str = "5-10x with Parabricks rna_fq2bam (--gpusort --gpuwrite)"
     streaming_mode: str = "stream_tee"
     cram_native: bool = True
     default_cpus: int = 16

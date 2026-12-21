@@ -1762,8 +1762,10 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         else:
             st_t0 = time.time()
             try:
+                pbrun_bin = shutil.which("pbrun") if inputs.get("use_gpu") else None
+                star_idx = inputs.get("star_index")
                 star_bin = shutil.which("STAR")
-                if star_bin is None:
+                if star_bin is None and (pbrun_bin is None or not star_idx):
                     star_tar = download_file(RESOURCE_URLS["star_tar"], work_dir / "star.tar.gz")
                     run_cmd(["tar", "-xzf", str(star_tar), "-C", str(work_dir)])
                     star_bin = str(
@@ -1772,8 +1774,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                             next(p for p in work_dir.rglob("STAR") if p.is_file() and os.access(p, os.X_OK)),
                         )
                     )
-                star_idx = inputs.get("star_index")
                 if not star_idx:
+                    assert star_bin is not None
                     ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
                     idx_dir = work_dir / "star_index"
                     idx_dir.mkdir(exist_ok=True)
@@ -1789,7 +1791,32 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 raw_rna_r2 = inputs.get("rna_fastq_2")
                 allow_stream = bool(inputs.get("stream_inputs", True))
                 star_input_mode = "local"
-                if rna_r1 is None and raw_rna_r1 and is_remote_uri(raw_rna_r1) and allow_stream:
+                if pbrun_bin is not None:
+                    if rna_r1 is None and raw_rna_r1:
+                        rna_r1 = fetch_local(raw_rna_r1, work_dir)
+                        rna_r2 = fetch_local(raw_rna_r2, work_dir) if raw_rna_r2 else None
+                    ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+                    rna_bam_path = star_out / f"{sample}.Aligned.sortedByCoord.out.bam"
+                    pb_cmd = [
+                        pbrun_bin, "rna_fq2bam",
+                        *(["--in-fq", str(rna_r1), str(rna_r2)] if rna_r2 is not None else ["--in-se-fq", str(rna_r1)]),
+                        "--ref", str(ref_fa),
+                        "--genome-lib-dir", str(star_idx),
+                        "--output-dir", str(star_out),
+                        "--out-bam", str(rna_bam_path),
+                        "--two-pass-mode", "Basic",
+                        "--min-chim-segment", "12",
+                        "--min-chim-overhang", "10",
+                        "--max-chim-multimap", "50",
+                        "--out-chim-type", "WithinBAM_SoftClip",
+                        "--gpusort",
+                        "--gpuwrite",
+                    ]
+                    if str(rna_r1).endswith(".gz"):
+                        pb_cmd.extend(["--read-files-command", "zcat"])
+                    run_cmd(pb_cmd)
+                    star_input_mode = "parabricks_gpu"
+                elif rna_r1 is None and raw_rna_r1 and is_remote_uri(raw_rna_r1) and allow_stream:
                     # Pass 1 streams immediately from cloud via POSIX FIFO while tee-caching to work_dir!
                     pass1_dir = work_dir / "star_pass1"
                     pass1_dir.mkdir(exist_ok=True)
