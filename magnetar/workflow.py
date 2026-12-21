@@ -83,6 +83,9 @@ class ResourceProfile:
     accelerator_runtimes: tuple[str, ...] = ()
     accelerator_features: tuple[str, ...] = ()
     min_cuda_cc: tuple[int, int] | None = None
+    workload_key: str | None = None
+    workload_units: int = 1
+    workload_unit: str = "job"
 
     def __post_init__(self) -> None:
         non_int_fields = {
@@ -91,12 +94,27 @@ class ResourceProfile:
             "accelerator_runtimes",
             "accelerator_features",
             "min_cuda_cc",
+            "workload_key",
+            "workload_unit",
         }
         for key, value in asdict(self).items():
             if key not in non_int_fields and value is not None and type(value) is not int:
                 raise ValueError(f"{key} must be an integer")
         if self.gpu is not None and (not isinstance(self.gpu, str) or not self.gpu.strip()):
             raise ValueError("gpu must be a nonempty model name")
+        if self.workload_key is not None:
+            if not isinstance(self.workload_key, str) or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", self.workload_key.strip()
+            ):
+                raise ValueError("workload_key must be a nonempty runplz workload label")
+            object.__setattr__(self, "workload_key", self.workload_key.strip())
+        if type(self.workload_units) is not int or self.workload_units < 1:
+            raise ValueError(f"workload_units must be >= 1; got {self.workload_units!r}")
+        if not isinstance(self.workload_unit, str) or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}", self.workload_unit.strip()
+        ):
+            raise ValueError("workload_unit must be a nonempty runplz unit label")
+        object.__setattr__(self, "workload_unit", self.workload_unit.strip())
         if self.accelerator_kind is not None:
             if not isinstance(self.accelerator_kind, str) or not self.accelerator_kind.strip():
                 raise ValueError("accelerator_kind must be a nonempty identifier")
@@ -188,6 +206,17 @@ class ResourceProfile:
             spec["min_cuda_cc"] = self.min_cuda_cc
         return spec
 
+    def workload_kwargs(self) -> dict[str, Any] | None:
+        """Keyword arguments for ``runplz.Workload(...)`` when empirical tracking is enabled."""
+        if self.workload_key is None:
+            return None
+        spec: dict[str, Any] = {"key": self.workload_key}
+        if self.workload_units != 1:
+            spec["units"] = self.workload_units
+        if self.workload_unit != "job":
+            spec["unit"] = self.workload_unit
+        return spec
+
     def runplz_options(self) -> dict[str, Any]:
         """Share exactly the same placement inputs between estimation and execution."""
         args: dict[str, Any] = {
@@ -197,6 +226,11 @@ class ResourceProfile:
             args["min_disk"] = self.min_disk_gb
         if self.local_nvme_gb:
             args["local_nvme_gb"] = self.local_nvme_gb
+        wl_kw = self.workload_kwargs()
+        if wl_kw is not None:
+            from runplz import Workload
+
+            args["workload"] = Workload(**wl_kw)
         accel_kw = self.accelerator_kwargs()
         if accel_kw is not None:
             from runplz import Accelerator
@@ -230,6 +264,12 @@ class ResourceProfile:
             out["accelerator_features"] = list(self.accelerator_features)
         if self.min_cuda_cc is not None:
             out["min_cuda_cc"] = list(self.min_cuda_cc)
+        if self.workload_key is not None:
+            out["workload_key"] = self.workload_key
+            if self.workload_units != 1:
+                out["workload_units"] = self.workload_units
+            if self.workload_unit != "job":
+                out["workload_unit"] = self.workload_unit
         return out
 
     @classmethod
@@ -732,6 +772,9 @@ class Pipeline:
         accelerator_runtimes: Sequence[str] = (),
         accelerator_features: Sequence[str] = (),
         min_cuda_cc: tuple[int, int] | None = None,
+        workload_key: str | None = None,
+        workload_units: int = 1,
+        workload_unit: str = "job",
         disk_gb: int | None = None,
         local_nvme_gb: int | None = None,
         timeout: int = 7200,
@@ -760,6 +803,9 @@ class Pipeline:
                     accelerator_runtimes=tuple(accelerator_runtimes),
                     accelerator_features=tuple(accelerator_features),
                     min_cuda_cc=min_cuda_cc,
+                    workload_key=workload_key,
+                    workload_units=workload_units,
+                    workload_unit=workload_unit,
                     min_disk_gb=disk_gb,
                     local_nvme_gb=local_nvme_gb,
                     timeout_seconds=timeout,
@@ -1998,6 +2044,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         config_imports.append("Retries")
     if any(st.resources.uses_accelerator_spec for st in spec.stages):
         config_imports.append("Accelerator")
+    if any(st.resources.workload_key is not None for st in spec.stages):
+        config_imports.append("Workload")
     out_uri_clean = str(spec.output_uri or "").strip().rstrip("/")
     is_remote_output = out_uri_clean.startswith(("gs://", "s3://", "r2://"))
     is_s3_or_r2_output = out_uri_clean.startswith(("s3://", "r2://"))
@@ -2014,7 +2062,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
 
     for st in spec.stages:
         accel_kw = st.resources.accelerator_kwargs()
-        if accel_kw is not None:
+        wl_kw = st.resources.workload_kwargs()
+        if accel_kw is not None or wl_kw is not None:
             rendered_opts: list[str] = [
                 f"min_cpu={st.resources.min_cpu!r}",
                 f"min_memory={st.resources.min_memory_gb!r}",
@@ -2024,8 +2073,19 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
                 rendered_opts.append(f"min_disk={st.resources.min_disk_gb!r}")
             if st.resources.local_nvme_gb:
                 rendered_opts.append(f"local_nvme_gb={st.resources.local_nvme_gb!r}")
-            accel_parts = ", ".join(f"{k}={v!r}" for k, v in accel_kw.items())
-            rendered_opts.append(f"accelerator=Accelerator({accel_parts})")
+            if accel_kw is not None:
+                accel_parts = ", ".join(f"{k}={v!r}" for k, v in accel_kw.items())
+                rendered_opts.append(f"accelerator=Accelerator({accel_parts})")
+            else:
+                if st.resources.gpu or not st.resources.uses_gpu:
+                    rendered_opts.append(f"gpu={st.resources.gpu!r}")
+                if st.resources.min_gpu_memory_gb:
+                    rendered_opts.append(f"min_gpu_memory={st.resources.min_gpu_memory_gb!r}")
+                if st.resources.min_gpus > 1:
+                    rendered_opts.append(f"min_gpus={st.resources.min_gpus!r}")
+            if wl_kw is not None:
+                wl_parts = ", ".join(f"{k}={v!r}" for k, v in wl_kw.items())
+                rendered_opts.append(f"workload=Workload({wl_parts})")
         else:
             rendered_opts = [f"{key}={value!r}" for key, value in st.resources.runplz_options().items()]
         dec_args = [

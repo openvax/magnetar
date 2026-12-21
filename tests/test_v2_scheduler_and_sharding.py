@@ -358,7 +358,7 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     cmd = worker.pbrun("deepsomatic", 4, host_gib=720, gpu="G4", cpus=192, interval_bed="shard_00.bed")
     assert cmd[cmd.index("-L") + 1] == "shard_00.bed"
     assert cmd.count("-L") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "3.139.6"
+    assert evidence.LATEST_PINS["vaxrank"] == "3.139.7"
     assert evidence.LATEST_PINS["isovar"] == "2.17.0"
 
 
@@ -588,3 +588,106 @@ def test_live_runplz_515_capability_resolution_gce_g4_and_multi_backend_slurm(tm
         fast_measured, slow_measured, unmeasured,
     ]
     assert benchmark.stage_accelerator("somatic").min_cuda_cc == (8, 0)
+
+
+def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
+    """End-to-end offline realization of fast profile: 6-way G4 sharded DeepSomatic, NVMe, Workload, NativeEnvironment."""
+    import ast
+    import json
+
+    from magnetar.workflow import WorkflowSpec
+
+    # 1. Pipeline.stage() + rendered script emit runplz 5.16 Workload(...) cleanly.
+    wl_wf = (
+        Pipeline("wl", output_uri=str(tmp_path), backend="gcp", gpu=True)
+        .stage(
+            "call",
+            tool="deepsomatic",
+            cpu=96,
+            ram_gb=360,
+            gpu="G4",
+            min_gpus=2,
+            workload_key="colo829.somatic_shard.v2",
+            workload_units=6,
+            workload_unit="shard",
+            command=("echo", "call"),
+        )
+        .build()
+    )
+    stage = wl_wf.stage_map()["call"]
+    assert WorkflowSpec.from_dict(wl_wf.to_dict()).stage_map()["call"].resources == stage.resources
+    opts = stage.resources.runplz_options()
+    assert opts["workload"] == rp.Workload("colo829.somatic_shard.v2", units=6, unit="shard")
+    rendered = wl_wf.render_runplz()
+    ast.parse(rendered)
+    assert "Workload" in rendered
+    assert "workload=Workload(key='colo829.somatic_shard.v2', units=6, unit='shard')" in rendered
+
+    # 2. Full fast-profile 6-shard COLO829 DAG realizes live with runplz 5.16.0 (zero mocks).
+    root = tmp_path / "fast_g4"
+    root.mkdir()
+    roles = benchmark.fast_roles(6)
+    assert len([r for r in roles if benchmark.is_somatic_shard(r)]) == 6
+    assert "somatic_gather" in roles and "rank_unified" in roles and "evidence" not in roles
+
+    args = Namespace(
+        mode="plan",
+        project="example",
+        subnet="private",
+        storage="gs://example/results",
+        zone="us-east1-b",
+        accelerator="G4",
+        pipeline_profile="fast",
+        somatic_shards=6,
+        coding_first_shard=False,
+        gcs_composite_parts=8,
+        native_image="magnetar-colo829-v2",
+        native_image_id="987654321012345",
+        native_python="/opt/magnetar-venv/bin/python",
+    )
+    cap = benchmark.budget(roles, "G4", 0, 200, pipeline_profile="fast")
+    assert cap["planned_upper_usd"] < 200
+    spec = benchmark.build(root, roles, args, {"run_id": "fastdemo"})
+    assert spec.runtime.max_workers >= 9
+    assert spec.stage_map()["normal"].params["shape"] == "c3-standard-176-lssd"
+    assert spec.stage_map()["rna"].params["shape"] == "c3-standard-176-lssd"
+    assert spec.stage_map()["phase"].params["shape"] == "c3-standard-176-lssd"
+    assert spec.stage_map()["somatic_shard_00"].params["shape"] == "g4-standard-96"
+    assert spec.stage_map()["somatic_shard_00"].resources.workload_key == "colo829.somatic_shard.v2"
+    assert spec.stage_map()["rank_unified"].depends_on == ("somatic_gather", "phase", "rna")
+
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    links = benchmark.handoffs(stages, spec, args)
+    assert links["phase"]["checkpoint"]["consumer"] == "rank_unified"
+    assert all(benchmark.is_temp_role(f"somatic_shard_{i:02d}") for i in range(6))
+
+    data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
+    benchmark.prepare_code(root / "code")
+    assert "runplz==5.16.0" in (root / "code/pyproject.toml").read_text()
+    for s in spec.stages:
+        benchmark.bind_stage(root / "code", spec, s, args, data, links, stages)
+    shard_plan = json.loads((root / "somatic_shard_00.plan.json").read_text())
+    first = shard_plan["candidates"][0]
+    assert first["machine"] == "g4-standard-96"
+    assert first["gpu"] == "G4" and first["gpu_count"] == 2
+    assert first["boot_type"] == "hyperdisk-balanced"
+    assert first["native_image_id"] == "987654321012345"
+    assert first["performance"]["workload"] == "colo829.somatic_shard.v2"
+    assert first["estimate"]["duration_source"] in ("unknown", "history")
+    phase_plan = json.loads((root / "phase.plan.json").read_text())
+    assert phase_plan["checkpoint"]["consumer"] == "rank_unified"
+
+    # Whole-DAG locality works on the 6-shard fast DAG too.
+    loc = benchmark.plan_colo829_locality(
+        spec,
+        {"normal": {"size": 58 << 30}, "tumor": {"size": 55 << 30}, "rna": {"size": 8 << 30}, "ref": {"size": 3 << 30}},
+    )
+    assert loc["selected_regions"]["normal"] == "gcp/us-central1"
+    assert loc["selected_regions"]["somatic_shard_00"] == "gcp/us-central1"
+    # Gathering the 6 tiny shard VCFs at home avoids double-paying egress for final write + rank_unified read.
+    assert loc["selected_regions"]["somatic_gather"] == "gcp/us-east1"
+    assert loc["selected_regions"]["rank_unified"] == "gcp/us-east1"
+
+    # G4 nvidia-smi -L line matching handles Blackwell RTX PRO 6000 naming.
+    assert worker._gpu_line_matches("GPU 0: NVIDIA RTX PRO 6000 Blackwell Server Edition (UUID: GPU-abc)", "G4")
+    assert not worker._gpu_line_matches("GPU 0: Tesla T4 (UUID: GPU-xyz)", "G4")

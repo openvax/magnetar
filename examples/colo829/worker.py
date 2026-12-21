@@ -526,9 +526,23 @@ def pbrun(
     return cmd
 
 
+def _gpu_line_matches(line: str, model: str) -> bool:
+    """Match nvidia-smi -L lines for both marketing names (H100/T4/L4) and GCE tiers (G4 -> RTX PRO 6000)."""
+    if model in line:
+        return True
+    try:
+        from runplz.hardware import cuda_model
+
+        if cuda_model(line) == model:
+            return True
+    except ImportError:
+        pass
+    return bool(model == "G4" and re.search(r"RTX\s+PRO\s+6000", line, re.IGNORECASE))
+
+
 def prepare_gpu(out, n, image, model):
     devices = subprocess.check_output(["nvidia-smi", "-L"], text=True).splitlines()
-    if len(devices) != n or any(model not in line for line in devices):
+    if len(devices) != n or (model and any(not _gpu_line_matches(line, model) for line in devices)):
         raise RuntimeError("Unexpected GPU allocation")
     (out / "devices.txt").write_text("\n".join(devices))
     if image:
@@ -610,7 +624,7 @@ def somatic_fingerprint(vcf, count):
     return {"count": seen, "records_sha256": records.hexdigest(), "alleles_sha256": alleles.hexdigest()}
 
 
-def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus, interval_bed=None):
+def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus, interval_bed=None, output_vcf_name=None):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
     plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus)
     cmd = pbrun(
@@ -640,7 +654,7 @@ def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus, interval_be
     elapsed = time.monotonic() - start
     emit_telemetry("release", role)
     (out / "caller-timing.json").write_text(json.dumps({"elapsed_s": elapsed, "plan": plan}))
-    out_name = "somatic.vcf.gz" if role in ("somatic", "somatic_shard") else f"{role}.vcf.gz"
+    out_name = output_vcf_name or ("somatic.vcf.gz" if role in ("somatic", "somatic_shard") else f"{role}.vcf.gz")
     vcf = out / out_name
     opts = ["-f", "PASS"] if role in ("somatic", "somatic_shard") else []
     run(
@@ -1094,6 +1108,49 @@ def run_batch(out, config, tasks, *, gpu=False):
         )
 
 
+def slice_shard_bams(bindings, regions, dest_dir: Path, *, cpus: int = 8) -> dict:
+    """Fetch only the BAI-guided BGZF byte ranges for normal.bam and tumor.bam."""
+    import sharding
+    from runplz import storage
+    from runplz.storage.errors import StorageTransientError
+
+    stats = {}
+    for prefix in ("normal", "tumor"):
+        bam_name = f"{prefix}.bam"
+        bai_name = f"{prefix}.bam.bai"
+        if bam_name not in bindings or bai_name not in bindings:
+            raise ValueError(f"Missing {bam_name} or {bai_name} binding for BAI BAM slicing")
+        bai_path = dest_dir / f"{prefix}.source.bai"
+        checked_fetch(bindings[bai_name], bai_path)
+        bai_bytes = bai_path.read_bytes()
+        item = bindings[bam_name]
+        if "uri" not in item:
+            local_bam = BASE / item["local"]
+
+            def read_at(offset, length, _p=local_bam):
+                with _p.open("rb") as src:
+                    src.seek(offset)
+                    return src.read(length)
+        else:
+            ref = storage.ref(item["uri"], version=item["version"], kind="file")
+
+            def read_at(offset, length, _ref=ref):
+                for attempt in range(3):
+                    try:
+                        with _ref.open("rb", offset=offset, length=length) as src:
+                            return src.read(length)
+                    except (StorageTransientError, ConnectionError, TimeoutError):
+                        if attempt == 2:
+                            raise
+                        time.sleep(2**attempt)
+
+        out_bam = dest_dir / bam_name
+        stats[bam_name] = sharding.slice_bam_by_bai(read_at, int(item["size"]), bai_bytes, regions, out_bam)
+        run("samtools", "index", "-@", min(16, max(1, cpus // 2)), out_bam)
+        bai_path.unlink(missing_ok=True)
+    return stats
+
+
 def execute(config, bindings):
     """Bind only declared immutable inputs and write only within the assigned worker."""
     role = config["role"]
@@ -1102,28 +1159,34 @@ def execute(config, bindings):
     cpus = config["cpus"]
     inputs = config["inputs"]
     stream = inputs["reads"] if config.get("stream_reads") else None
+    prebaked = bool(config.get("native_prebaked"))
     out = Path(os.environ["RUNPLZ_OUT"]).resolve()
     out.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     monitor = None
-    record = {"role": role, "started": time.time(), "tool_image": IMAGE if role in ("germline", "somatic") else None}
+    record = {"role": role, "started": time.time(), "tool_image": IMAGE if role in ("germline", "somatic", "somatic_shard") else None}
+    with suppress(Exception):
+        from runplz import hardware as rp_hardware
+
+        record["hardware"] = rp_hardware.discover()
     with tempfile.TemporaryDirectory(dir=os.getenv("RUNPLZ_SCRATCH") or str(Path.home())) as root:
         os.chdir(root)
         try:
             if not tiny:
-                run(
-                    "sudo",
-                    "apt-get",
-                    "install",
-                    "-y",
-                    "-q",
-                    "curl",
-                    "gpg",
-                    "libpango-1.0-0",
-                    "libpangoft2-1.0-0",
-                    "libharfbuzz-subset0",
-                    "fonts-dejavu-core",
-                )
+                if not prebaked:
+                    run(
+                        "sudo",
+                        "apt-get",
+                        "install",
+                        "-y",
+                        "-q",
+                        "curl",
+                        "gpg",
+                        "libpango-1.0-0",
+                        "libpangoft2-1.0-0",
+                        "libharfbuzz-subset0",
+                        "fonts-dejavu-core",
+                    )
                 if n:
                     monitor = subprocess.Popen(
                         [
@@ -1139,7 +1202,7 @@ def execute(config, bindings):
                         stderr=subprocess.DEVNULL,
                     )
             def prepare_reference(_):
-                if not tiny:
+                if not tiny and not prebaked:
                     run("bash", BASE / "bootstrap.sh", root, BASE / "linux-64.txt")
                     shutil.copy("versions.json", out / "versions.json")
                     os.environ["PATH"] = str(Path(root) / "tools" / "bin") + ":" + os.environ["PATH"]
@@ -1148,7 +1211,22 @@ def execute(config, bindings):
 
             record["fetch_started"] = time.time()
             tasks = {}
-            if bindings:
+            slice_bams = role == "somatic_shard" and bool(config.get("shard_regions")) and not tiny
+            if bindings and slice_bams:
+                # Fetch only the shard's BGZF byte ranges via BAI (~16-20 GiB vs 129 GiB full BAMs).
+                other_bindings = {k: v for k, v in bindings.items() if k not in ("normal.bam", "normal.bam.bai", "tumor.bam", "tumor.bam.bai")}
+                if other_bindings:
+                    record["handoff_metrics"] = {}
+                    tasks["handoff-meta"] = Task(
+                        lambda _: fetch_handoff(other_bindings, Path(root), workers=2, metrics=record["handoff_metrics"]),
+                        2, 4, scratch=4, transfers=2, priority=3,
+                    )
+                regions = [tuple(r) for r in config["shard_regions"]]
+                tasks["slice-bams"] = Task(
+                    lambda _: record.setdefault("slice_stats", slice_shard_bams(bindings, regions, Path(root), cpus=cpus)),
+                    4, 8, scratch=40, transfers=2, priority=3,
+                )
+            elif bindings:
                 total = sum(item["size"] for item in bindings.values())
                 record["handoff_metrics"] = {}
                 tasks["handoff"] = Task(
@@ -1167,7 +1245,7 @@ def execute(config, bindings):
                     lambda _: prepare_gpu(out, n, role not in ("rank", "rank_unified") and IMAGE, config["gpu"]),
                     4, 8, 60, 1, priority=2,
                 )
-            if role in ("rank", "evidence", "rank_unified") and not config.get("native_prebaked"):
+            if role in ("rank", "evidence", "rank_unified") and not prebaked:
                 tasks["models"] = Task(lambda _: prepare_rank(out, config), 6, 28, 80, 2, priority=2)
             if tiny:
                 for task in tasks.values():
@@ -1201,15 +1279,17 @@ def execute(config, bindings):
                 count = phase(out, cpus, config.get("phase_checkpoint"))
             elif role in ("germline", "somatic", "somatic_shard"):
                 interval_bed = None
+                out_vcf_name = None
                 if role == "somatic_shard":
                     regions = config.get("shard_regions") or []
                     if not regions:
                         raise ValueError("somatic_shard requires non-empty shard_regions")
                     interval_bed = Path("shard.bed")
                     interval_bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
+                    out_vcf_name = f"{config['shard_id']}.vcf.gz" if config.get("shard_id") else "somatic.vcf.gz"
                 count = call(
                     role, n, out, tiny, config["host_gib"], config["max_partitions"],
-                    gpu=config["gpu"], cpus=cpus, interval_bed=interval_bed,
+                    gpu=config["gpu"], cpus=cpus, interval_bed=interval_bed, output_vcf_name=out_vcf_name,
                 )
                 record["caller_s"] = json.loads((out / "caller-timing.json").read_text())["elapsed_s"]
                 if role == "somatic":
