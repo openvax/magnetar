@@ -162,14 +162,14 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
     if tools & {
         "minibwa", "bwa-mem2", "minimap2", "mutect2", "strelka2", "bcftools-germline",
         "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana",
-        "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple",
-        "lilac", "t1k-dna", "mhc-baf", "lohhla", "star", "starsolo", "arriba",
+        "nanomonsv", "sniffles2", "modkit", "trgt", "purple",
+        "lilac", "t1k-dna", "mhc-baf", "star", "starsolo", "arriba",
         "arcashla", "oarfish", "isoseq", "longcallr",
     } or plan.inputs.rna_bam or plan.inputs.existing_rna_bam:
         apt.append("samtools")
     if tools & {
         "bcftools-germline", "mhc-baf", "delly", "strelka2", "manta", "mutect2",
-        "hiphase", "longphase", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "sequenza",
+        "hiphase", "longphase", "severus", "minisv", "savana", "nanomonsv", "sniffles2",
     }:
         apt.extend(["bcftools", "tabix"])
     if "mhc-baf" in tools:
@@ -191,17 +191,12 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
         pip.append("nanomonsv")
     if "sniffles2" in tools:
         pip.append("sniffles")
-    if "sequenza" in tools:
-        apt.append("r-base")
-        pip.append("sequenza-utils")
     if "trufflepig" in tools:
         pip.append("trufflepig")
     if "tcrsift" in tools:
         pip.append("tcrsift")
-    if tools & {"arcashla", "lohhla"}:
+    if "arcashla" in tools:
         apt.extend(["git", "bedtools", "pigz"])
-    if tools & {"facets", "lohhla"}:
-        apt.append("r-base")
     if tools & {"star", "starsolo"}:
         apt.extend(["build-essential", "zlib1g-dev"])
 
@@ -1340,69 +1335,6 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 record_stage_error("sniffles2", exc)
 ''')
 
-    if "facets" in tools:
-        blocks.append('''
-    # --- Stage: FACETS allele-specific CN & purity (when --snp-panel-vcf is supplied) ---
-    if "facets" in stages and tum_full_bam is not None and norm_full_bam is not None and not stage_already_done("facets"):
-        st_t0 = time.time()
-        snp_vcf_raw = inputs.get("snp_panel_vcf")
-        if not snp_vcf_raw:
-            manifest["stages"]["facets"] = {"status": "needs_snp_pileup_panel", "note": "Pass --snp-panel-vcf to run snp-pileup + FACETS automatically, or place FACETS TSV in output_dir."}
-        else:
-            try:
-                snp_vcf = fetch_local(snp_vcf_raw, work_dir)
-                facets_out = out_dir / "facets"
-                facets_out.mkdir(exist_ok=True)
-                pileup_csv = work_dir / f"{sample}.snp_pileup.csv.gz"
-                run_cmd(["snp-pileup", "-g", "-q15", "-Q20", "-P100", "-r25,0", str(snp_vcf), str(pileup_csv), str(norm_full_bam), str(tum_full_bam)])
-                facets_tsv = facets_out / f"{sample}.facets.tsv"
-                r_code = (
-                    "library(facets); "
-                    f"rcmat <- readSnpMatrix({json.dumps(str(pileup_csv))}); "
-                    f"xx <- preProcSample(rcmat, gbuild={json.dumps('hg19' if genome_build == 'GRCh37' else 'hg38')}); "
-                    "oo <- procSample(xx, cval=150); "
-                    "fit <- emcncf(oo); "
-                    "df <- fit$cncf; df$purity <- fit$purity; df$ploidy <- fit$ploidy; "
-                    f"write.table(df, file={json.dumps(str(facets_tsv))}, sep='\\t', quote=FALSE, row.names=FALSE)"
-                )
-                run_cmd(["Rscript", "-e", r_code])
-                manifest["stages"]["facets"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(facets_tsv.relative_to(out_dir))]}
-            except Exception as exc:
-                record_stage_error("facets", exc)
-''')
-
-    if "sequenza" in tools:
-        blocks.append('''
-    # --- Stage: Sequenza cross-species allele-specific CN segments -> --cn-segments ---
-    if "sequenza" in stages and tum_full_bam is not None and norm_full_bam is not None and not stage_already_done("sequenza"):
-        st_t0 = time.time()
-        try:
-            ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
-            seqz_bin = shutil.which("sequenza-utils")
-            if seqz_bin is None:
-                raise RuntimeError("sequenza-utils not found on PATH; install `sequenza-utils` and R package `sequenza`.")
-            seqz_out = out_dir / "sequenza"
-            seqz_out.mkdir(exist_ok=True)
-            gc_wig = work_dir / f"{ref_fa.name}.gc50.wig.gz"
-            if not gc_wig.is_file():
-                run_cmd([seqz_bin, "gc_wiggle", "-w", "50", "--fasta", str(ref_fa), "-o", str(gc_wig)])
-            raw_seqz = work_dir / f"{sample}.seqz.gz"
-            small_seqz = work_dir / f"{sample}.small.seqz.gz"
-            run_cmd([seqz_bin, "bam2seqz", "-n", str(norm_full_bam), "-t", str(tum_full_bam), "--fasta", str(ref_fa), "-gc", str(gc_wig), "-o", str(raw_seqz)])
-            run_cmd([seqz_bin, "seqz_binning", "--seqz", str(raw_seqz), "-w", "50", "-o", str(small_seqz)])
-            r_code = (
-                "library(sequenza); "
-                f"ext <- sequenza.extract({json.dumps(str(small_seqz))}); "
-                "cp <- sequenza.fit(ext); "
-                f"sequenza.results(sequenza.extract=ext, cp.table=cp, sample.id={json.dumps(sample)}, out.dir={json.dumps(str(seqz_out))})"
-            )
-            run_cmd(["Rscript", "-e", r_code])
-            produced = [str(p.relative_to(out_dir)) for p in sorted(seqz_out.glob("*")) if p.is_file()]
-            manifest["stages"]["sequenza"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
-        except Exception as exc:
-            record_stage_error("sequenza", exc)
-''')
-
     if "purple" in tools:
         blocks.append('''
     # --- Stage: Hartwig AMBER + COBALT (concurrent under one budget) + PURPLE purity/ploidy/copy-number ---
@@ -1627,7 +1559,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             record_stage_error("purple", exc)
 ''')
 
-    if tools & {"lilac", "t1k-dna", "mhc-baf", "lohhla"}:
+    if tools & {"lilac", "t1k-dna", "mhc-baf"}:
         blocks.append('''
     # --- Prepare MHC + APM BAM slices (handles local/remote BAM AND CRAM!) ---
     norm_src = str(norm_full_bam) if norm_full_bam is not None else inputs.get("normal_dna_bam")
@@ -1775,12 +1707,6 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             manifest["stages"]["mhc-baf"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(baf_path.relative_to(out_dir))]}
         except Exception as exc:
             record_stage_error("mhc-baf", exc)
-''')
-
-    if "lohhla" in tools:
-        blocks.append('''
-    if "lohhla" in stages:
-        manifest["stages"]["lohhla"] = {"status": "needs_container", "note": "Run LOHHLA container and place *.HLAlossPrediction_CI.tsv in output_dir."}
 ''')
 
     if "modkit" in tools:
@@ -1986,12 +1912,6 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             manifest["stages"]["arriba"] = arriba_meta
         except Exception as exc:
             record_stage_error("arriba", exc)
-''')
-
-    if "star-fusion" in tools:
-        blocks.append('''
-    if "star-fusion" in stages:
-        manifest["stages"]["star-fusion"] = {"status": "needs_ctat_resource_lib", "note": "Run STAR-Fusion with a CTAT genome resource lib and place star-fusion.fusion_predictions.tsv in output_dir."}
 ''')
 
     if "t1k-rna" in tools:

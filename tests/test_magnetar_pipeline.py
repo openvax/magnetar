@@ -220,15 +220,21 @@ def test_registry_presets_and_modern_2026_defaults():
         assert get_tool(t.name) == t
     assert {p.name for p in list_presets()} == set(PRESETS)
 
-    # Modern openvax default uses minibwa + manta + star + arriba + lilac + piscem
+    # Modern openvax default uses C++/Rust only: minibwa + strelka2 + manta + t1k-dna + star + arriba + piscem
     ov_preset = get_preset("openvax")
     assert "minibwa" in ov_preset.tools
+    assert "strelka2" in ov_preset.tools
     assert "manta" in ov_preset.tools
+    assert "t1k-dna" in ov_preset.tools
     assert "piscem" in ov_preset.tools
+    assert "mutect2" not in ov_preset.tools
+    assert "lilac" not in ov_preset.tools
 
-    # Long-read preset uses minimap2 + severus + oarfish
+    # Long-read preset uses minimap2 + deepsomatic + hiphase + severus + t1k-dna + oarfish
     lr_preset = get_preset("openvax-longread")
     assert "minimap2" in lr_preset.tools
+    assert "deepsomatic" in lr_preset.tools
+    assert "hiphase" in lr_preset.tools
     assert "severus" in lr_preset.tools
     assert "oarfish" in lr_preset.tools
 
@@ -251,10 +257,10 @@ def test_planner_cram_cloud_outputs_and_dag_chaining():
     )
     assert plan.tool_names == (
         "minibwa",
-        "mutect2",
+        "strelka2",
         "bcftools-germline",
         "manta",
-        "lilac",
+        "t1k-dna",
         "mhc-baf",
         "star",
         "arriba",
@@ -265,7 +271,36 @@ def test_planner_cram_cloud_outputs_and_dag_chaining():
     assert any("sync directly from worker to s3://out-bucket/patient_01" in n for n in plan.notes)
     assert any("Arriba (-d)" in n for n in plan.notes)
 
-    # Long-read ONT workflow selects minimap2 + severus + oarfish
+    # Auto preset with use_gpu=True on short-read FASTQs promotes directly to openvax-gpu
+    gpu_auto = build_plan(
+        PipelineInputs(
+            sample="PATIENT_GPU_AUTO",
+            tumor_dna_fastq_1="s3://in-bucket/t_R1.fq.gz",
+            tumor_dna_fastq_2="s3://in-bucket/t_R2.fq.gz",
+            normal_dna_fastq_1="s3://in-bucket/n_R1.fq.gz",
+            normal_dna_fastq_2="s3://in-bucket/n_R2.fq.gz",
+            use_gpu=True,
+        ),
+        preset="auto",
+        backend="gcp",
+    )
+    assert gpu_auto.tool_names[:2] == ("parabricks", "deepsomatic")
+    assert gpu_auto.runtime_profile == "gpu"
+
+    # Tumor-only short-read DNA auto-substitutes DeepSomatic in place of paired-only Strelka2
+    tumor_only = build_plan(
+        PipelineInputs(
+            sample="TUMOR_ONLY",
+            tumor_dna_fastq_1="s3://in-bucket/t_R1.fq.gz",
+            tumor_dna_fastq_2="s3://in-bucket/t_R2.fq.gz",
+        ),
+        preset="auto",
+        backend="gcp",
+    )
+    assert "deepsomatic" in tumor_only.tool_names
+    assert "strelka2" not in tumor_only.tool_names
+
+    # Long-read ONT workflow selects minimap2 + deepsomatic + bcftools-germline + hiphase + severus + t1k-dna + mhc-baf + t1k-rna + oarfish
     lr_plan = build_plan(
         PipelineInputs(
             sample="ONT_01",
@@ -278,7 +313,17 @@ def test_planner_cram_cloud_outputs_and_dag_chaining():
         output="gs://ont-results/ont_01",
         preset="auto",
     )
-    assert lr_plan.tool_names == ("minimap2", "bcftools-germline", "severus", "lilac", "mhc-baf", "t1k-rna", "oarfish")
+    assert lr_plan.tool_names == (
+        "minimap2",
+        "deepsomatic",
+        "bcftools-germline",
+        "hiphase",
+        "severus",
+        "t1k-dna",
+        "mhc-baf",
+        "t1k-rna",
+        "oarfish",
+    )
 
     # Non-human CRAM without reference_fasta must fail loudly
     with pytest.raises(ValueError, match="--reference-fasta"):
@@ -588,8 +633,8 @@ def test_rendered_script_helpers_and_cram_rna_support(tmp_path, monkeypatch):
     assert mod._resolve_remote_work_dir() == custom_work
 
 
-def test_clinical_preset_sequenza_trufflepig_and_real_purple_rendering():
-    # Clinical preset chains minibwa -> mutect2/manta -> purple -> lilac + piscem -> trufflepig
+def test_clinical_preset_trufflepig_and_real_purple_rendering():
+    # Clinical preset chains minibwa -> strelka2/manta -> purple -> lilac + piscem -> trufflepig
     plan = build_plan(
         PipelineInputs(
             sample="CLIN_01",
@@ -606,7 +651,7 @@ def test_clinical_preset_sequenza_trufflepig_and_real_purple_rendering():
     )
     assert plan.tool_names == (
         "minibwa",
-        "mutect2",
+        "strelka2",
         "bcftools-germline",
         "manta",
         "purple",
@@ -625,29 +670,13 @@ def test_clinical_preset_sequenza_trufflepig_and_real_purple_rendering():
     assert "amber_jar" in script and "cobalt_jar" in script and "purple_jar" in script
     assert '"-somatic_vcf"' in script and '"-somatic_sv_vcf"' in script
     assert '"-no_charts"' in script
-    assert '"--f1r2-tar-gz"' in script and "LearnReadOrientationModel" in script and '"--ob-priors"' in script
+    assert "configureStrelkaSomaticWorkflow.py" in script
     assert "blacklist_*" in script and "known_fusions_*" in script and "protein_domains_*" in script
     assert "ensure_hmf_resources" in script
     assert '"trufflepig"' in script and '"--no-figures"' in script
     assert "rna_unpaired.fastq.gz" in script  # single-end RNA BAM fix
     assert "rna_for_arriba.bam" in script  # CRAM decoding for Arriba
     assert "stage_already_done" in script and "record_stage_error" in script
-
-    # Cross-species Sequenza + FACETS (with snp_panel_vcf) render valid Python
-    cn_plan = build_plan(
-        PipelineInputs(
-            sample="CN_01",
-            tumor_dna_bam="/data/t.bam",
-            normal_dna_bam="/data/n.bam",
-            snp_panel_vcf="/refs/common_snps.vcf.gz",
-        ),
-        tools=("sequenza", "facets"),
-        backend="local",
-    )
-    cn_script = render_runplz_script(cn_plan)
-    ast.parse(cn_script)
-    assert "sequenza-utils" in cn_script and "sequenza.results" in cn_script
-    assert "snp-pileup" in cn_script and "library(facets)" in cn_script
 
     # Standalone Trufflepig from existing_gene_expression works without running piscem
     tp_plan = build_plan(
@@ -921,7 +950,7 @@ def test_doctor_local_and_remote_cli_report(capsys):
     doc_payload = json.loads(capsys.readouterr().out)
     assert doc_payload["schema"] == "magnetar.doctor_report.v1"
     assert doc_payload["backend"] == "colab"
-    assert set(doc_payload["tools_checked"]) == {"lilac", "mhc-baf", "t1k-rna", "piscem"}
+    assert set(doc_payload["tools_checked"]) == {"t1k-dna", "mhc-baf", "t1k-rna", "piscem"}
 
 
 def test_longread_somatic_sv_callers_planning_rendering_intake_and_assembly(tmp_path):

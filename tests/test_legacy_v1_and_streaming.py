@@ -10,7 +10,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tests for legacy ``openvax-v1`` comparison mode, ``magnetar compare``, and FIFO cloud streaming."""
+"""Tests for ``magnetar compare``, preset comparisons, and FIFO cloud streaming."""
 
 from __future__ import annotations
 
@@ -38,16 +38,17 @@ def _lines(*rows: str) -> str:
     return "\n".join(rows) + "\n"
 
 
-def test_openvax_v1_preset_and_streaming_planning():
-    v1 = get_preset("openvax-v1")
-    assert "bwa-mem2" in v1.tools
-    assert "strelka2" in v1.tools
-    assert "kallisto" in v1.tools
-    assert "piscem" not in v1.tools
+def test_openvax_bwa_preset_and_streaming_planning():
+    bwa_preset = get_preset("openvax-bwa")
+    assert "bwa-mem2" in bwa_preset.tools
+    assert "strelka2" in bwa_preset.tools
+    assert "piscem" in bwa_preset.tools
+    assert "mutect2" not in bwa_preset.tools
+    assert "lilac" not in bwa_preset.tools
 
     plan = build_plan(
         PipelineInputs(
-            sample="V1_CHECK",
+            sample="BWA_CHECK",
             tumor_dna_fastq_1="s3://igi-data/t_R1.fq.gz",
             tumor_dna_fastq_2="s3://igi-data/t_R2.fq.gz",
             normal_dna_fastq_1="s3://igi-data/n_R1.fq.gz",
@@ -56,11 +57,12 @@ def test_openvax_v1_preset_and_streaming_planning():
             rna_fastq_2="gs://igi-data/rna_R2.fq.gz",
             stream_inputs=True,
         ),
-        preset="openvax-v1",
+        preset="openvax-bwa",
         backend="slurm",
     )
     assert "bwa-mem2" in plan.tool_names
-    assert "kallisto" in plan.tool_names
+    assert "strelka2" in plan.tool_names
+    assert "piscem" in plan.tool_names
     assert any("POSIX FIFOs" in n and "bwa-mem2" in n for n in plan.notes)
 
     script = render_runplz_script(plan)
@@ -69,7 +71,7 @@ def test_openvax_v1_preset_and_streaming_planning():
 
     plan_nostream = build_plan(
         PipelineInputs(
-            sample="V1_NOSTREAM",
+            sample="BWA_NOSTREAM",
             tumor_dna_fastq_1="s3://igi-data/t_R1.fq.gz",
             stream_inputs=False,
         ),

@@ -27,7 +27,7 @@ PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1@sha256:d0761eb4b99
 PREBAKE_TOTAL_STEPS=6
 
 VENV_PACKAGES=(
-  "runplz==5.21.0"
+  "runplz==5.21.1"
   "google-crc32c==1.9.1"
   "$VAXRANK_PIP_SPEC"
   "isovar==2.19.0"
