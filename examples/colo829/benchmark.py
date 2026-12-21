@@ -768,6 +768,7 @@ def plan_colo829_locality(
 
 
 COLO829_PREBAKED_IMPORTS = (
+    "runplz",
     "vaxrank",
     "isovar",
     "topiary",
@@ -789,6 +790,7 @@ def bake_colo829_native_image(
     transcripts_gcs_uri: str | None = None,
     pull_parabricks: bool = True,
     vaxrank_pip_spec: str | None = None,
+    diag_gcs_uri: str | None = None,
     python: str = "/opt/magnetar-venv/bin/python",
     lifetime_seconds: int = 3600,
     profile=None,
@@ -803,6 +805,8 @@ def bake_colo829_native_image(
         env["TRANSCRIPTS_GCS_URI"] = transcripts_gcs_uri
     if vaxrank_pip_spec:
         env["VAXRANK_PIP_SPEC"] = vaxrank_pip_spec
+    if diag_gcs_uri:
+        env["BAKE_DIAG_GCS_URI"] = diag_gcs_uri
     return bake_native_image(
         cfg,
         image=image,

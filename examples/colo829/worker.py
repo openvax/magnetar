@@ -708,10 +708,11 @@ def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus, interval_be
         f"--memory={limit}g",
         "-v",
         f"{Path.cwd()}:/work",
-        "-w",
-        "/work",
-        IMAGE + "@" + IMAGE_DIGEST,
     ]
+    prebaked_dir = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    if prebaked_dir and Path(prebaked_dir).is_dir():
+        docker.extend(["-v", f"{prebaked_dir}:{prebaked_dir}:ro"])
+    docker.extend(["-w", "/work", IMAGE + "@" + IMAGE_DIGEST])
     (out / (tool + ".argv.json")).write_text(json.dumps(cmd))
     (out / "caller-limits.json").write_text(json.dumps(plan))
     emit_telemetry("admit", role, requested={"cpu": cpus, "ram_bytes": limit << 30})
@@ -1237,8 +1238,8 @@ def prepare_nvme_scratch(mount_point: str = "/mnt/magnetar-nvme", *, dev_dir: Pa
         else:
             device = "/dev/md0"
             if not Path(device).exists():
-                run("sudo", "mdadm", "--create", device, "--level=0", f"--raid-devices={len(disks)}", *disks)
-        run("sudo", "mkfs.ext4", "-F", "-m", "0", "-E", "lazy_itable_init=0,lazy_journal_init=0,discard", device)
+                run("sudo", "mdadm", "--create", "--run", device, "--level=0", f"--raid-devices={len(disks)}", *disks)
+        run("sudo", "mkfs.ext4", "-F", "-m", "0", "-E", "lazy_itable_init=0,lazy_journal_init=0,nodiscard", device)
         run("sudo", "mount", "-o", "discard,defaults,noatime", device, target)
         run("sudo", "chmod", "a+rwx", target)
         return str(target)

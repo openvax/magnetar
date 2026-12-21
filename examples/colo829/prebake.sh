@@ -4,14 +4,20 @@
 # Installs into /opt/magnetar-{tools,venv,prebaked} so private-subnet workers
 # boot in <20s with zero runtime apt/conda/pip/Ensembl/reference downloads:
 #   - Micromamba bioinformatics tools (linux-64.txt)
-#   - Isolated Python venv with runplz==5.21.0, vaxrank==3.140.1, isovar==2.17.0,
-#     topiary==6.26.0, varcode==15.4.1, mhcflurry==2.5.45, pirlygenes==6.5.2
+#   - Isolated Python venv with runplz==5.21.0, vaxrank==3.140.1, isovar==2.19.0,
+#     topiary==6.27.0, varcode==15.8.0, mhcflurry==2.5.45, mhctools==4.36.0,
+#     orfdata==0.72.0, pirlygenes==6.5.3
 #   - Pre-downloaded MHCflurry models, PyEnsembl GRCh38 release 115 SQLite DB,
 #     and compact VXKMER01 reference k-mer index
 #   - Optional GRCh38 reference FASTA + .fai + minimap2 .mmi (map-hifi & splice-hq)
 #     + pbfusion genes.bin cache (when REF_GCS_URI and GTF_GCS_URI are provided)
 #   - Optional pre-pulled Clara Parabricks 4.6.0-1 container image (PULL_PARABRICKS=1)
 set -euo pipefail
+export PATH="$PATH:/snap/bin:/usr/local/bin"
+if [[ -n "${BAKE_DIAG_GCS_URI:-}" ]]; then
+  exec >>/tmp/prebake.log 2>&1
+  trap 'rc=$?; if [[ $rc -ne 0 ]]; then if command -v gcloud >/dev/null 2>&1; then gcloud storage cp /tmp/prebake.log "$BAKE_DIAG_GCS_URI" >/dev/null 2>&1 || true; elif [[ -x "${VENV_DIR:-/opt/magnetar-venv}/bin/python" ]]; then "${VENV_DIR:-/opt/magnetar-venv}/bin/python" -c "from pathlib import Path; from runplz import storage; storage.ref(\"$BAKE_DIAG_GCS_URI\", kind=\"file\").write_bytes(Path(\"/tmp/prebake.log\").read_bytes())" >/dev/null 2>&1 || true; fi; fi; rm -rf "${MAGNETAR_BAKE_ASSET_DIR:-}"' EXIT
+fi
 
 HERE="${MAGNETAR_BAKE_ASSET_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
@@ -21,7 +27,6 @@ PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
 VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.140.1}"
 PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1@sha256:d0761eb4b9921bc046c53520287316d545eb79feaeb8f22387e9bb5734650447"
 
-export PATH="$PATH:/snap/bin:/usr/local/bin"
 export DEBIAN_FRONTEND=noninteractive
 for _i in $(seq 1 60); do
   if ! sudo fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; then
@@ -31,7 +36,7 @@ for _i in $(seq 1 60); do
 done
 sudo dpkg --configure -a >/dev/null 2>&1 || true
 sudo apt-get update -qq
-sudo apt-get install -y -q curl gpg git mdadm rsync build-essential python3-venv libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
+sudo apt-get install -y -q curl gpg git mdadm rsync build-essential python3-venv python3-dev libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
 sudo mkdir -p "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR/cache/pyensembl" "$PREBAKED_DIR/cache/mhcflurry" "$PREBAKED_DIR/cache/vaxrank"
 sudo chown -R "$(id -un):$(id -gn)" "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 
@@ -39,21 +44,21 @@ sudo chown -R "$(id -un):$(id -gn)" "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 bash "$HERE/bootstrap.sh" "$TOOLS_DIR" "$HERE/linux-64.txt"
 export PATH="$TOOLS_DIR/tools/bin:$PATH"
 
-# 2. Pre-baked Python venv (NativeEnvironment.python = /opt/magnetar-venv/bin/python).
-python3 -m venv "$VENV_DIR"
+# 2. Pre-baked Python 3.12 venv (explicitly use system /usr/bin/python3, never conda's Python 3.14).
+/usr/bin/python3 -m venv "$VENV_DIR"
 "$VENV_DIR/bin/pip" install --upgrade -q pip
 "$VENV_DIR/bin/pip" install -q \
   runplz==5.21.0 \
   google-crc32c==1.9.1 \
   "$VAXRANK_PIP_SPEC" \
-  isovar==2.17.0 \
-  topiary==6.26.0 \
-  varcode==15.4.1 \
+  isovar==2.19.0 \
+  topiary==6.27.0 \
+  varcode==15.8.0 \
   pyensembl==2.47.0 \
   mhcflurry==2.5.45 \
-  mhctools==4.31.0 \
-  orfdata==0.70.0 \
-  pirlygenes==6.5.2
+  mhctools==4.36.0 \
+  orfdata==0.72.0 \
+  pirlygenes==6.5.3
 
 # 3. Warm MHCflurry weights + Ensembl 115 SQLite + VXKMER01 compact k-mer indexes in shared paths.
 export PYENSEMBL_CACHE_DIR="$PREBAKED_DIR/cache/pyensembl"
@@ -75,10 +80,18 @@ if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   "$VENV_DIR/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable in prebaked venv'; print('CUDA torch verified:', torch.cuda.get_device_name(0))"
 fi
 
+fetch_gcs() {
+  if command -v gcloud >/dev/null 2>&1; then
+    gcloud storage cp "$1" "$2"
+  else
+    "$VENV_DIR/bin/python" -c "from pathlib import Path; from runplz import storage; storage.ref('$1', kind='file').materialize(Path('$2'))"
+  fi
+}
+
 # 4. Pre-bake GRCh38 reference FASTA (preserving full GDC GRCh38.d1.vd1 decoys+viruses),
 # .fai, minimap2 .mmi indexes, compatible GENCODE v49 GTF + pbfusion cache, and transcriptome.
 if [[ -n "${REF_GCS_URI:-}" ]]; then
-  gcloud storage cp "$REF_GCS_URI" "$PREBAKED_DIR/source.fa"
+  fetch_gcs "$REF_GCS_URI" "$PREBAKED_DIR/source.fa"
   samtools faidx "$PREBAKED_DIR/source.fa"
   python3 - "$PREBAKED_DIR/source.fa" "$PREBAKED_DIR/ref.fa" <<'PY'
 import re, shutil, subprocess, sys
@@ -110,7 +123,7 @@ PY
 fi
 
 if [[ -n "${GTF_GCS_URI:-}" ]]; then
-  gcloud storage cp "$GTF_GCS_URI" "$PREBAKED_DIR/genes.gtf"
+  fetch_gcs "$GTF_GCS_URI" "$PREBAKED_DIR/genes.gtf"
   if [[ -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
     python3 - "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR/genes.gtf" <<'PY'
 import sys
@@ -130,7 +143,7 @@ PY
 fi
 
 if [[ -n "${TRANSCRIPTS_GCS_URI:-}" ]]; then
-  gcloud storage cp "$TRANSCRIPTS_GCS_URI" "$PREBAKED_DIR/transcripts.fa"
+  fetch_gcs "$TRANSCRIPTS_GCS_URI" "$PREBAKED_DIR/transcripts.fa"
   samtools faidx "$PREBAKED_DIR/transcripts.fa"
   if [[ -f "$PREBAKED_DIR/genes.gtf" ]]; then
     python3 - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/transcripts.fa.fai" <<'PY'
@@ -185,6 +198,7 @@ export MAGNETAR_PREBAKED_DIR="$PREBAKED_DIR"
 export PYENSEMBL_CACHE_DIR="$PREBAKED_DIR/cache/pyensembl"
 export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
-export PATH="$TOOLS_DIR/tools/bin:$VENV_DIR/bin:\$PATH"
+export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:\$PATH"
 EOF
+rm -f /tmp/prebake.log
 echo "Magnetar NativeEnvironment pre-bake complete."

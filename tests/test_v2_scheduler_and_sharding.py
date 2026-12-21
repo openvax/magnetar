@@ -360,7 +360,7 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("-L") + 1] == "shard_00.bed"
     assert cmd.count("-L") == 1
     assert evidence.LATEST_PINS["vaxrank"] == "3.140.1"
-    assert evidence.LATEST_PINS["isovar"] == "2.17.0"
+    assert evidence.LATEST_PINS["isovar"] == "2.19.0"
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
