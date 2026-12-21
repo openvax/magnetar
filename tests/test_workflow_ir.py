@@ -192,6 +192,33 @@ def test_workflow_command_snapshot():
     assert _command_snapshot() == expected
 
 
+def test_short_read_rna_defaults_to_parabricks_gpu_when_gpu_enabled():
+    wf_gpu = compile_manifest_to_workflow(
+        _igi_multimodal_manifest(),
+        output="./synthetic",
+        runtime=BackendRuntimeConfig(use_gpu=True),
+        resolve_patterns=False,
+    )
+    by_id = {s.stage_id: s for s in wf_gpu.stages}
+    rna_stage = by_id["star_ilmn_bulk_rna"]
+    assert rna_stage.tool == "parabricks"
+    assert rna_stage.command_template[:2] == ("pbrun", "rna_fq2bam")
+    assert "--min-chim-segment" in rna_stage.command_template
+    assert "--out-chim-type" in rna_stage.command_template
+    assert "--gpusort" in rna_stage.command_template
+    assert "--gpuwrite" in rna_stage.command_template
+    assert "--chimSegmentMin" not in rna_stage.command_template
+
+    wf_cpu_opt_out = compile_manifest_to_workflow(
+        _igi_multimodal_manifest(),
+        output="./synthetic",
+        runtime=BackendRuntimeConfig(use_gpu=True),
+        use_parabricks_gpu_rna=False,
+        resolve_patterns=False,
+    )
+    assert {s.stage_id: s for s in wf_cpu_opt_out.stages}["star_ilmn_bulk_rna"].tool == "star"
+
+
 def test_workflow_spec_dag_validation_and_cycle_rejection():
     with pytest.raises(ValueError, match="dependency cycle"):
         WorkflowSpec(

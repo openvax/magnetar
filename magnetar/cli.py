@@ -339,7 +339,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--no-reconcile", action="store_true", help="Skip consensus during --run-vaxrank.")
     p_wf_build.add_argument("--worker-lifetime-seconds", type=int, help="Require a provider-enforced GCP VM lifetime.")
     p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
-    p_wf_build.add_argument("--gpu-rna", action="store_true", help="Use Parabricks 4.6 GPU rna_fq2bam (STAR) when --gpu is enabled.")
+    p_wf_build.add_argument(
+        "--gpu-rna",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Use Parabricks GPU rna_fq2bam (CUDA STAR) for short-read RNA when --gpu is enabled (default: enabled with --gpu; pass --no-gpu-rna for CPU STAR).",
+    )
     p_wf_build.add_argument("--gpu-model", default=None, help="Request a specific GPU model. Otherwise, the profile and backend determine placement.")
     p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
     p_wf_build.add_argument("--allow-realign", action="store_true", help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true`.")
@@ -813,7 +818,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     vdj_caller=args.vdj_caller,
                     mirror="" if args.preflight or args.submit else args.mirror,
                     resolve_patterns=not (args.preflight or args.submit),
-                    use_parabricks_gpu_rna=bool(args.gpu_rna),
+                    use_parabricks_gpu_rna=args.gpu_rna,
                     allow_realign=bool(args.allow_realign),
                 )
                 if args.preflight or args.submit:

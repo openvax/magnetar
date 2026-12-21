@@ -22,7 +22,7 @@ Every step in Magnetar's default fast pipeline is an instantiatable, typed Pytho
 | `ClonalDeconvParakeet` | `parakeet_clonality` | clonality | Python/Parakeet-GPU | 10-50x via Parakeet CUDA/Metal/OpenMP | `in_memory` | Yes | — | ~1-5 sec (5k-50k SNVs) | [repo](https://github.com/openvax/magnetar) |
 | `UnifiedTumorProfileStage` | `parakeet_profiler` | tumor_profile | Python/Parakeet-GPU | 10-50x via Parakeet CUDA/Metal/OpenMP | `local_nvme` | Yes | — | ~5-20 sec (WGS) | [repo](https://github.com/openvax/magnetar) |
 | `MethylationModkit` | `modkit` | methylation | Rust | CPU | `local_nvme` | Yes | Yes | ~15-30 sec (MHC/APM panel) | [paper](https://github.com/nanoporetech/modkit) |
-| `AlignBulkShortRNA` | `star` | rna_align | C++ / CUDA | 5-10x with Parabricks 4.6 rna_fq2bam | `stream_tee` | Yes | — | ~15-30 min (CPU) / ~4-8 min (GPU) | [paper](https://doi.org/10.1093/bioinformatics/bts635) |
+| `AlignBulkShortRNA` | `parabricks` | rna_align | CUDA / C++ | 5-10x with Parabricks rna_fq2bam (--gpusort --gpuwrite) | `stream_tee` | Yes | — | ~15-30 min (CPU) / ~4-8 min (GPU) | [paper](https://doi.org/10.1093/bioinformatics/bts635) |
 | `QuantShortRNA` | `piscem` | rna_quant | Rust | CPU | `stream_fifo` | Yes | — | ~2-5 min | [paper](https://doi.org/10.1093/bioinformatics/btad533) |
 | `AlignAndQuantLongRNA` | `minimap2+oarfish` | rna_align | C/SIMD + Rust | CPU | `stream_tee` | Yes | — | ~3-6 min (13 GB Kinnex FLNC) | [paper](https://doi.org/10.1038/s41592-025-02776-2) |
 | `DetectFusionsArriba` | `arriba` | fusions | C++ | CPU | `local_nvme` | BAM | — | ~2-5 min | [paper](https://doi.org/10.1101/gr.257246.119) |
@@ -95,7 +95,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `simpleaf` | 0.17.3 | `quay.io/biocontainers/simpleaf:0.17.3--ha6fb395_0` | Same |
 | `skera` | 1.4.0 | `quay.io/biocontainers/pbskera:1.4.0--h9ee0642_0` | — |
 | `sniffles2` | 2.3.3 | `ajslee/sniffles2:2.3.3` | — |
-| `star` | 2.7.11b | `ajslee/star:2.7.11b` | Same |
+| `star` | 2.7.11b | `ajslee/star:2.7.11b` | — |
 | `starsolo` | 2.7.11b | `ajslee/star:2.7.11b` | — |
 | `strelka2` | 2.9.10 | `ajslee/strelka2:2.9.10` | — |
 | `t1k` | 1.0.5 | — | `quay.io/biocontainers/t1k:1.0.5--h43eeafb_0` |
@@ -271,11 +271,11 @@ Compute CpG 5mC methylation across chr6 MHC-I/II and APM loci (B2M, NLRC5, CIITA
 
 ### `AlignBulkShortRNA` (`align_short_rna`)
 
-Chimeric splice-aware alignment for Illumina bulk RNA via STAR 2-pass (Pass-1 FIFO tee-cached to NVMe) or optional Parabricks GPU rna_fq2bam.
+Chimeric splice-aware alignment for Illumina bulk RNA via Parabricks GPU rna_fq2bam (2-pass CUDA STAR + GPU sort/write) by default on GPU, falling back to CPU STAR 2-pass (Pass-1 FIFO tee-cached to NVMe).
 
-- **Tool / Container**: `star` (`ajslee/star:2.7.11b`)
+- **Tool / Container**: `parabricks` (`nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1`)
 - **Modalities**: `illumina_bulk_rna`
-- **Compute defaults**: `16 vCPU`, `40 GB RAM`, GPU >= `24 GB VRAM` (5-10x with Parabricks 4.6 rna_fq2bam)
+- **Compute defaults**: `16 vCPU`, `40 GB RAM`, GPU >= `24 GB VRAM` (5-10x with Parabricks rna_fq2bam (--gpusort --gpuwrite))
 - **I/O properties**: streaming=`stream_tee`, CRAM-native=`True`, preserves 5mC MM/ML=`False`
 - **Consumes**: `rna_fastqs, star_index` -> **Produces**: `align/{sample}.rna.bam`
 

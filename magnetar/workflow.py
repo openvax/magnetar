@@ -979,7 +979,7 @@ class PipelineTemplate:
     scrna_quantifier: str = "simpleaf"
     vdj_caller: str = "cellranger-vdj"
     include_cellsnp_lite: bool = False
-    use_parabricks_gpu_rna: bool = False
+    use_parabricks_gpu_rna: bool | None = None
     # Optional convenience defaults if a caller doesn't pass runtime=... at compile time
     backend: str = "slurm"
     use_gpu: bool = False
@@ -1123,7 +1123,7 @@ def compile_manifest_to_workflow(
     vdj_caller: str = "cellranger-vdj",
     include_cellsnp_lite: bool = False,
     mirror: str | None = None,
-    use_parabricks_gpu_rna: bool = False,
+    use_parabricks_gpu_rna: bool | None = None,
     allow_realign: bool = False,
     resolve_patterns: bool = True,
     lister: Any = None,
@@ -1813,7 +1813,14 @@ def compile_manifest_to_workflow(
                 star_id = f"star_{mod_slug}"
                 rna_r1_in = ",".join(rna.all_fastq_1)
                 rna_r2_in = ",".join(rna.all_fastq_2)
-                if rt.use_gpu and use_parabricks_gpu_rna:
+                use_gpu_rna = rt.use_gpu if use_parabricks_gpu_rna is None else bool(use_parabricks_gpu_rna and rt.use_gpu)
+                if use_gpu_rna:
+                    star_idx_ref = manifest.star_index or f"reference/{manifest.genome_build}_star_index"
+                    rna_fq_args = (
+                        ("--in-fq", "{rna_r1}", "{rna_r2}")
+                        if rna_r2_in
+                        else ("--in-se-fq", "{rna_r1}")
+                    )
                     stages.append(
                         StageSpec(
                             stage_id=star_id,
@@ -1828,14 +1835,31 @@ def compile_manifest_to_workflow(
                                 local_nvme_gb=250,
                                 timeout_seconds=3600,
                             ),
-                            inputs={"rna_r1": rna_r1_in, "rna_r2": rna_r2_in, "ref": ref_fa, "gtf": gtf},
+                            inputs={
+                                "rna_r1": rna_r1_in,
+                                **({"rna_r2": rna_r2_in} if rna_r2_in else {}),
+                                "ref": ref_fa,
+                                "gtf": gtf,
+                                "star_index": star_idx_ref,
+                            },
                             outputs={"rna_bam": rna_bam_ref},
+                            params={"rna_out_dir": f"{mod_slug}/rna_fq2bam"},
                             command_template=(
-                                "pbrun", "rna_fq2bam", "--in-fq", "{rna_r1}", "{rna_r2}",
-                                "--ref", "{ref}", "--out-bam", "{rna_bam}",
-                                "--chimSegmentMin", "12",
+                                "pbrun", "rna_fq2bam",
+                                *rna_fq_args,
+                                "--ref", "{ref}",
+                                "--genome-lib-dir", "{star_index}",
+                                "--output-dir", "{rna_out_dir}",
+                                "--out-bam", "{rna_bam}",
+                                "--two-pass-mode", "Basic",
+                                "--min-chim-segment", "12",
+                                "--min-chim-overhang", "10",
+                                "--max-chim-multimap", "50",
+                                "--out-chim-type", "WithinBAM_SoftClip",
+                                "--gpusort",
+                                "--gpuwrite",
                             ),
-                            notes="GPU-accelerated Parabricks 4.6 rna_fq2bam (STAR + chimeric reads for Arriba).",
+                            notes="GPU-accelerated Parabricks rna_fq2bam (2-pass CUDA STAR + Arriba-compatible chimeric reads + GPU sort/write).",
                         )
                     )
                 else:
