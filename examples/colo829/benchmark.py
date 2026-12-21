@@ -1058,7 +1058,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
             "zone": zone,
             "subnet": args.subnet,
             "no_address": True,
-            "iap_tunnel": True,
+            "iap_tunnel": not getattr(args, "internal_ssh", False),
             "scopes": "storage-rw",
             "machine_type": shape or None,
             "image_family": family,
@@ -1500,6 +1500,11 @@ def main():
         "--stream-reads",
         action="store_true",
         help="Read generation-pinned ranges into samtools reset with whole-object verification.",
+    )
+    parser.add_argument(
+        "--internal-ssh",
+        action="store_true",
+        help="Connect from an in-VPC GCE controller directly to worker private IPs (--internal-ip) instead of IAP tunneling.",
     )
     args = parser.parse_args()
     if (

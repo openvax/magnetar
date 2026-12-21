@@ -84,6 +84,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--native-image-id", default=None, help="Optional immutable numeric GCE image ID.")
     parser.add_argument("--fixture-receipt", default=None, help="Optional fixture receipt JSON path for --mode full.")
     parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
+    parser.add_argument(
+        "--worker-ssh",
+        choices=("internal", "iap"),
+        default="internal",
+        help=(
+            "SSH transport from the GCE controller VM to private worker VMs: "
+            "'internal' uses direct in-VPC private IPs (--internal-ip, default, no IAP role required on compute SA); "
+            "'iap' tunnels controller->worker SSH through IAP (requires roles/iap.tunnelResourceAccessor)."
+        ),
+    )
     parser.add_argument("--prior-usd", type=float, default=0.0, help="Prior spend USD for budget cap.")
     parser.add_argument("--limit-usd", type=float, default=200.0, help="Hard USD budget cap (default: 200.0).")
 
@@ -210,6 +220,8 @@ def build_colo829_workflow_command(
         argv.extend(["--fixture-receipt", fixture_arg])
     if args.stream_reads:
         argv.append("--stream-reads")
+    if getattr(args, "worker_ssh", "internal") == "internal":
+        argv.append("--internal-ssh")
     # Preserve $MAGNETAR_CONTROLLER_RUN_DIR expansion while quoting all user values safely.
     quoted = [
         f'"{tok}"' if tok.startswith("$MAGNETAR_CONTROLLER_RUN_DIR") else shlex.quote(tok)
