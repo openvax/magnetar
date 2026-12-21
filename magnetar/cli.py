@@ -47,6 +47,7 @@ from .purity import (
 from .registry import PRESETS, TOOL_CONTAINER_IMAGES, VALID_BACKENDS, list_presets, list_tools, tool_target
 from .runner import run_pipeline
 from .sleuth import run_holistic_sleuth
+from .smoke import run_smoke_validation
 from .version import __version__
 from .workflow import (
     BackendRuntimeConfig,
@@ -421,6 +422,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--label", default="called", help="Label for this benchmark run.")
     p_bm.add_argument("--output-md", default=None, help="Optional path to write Markdown benchmark summary.")
     p_bm.add_argument("--json", dest="output_json", action="store_true")
+
+    # smoke-test (offline zero-cloud-spend validation harness for streaming, sharding, barriers & fallback)
+    p_smoke = sub.add_parser(
+        "smoke-test",
+        help="Run the offline reproducible mini-dataset smoke harness (streaming prefetch, shard reconciliation, commit barriers, staged fallback).",
+    )
+    p_smoke.add_argument("--work-dir", default=None, help="Optional directory to keep synthetic smoke artifacts.")
+    p_smoke.add_argument("--output", "-o", default=None, help="Optional path to write structured benchmark summary JSON.")
+    p_smoke.add_argument("--num-shards", type=int, default=4, help="Number of padded genomic shards to exercise (default: 4).")
+    p_smoke.add_argument("--padding-bp", type=int, default=250, help="Genomic boundary padding in bp (default: 250).")
+    p_smoke.add_argument("--read-pairs", type=int, default=200, help="Synthetic paired FASTQ read pairs (default: 200).")
+    p_smoke.add_argument("--seed", type=int, default=42, help="Deterministic random seed (default: 42).")
+    p_smoke.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON benchmark summary.")
     return parser
 
 
@@ -996,6 +1010,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(bm.render_markdown())
         return 0
+
+    if args.command == "smoke-test":
+        try:
+            report = run_smoke_validation(
+                work_dir=args.work_dir,
+                seed=args.seed,
+                num_shards=args.num_shards,
+                padding_bp=args.padding_bp,
+                read_pairs=args.read_pairs,
+                output_json=args.output,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            print(f"magnetar: error: {exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        if args.output_json:
+            print(json.dumps(report.to_dict(), indent=2))
+        else:
+            print(report.render_markdown())
+        return 0 if report.ok else 1
 
     if args.command in ("finalize", "postprocess"):
         alleles_t = tuple(tok.strip() for tok in (args.mhc_alleles or "").split(",") if tok.strip())
