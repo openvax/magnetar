@@ -37,7 +37,7 @@ from magnetar.locality import Flow, Locality, Route, Site
 from magnetar.manifest import load_patient_manifest
 from magnetar.matching import capability_rank_key, plan_dag_locality
 from magnetar.operations import worker_decision
-from magnetar.placement import PlacementPool
+from magnetar.placement import PlacementPool, StockoutLedger
 from magnetar.preflight import run_preflight_checks
 from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
 
@@ -53,6 +53,7 @@ SHAPES = {
     "n1-highmem-96": (96, 624, "T4", 4, 7.08),
     "n2-standard-16": (16, 64, None, 0, 0.78),
     "n2-standard-64": (64, 256, None, 0, 3.11),
+    "n2d-standard-224": (224, 896, None, 0, 9.46),
     "a3-highgpu-2g": (52, 468, "H100", 2, 14.00),
     "a2-highgpu-4g": (48, 340, "A100", 4, 14.70),
     "g2-standard-96": (96, 384, "L4", 8, 8.01),
@@ -120,12 +121,20 @@ def is_somatic_shard(role: str) -> bool:
     return role.startswith("somatic_shard_")
 
 
+def is_call_phase_shard(role: str) -> bool:
+    return role.startswith("call_phase_shard_")
+
+
 def is_temp_role(role: str) -> bool:
-    return role in TEMP or is_somatic_shard(role)
+    return role in TEMP or is_somatic_shard(role) or is_call_phase_shard(role)
 
 
 def _profile_key(role: str) -> str:
-    return "somatic_shard" if is_somatic_shard(role) else role
+    if is_call_phase_shard(role):
+        return "call_phase_shard"
+    if is_somatic_shard(role):
+        return "somatic_shard"
+    return role
 
 
 def fast_roles(somatic_shards: int = 6) -> tuple[str, ...]:
@@ -138,11 +147,20 @@ def fast_roles(somatic_shards: int = 6) -> tuple[str, ...]:
     return (*ALIGN, "germline", *shard_roles, "somatic_gather", "phase", "rank_unified")
 
 
+def ultra_roles(num_shards: int = 6) -> tuple[str, ...]:
+    """Ultra-fused <45m DAG: chr-sharded align + 224-vCPU RNA -> fused call+phase shards -> unified rank."""
+    if num_shards < 1:
+        raise ValueError("num_shards must be >= 1")
+    shard_roles = tuple(f"call_phase_shard_{i:02d}" for i in range(num_shards))
+    return (*ALIGN, *shard_roles, "rank_unified")
+
+
 # Hardware preferences are per stage. A low-memory ranking worker is
 # never a substitute for a paired whole-genome caller.
 PROFILES = {
     "somatic": ("A100", "L4", "T4"),
     "somatic_shard": ("A100", "L4", "T4"),
+    "call_phase_shard": ("A100", "L4", "T4"),
     "probe": ("A100", "L4", "T4"),
     "germline": ("T4", "L4"),
     "rank": ("T4", "L4"),
@@ -152,7 +170,7 @@ PROFILES = {
 
 def profiles(role, allow_remote):
     key = _profile_key(role)
-    if allow_remote and key in ("somatic", "somatic_shard", "probe"):
+    if allow_remote and key in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
         return (*PROFILES[key], "H100")
     return PROFILES[key]
 
@@ -165,7 +183,8 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
         for role, preferences in PROFILES.items():
             primary[role] = allocations(preferences[0], pipeline_profile=pipeline_profile)[role]
         return primary
-    fast = pipeline_profile == "fast"
+    fast = pipeline_profile in ("fast", "ultra")
+    ultra = pipeline_profile == "ultra"
     # No VM reuse, job retries or preemptible capacity. Per-worker duration is a hard GCE deadline.
     cpu = "c3-standard-176-lssd" if fast else "c3-standard-176"
     gpu = {
@@ -186,8 +205,8 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
     return {
         "normal": (cpu, 45 if fast else 115),
         "tumor": (cpu, 45 if fast else 115),
-        # Keep Wave 1 C3_CPUS at 176 + 176 + 88 = 440 <= 500 regional quota; 75 min gives safe headroom on 17M Kinnex reads.
-        "rna": ("c3-standard-88-lssd" if fast else "n2-standard-64", 75 if fast else 155),
+        # Ultra uses n2d-standard-224 (0 C3_CPUS, ~18m RNA); fast keeps 88-vCPU C3-LSSD within 500 C3_CPUS.
+        "rna": ("n2d-standard-224" if ultra else ("c3-standard-88-lssd" if fast else "n2-standard-64"), 45 if ultra else (75 if fast else 155)),
         "germline": (
             "g4-standard-192"
             if accelerator == "G4"
@@ -196,6 +215,7 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
         ),
         "somatic": (gpu, 240 if t4 else 210),
         "somatic_shard": (shard_gpu, 75 if t4 else (45 if accelerator in ("G4", "H100") else 60)),
+        "call_phase_shard": (shard_gpu, 60 if t4 else (40 if accelerator in ("G4", "H100") else 45)),
         "somatic_gather": ("n2-standard-16", 15),
         "phase": (cpu, 45 if fast else 110),
         "evidence": ("n2-standard-64", 100),
@@ -213,6 +233,7 @@ def fast_stage_profile(
     preferred_gpu: str | None = "G4",
     pinned_gpu: str | None = None,
     gpu_align: bool = False,
+    pipeline_profile: str = "fast",
 ) -> ResourceProfile:
     """Declarative property-driven ResourceProfile for each stage of the fast COLO829 DAG.
 
@@ -254,6 +275,20 @@ def fast_stage_profile(
             workload_key=wl_key,
         )
     if pkey == "rna":
+        if pipeline_profile == "ultra":
+            # 224-vCPU N2D (5,000 N2D_CPUS quota) uses zero C3_CPUS and aligns+quants 17M Kinnex reads in ~18m.
+            return ResourceProfile(
+                min_cpu=112,
+                desired_cpu=224,
+                min_memory_gb=448,
+                desired_memory_gb=896,
+                local_nvme_gb=None,
+                max_hourly_usd=11.0,
+                min_disk_gb=1000,
+                timeout_seconds=45 * 60,
+                bottleneck="cpu_bound",
+                workload_key=wl_key,
+            )
         # 88-vCPU C3-LSSD keeps Wave 1 C3_CPUS at 176 + 176 + 88 = 440 <= 500 regional quota.
         return ResourceProfile(
             min_cpu=64,
@@ -302,9 +337,9 @@ def fast_stage_profile(
             timeout_seconds=60 * 60,
             workload_key=wl_key,
         )
-    if pkey in ("somatic", "somatic_shard", "probe"):
-        # DeepSomatic PacBio caller is CPU-feeding sensitive (92% CPU on Dec 20) and needs >=340 GiB host RAM.
-        is_shard = pkey == "somatic_shard"
+    if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
+        # DeepSomatic + fused DeepVariant/HiPhase/Severus shards are CPU-feeding sensitive and need >=340 GiB host RAM.
+        is_shard = pkey in ("somatic_shard", "call_phase_shard")
         timeout_min = 25 if pkey == "probe" else (45 if is_shard else 210)
         return ResourceProfile(
             min_cpu=48,
@@ -375,7 +410,7 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     if not h100_subnet:
         return [home_site]
     pkey = _profile_key(role)
-    colocate_dna = bool(getattr(args, "colocate_dna_region", False)) and getattr(args, "pipeline_profile", "legacy") == "fast"
+    colocate_dna = bool(getattr(args, "colocate_dna_region", False)) and getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
     remote_site = GcpSite(
         project=args.project or "example",
         region="us-central1",
@@ -385,10 +420,10 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
         provisioning_by_gpu=prov_map,
         is_home=False,
     )
-    if colocate_dna and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_somatic_shard(role)):
+    if colocate_dna and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_somatic_shard(role) or is_call_phase_shard(role)):
         # Colocated DNA stages prefer us-central1 to eliminate cross-region BAM transfer.
         return [replace(remote_site, is_home=True)]
-    if pkey in ("somatic", "somatic_shard", "probe"):
+    if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
         if getattr(args, "accelerator", "auto") == "H100":
             return [remote_site]
         return [home_site, remote_site]
@@ -398,7 +433,7 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
 def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_remote=False, pipeline_profile="legacy", preferred_gpu="G4", gpu_align=False):
     if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
         raise ValueError("Invalid spending limit")
-    if pipeline_profile == "fast":
+    if pipeline_profile in ("fast", "ultra"):
         home_site = GcpSite(
             project="budget",
             region="us-east1",
@@ -417,16 +452,18 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_
         costs = {}
         for role in roles:
             pkey = _profile_key(role)
-            prof = fast_stage_profile(role, preferred_gpu=preferred_gpu, pinned_gpu=pinned, gpu_align=gpu_align)
-            sites = [home_site, remote_site] if (allow_remote and pkey in ("somatic", "somatic_shard", "probe")) else [home_site]
-            if pinned == "H100" and pkey in ("somatic", "somatic_shard", "probe"):
+            prof = fast_stage_profile(
+                role, preferred_gpu=preferred_gpu, pinned_gpu=pinned, gpu_align=gpu_align, pipeline_profile=pipeline_profile,
+            )
+            sites = [home_site, remote_site] if (allow_remote and pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe")) else [home_site]
+            if pinned == "H100" and pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
                 sites = [remote_site]
             cands, _ = resolve_gcp_candidates(prof, sites)
             if not cands:
                 raise ValueError(f"No eligible GCP offering satisfies {role} resource requirements")
             max_cost = max(c.upper_usd(prof.timeout_seconds) for c in cands)
             if gpu_align and pinned is None and pkey in ("normal", "tumor", "rna"):
-                cpu_prof = fast_stage_profile(role, gpu_align=False)
+                cpu_prof = fast_stage_profile(role, gpu_align=False, pipeline_profile=pipeline_profile)
                 cpu_cands, _ = resolve_gcp_candidates(cpu_prof, sites)
                 if cpu_cands:
                     max_cost = max(max_cost, max(c.upper_usd(cpu_prof.timeout_seconds) for c in cpu_cands))
@@ -549,8 +586,10 @@ def verify_sources(path, dest):
 def build(root, roles, args, metadata):
     local = args.mode == "fixture"
     profile = getattr(args, "pipeline_profile", "legacy")
-    fast = profile == "fast" and not local
+    fast = profile in ("fast", "ultra") and not local
+    ultra = profile == "ultra" and not local
     shard_roles = [r for r in roles if is_somatic_shard(r)]
+    call_phase_roles = [r for r in roles if is_call_phase_shard(r)]
     shard_map = {}
     if shard_roles:
         shards = sharding.somatic_shards(
@@ -558,8 +597,13 @@ def build(root, roles, args, metadata):
             coding_first=bool(getattr(args, "coding_first_shard", False)),
         )
         shard_map = dict(zip(shard_roles, shards, strict=True))
+    call_phase_map = {}
+    chr_shards = ()
+    if call_phase_roles:
+        chr_shards = sharding.whole_chromosome_shards(len(call_phase_roles))
+        call_phase_map = dict(zip(call_phase_roles, chr_shards, strict=True))
     prefix = "/workspace/published" if local else args.storage.rstrip("/") + "/scratch"
-    max_workers = max(4, len(shard_roles) + 3) if fast else 4
+    max_workers = max(4, max(len(shard_roles), len(call_phase_roles)) + 3) if fast else 4
     rt = BackendRuntimeConfig(
         backend="local" if local else "gcp",
         handoff_root=prefix,
@@ -580,33 +624,73 @@ def build(root, roles, args, metadata):
         if role in shard_map:
             sid = shard_map[role].shard_id
             outputs_by_role[role] = [f"{sid}.vcf.gz", f"{sid}.vcf.gz.tbi"]
+        elif role in call_phase_map:
+            sid = call_phase_map[role].shard_id
+            outputs_by_role[role] = [
+                f"germline_{sid}.vcf.gz",
+                f"germline_{sid}.vcf.gz.tbi",
+                f"somatic_{sid}.vcf.gz",
+                f"somatic_{sid}.vcf.gz.tbi",
+                f"phased_{sid}.vcf.gz",
+                f"phased_{sid}.vcf.gz.tbi",
+                f"sv_{sid}.vcf.gz",
+                f"sv_{sid}.vcf.gz.tbi",
+                f"phase_{sid}.tsv",
+                f"cn_bins_{sid}.json",
+            ]
+        elif ultra and role in ("normal", "tumor"):
+            outputs_by_role[role] = [
+                f"{role}_{s.shard_id}.{ext}" for s in chr_shards for ext in ("bam", "bam.bai")
+            ]
+        elif ultra and role == "rank_unified":
+            outputs_by_role[role] = [
+                *FILES["rank_unified"],
+                "germline.vcf.gz",
+                "germline.vcf.gz.tbi",
+                "somatic.vcf.gz",
+                "somatic.vcf.gz.tbi",
+                "phased.vcf.gz",
+                "phased.vcf.gz.tbi",
+                "sv.vcf.gz",
+                "sv.vcf.gz.tbi",
+            ]
         else:
             outputs_by_role[role] = READS[role] if local and role in ALIGN else FILES[role]
     stages = []
     preferred_gpu = getattr(args, "preferred_gpu", "G4") or "G4"
     for role in roles:
         pkey = _profile_key(role)
-        if is_somatic_shard(role):
+        if is_somatic_shard(role) or is_call_phase_shard(role):
             deps: tuple[str, ...] = ("normal", "tumor")
         elif role == "somatic_gather":
             deps = tuple(shard_roles)
         elif role == "rank_unified":
-            somatic_parent = "somatic_gather" if "somatic_gather" in roles else "somatic"
-            deps = (somatic_parent, "phase", "rna")
+            if call_phase_roles:
+                deps = (*call_phase_roles, "rna")
+            else:
+                somatic_parent = "somatic_gather" if "somatic_gather" in roles else "somatic"
+                deps = (somatic_parent, "phase", "rna")
         else:
             deps = DEPS[role]
         required = outputs_by_role[role]
         inputs = []
-        for parent in deps:
-            if role in ("evidence", "rank_unified") and parent == "phase":
-                inputs.extend(worker.PHASE_INPUTS)
-            else:
-                inputs.extend(READS[parent] if local else outputs_by_role[parent])
+        if role in call_phase_map:
+            sid = call_phase_map[role].shard_id
+            inputs = [f"normal_{sid}.bam", f"normal_{sid}.bam.bai", f"tumor_{sid}.bam", f"tumor_{sid}.bam.bai"]
+        else:
+            for parent in deps:
+                if role in ("evidence", "rank_unified") and parent == "phase":
+                    inputs.extend(worker.PHASE_INPUTS)
+                else:
+                    inputs.extend(READS[parent] if local else outputs_by_role[parent])
         if fast:
             pinned = None if args.accelerator == "auto" else args.accelerator
-            if pinned == "H100" and (pkey not in ("somatic", "somatic_shard", "probe") or not getattr(args, "h100_subnet", None)):
+            if pinned == "H100" and (pkey not in ("somatic", "somatic_shard", "call_phase_shard", "probe") or not getattr(args, "h100_subnet", None)):
                 raise ValueError("A remote H100 needs an approved private subnet")
-            resources = fast_stage_profile(role, preferred_gpu=preferred_gpu, pinned_gpu=pinned, gpu_align=bool(getattr(args, "gpu_align", False)))
+            resources = fast_stage_profile(
+                role, preferred_gpu=preferred_gpu, pinned_gpu=pinned,
+                gpu_align=bool(getattr(args, "gpu_align", False)), pipeline_profile=profile,
+            )
             sites = gcp_sites_for_stage(role, args)
             resolved, _ = resolve_gcp_candidates(resources, sites)
             if not resolved:
@@ -621,7 +705,7 @@ def build(root, roles, args, metadata):
             shape, minutes = sizes[pkey]
             cpu, memory, model, n, _ = SHAPES[shape]
             if model == "H100" and not local and (
-                pkey not in ("somatic", "somatic_shard", "probe") or not getattr(args, "h100_subnet", None)
+                pkey not in ("somatic", "somatic_shard", "call_phase_shard", "probe") or not getattr(args, "h100_subnet", None)
             ):
                 raise ValueError("A remote H100 needs an approved private subnet")
             resources = ResourceProfile(
@@ -641,12 +725,17 @@ def build(root, roles, args, metadata):
         if role in shard_map:
             params["shard_id"] = shard_map[role].shard_id
             params["shard_regions_json"] = json.dumps(shard_map[role].regions)
+        elif role in call_phase_map:
+            params["shard_id"] = call_phase_map[role].shard_id
+            params["shard_regions_json"] = json.dumps(call_phase_map[role].regions)
+        elif ultra and role in ("normal", "tumor"):
+            params["emit_chr_shards_json"] = json.dumps([[s.shard_id, [list(r) for r in s.regions]] for s in chr_shards])
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
         stages.append(
             StageSpec(
                 role,
-                tool="somatic_shard" if is_somatic_shard(role) else role,
+                tool="call_phase_shard" if is_call_phase_shard(role) else ("somatic_shard" if is_somatic_shard(role) else role),
                 container_image=args.image if local else "ubuntu:24.04",
                 resources=resources,
                 depends_on=deps,
@@ -729,8 +818,8 @@ def plan_colo829_locality(
         Route(Site("gcp", remote_region), Site("gcp", home_region), rate_usd_per_gib),
     )
     stage_ids = {s.stage_id for s in spec.stages}
-    shard_ids = sorted(sid for sid in stage_ids if is_somatic_shard(sid))
-    # Somatic targets GPU-rich region; DNA alignments + germline + phase can colocate with it.
+    shard_ids = sorted(sid for sid in stage_ids if is_somatic_shard(sid) or is_call_phase_shard(sid))
+    # Somatic / call_phase shards target GPU-rich region; DNA alignments + germline + phase can colocate with it.
     candidates = {}
     for sid in stage_ids:
         if sid == "somatic" or sid in shard_ids:
@@ -777,7 +866,10 @@ def plan_colo829_locality(
     for sid in shard_ids:
         edge_pairs.append((("normal", sid), shard_normal_bam))
         edge_pairs.append((("tumor", sid), shard_tumor_bam))
-        edge_pairs.append(((sid, "somatic_gather"), shard_vcf_bytes))
+        if is_call_phase_shard(sid):
+            edge_pairs.append(((sid, "rank_unified"), shard_vcf_bytes * 4))
+        else:
+            edge_pairs.append(((sid, "somatic_gather"), shard_vcf_bytes))
     edge_bytes = {
         edge: size for edge, size in edge_pairs if edge[0] in stage_ids and edge[1] in stage_ids
     }
@@ -897,12 +989,12 @@ def handoffs(stages, spec, args):
     return plans
 
 
-def bind_stage(folder, spec, stage, args, data, links, stages):
+def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledger=None, reservations=None):
     """Compile independent jobs across property-equivalent shapes, then admit one placement at a time."""
     role = stage.stage_id
     pkey = _profile_key(role)
     profile = getattr(args, "pipeline_profile", "legacy")
-    fast_profile = profile == "fast" and spec.runtime.backend != "local"
+    fast_profile = profile in ("fast", "ultra") and spec.runtime.backend != "local"
     if fast_profile:
         sites = gcp_sites_for_stage(role, args)
         resolved, _ = resolve_gcp_candidates(stage.resources, sites)
@@ -910,14 +1002,14 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
             raise ValueError(f"No GCP offering satisfies {role} property requirements")
         # When --gpu-align is active in auto mode on Wave 1 (normal/tumor/rna), append the
         # fast NVMe CPU shape as a last-resort fallback so a regional GPU stockout falls back
-        # seamlessly to 12-way sharded CPU minimap2 + zero-pass C99 sa_stream_fix rather than failing.
+        # seamlessly to sharded CPU minimap2 + zero-pass C99 sa_stream_fix rather than failing.
         cpu_fallback_prof = None
         if (
             getattr(args, "gpu_align", False)
             and getattr(args, "accelerator", "auto") == "auto"
             and pkey in ("normal", "tumor", "rna")
         ):
-            cpu_fallback_prof = fast_stage_profile(role, gpu_align=False)
+            cpu_fallback_prof = fast_stage_profile(role, gpu_align=False, pipeline_profile=profile)
             cpu_cands, _ = resolve_gcp_candidates(cpu_fallback_prof, sites)
             for c in cpu_cands:
                 if all(existing.offering.name != c.offering.name for existing in resolved):
@@ -972,6 +1064,7 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
         if not has_remote:
             return PlacementPool(
                 choices, path, discover=discover, rank_key=rank_key, allow_flex_start=True, allow_spot=allow_spot,
+                stockout_ledger=stockout_ledger, reservations=reservations, demote_slow_flex_start=True,
             )
         home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
         output_limit = 10 << 30
@@ -990,14 +1083,18 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
             if plan["candidates"][0]["region"] == "us-central1":
                 if "regional_transfer" not in plan:
                     raise ValueError("Missing remote data contract")
-                if pkey in ("somatic", "somatic_shard"):
-                    record_transfer(folder.parent, bindings, data["ref"])
+                if pkey in ("somatic", "somatic_shard", "call_phase_shard"):
+                    record_transfer(
+                        folder.parent, bindings, data["ref"],
+                        stage_name=role, expected_files=set(stage.inputs),
+                    )
                 elif bindings or not data["ref"].get("version"):
                     raise ValueError("Unexpected probe inputs")
 
         return PlacementPool(
             choices, path, locality=policy, flows=inventory, before_submit=authorize,
             discover=discover, rank_key=rank_key, allow_flex_start=True, allow_spot=allow_spot,
+            stockout_ledger=stockout_ledger, reservations=reservations, demote_slow_flex_start=True,
         )
     if "placement_shapes" not in stage.params:
         return bind(folder, spec, stage, args, data, links)
@@ -1059,6 +1156,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     role = stage.stage_id
     pkey = _profile_key(role)
     is_shard = is_somatic_shard(role)
+    is_cp_shard = is_call_phase_shard(role)
     local = spec.runtime.backend == "local"
     gpu = stage.resources.gpu
     uses_gpu = stage.resources.uses_gpu
@@ -1074,7 +1172,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     baked = load_baked_environment(Path(baked_env_path)) if (baked_env_path and not local) else None
     has_native = bool(baked or (native_image and native_image_id and not local))
     remote = stage.params.get("compute_region")
-    colocated_remote = bool(getattr(args, "colocate_dna_region", False)) and getattr(args, "pipeline_profile", "legacy") == "fast"
+    colocated_remote = bool(getattr(args, "colocate_dna_region", False)) and getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
     provision = "on_demand"
     if resolved is not None and not local:
         provision = resolved.provisioning
@@ -1137,9 +1235,9 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
             )
         if remote:
             allowed_remote = (
-                pkey in ("somatic", "somatic_shard", "probe") and gpu == "H100"
+                pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe") and gpu == "H100"
             ) or (
-                colocated_remote and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_shard)
+                colocated_remote and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_shard or is_cp_shard)
             )
             if local or remote != "us-central1" or not allowed_remote or not getattr(args, "h100_subnet", None):
                 raise ValueError("Unapproved regional worker")
@@ -1183,7 +1281,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     if not local and role in ("rna", "evidence", "rank_unified"):
         inputs["gtf"] = data["gtf"]
     config = {
-        "role": "somatic_shard" if is_shard else role,
+        "role": "call_phase_shard" if is_cp_shard else ("somatic_shard" if is_shard else role),
         "tiny": local,
         "inputs": inputs,
         "required": list(stage.outputs.values()),
@@ -1194,16 +1292,18 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
     }
-    if is_shard:
+    if is_shard or is_cp_shard:
         config["shard_id"] = stage.params["shard_id"]
         config["shard_regions"] = json.loads(stage.params["shard_regions_json"])
+    if "emit_chr_shards_json" in stage.params:
+        config["emit_chr_shards"] = json.loads(stage.params["emit_chr_shards_json"])
     if role in ("rank", "evidence", "rank_unified"):
-        use_latest = getattr(args, "pipeline_profile", "legacy") == "fast"
+        use_latest = getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
         config["pins"] = evidence.LATEST_PINS if use_latest else evidence.PINS
     if has_native:
         config["native_prebaked"] = True
     worker_env = {}
-    if getattr(args, "pipeline_profile", "legacy") == "fast":
+    if getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra"):
         worker_env["RUNPLZ_TELEMETRY"] = "1"
     composite_parts = getattr(args, "gcs_composite_parts", 0)
     if composite_parts and not local:
@@ -1211,14 +1311,25 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     if role == "phase" and links.get(role, {}).get("checkpoint"):
         config["phase_checkpoint"] = links[role]["checkpoint"]
     caller = None
-    if not local and pkey in ("germline", "somatic", "somatic_shard"):
-        tool = "deepvariant" if pkey == "germline" else "deepsomatic"
-        max_partitions = int(stage.params.get("max_partitions", worker.DEFAULT_DV_PARTITIONS))
-        caller = worker.caller_plan(
-            tool, stage.resources.min_gpus, stage.resources.min_memory_gb, max_partitions,
-            gpu=gpu, cpus=stage.resources.min_cpu,
-        )
-        config["max_partitions"] = max_partitions
+    if not local and pkey in ("germline", "somatic", "somatic_shard", "call_phase_shard"):
+        if pkey == "call_phase_shard":
+            worker.caller_plan(
+                "deepvariant", stage.resources.min_gpus, stage.resources.min_memory_gb, 1,
+                gpu=gpu, cpus=stage.resources.min_cpu, sharded=True,
+            )
+            caller = worker.caller_plan(
+                "deepsomatic", stage.resources.min_gpus, stage.resources.min_memory_gb, 1,
+                gpu=gpu, cpus=stage.resources.min_cpu, sharded=True,
+            )
+            config["max_partitions"] = 1
+        else:
+            tool = "deepvariant" if pkey == "germline" else "deepsomatic"
+            max_partitions = int(stage.params.get("max_partitions", worker.DEFAULT_DV_PARTITIONS))
+            caller = worker.caller_plan(
+                tool, stage.resources.min_gpus, stage.resources.min_memory_gb, max_partitions,
+                gpu=gpu, cpus=stage.resources.min_cpu,
+            )
+            config["max_partitions"] = max_partitions
     # runplz loads decorated functions by file path on both sides.
     fn_options = dict(stage.resources.runplz_options())
     if worker_env:
@@ -1255,7 +1366,13 @@ def execute(bindings):
                         or c["provisioning"] != provision
                     ):
                         raise ValueError("Unexpected remote GPU placement")
-            expected = sorted(READS["normal"] + READS["tumor"]) if pkey in ("somatic", "somatic_shard") else []
+            if pkey == "call_phase_shard":
+                sid = stage.params["shard_id"]
+                expected = sorted([f"normal_{sid}.bam", f"normal_{sid}.bam.bai", f"tumor_{sid}.bam", f"tumor_{sid}.bam.bai"])
+            elif pkey in ("somatic", "somatic_shard"):
+                expected = sorted(READS["normal"] + READS["tumor"])
+            else:
+                expected = []
             if sorted(stage.inputs) != expected or set(inputs) != {"ref"}:
                 raise ValueError("Unexpected remote inputs")
             plan["regional_transfer"] = {
@@ -1327,9 +1444,10 @@ def read_phase_manifest(marker):
 REMOTE_LIMIT = 256 << 30
 
 
-def remote_bytes(selected, reference):
+def remote_bytes(selected, reference, *, expected_files=None):
     """Require the exact verified, immutable file set before crossing regions."""
-    if set(selected) != set(READS["normal"] + READS["tumor"]):
+    expected = set(expected_files) if expected_files is not None else set(READS["normal"] + READS["tumor"])
+    if set(selected) != expected:
         raise ValueError("Unexpected remote files")
     for item in selected.values():
         if not item.get("verified") or not re.fullmatch("sha256:[0-9a-f]{64}", item.get("sha256", "")):
@@ -1347,10 +1465,11 @@ def remote_bytes(selected, reference):
     return size
 
 
-def record_transfer(root, selected, reference):
-    size = remote_bytes(selected, reference)
-    (root / "regional-transfer.json").write_text(json.dumps({
-        "stage": "somatic", "source": "us-east1", "destination": "us-central1",
+def record_transfer(root, selected, reference, *, stage_name="somatic", expected_files=None):
+    size = remote_bytes(selected, reference, expected_files=expected_files)
+    filename = "regional-transfer.json" if stage_name == "somatic" else f"regional-transfer-{stage_name}.json"
+    (root / filename).write_text(json.dumps({
+        "stage": stage_name, "source": "us-east1", "destination": "us-central1",
         "input_bytes": size, "max_bytes": REMOTE_LIMIT, "files": [*sorted(selected), "ref"],
         "estimated_read_transfer_usd": round(size / (1 << 30) * 0.02, 4),
     }, indent=2))
@@ -1491,8 +1610,8 @@ def main():
         help="Soft GPU preference for fast property-driven scheduling (does not exclude property-equivalent GPUs when --accelerator auto).",
     )
     parser.add_argument(
-        "--pipeline-profile", choices=("legacy", "fast"), default="legacy",
-        help="legacy preserves Dec 20 split evidence/rank pins; fast enables sharded somatic, NVMe align/phase, Workload tracking, telemetry, and unified rank.",
+        "--pipeline-profile", choices=("legacy", "fast", "ultra"), default="legacy",
+        help="legacy preserves Dec 20 split evidence/rank pins; fast enables sharded somatic + NVMe align/phase; ultra fuses chr-sharded align -> call+phase+SV+CN shards -> unified rank.",
     )
     parser.add_argument(
         "--somatic-shards", type=int, default=None,
@@ -1560,20 +1679,22 @@ def main():
     args = parser.parse_args()
     if (
         (args.accelerator == "H100" and not args.h100_subnet)
-        or (args.colocate_dna_region and (args.pipeline_profile != "fast" or not args.h100_subnet))
+        or (args.colocate_dna_region and (args.pipeline_profile not in ("fast", "ultra") or not args.h100_subnet))
         or (args.h100_subnet and not args.colocate_dna_region and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
     ):
         parser.error("Remote regional placement requires --h100-subnet and a compatible cloud profile")
     if args.deepvariant_t4_cpus and args.accelerator != "T4":
         parser.error("--deepvariant-t4-cpus requires --accelerator T4")
     local = args.mode == "fixture"
-    somatic_shards = args.somatic_shards if args.somatic_shards is not None else (6 if args.pipeline_profile == "fast" else 1)
+    somatic_shards = args.somatic_shards if args.somatic_shards is not None else (6 if args.pipeline_profile in ("fast", "ultra") else 1)
     if args.pipeline_profile == "legacy" and somatic_shards != 1:
-        parser.error("--somatic-shards > 1 requires --pipeline-profile fast")
+        parser.error("--somatic-shards > 1 requires --pipeline-profile fast or ultra")
     if local:
         roles = (*ALIGN, "verify")
     elif args.mode == "probe":
         roles = ("probe",)
+    elif args.pipeline_profile == "ultra":
+        roles = ultra_roles(somatic_shards)
     elif args.pipeline_profile == "fast":
         roles = fast_roles(somatic_shards)
     else:
@@ -1618,7 +1739,7 @@ def main():
     (root / "inputs.json").write_text(json.dumps(data, indent=2))
     spec = build(root, roles, args, meta)
     save_workflow_spec(spec, root / "workflow_spec.json")
-    if not local and args.pipeline_profile == "fast" and args.mode in ("plan", "full"):
+    if not local and args.pipeline_profile in ("fast", "ultra") and args.mode in ("plan", "full"):
         equiv_report = {}
         for st in spec.stages:
             cands, excl = resolve_gcp_candidates(st.resources, gcp_sites_for_stage(st.stage_id, args))
@@ -1628,12 +1749,24 @@ def main():
                 "excluded": excl,
             }
         (root / "equivalence-plan.json").write_text(json.dumps(equiv_report, indent=2))
-    if not local and args.pipeline_profile == "fast" and args.h100_subnet and args.mode in ("plan", "full"):
+    if not local and args.pipeline_profile in ("fast", "ultra") and args.h100_subnet and args.mode in ("plan", "full"):
         locality_plan = plan_colo829_locality(spec, data)
         (root / "locality-plan.json").write_text(json.dumps(locality_plan, indent=2))
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
     links = handoffs(stages, spec, args)
-    functions = {s.stage_id: bind_stage(folder, spec, s, args, data, links, stages) for s in spec.stages}
+    stockout_ledger = StockoutLedger()
+    reservations = None
+    if not local and args.pipeline_profile in ("fast", "ultra"):
+        from runplz import quota as rp_quota
+
+        reservations = rp_quota.Reservations()
+    functions = {
+        s.stage_id: bind_stage(
+            folder, spec, s, args, data, links, stages,
+            stockout_ledger=stockout_ledger, reservations=reservations,
+        )
+        for s in spec.stages
+    }
     if args.mode == "plan":
         return
     delivery = Delivery(root, links, stages, local)

@@ -324,7 +324,13 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                 and not stages[key].get("retries") and retry and retry(exc)
             ):
                 return relocate
+            release_res = getattr(functions[key], "release_reservation", None)
+            if callable(release_res):
+                release_res()
             raise
+        release_res = getattr(functions[key], "release_reservation", None)
+        if callable(release_res):
+            release_res()
         if quota is not None and token is not None:
             quota.release(token)
         if handoff:

@@ -1260,6 +1260,7 @@ def extract_depth_bins_from_idxstats_and_vcf(
     bin_size_bp: int = 1_000_000,
     genome_build: str = "GRCh38",
     max_het_snps_per_chrom: int = 2000,
+    chroms: Sequence[str] | None = None,
 ) -> list[DepthBin]:
     """Build genome-wide depth + minor-BAF bins in seconds via samtools idxstats + pysam/bcftools."""
     def _idxstats(bam_p: Path) -> dict[str, tuple[int, int]]:
@@ -1281,7 +1282,11 @@ def extract_depth_bins_from_idxstats_and_vcf(
         if any(k.startswith("chr") for k in t_idx)
         else [str(i) for i in range(1, 23)]
     )
-    valid_chroms = [c for c in primary if c in t_idx and c in n_idx and t_idx[c][0] > 0]
+    allowed = set(chroms) if chroms is not None else None
+    valid_chroms = [
+        c for c in primary
+        if c in t_idx and c in n_idx and t_idx[c][0] > 0 and (allowed is None or c in allowed)
+    ]
 
     # Collect binned tumor/normal counts and germline het-SNP BAFs via pysam when available.
     try:

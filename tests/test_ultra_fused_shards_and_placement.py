@@ -1,0 +1,383 @@
+"""Tests for ultra fused whole-chromosome shards, StockoutLedger, Reservations, and forecast-aware placement."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from runplz import CapacityExhausted, quota
+
+from examples.colo829 import benchmark, launch_remote, sharding, worker
+from magnetar.cloud import GcpSite, resolve_gcp_candidates
+from magnetar.handoff import plan_handoff
+from magnetar.placement import PlacementPool, StockoutLedger, _only_unreported_cloud_quota_metrics
+from magnetar.tumor_profiler import DepthBin, extract_depth_bins_from_idxstats_and_vcf
+
+
+def _fake_plan(
+    *,
+    machine: str,
+    region: str = "us-east1",
+    zones: tuple[str, ...] = ("us-east1-b", "us-east1-d"),
+    gpu: str | None = "G4",
+    gpu_count: int = 2,
+    vcpus: int = 96,
+    memory_gb: int = 360,
+    provisioning: str = "flex_start",
+    boot_type: str = "hyperdisk-balanced",
+) -> dict:
+    return {
+        "ok": True,
+        "worker": {
+            "detached": False,
+            "on_finish": "delete",
+            "reuse": False,
+            "lifetime": {
+                "termination_action": "DELETE",
+                "worker_lifetime_seconds": 2700,
+                "survives_launcher_loss": True,
+            },
+        },
+        "candidates": [
+            {
+                "provider": "gcp",
+                "project": "demo-proj",
+                "region": region,
+                "zone": z,
+                "machine": machine,
+                "gpu": gpu,
+                "gpu_count": gpu_count,
+                "gpu_bundled": True,
+                "vcpus": vcpus,
+                "memory_gb": memory_gb,
+                "boot_type": boot_type,
+                "boot_gb": 1000,
+                "local_ssd_gb": 0,
+                "provisioning": provisioning,
+                "worker_lifetime_seconds": 2700,
+            }
+            for z in zones
+        ],
+    }
+
+
+class _DummyFn:
+    def __init__(self, label: str, *, fail_stockout: bool = False):
+        self.label = label
+        self.fail_stockout = fail_stockout
+        self.spawn_calls = 0
+        self.app = SimpleNamespace(gcp_config=SimpleNamespace(zone="us-east1-b", fallback_zones=("us-east1-d",)))
+
+    def spawn(self, *args, retries=0):
+        self.spawn_calls += 1
+        if self.fail_stockout:
+            raise CapacityExhausted("stocked out", attempts=1, waited_seconds=0)
+        return f"future:{self.label}"
+
+
+def test_cloud_quotas_v2_only_metrics_unblock_g4_and_h100():
+    snapshot = {"regional_quotas": {"CPUS": {"limit": 5000, "usage": 0}}}
+    for metric in ("PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS", "PREEMPTIBLE_NVIDIA_H100_GPUS", "NVIDIA_H200_GPUS"):
+        assessment = {
+            "status": "unknown",
+            "checks": [
+                {"metric": "CPUS", "headroom": 5000, "requested": 52},
+                {"metric": metric, "headroom": None, "requested": 2},
+            ],
+        }
+        assert _only_unreported_cloud_quota_metrics(assessment, snapshot) == [metric]
+
+    # Genuine quota exhaustion on a known metric must still block.
+    exhausted = {
+        "status": "unknown",
+        "checks": [
+            {"metric": "CPUS", "headroom": 16, "requested": 52},
+            {"metric": "PREEMPTIBLE_NVIDIA_H100_GPUS", "headroom": None, "requested": 2},
+        ],
+    }
+    assert _only_unreported_cloud_quota_metrics(exhausted, snapshot) == []
+
+
+def test_stockout_ledger_defers_across_sibling_pools_and_preserves_last_resort(tmp_path: Path, monkeypatch):
+    ledger = StockoutLedger(ttl_seconds=600.0)
+    plan_a = _fake_plan(machine="a2-highgpu-4g", gpu="A100", gpu_count=4, vcpus=48, memory_gb=340, provisioning="on_demand", boot_type="pd-ssd")
+    plan_b = _fake_plan(machine="g2-standard-96", gpu="L4", gpu_count=8, vcpus=96, memory_gb=384, provisioning="on_demand", boot_type="pd-ssd")
+
+    fake_snap = {"regional_quotas": {"CPUS": {"limit": 5000, "usage": 0}, "NVIDIA_A100_GPUS": {"limit": 16, "usage": 0}, "NVIDIA_L4_GPUS": {"limit": 32, "usage": 0}}}
+    monkeypatch.setattr(quota, "snapshot", lambda cand, **kw: fake_snap)
+    monkeypatch.setattr(quota, "assess", lambda cand, snap, **kw: {"status": "fits", "checks": []})
+
+    fn_a1 = _DummyFn("a1", fail_stockout=True)
+    fn_b1 = _DummyFn("b1", fail_stockout=False)
+    pool1 = PlacementPool([(fn_a1, plan_a), (fn_b1, plan_b)], tmp_path / "p1.jsonl", stockout_ledger=ledger)
+    with pytest.raises(CapacityExhausted) as exc:
+        pool1.spawn()
+    assert pool1.retry_placement(exc.value) is True
+    assert ledger.is_stocked_out(plan_a["candidates"][0]) is True
+    assert pool1.spawn() == "future:b1"
+
+    # Sibling pool2 immediately skips A100 (in StockoutLedger) and picks L4 on first try!
+    fn_a2 = _DummyFn("a2", fail_stockout=False)
+    fn_b2 = _DummyFn("b2", fail_stockout=True)
+    pool2 = PlacementPool([(fn_a2, plan_a), (fn_b2, plan_b)], tmp_path / "p2.jsonl", stockout_ledger=ledger)
+    with pytest.raises(CapacityExhausted) as exc2:
+        pool2.spawn()
+    assert fn_b2.spawn_calls == 1
+    assert fn_a2.spawn_calls == 0
+    # Deferred A100 was preserved in self.remaining, so retry_placement still tries it as last resort!
+    assert pool2.retry_placement(exc2.value) is True
+    assert pool2.spawn() == "future:a2"
+    assert fn_a2.spawn_calls == 1
+
+
+def test_demote_slow_flex_start_skips_dry_pool_and_marks_ledger(tmp_path: Path, monkeypatch):
+    ledger = StockoutLedger(ttl_seconds=600.0)
+    plan_slow = _fake_plan(machine="g4-standard-96", region="us-east1", provisioning="flex_start")
+    plan_fast = _fake_plan(machine="g2-standard-96", region="us-east1", gpu="L4", gpu_count=8, provisioning="on_demand", boot_type="pd-ssd")
+
+    fake_snap = {"regional_quotas": {"CPUS": {"limit": 5000, "usage": 0}}}
+    monkeypatch.setattr(quota, "snapshot", lambda cand, **kw: fake_snap)
+    monkeypatch.setattr(quota, "assess", lambda cand, snap, **kw: {"status": "fits", "checks": []})
+
+    def _fake_arrange(self, fn, plan, args):
+        out = dict(plan)
+        if plan["candidates"][0]["provisioning"] == "flex_start":
+            out["_flex_start_slow"] = True
+        return out
+
+    monkeypatch.setattr(PlacementPool, "arrange", _fake_arrange)
+
+    fn_slow = _DummyFn("g4_slow")
+    fn_fast = _DummyFn("l4_fast")
+    pool = PlacementPool(
+        [(fn_slow, plan_slow), (fn_fast, plan_fast)],
+        tmp_path / "demote.jsonl",
+        discover=True,
+        stockout_ledger=ledger,
+        demote_slow_flex_start=True,
+    )
+    assert pool.spawn() == "future:l4_fast"
+    assert fn_slow.spawn_calls == 0
+    assert fn_fast.spawn_calls == 1
+    assert ledger.is_stocked_out(plan_slow["candidates"][0]) is True
+
+
+def test_shared_reservations_prevent_gpu_family_oversubscription(tmp_path: Path, monkeypatch):
+    reservations = quota.Reservations()
+    plan_a100 = _fake_plan(machine="a2-highgpu-4g", gpu="A100", gpu_count=4, vcpus=48, memory_gb=340, provisioning="on_demand", boot_type="pd-ssd")
+    plan_l4 = _fake_plan(machine="g2-standard-96", gpu="L4", gpu_count=8, vcpus=96, memory_gb=384, provisioning="on_demand", boot_type="pd-ssd")
+
+    # Simulate 4 A100s and 16 L4s available in region.
+    def _fake_assess(cand, data, *, pending=(), max_age=300):
+        pending_a100 = sum(c["gpu_count"] for c in pending if c.get("gpu") == "A100")
+        pending_l4 = sum(c["gpu_count"] for c in pending if c.get("gpu") == "L4")
+        if cand["gpu"] == "A100":
+            fits = pending_a100 + cand["gpu_count"] <= 4
+            return {"status": "fits" if fits else "exhausted", "checks": []}
+        fits = pending_l4 + cand["gpu_count"] <= 16
+        return {"status": "fits" if fits else "exhausted", "checks": []}
+
+    monkeypatch.setattr(quota, "snapshot", lambda cand, **kw: {"regional_quotas": {"CPUS": {"limit": 5000, "usage": 0}}})
+    monkeypatch.setattr(quota, "assess", _fake_assess)
+
+    p1 = PlacementPool([(_DummyFn("a1"), plan_a100), (_DummyFn("l1"), plan_l4)], tmp_path / "r1.jsonl", reservations=reservations)
+    p2 = PlacementPool([(_DummyFn("a2"), plan_a100), (_DummyFn("l2"), plan_l4)], tmp_path / "r2.jsonl", reservations=reservations)
+
+    # First shard takes the 4 A100s; second shard sees 0 A100 left and falls back to L4 cleanly.
+    assert p1.spawn() == "future:a1"
+    assert p2.spawn() == "future:l2"
+    assert len(reservations.pending()) == 2
+
+    # Releasing p1 frees the 4 A100s again.
+    p1.release_reservation()
+    p3 = PlacementPool([(_DummyFn("a3"), plan_a100), (_DummyFn("l3"), plan_l4)], tmp_path / "r3.jsonl", reservations=reservations)
+    assert p3.spawn() == "future:a3"
+
+
+def test_whole_chromosome_shards_complete_disjoint_and_unsplit():
+    shards = sharding.whole_chromosome_shards(6)
+    assert len(shards) == 6
+    seen_chroms: list[str] = []
+    for s in shards:
+        assert s.regions
+        for chrom, start, end in s.regions:
+            assert start == 0
+            assert end == sharding.GRCH38_CONTIG_LENGTHS[chrom]
+            seen_chroms.append(chrom)
+    assert len(seen_chroms) == len(sharding.GRCH38_CONTIG_LENGTHS) == 24
+    assert set(seen_chroms) == set(sharding.GRCH38_CONTIG_LENGTHS)
+
+
+def test_sharded_deepvariant_and_deepsomatic_pbrun_and_caller_plan():
+    for gpu, n, cpus, ram in (
+        ("G4", 2, 96, 360),
+        ("H100", 2, 52, 468),
+        ("A100", 4, 48, 340),
+        ("L4", 8, 96, 384),
+        ("T4", 4, 64, 416),
+    ):
+        dv_plan = worker.caller_plan("deepvariant", n, ram, 1, gpu=gpu, cpus=cpus, sharded=True)
+        assert dv_plan["partitions"] == 1
+        assert dv_plan["sharded"] is True
+        dv_cmd = worker.pbrun(
+            "deepvariant", n, host_gib=ram, max_partitions=1, gpu=gpu, cpus=cpus,
+            interval_chroms=["chr1", "chr22"], sharded=True,
+        )
+        assert "--run-partition" not in dv_cmd
+        assert dv_cmd[-4:] == ["-L", "chr1", "-L", "chr22"]
+        ds_cmd = worker.pbrun(
+            "deepsomatic", n, host_gib=ram, max_partitions=1, gpu=gpu, cpus=cpus,
+            interval_chroms=["chr1", "chr22"], sharded=True,
+        )
+        assert ds_cmd[-4:] == ["-L", "chr1", "-L", "chr22"]
+
+
+def test_ultra_profile_build_budget_rna_224_and_1to1_shard_handoffs(tmp_path: Path):
+    roles = benchmark.ultra_roles(6)
+    assert roles == (
+        "normal", "tumor", "rna",
+        "call_phase_shard_00", "call_phase_shard_01", "call_phase_shard_02",
+        "call_phase_shard_03", "call_phase_shard_04", "call_phase_shard_05",
+        "rank_unified",
+    )
+    cap = benchmark.budget(
+        roles, "auto", 0.0, 200.0, allow_remote=True, pipeline_profile="ultra", preferred_gpu="G4",
+    )
+    assert cap["planned_upper_usd"] < 150.0
+
+    # Verify RNA resolves to n2d-standard-224 (224 vCPUs, 0 C3_CPUS).
+    rna_prof = benchmark.fast_stage_profile("rna", pipeline_profile="ultra")
+    home_site = GcpSite(project="p", region="us-east1", zones=("us-east1-b", "us-east1-c", "us-east1-d"), subnet="s")
+    rna_cands, _ = resolve_gcp_candidates(rna_prof, [home_site])
+    assert rna_cands[0].offering.name == "n2d-standard-224"
+
+    args = SimpleNamespace(
+        mode="plan",
+        pipeline_profile="ultra",
+        accelerator="auto",
+        preferred_gpu="G4",
+        project="demo-proj",
+        zone="us-east1-b",
+        subnet="priv-sub",
+        storage="gs://demo-bucket/prefix",
+        h100_subnet="central-sub",
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+        colocate_dna_region=False,
+        gpu_align=False,
+        internal_ssh=True,
+        image="ubuntu:24.04",
+    )
+    spec = benchmark.build(tmp_path, roles, args, {"run_id": "ultra-test-01"})
+    stage_map = {s.stage_id: s for s in spec.stages}
+    assert len(stage_map["normal"].outputs) == 12
+    assert len(stage_map["tumor"].outputs) == 12
+    assert "emit_chr_shards_json" in stage_map["normal"].params
+
+    # Exact 1-to-1 shard input wiring via plan_handoff (each shard pulls ONLY its own 4 BAM/BAI files).
+    stages_dict = {s.stage_id: s.to_dict() for s in spec.stages}
+    plans = plan_handoff(stages_dict, spec.runtime.handoff_root, "ultra-test-01")
+    for idx in range(6):
+        role = f"call_phase_shard_{idx:02d}"
+        sid = f"shard_{idx:02d}"
+        assert sorted(stage_map[role].inputs) == sorted([
+            f"normal_{sid}.bam", f"normal_{sid}.bam.bai", f"tumor_{sid}.bam", f"tumor_{sid}.bam.bai",
+        ])
+        assert sorted(plans["normal"]["files"][role]["None"]) == [f"normal_{sid}.bam", f"normal_{sid}.bam.bai"]
+        assert sorted(plans["tumor"]["files"][role]["None"]) == [f"tumor_{sid}.bam", f"tumor_{sid}.bam.bai"]
+
+    # rank_unified publishes all 4 canonical gathered VCFs (+ .tbi) alongside Vaxrank tables.
+    rank_out = set(stage_map["rank_unified"].outputs.values())
+    for expected_vcf in ("germline.vcf.gz", "somatic.vcf.gz", "phased.vcf.gz", "sv.vcf.gz"):
+        assert expected_vcf in rank_out
+        assert expected_vcf + ".tbi" in rank_out
+
+
+def test_launch_remote_accepts_ultra_profile():
+    parser = launch_remote.build_parser()
+    args = parser.parse_args([
+        "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
+        "--pipeline-profile", "ultra", "--somatic-shards", "6",
+    ])
+    cmd = launch_remote.build_colo829_workflow_command(args)
+    assert "--pipeline-profile ultra" in cmd
+    assert "--somatic-shards 6" in cmd
+
+
+@pytest.mark.skipif(not (shutil.which("samtools") and shutil.which("bcftools") and shutil.which("tabix")), reason="requires samtools/bcftools/tabix")
+def test_local_chr_shard_merge_gather_and_chrom_filtered_bins(tmp_path: Path, monkeypatch):
+    # 1. Create two indexed multi-chromosome BAM parts and verify parallel samtools merge -L produces disjoint shards.
+    header = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:5000\n@SQ\tSN:chr2\tLN:5000\n"
+    for p_idx, pos_base in ((0, 100), (1, 300)):
+        sam = header
+        for c_idx, chrom in enumerate(("chr1", "chr2")):
+            for r_idx in range(3):
+                sam += f"r_{p_idx}_{c_idx}_{r_idx}\t0\t{chrom}\t{pos_base + r_idx * 10}\t60\t20M\t*\t0\t0\t{'A' * 20}\t{'I' * 20}\n"
+        part = tmp_path / f"part{p_idx}.bam"
+        subprocess.run(["samtools", "view", "-bo", str(part), "-"], input=sam, text=True, check=True)
+        subprocess.run(["samtools", "index", str(part)], check=True)
+
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    for sid, chrom in (("shard_00", "chr1"), ("shard_01", "chr2")):
+        bed = tmp_path / f"shard_{sid}.bed"
+        bed.write_text(f"{chrom}\t0\t5000\n")
+        sbam = out_dir / f"tumor_{sid}.bam"
+        sbai = out_dir / f"tumor_{sid}.bam.bai"
+        subprocess.run(
+            ["samtools", "merge", "--write-index", "-L", str(bed), "-l", "1", "-o", f"{sbam}##idx##{sbai}", str(tmp_path / "part0.bam"), str(tmp_path / "part1.bam")],
+            check=True,
+        )
+        assert sbai.is_file()
+        cnt = int(subprocess.check_output(["samtools", "view", "-c", "-F", "0x900", str(sbam)]))
+        assert cnt == 6
+
+    # Verify chroms filter in extract_depth_bins_from_idxstats_and_vcf works cleanly.
+    bins_chr1 = extract_depth_bins_from_idxstats_and_vcf(
+        tumor_bam=out_dir / "tumor_shard_00.bam",
+        normal_bam=out_dir / "tumor_shard_00.bam",
+        bin_size_bp=5000,
+        chroms=["chr1"],
+    )
+    assert all(isinstance(b, DepthBin) and b.chrom == "chr1" for b in bins_chr1)
+    assert len(bins_chr1) >= 1
+
+    # 2. Verify _gather_ultra_shards handles 2 whole-chromosome shards across all 4 VCF families (including duplicate SV IDs).
+    work_dir = tmp_path / "gather_work"
+    work_dir.mkdir()
+    gather_out = tmp_path / "gather_out"
+    gather_out.mkdir()
+    vcf_hdr = (
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=5000>\n"
+        "##contig=<ID=chr2,length=5000>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tCOLO829\n"
+    )
+    for kind in ("germline", "somatic", "phased", "sv"):
+        for sid, chrom in (("shard_00", "chr1"), ("shard_01", "chr2")):
+            raw_vcf = work_dir / f"{kind}_{sid}.vcf"
+            vid = "severus_0" if kind == "sv" else f"{kind}_{chrom}_1"
+            raw_vcf.write_text(vcf_hdr + f"{chrom}\t150\t{vid}\tA\tG\t50\tPASS\t.\tGT\t0/1\n")
+            gz_vcf = work_dir / f"{kind}_{sid}.vcf.gz"
+            subprocess.run(["bcftools", "view", "-Oz", "-o", str(gz_vcf), str(raw_vcf)], check=True)
+            subprocess.run(["tabix", "-p", "vcf", str(gz_vcf)], check=True)
+            raw_vcf.unlink()
+
+    monkeypatch.chdir(work_dir)
+    counts = worker._gather_ultra_shards(gather_out, cpus=4)
+    assert counts == {"germline": 2, "somatic": 2, "phased": 2, "sv": 2}
+    for kind in ("germline", "somatic", "phased", "sv"):
+        assert (gather_out / f"{kind}.vcf.gz").is_file()
+        assert (gather_out / f"{kind}.vcf.gz.tbi").is_file()
+        assert (work_dir / f"{kind}.vcf.gz").is_file()
+    fp = json.loads((gather_out / "somatic-fingerprint.json").read_text())
+    assert fp["count"] == 2
+    with gzip.open(gather_out / "somatic.vcf.gz", "rt") as fh:
+        data_rows = [line for line in fh if not line.startswith("#")]
+    assert len(data_rows) == 2

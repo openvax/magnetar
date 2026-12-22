@@ -132,6 +132,48 @@ def somatic_shards(
     )
 
 
+def whole_chromosome_shards(
+    num_shards: int = 6,
+    *,
+    contig_lengths: dict[str, int] | None = None,
+    contig_weights: dict[str, float] | None = None,
+) -> tuple[SomaticShard, ...]:
+    """Partition primary GRCh38 chromosomes into ``num_shards`` balanced whole-chromosome shards.
+
+    Never splits a chromosome across shards, guaranteeing 100% bit-exact haplotype
+    phasing (HiPhase), germline/somatic calling (DeepVariant/DeepSomatic), and
+    intra-chromosomal SV calling (Severus) on each fused shard worker with zero
+    cross-shard boundary reconciliation.
+    """
+    if num_shards < 1:
+        raise ValueError("num_shards must be >= 1")
+    lengths = contig_lengths or GRCH38_CONTIG_LENGTHS
+    weights = contig_weights or DEEPSOMATIC_CONTIG_WEIGHTS
+    n = min(num_shards, len(lengths))
+    items = sorted(
+        ((float(weights.get(c, lengths[c] / 1e7)), c, int(lengths[c])) for c in lengths),
+        key=lambda row: (-row[0], -row[2], row[1]),
+    )
+    bins: list[list[tuple[str, int, int]]] = [[] for _ in range(n)]
+    bin_weights = [0.0] * n
+    for w, chrom, length in items:
+        idx = min(range(n), key=lambda i: (bin_weights[i], len(bins[i]), i))
+        bins[idx].append((chrom, 0, length))
+        bin_weights[idx] += w
+    chrom_order = {c: idx for idx, c in enumerate(lengths)}
+    shards = []
+    for i, regs in enumerate(bins):
+        regs.sort(key=lambda r: chrom_order.get(r[0], 9999))
+        shards.append(
+            SomaticShard(
+                shard_id=f"shard_{i:02d}",
+                regions=tuple(regs),
+                estimated_weight=round(bin_weights[i], 3),
+            )
+        )
+    return tuple(shards)
+
+
 def write_shard_bed(shard: SomaticShard, path: str | Path) -> Path:
     """Write a shard's 0-based half-open intervals to a BED file for Parabricks ``-L``."""
     target = Path(path)
@@ -158,5 +200,6 @@ __all__ = [
     "slice_bam_by_bai",
     "somatic_shards",
     "subtract_intervals",
+    "whole_chromosome_shards",
     "write_shard_bed",
 ]

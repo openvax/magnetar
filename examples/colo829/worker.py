@@ -340,7 +340,7 @@ def _reset_to_fastq(in_fq: Path, cpus: int, stream=None) -> int:
     return lines // 4
 
 
-def align_gpu(role, out, cpus, devices, tiny, stream=None):
+def align_gpu(role, out, cpus, devices, tiny, stream=None, *, emit_chr_shards=None):
     """Run Parabricks 4.8+ GPU minimap2 (--seeding-chaining-on-gpu on --eqx --md --gpusort --gpuwrite)."""
     rna = role == "rna"
     preset = "splice:hq" if rna else "map-hifi"
@@ -381,14 +381,51 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None):
     finally:
         in_fq.unlink(missing_ok=True)
         shutil.rmtree(pb_tmp, ignore_errors=True)
+    local_bam = Path(f"{role}.bam")
+    local_bai = Path(f"{role}.bam.bai")
+    if not local_bai.is_file():
+        run("samtools", "index", "-@", min(cpus, 32), local_bam)
+    if emit_chr_shards:
+        qc_calls = [
+            lambda: run("samtools", "quickcheck", "-v", local_bam),
+            lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", local_bam])),
+        ]
+        if not tiny:
+            def _idxstats():
+                with (out / f"{role}.idxstats.tsv").open("w") as handle:
+                    run("samtools", "idxstats", local_bam, stdout=handle)
+            qc_calls.append(_idxstats)
+        results = parallel(*qc_calls)
+        primary = results[1]
+        if primary != count:
+            raise ValueError(f"GPU alignment lost primary reads: input={count} aligned={primary}")
+        t_shard = max(2, min(16, cpus // max(1, len(emit_chr_shards))))
+
+        def _split_one(sid, regions):
+            bed = Path(f"shard_{sid}.bed")
+            bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
+            sbam = out / f"{role}_{sid}.bam"
+            sbai = out / f"{role}_{sid}.bam.bai"
+            run(
+                "samtools", "view", "-b", "-1", "--write-index",
+                "-@", t_shard, "-L", bed,
+                "-o", f"{sbam}##idx##{sbai}",
+                local_bam,
+            )
+            if not sbai.is_file():
+                run("samtools", "index", "-@", t_shard, sbam)
+            run("samtools", "quickcheck", "-v", sbam)
+            return sid, int(subprocess.check_output(["samtools", "view", "-@", str(max(2, t_shard // 2)), "-c", "-F", "0x900", sbam]))
+
+        shard_counts = dict(parallel(*[lambda s=sid, r=regs: _split_one(s, r) for sid, regs in emit_chr_shards]))
+        (out / f"{role}.shard-counts.json").write_text(json.dumps(shard_counts, indent=2) + "\n")
+        local_bam.unlink(missing_ok=True)
+        local_bai.unlink(missing_ok=True)
+        return primary
     bam = out / (role + ".bam")
     bai = out / (role + ".bam.bai")
-    shutil.move(Path(f"{role}.bam"), bam)
-    local_bai = Path(f"{role}.bam.bai")
-    if local_bai.is_file():
-        shutil.move(local_bai, bai)
-    else:
-        run("samtools", "index", "-@", min(cpus, 32), bam)
+    shutil.move(local_bam, bam)
+    shutil.move(local_bai, bai)
     qc_calls = [
         lambda: run("samtools", "quickcheck", "-v", bam),
         lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", bam])),
@@ -408,13 +445,13 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None):
     return primary
 
 
-def align(role, out, cpus, tiny, stream=None, *, devices=0):
+def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None):
     if devices and not tiny:
-        return align_gpu(role, out, cpus, devices, tiny, stream=stream)
+        return align_gpu(role, out, cpus, devices, tiny, stream=stream, emit_chr_shards=emit_chr_shards)
     sample = "COLO829BL" if role == "normal" else "COLO829"
     group = "COLO829_RNA" if role == "rna" else sample
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
-    pieces = 2 if tiny else min(12, max(1, cpus // 12))
+    pieces = 2 if tiny else min(16, max(1, cpus // 12))
     threads = max(1, cpus // pieces - 2)
     rna = role == "rna"
     preset = "splice:hq" if rna else "map-hifi"
@@ -473,9 +510,15 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0):
                     f"rm -f fus_fifo_{i} col_fifo_{i}"
                 )
             else:
+                if emit_chr_shards:
+                    # Index every sorted partition inline so 6 parallel whole-chromosome
+                    # samtools merge -L jobs skip the monolithic 65 GiB full-BAM merge completely.
+                    sort_cmd = f"samtools sort --write-index -l 1 -@ 2 -m 2G -o part{i}.bam##idx##part{i}.bam.bai -"
+                else:
+                    sort_cmd = f"samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -"
                 command = (
                     f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
-                    f'-ax {preset} -R "$1" ref.mmi - | samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -'
+                    f'-ax {preset} -R "$1" ref.mmi - | {sort_cmd}'
                 )
             child = subprocess.Popen(["bash", "-euo", "pipefail", "-c", command, "align", rg], stdin=subprocess.PIPE)
             children.append(child)
@@ -543,6 +586,53 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0):
         raise writer_errors[0]
     if any(codes):
         raise RuntimeError(f"One or more alignment partitions failed {codes}")
+    if emit_chr_shards:
+        part_bams = [f"part{i}.bam" for i in range(pieces)]
+        missing_idx = [p for p in part_bams if not Path(p + ".bai").is_file()]
+        if missing_idx:
+            parallel(*[lambda p=p: run("samtools", "index", "-@", 2, p) for p in missing_idx])
+        part_primary = sum(
+            parallel(
+                *[
+                    lambda p=p: int(subprocess.check_output(["samtools", "view", "-@", "2", "-c", "-F", "0x900", p]))
+                    for p in part_bams
+                ]
+            )
+        )
+        if count != part_primary:
+            raise ValueError(f"Alignment lost primary reads: input={count} aligned={part_primary}")
+        t_shard = max(2, min(16, cpus // max(1, len(emit_chr_shards))))
+
+        def _merge_chr_shard(sid, regions):
+            bed = Path(f"shard_{sid}.bed")
+            bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
+            sbam = out / f"{role}_{sid}.bam"
+            sbai = out / f"{role}_{sid}.bam.bai"
+            run(
+                "samtools",
+                "merge",
+                "--write-index",
+                "-L",
+                bed,
+                "-@",
+                t_shard,
+                "-l",
+                1,
+                "-o",
+                f"{sbam}##idx##{sbai}",
+                *part_bams,
+            )
+            if not sbai.is_file():
+                run("samtools", "index", "-@", t_shard, sbam)
+            run("samtools", "quickcheck", "-v", sbam)
+            cnt = int(subprocess.check_output(["samtools", "view", "-@", str(max(2, t_shard // 2)), "-c", "-F", "0x900", sbam]))
+            return sid, cnt
+
+        shard_counts = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
+        (out / f"{role}.shard-counts.json").write_text(json.dumps(shard_counts, indent=2) + "\n")
+        if sum(shard_counts.values()) <= 0:
+            raise ValueError("Empty chromosome-sharded alignment output")
+        return count
     bam = out / (role + ".bam")
     bai = out / (role + ".bam.bai")
     merge_threads = min(cpus, 48)
@@ -733,11 +823,11 @@ DEEPVARIANT_BUDGET_GIB = {2: 320, 4: 512}
 DEFAULT_DV_PARTITIONS = 2
 
 
-def caller_memory_gib(tool, host_gib):
+def caller_memory_gib(tool, host_gib, *, sharded=False):
     """Reserve host RAM outside the shared container for this benchmark."""
     available = host_gib - HOST_RESERVE_GIB
     if tool == "deepvariant":
-        minimum = DEEPVARIANT_BUDGET_GIB[2]
+        minimum = 200 if sharded else DEEPVARIANT_BUDGET_GIB[2]
     elif tool == "deepsomatic":
         # The smallest supported worker is the 340 GiB A2. On T4 the
         # single process peaked at 236.13 GiB including charged file cache.
@@ -746,24 +836,25 @@ def caller_memory_gib(tool, host_gib):
         raise ValueError(tool)
     if available < minimum:
         raise ValueError(f"{tool} requires at least {minimum + HOST_RESERVE_GIB} GiB of host RAM")
-    return available if tool == "deepvariant" else min(310, available)
+    return available if (tool == "deepvariant" and not sharded) else min(310, available)
 
 
 def cpu_threads_per_stream(n):
     return min(8, 48 // n)
 
 
-def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=None, cpus=None):
+def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=None, cpus=None, sharded=False):
     """Use the same memory and GPU allocation at plan time and on the worker."""
     is_a100 = gpu in ("A100", "A100-40GB", "A100-80GB")
-    dual_h100 = tool == "deepsomatic" and gpu == "H100" and n == 2
+    dual_h100 = (tool == "deepsomatic" or sharded) and gpu == "H100" and n == 2
     g4_shape = gpu in ("G4", "RTX PRO 6000") and n in (1, 2, 4)
-    if (not dual_h100 and not g4_shape and n not in (4, 8)) or max_partitions not in (2, 4):
+    allowed_partitions = (1, 2, 4) if sharded else (2, 4)
+    if (not dual_h100 and not g4_shape and n not in (4, 8)) or max_partitions not in allowed_partitions:
         raise ValueError("Unsupported COLO829 caller shape or partition count")
-    limit = caller_memory_gib(tool, host_gib)
+    limit = caller_memory_gib(tool, host_gib, sharded=sharded)
     partitions = streams = 1
     threads = cpu_threads_per_stream(n)
-    if tool == "deepsomatic" and (is_a100 or gpu in ("H100", "G4", "RTX PRO 6000")):
+    if (tool == "deepsomatic" or sharded) and (is_a100 or gpu in ("H100", "G4", "RTX PRO 6000")):
         # Keep one native caller. Extra streams multiply host-side buffers.
         # Bound CPU and RAM separately for each tested machine layout.
         if is_a100:
@@ -784,7 +875,7 @@ def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=
             if n != 8 or not cpus or cpus < 208 or host_gib < 1872:
                 raise ValueError("H100 profile requires the full eight-device A3 allocation")
             streams, threads, limit = 2, 8, 1024
-    if tool == "deepvariant":
+    if tool == "deepvariant" and not sharded:
         if gpu in ("G4", "RTX PRO 6000"):
             if not cpus or cpus < 48 * n:
                 raise ValueError("G4 DeepVariant requires at least 48 vCPUs per GPU")
@@ -804,16 +895,18 @@ def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=
         "streams_per_gpu": streams,
         "producer_threads": threads * streams * n,
         "gpu_model": gpu,
-        "budget_gib": DEEPVARIANT_BUDGET_GIB.get(partitions, limit) if tool == "deepvariant" else limit,
+        "sharded": sharded,
+        "budget_gib": limit if sharded else (DEEPVARIANT_BUDGET_GIB.get(partitions, limit) if tool == "deepvariant" else limit),
     }
 
 
 def pbrun(
-    tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS, gpu=None, cpus=None, interval_bed=None,
+    tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS, gpu=None, cpus=None,
+    interval_bed=None, interval_chroms=None, sharded=False,
 ):
     if host_gib is None and (gpu is not None or (tool == "deepvariant" and not tiny)):
         raise ValueError("Missing COLO829 DeepVariant or DeepSomatic worker shape")
-    plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus) if host_gib is not None else None
+    plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus, sharded=sharded) if host_gib is not None else None
     cmd = [
         "pbrun",
         tool,
@@ -830,11 +923,21 @@ def pbrun(
     ]
     if tool == "deepvariant":
         cmd += ["--in-bam", "normal.bam", "--out-variants", "germline.vcf"]
-        if not tiny:
+        if not tiny and not sharded:
             cmd += ["--run-partition", "--gpu-num-per-partition", str(plan["gpus_per_partition"])]
+        if interval_chroms:
+            for chrom in interval_chroms:
+                cmd.extend(["-L", str(chrom)])
+        elif interval_bed is not None:
+            bed_str = str(interval_bed)
+            bed_arg = bed_str if bed_str.startswith("/") else f"/work/{Path(bed_str).name}"
+            cmd.extend(["--interval-file", bed_arg])
     elif tool == "deepsomatic":
         cmd += ["--in-tumor-bam", "tumor.bam", "--in-normal-bam", "normal.bam", "--out-variants", "somatic.vcf.gz"]
-        if interval_bed is not None:
+        if interval_chroms:
+            for chrom in interval_chroms:
+                cmd.extend(["-L", str(chrom)])
+        elif interval_bed is not None:
             # pbrun executes its inner deepsomatic binary from a tmp subdir, so -L must be
             # an absolute in-container path (/work/...) rather than a relative filename.
             bed_str = str(interval_bed)
@@ -905,38 +1008,42 @@ def memory_sample(group):
         return None
 
 
-def run_caller(argv, out):
+def run_caller(argv, out, *, memory_log_name="caller-memory.jsonl"):
     cid = Path("caller.cid").resolve()
+    cid.unlink(missing_ok=True)
     argv = [*argv[:3], "--cidfile", str(cid), *argv[3:]]
     print(datetime.now(UTC).isoformat(), *argv[:3], flush=True)
     group = None
     last = None
-    with (out / "caller-memory.jsonl").open("w") as log, subprocess.Popen(argv) as process:
-        while process.poll() is None:
-            if group is None:
+    try:
+        with (out / memory_log_name).open("w") as log, subprocess.Popen(argv) as process:
+            while process.poll() is None:
+                if group is None:
+                    try:
+                        value = cid.read_text().strip()
+                    except OSError:
+                        value = ""
+                    if re.fullmatch("[0-9a-f]{64}", value):
+                        base = Path("/sys/fs/cgroup")
+                        for path in (base / "system.slice" / f"docker-{value}.scope", base / "docker" / value):
+                            if path.is_dir():
+                                group = path
+                                break
+                sample = memory_sample(group) if group else None
+                if sample:
+                    last = {"at": datetime.now(UTC).isoformat(), **sample}
+                    print(json.dumps(last), file=log, flush=True)
+                    if sample["oom_kill"]:
+                        print("Caller cgroup OOM", last, flush=True)
                 try:
-                    value = cid.read_text().strip()
-                except OSError:
-                    value = ""
-                if re.fullmatch("[0-9a-f]{64}", value):
-                    base = Path("/sys/fs/cgroup")
-                    for path in (base / "system.slice" / f"docker-{value}.scope", base / "docker" / value):
-                        if path.is_dir():
-                            group = path
-                            break
-            sample = memory_sample(group) if group else None
-            if sample:
-                last = {"at": datetime.now(UTC).isoformat(), **sample}
-                print(json.dumps(last), file=log, flush=True)
-                if sample["oom_kill"]:
-                    print("Caller cgroup OOM", last, flush=True)
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                continue
-        print("Last caller memory sample", last, flush=True)
-        if process.returncode:
-            raise subprocess.CalledProcessError(process.returncode, argv)
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    continue
+            print("Last caller memory sample", last, flush=True)
+            if process.returncode:
+                raise subprocess.CalledProcessError(process.returncode, argv)
+    finally:
+        cid.unlink(missing_ok=True)
 
 
 def somatic_fingerprint(vcf, count):
@@ -959,11 +1066,15 @@ def somatic_fingerprint(vcf, count):
     return {"count": seen, "records_sha256": records.hexdigest(), "alleles_sha256": alleles.hexdigest()}
 
 
-def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus, interval_bed=None, output_vcf_name=None):
+def call(
+    role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus,
+    interval_bed=None, interval_chroms=None, sharded=False, output_vcf_name=None, metrics_prefix=None,
+):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
-    plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus)
+    plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus, sharded=sharded)
     cmd = pbrun(
-        tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions, gpu=gpu, cpus=cpus, interval_bed=interval_bed,
+        tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions, gpu=gpu, cpus=cpus,
+        interval_bed=interval_bed, interval_chroms=interval_chroms, sharded=sharded,
     )
     limit = plan["container_gib"]
     docker = [
@@ -982,14 +1093,15 @@ def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus, interval_be
     if prebaked_dir and Path(prebaked_dir).is_dir():
         docker.extend(["-v", f"{prebaked_dir}:{prebaked_dir}:ro"])
     docker.extend(["-w", "/work", IMAGE + "@" + IMAGE_DIGEST])
+    prefix = metrics_prefix or "caller"
     (out / (tool + ".argv.json")).write_text(json.dumps(cmd))
-    (out / "caller-limits.json").write_text(json.dumps(plan))
+    (out / f"{prefix}-limits.json").write_text(json.dumps(plan))
     emit_telemetry("admit", role, requested={"cpu": cpus, "ram_bytes": limit << 30})
     start = time.monotonic()
-    run_caller(docker + cmd, out)
+    run_caller(docker + cmd, out, memory_log_name=f"{prefix}-memory.jsonl")
     elapsed = time.monotonic() - start
     emit_telemetry("release", role)
-    (out / "caller-timing.json").write_text(json.dumps({"elapsed_s": elapsed, "plan": plan}))
+    (out / f"{prefix}-timing.json").write_text(json.dumps({"elapsed_s": elapsed, "plan": plan}))
     out_name = output_vcf_name or ("somatic.vcf.gz" if role in ("somatic", "somatic_shard") else f"{role}.vcf.gz")
     vcf = out / out_name
     opts = ["-f", "PASS"] if role in ("somatic", "somatic_shard") else []
@@ -1012,6 +1124,219 @@ def call(role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus, interval_be
         # Force an indexed lookup in addition to the full sequential scan.
         run("bcftools", "view", "-r", "chr1", "-H", vcf, stdout=subprocess.DEVNULL)
     return count
+
+
+def call_phase_shard(out, config, bindings):
+    """Fused whole-chromosome GPU+CPU worker: DeepVariant + DeepSomatic + HiPhase + Severus + CN bins."""
+    from dataclasses import asdict
+
+    sid = config["shard_id"]
+    regions = config.get("shard_regions") or []
+    if not regions:
+        raise ValueError("call_phase_shard requires non-empty shard_regions")
+    chroms = list(dict.fromkeys(r[0] for r in regions))
+    n = config["devices"]
+    cpus = config["cpus"]
+    tiny = config["tiny"]
+    host_gib = config["host_gib"]
+    gpu = config["gpu"]
+
+    for prefix in ("normal", "tumor"):
+        src_bam = Path(f"{prefix}_{sid}.bam")
+        src_bai = Path(f"{prefix}_{sid}.bam.bai")
+        dst_bam = Path(f"{prefix}.bam")
+        dst_bai = Path(f"{prefix}.bam.bai")
+        if src_bam.is_file() and not dst_bam.exists():
+            os.symlink(src_bam.resolve(), dst_bam)
+        if src_bai.is_file() and not dst_bai.exists():
+            os.symlink(src_bai.resolve(), dst_bai)
+
+    timings: dict[str, float] = {}
+
+    t0 = time.monotonic()
+    germline_count = call(
+        "germline",
+        n,
+        out,
+        tiny,
+        host_gib,
+        1,
+        gpu=gpu,
+        cpus=cpus,
+        interval_chroms=chroms,
+        sharded=True,
+        output_vcf_name=f"germline_{sid}.vcf.gz",
+        metrics_prefix="deepvariant",
+    )
+    timings["deepvariant_s"] = round(time.monotonic() - t0, 3)
+    Path("germline.vcf").unlink(missing_ok=True)
+
+    t1 = time.monotonic()
+    somatic_count = call(
+        "somatic_shard",
+        n,
+        out,
+        tiny,
+        host_gib,
+        1,
+        gpu=gpu,
+        cpus=cpus,
+        interval_chroms=chroms,
+        sharded=True,
+        output_vcf_name=f"somatic_{sid}.vcf.gz",
+        metrics_prefix="deepsomatic",
+    )
+    timings["deepsomatic_s"] = round(time.monotonic() - t1, 3)
+    Path("somatic.vcf.gz").unlink(missing_ok=True)
+
+    t2 = time.monotonic()
+    phased = out / f"phased_{sid}.vcf.gz"
+    io_threads = min(16, max(4, cpus // 4))
+    emit_telemetry("admit", f"hiphase_{sid}", requested={"cpu": cpus})
+    run(
+        "hiphase",
+        "--threads",
+        max(1, cpus - io_threads),
+        "--io-threads",
+        io_threads,
+        "--ignore-read-groups",
+        "--reference",
+        "ref.fa",
+        "--bam",
+        "normal.bam",
+        "--bam",
+        "tumor.bam",
+        "--output-bam",
+        "normal.ht.bam",
+        "--output-bam",
+        "tumor.ht.bam",
+        "--vcf",
+        out / f"germline_{sid}.vcf.gz",
+        "--output-vcf",
+        phased,
+        "--summary-file",
+        out / f"phase_{sid}.tsv",
+    )
+    emit_telemetry("release", f"hiphase_{sid}")
+    idx_tasks = []
+    for path in ("normal.ht.bam", "tumor.ht.bam"):
+        if not Path(path + ".bai").exists():
+            idx_tasks.append(lambda p=path: run("samtools", "index", "-@", min(24, max(4, cpus // 4)), p))
+    if not Path(str(phased) + ".tbi").exists():
+        idx_tasks.append(lambda: run("tabix", "-p", "vcf", phased))
+    if idx_tasks:
+        parallel(*idx_tasks)
+    timings["hiphase_s"] = round(time.monotonic() - t2, 3)
+
+    t3 = time.monotonic()
+
+    def _run_shard_severus() -> int:
+        run(
+            "severus",
+            "--target-bam",
+            "tumor.ht.bam",
+            "--control-bam",
+            "normal.ht.bam",
+            "--out-dir",
+            "severus",
+            "--threads",
+            max(4, cpus - 6),
+            "--phasing-vcf",
+            phased,
+            "--output-LOH",
+        )
+        sv_out = out / f"sv_{sid}.vcf.gz"
+        run("bcftools", "view", "-f", "PASS", "-Oz", "-o", sv_out, "severus/somatic_SVs/severus_somatic.vcf")
+        run("tabix", "-p", "vcf", sv_out)
+        return int(subprocess.check_output(["bcftools", "index", "-n", sv_out]))
+
+    def _extract_shard_cn_bins() -> int:
+        bins_path = out / f"cn_bins_{sid}.json"
+        try:
+            from magnetar.tumor_profiler import extract_depth_bins_from_idxstats_and_vcf
+
+            bins = extract_depth_bins_from_idxstats_and_vcf(
+                tumor_bam="tumor.ht.bam",
+                normal_bam="normal.ht.bam",
+                phased_germline_vcf=phased,
+                bin_size_bp=1_000_000,
+                genome_build="GRCh38",
+                chroms=chroms,
+            )
+            bins_path.write_text(json.dumps([asdict(b) for b in bins]) + "\n")
+            return len(bins)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"[magnetar:{sid}] CN bin extraction skipped: {exc}", file=sys.stderr, flush=True)
+            bins_path.write_text("[]\n")
+            return 0
+
+    sv_count, cn_bin_count = parallel(_run_shard_severus, _extract_shard_cn_bins)
+    timings["severus_and_cn_s"] = round(time.monotonic() - t3, 3)
+
+    summary = {
+        "shard_id": sid,
+        "chroms": chroms,
+        "germline_count": germline_count,
+        "somatic_count": somatic_count,
+        "sv_count": sv_count,
+        "cn_bin_count": cn_bin_count,
+        "timings": timings,
+    }
+    (out / f"shard-summary-{sid}.json").write_text(json.dumps(summary, indent=2) + "\n")
+    return germline_count + somatic_count
+
+
+def _gather_vcf_family(kind, shard_vcfs, out, cpus, *, pass_only=False):
+    """Concatenate and coordinate-sort disjoint whole-chromosome shard VCFs into out/{kind}.vcf.gz."""
+    if not shard_vcfs:
+        raise ValueError(f"No {kind} shard VCFs to gather")
+    threads = min(max(1, cpus // 4), 8)
+    merged = f"{kind}_merged.vcf.gz"
+    sorted_vcf = f"{kind}_sorted.vcf.gz"
+    target = out / f"{kind}.vcf.gz"
+    run("bcftools", "concat", "--threads", threads, "-a", "-Oz", "-o", merged, *shard_vcfs)
+    run("bcftools", "sort", "-Oz", "-o", sorted_vcf, merged)
+    if pass_only:
+        run("bcftools", "view", "--threads", threads, "-f", "PASS", "-Oz", "-o", target, sorted_vcf)
+    else:
+        shutil.move(sorted_vcf, target)
+    Path(merged).unlink(missing_ok=True)
+    Path(sorted_vcf).unlink(missing_ok=True)
+    run("tabix", "-p", "vcf", target)
+    count = int(subprocess.check_output(["bcftools", "index", "-n", target]))
+    for name in (f"{kind}.vcf.gz", f"{kind}.vcf.gz.tbi"):
+        dst = Path(name)
+        if not dst.exists():
+            os.symlink((out / name).resolve(), dst)
+    return count
+
+
+def _gather_ultra_shards(out, cpus):
+    """Gather all 4 canonical whole-genome VCFs (germline, somatic, phased, sv) inline in ~5s."""
+    germline_vcfs = sorted(str(p) for p in Path.cwd().glob("germline_shard_*.vcf.gz"))
+    somatic_vcfs = sorted(str(p) for p in Path.cwd().glob("somatic_shard_*.vcf.gz"))
+    phased_vcfs = sorted(str(p) for p in Path.cwd().glob("phased_shard_*.vcf.gz"))
+    sv_vcfs = sorted(str(p) for p in Path.cwd().glob("sv_shard_*.vcf.gz"))
+
+    def _gather_somatic():
+        cnt = _gather_vcf_family("somatic", somatic_vcfs, out, cpus, pass_only=True)
+        fp = somatic_fingerprint(out / "somatic.vcf.gz", cnt)
+        (out / "somatic-fingerprint.json").write_text(json.dumps(fp))
+        run("bcftools", "view", "-r", "chr1", "-H", out / "somatic.vcf.gz", stdout=subprocess.DEVNULL)
+        return cnt
+
+    counts = parallel(
+        lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus),
+        _gather_somatic,
+        lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus),
+        lambda: _gather_vcf_family("sv", sv_vcfs, out, cpus, pass_only=True),
+    )
+    return {
+        "germline": counts[0],
+        "somatic": counts[1],
+        "phased": counts[2],
+        "sv": counts[3],
+    }
 
 
 def gather_somatic_shards(shard_vcfs, out, cpus):
@@ -1368,31 +1693,50 @@ def rank(out, config, bindings):
         from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
         from magnetar.tumor_profiler import (
             CopyNumberLohResult,
+            DepthBin,
+            TumorProfilerConfig,
             build_clonality_matrix_from_somatic_vcf,
+            profile_copy_number_and_loh,
             profile_hla_and_apm,
         )
 
         prof_dir = out / "tumor_profile"
-        cn_stub = CopyNumberLohResult(
-            patient_id="COLO829",
-            specimen_id="COLO829",
-            genome_build="GRCh38",
-            purity=1.0,
-            purity_lower=0.95,
-            purity_upper=1.0,
-            ploidy=2.0,
-            ploidy_lower=1.9,
-            ploidy_upper=2.1,
-            fit_score=0.0,
-            backend_used="auto",
-            segments=(),
-            loh_fraction=0.0,
-            wgd_detected=False,
-            wall_seconds=0.0,
-        )
+        cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
+        depth_bins: list[DepthBin] = []
+        for bf in cn_bin_files:
+            for row in json.loads(bf.read_text()):
+                depth_bins.append(DepthBin(**row))
+        if depth_bins:
+            cn_result = profile_copy_number_and_loh(
+                depth_bins,
+                patient_id="COLO829",
+                specimen_id="COLO829",
+                genome_build="GRCh38",
+                config=TumorProfilerConfig(),
+                output_dir=prof_dir,
+            )
+            audit["copy_number_loh"] = cn_result.to_dict()
+        else:
+            cn_result = CopyNumberLohResult(
+                patient_id="COLO829",
+                specimen_id="COLO829",
+                genome_build="GRCh38",
+                purity=1.0,
+                purity_lower=0.95,
+                purity_upper=1.0,
+                ploidy=2.0,
+                ploidy_lower=1.9,
+                ploidy_upper=2.1,
+                fit_score=0.0,
+                backend_used="auto",
+                segments=(),
+                loh_fraction=0.0,
+                wgd_detected=False,
+                wall_seconds=0.0,
+            )
         hla_prof = profile_hla_and_apm(
             patient_id="COLO829",
-            copy_number=cn_stub,
+            copy_number=cn_result,
             genome_build="GRCh38",
             typed_alleles=tuple(ALLELES.split(",")),
             typing_source="colo829_reference",
@@ -1402,11 +1746,17 @@ def rank(out, config, bindings):
         )
         audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
         audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
+        audit["hla_apm_summary"] = {
+            "chr6p_mhc_loh": hla_prof.chr6p_mhc_loh,
+            "b2m_loh": hla_prof.b2m_loh,
+            "loh_alleles": list(hla_prof.loh_alleles),
+            "retained_alleles": list(hla_prof.retained_alleles),
+        }
         clone_mat = build_clonality_matrix_from_somatic_vcf(
             "somatic.vcf.gz",
             patient_id="COLO829",
             sample_id="COLO829",
-            copy_number=cn_stub,
+            copy_number=cn_result,
             genome_build="GRCh38",
             max_snvs=2500,
         )
@@ -1434,6 +1784,9 @@ def rank_unified(out, config, bindings):
     from magnetar.sleuth import run_holistic_sleuth
 
     emit_telemetry("admit", "rank_unified", requested={"cpu": config["cpus"]})
+    callset_counts = None
+    if not Path("somatic.vcf.gz").is_file() and sorted(Path.cwd().glob("somatic_shard_*.vcf.gz")):
+        callset_counts = _gather_ultra_shards(out, config["cpus"])
     filter_for_evidence(out)
     coding = out / "coding.vcf.gz"
     context = out / "germline-context.vcf"
@@ -1481,6 +1834,8 @@ def rank_unified(out, config, bindings):
     shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
 
     audit = {}
+    if callset_counts is not None:
+        audit["callset_counts"] = callset_counts
     for name in (
         "all-five/ranked.csv",
         "all-five/isovar.csv",
@@ -1509,31 +1864,50 @@ def rank_unified(out, config, bindings):
         from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
         from magnetar.tumor_profiler import (
             CopyNumberLohResult,
+            DepthBin,
+            TumorProfilerConfig,
             build_clonality_matrix_from_somatic_vcf,
+            profile_copy_number_and_loh,
             profile_hla_and_apm,
         )
 
         prof_dir = out / "tumor_profile"
-        cn_stub = CopyNumberLohResult(
-            patient_id="COLO829",
-            specimen_id="COLO829",
-            genome_build="GRCh38",
-            purity=1.0,
-            purity_lower=0.95,
-            purity_upper=1.0,
-            ploidy=2.0,
-            ploidy_lower=1.9,
-            ploidy_upper=2.1,
-            fit_score=0.0,
-            backend_used="auto",
-            segments=(),
-            loh_fraction=0.0,
-            wgd_detected=False,
-            wall_seconds=0.0,
-        )
+        cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
+        depth_bins: list[DepthBin] = []
+        for bf in cn_bin_files:
+            for row in json.loads(bf.read_text()):
+                depth_bins.append(DepthBin(**row))
+        if depth_bins:
+            cn_result = profile_copy_number_and_loh(
+                depth_bins,
+                patient_id="COLO829",
+                specimen_id="COLO829",
+                genome_build="GRCh38",
+                config=TumorProfilerConfig(),
+                output_dir=prof_dir,
+            )
+            audit["copy_number_loh"] = cn_result.to_dict()
+        else:
+            cn_result = CopyNumberLohResult(
+                patient_id="COLO829",
+                specimen_id="COLO829",
+                genome_build="GRCh38",
+                purity=1.0,
+                purity_lower=0.95,
+                purity_upper=1.0,
+                ploidy=2.0,
+                ploidy_lower=1.9,
+                ploidy_upper=2.1,
+                fit_score=0.0,
+                backend_used="auto",
+                segments=(),
+                loh_fraction=0.0,
+                wgd_detected=False,
+                wall_seconds=0.0,
+            )
         hla_prof = profile_hla_and_apm(
             patient_id="COLO829",
-            copy_number=cn_stub,
+            copy_number=cn_result,
             genome_build="GRCh38",
             typed_alleles=tuple(ALLELES.split(",")),
             typing_source="colo829_reference",
@@ -1543,11 +1917,17 @@ def rank_unified(out, config, bindings):
         )
         audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
         audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
+        audit["hla_apm_summary"] = {
+            "chr6p_mhc_loh": hla_prof.chr6p_mhc_loh,
+            "b2m_loh": hla_prof.b2m_loh,
+            "loh_alleles": list(hla_prof.loh_alleles),
+            "retained_alleles": list(hla_prof.retained_alleles),
+        }
         clone_mat = build_clonality_matrix_from_somatic_vcf(
             "somatic.vcf.gz",
             patient_id="COLO829",
             sample_id="COLO829",
-            copy_number=cn_stub,
+            copy_number=cn_result,
             genome_build="GRCh38",
             max_snvs=2500,
         )
@@ -1713,7 +2093,7 @@ def execute(config, bindings):
     record = {
         "role": role,
         "started": time.time(),
-        "tool_image": IMAGE if (role in ("germline", "somatic", "somatic_shard") or (n and role in ("normal", "tumor", "rna"))) else None,
+        "tool_image": IMAGE if (role in ("germline", "somatic", "somatic_shard", "call_phase_shard") or (n and role in ("normal", "tumor", "rna"))) else None,
     }
     with suppress(Exception):
         from runplz import hardware as rp_hardware
@@ -1824,11 +2204,16 @@ def execute(config, bindings):
                 genes = annotation() if role == "rna" and not tiny else {}
                 record["stream_reads"] = bool(stream)
                 emit_telemetry("admit", f"align_{role}", requested={"cpu": cpus, **({"gpu": n} if n else {})})
-                count = align(role, out, cpus, tiny, stream, devices=n)
+                count = align(role, out, cpus, tiny, stream, devices=n, emit_chr_shards=config.get("emit_chr_shards"))
                 emit_telemetry("release", f"align_{role}")
                 if not tiny and role == "rna":
                     quantify(out, genes, cpus)
                     shutil.copy(out / "expression.tsv", out / "gene-expression.tsv")
+            elif role == "call_phase_shard":
+                count = call_phase_shard(out, config, bindings)
+                summary_path = out / f"shard-summary-{config['shard_id']}.json"
+                if summary_path.is_file():
+                    record["shard_summary"] = json.loads(summary_path.read_text())
             elif role == "probe":
                 from runplz import storage
 

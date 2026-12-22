@@ -60,6 +60,9 @@ _GCP_HOURLY_USD: dict[str, float] = {
     "n2-standard-80": 3.89,
     "n2-standard-96": 4.67,
     "n2-standard-128": 6.22,
+    "n2d-standard-128": 5.41,
+    "n2d-standard-224": 9.46,
+    "c2d-standard-112": 5.07,
     "c3-standard-44": 2.22,
     "c3-standard-88": 4.44,
     "c3-standard-176": 8.88,
@@ -282,6 +285,10 @@ def _builtin_gcp_offerings() -> list[MachineOfferingSpec]:
         MachineOfferingSpec("c3-standard-44-lssd", 44, 176, bundled_nvme_gb=3000, hourly_usd=2.55, family="c3"),
         MachineOfferingSpec("c3-standard-88-lssd", 88, 352, bundled_nvme_gb=6000, hourly_usd=5.10, family="c3"),
         MachineOfferingSpec("c3-standard-176-lssd", 176, 704, bundled_nvme_gb=12000, hourly_usd=10.20, family="c3"),
+        # High-core non-C3 CPU shapes (N2D 5000 vCPU & C2D 2500 vCPU regional pools) to avoid C3_CPUS congestion.
+        MachineOfferingSpec("c2d-standard-112", 112, 448, hourly_usd=5.07, family="c2d"),
+        MachineOfferingSpec("n2d-standard-128", 128, 512, hourly_usd=5.41, family="n2d"),
+        MachineOfferingSpec("n2d-standard-224", 224, 896, hourly_usd=9.46, family="n2d"),
         # High-memory N1 + attached T4 shapes required by memory-heavy genomics callers.
         MachineOfferingSpec("n1-highmem-32", 32, 208, gpu="T4", gpu_count=2, gpu_memory_gb=16, hourly_usd=2.60, family="n1-highmem"),
         MachineOfferingSpec("n1-highmem-64", 64, 416, gpu="T4", gpu_count=4, gpu_memory_gb=16, hourly_usd=5.19, family="n1-highmem"),
