@@ -172,7 +172,11 @@ def read_decisions(path, run_id, stages, *, at=None):
             except (KeyError, ValueError, TypeError, UnicodeError):
                 continue
             visible = {
-                k: row[k] for k in ("at", "stage", "decision", "reason", "machine", "zone", "provisioning", "gpu", "region", "backend")
+                k: row[k]
+                for k in (
+                    "at", "stage", "decision", "reason", "machine", "zone", "provisioning", "gpu", "region", "backend",
+                    "from_machine", "from_gpu", "from_region", "to_machine", "to_gpu", "to_region",
+                )
                 if isinstance(row.get(k), str)
             }
             for k in (
@@ -624,30 +628,129 @@ def _compute_budget_status(spec: WorkflowSpec, root: Path, data: Mapping[str, An
     }
 
 
-def _estimate_dag_eta(spec: WorkflowSpec, data: Mapping[str, Any]) -> float | None:
+def resolve_stage_estimated_duration(
+    stage: Any,
+    *,
+    row: Mapping[str, Any] | None = None,
+    scheduled_durations: Mapping[str, float] | None = None,
+    empirical_durations: Mapping[str, float] | None = None,
+) -> tuple[float | None, str]:
+    """Return calibrated ``(duration_seconds, source)`` for one stage, preferring empirical/scheduled estimates over timeout ceilings."""
+    sid = stage.stage_id
+    if empirical_durations and isinstance(empirical_durations.get(sid), (int, float)) and empirical_durations[sid] > 0:
+        return float(empirical_durations[sid]), "empirical"
+    if scheduled_durations and isinstance(scheduled_durations.get(sid), (int, float)) and scheduled_durations[sid] > 0:
+        return float(scheduled_durations[sid]), "scheduled_estimate"
+    active_impl = getattr(stage, "active_implementation", None)
+    impl_dur = getattr(active_impl, "estimated_duration_s", None) if active_impl is not None else None
+    if isinstance(impl_dur, (int, float)) and impl_dur > 0:
+        return float(impl_dur), "implementation_estimate"
+    params = getattr(stage, "params", None) or {}
+    for key in ("estimated_duration_s", "target_seconds"):
+        raw = params.get(key)
+        if isinstance(raw, (int, float)) and raw > 0:
+            return float(raw), "stage_param"
+        if isinstance(raw, str):
+            try:
+                val = float(raw)
+                if val > 0:
+                    return val, "stage_param"
+            except ValueError:
+                pass
+    if row is not None:
+        raw_est = row.get("estimated_duration_s")
+        if isinstance(raw_est, (int, float)) and raw_est > 0:
+            return float(raw_est), "scheduled_estimate"
+        raw_target = row.get("target_s")
+        raw_timeout = row.get("timeout_s")
+        if isinstance(raw_target, (int, float)) and raw_target > 0 and raw_target != raw_timeout:
+            return float(raw_target), "stage_param"
+    timeout_s = (
+        (row.get("timeout_s") if row is not None else None)
+        or getattr(stage.resources, "timeout_seconds", None)
+    )
+    if isinstance(timeout_s, (int, float)) and timeout_s > 0:
+        return float(timeout_s), "timeout_ceiling"
+    return None, "none"
+
+
+def load_scheduled_durations(root: Path) -> dict[str, float]:
+    """Read per-stage ``estimated_duration_s`` from ``schedule_plan.json`` when present."""
+    plan_path = root / "schedule_plan.json"
+    if not plan_path.is_file():
+        return {}
+    try:
+        doc = json.loads(plan_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    out: dict[str, float] = {}
+    for entry in doc.get("stage_decisions") or ():
+        if not isinstance(entry, dict):
+            continue
+        sid = entry.get("stage_id")
+        dur = entry.get("estimated_duration_s")
+        if isinstance(sid, str) and isinstance(dur, (int, float)) and dur > 0:
+            out[sid] = float(dur)
+    return out
+
+
+def _estimate_dag_eta(
+    spec: WorkflowSpec,
+    data: Mapping[str, Any],
+    *,
+    scheduled_durations: Mapping[str, float] | None = None,
+    empirical_durations: Mapping[str, float] | None = None,
+) -> float | None:
+    eta_s, _ = estimate_dag_eta_with_source(
+        spec,
+        data,
+        scheduled_durations=scheduled_durations,
+        empirical_durations=empirical_durations,
+    )
+    return eta_s
+
+
+def estimate_dag_eta_with_source(
+    spec: WorkflowSpec,
+    data: Mapping[str, Any],
+    *,
+    scheduled_durations: Mapping[str, float] | None = None,
+    empirical_durations: Mapping[str, float] | None = None,
+) -> tuple[float | None, str]:
+    """Compute critical-path remaining ETA using calibrated durations before falling back to timeout ceilings."""
     state = str(data.get("state") or "planned")
     if state in ("completed", "cached", "simulated"):
-        return 0.0
+        return 0.0, "completed"
     if state not in ("running", "finalizing"):
-        return None
+        return None, "none"
     rows_by_id = {row["stage"]: row for row in data.get("stages") or ()}
     stage_map = spec.stage_map()
     remaining_by_stage: dict[str, float] = {}
+    sources_used: set[str] = set()
     has_targets = False
     for sid, stage in stage_map.items():
         row = rows_by_id.get(sid)
         if row is None or row["state"] in ("completed", "cached", "simulated"):
             remaining_by_stage[sid] = 0.0
             continue
-        target = row.get("target_s") or row.get("timeout_s") or stage.resources.timeout_seconds
-        if isinstance(target, (int, float)) and target > 0:
+        target, source = resolve_stage_estimated_duration(
+            stage,
+            row=row,
+            scheduled_durations=scheduled_durations,
+            empirical_durations=empirical_durations,
+        )
+        if target is not None and target > 0:
             has_targets = True
             elapsed = float(row.get("elapsed_s") or 0.0)
             pct = float(row.get("progress_pct") or 0.0)
             if pct >= 15.0 and elapsed > 0:
                 est_rem = min(float(target), elapsed * (100.0 - pct) / pct)
+                sources_used.add("progress_extrapolation")
             else:
                 est_rem = max(0.0, float(target) - elapsed)
+                sources_used.add(source)
             remaining_by_stage[sid] = est_rem
         else:
             remaining_by_stage[sid] = 0.0
@@ -658,10 +761,13 @@ def _estimate_dag_eta(spec: WorkflowSpec, data: Mapping[str, Any]) -> float | No
                 sid = stage.stage_id
                 parent_finish = max((finish.get(p, 0.0) for p in stage.depends_on), default=0.0)
                 finish[sid] = parent_finish + remaining_by_stage.get(sid, 0.0)
-        return round(max(finish.values(), default=0.0), 1)
+        for preferred in ("empirical", "scheduled_estimate", "implementation_estimate", "stage_param", "progress_extrapolation", "timeout_ceiling"):
+            if preferred in sources_used:
+                return round(max(finish.values(), default=0.0), 1), preferred
+        return round(max(finish.values(), default=0.0), 1), "calibrated"
     summary = _derive_summary(data, list(rows_by_id.values()))
     eta_val = summary.get("eta_s")
-    return float(eta_val) if isinstance(eta_val, (int, float)) else None
+    return (float(eta_val), "summary_fallback") if isinstance(eta_val, (int, float)) else (None, "none")
 
 
 def render_status(
@@ -889,6 +995,7 @@ def submission_status(
     alerts_by_stage: dict[str, list[dict[str, Any]]] = {}
     for alert in data["alerts"]:
         alerts_by_stage.setdefault(alert["stage"], []).append(alert)
+    scheduled_durations = load_scheduled_durations(root)
     for row in data["stages"]:
         name = row["stage"]
         stage_spec = stage_map[name]
@@ -896,11 +1003,16 @@ def submission_status(
             row["waiting_for"] = [parent for parent in stage_spec.depends_on if parent in waiting]
         if stage_spec.resources.timeout_seconds and stage_spec.resources.timeout_seconds > 0:
             row["timeout_s"] = stage_spec.resources.timeout_seconds
-        target_param = stage_spec.params.get("target_seconds")
-        if isinstance(target_param, (int, float)) and target_param > 0:
-            row["target_s"] = float(target_param)
-        elif "timeout_s" in row:
-            row["target_s"] = row["timeout_s"]
+        est_s, est_src = resolve_stage_estimated_duration(
+            stage_spec,
+            row=row,
+            scheduled_durations=scheduled_durations,
+        )
+        if est_s is not None and est_s > 0:
+            row["target_s"] = est_s
+            row["eta_source"] = est_src
+            if est_src != "timeout_ceiling":
+                row["estimated_duration_s"] = est_s
         if stage_spec.resources.min_memory_gb and stage_spec.resources.min_memory_gb > 0:
             row["ram_limit_gib"] = stage_spec.resources.min_memory_gb
         s_decisions = decisions_by_stage.get(name, [])
@@ -918,7 +1030,9 @@ def submission_status(
         data["as_of"] = at.astimezone(UTC).isoformat()
         data["budget"] = _compute_budget_status(spec, root, data)
         summary = _derive_summary(data, data["stages"])
-        summary["eta_s"] = _estimate_dag_eta(spec, data)
+        eta_s, eta_source = estimate_dag_eta_with_source(spec, data, scheduled_durations=scheduled_durations)
+        summary["eta_s"] = eta_s
+        summary["eta_source"] = eta_source
         data["summary"] = summary
         return data
 
@@ -938,7 +1052,9 @@ def submission_status(
 
     data["budget"] = _compute_budget_status(spec, root, data)
     summary = _derive_summary(data, data["stages"])
-    summary["eta_s"] = _estimate_dag_eta(spec, data)
+    eta_s, eta_source = estimate_dag_eta_with_source(spec, data, scheduled_durations=scheduled_durations)
+    summary["eta_s"] = eta_s
+    summary["eta_source"] = eta_source
     data["summary"] = summary
     return data
 

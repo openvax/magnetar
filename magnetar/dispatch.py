@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 
-def next_ready(ready, active_keys, resources, limits, *, depth=None, bypasses=None, explain=None):
+def next_ready(ready, active_keys, resources, limits, *, depth=None, bypasses=None, explain=None, active_usage=None, planned_usage=None):
     """Prefer long dependent chains. Limit bypasses so a large job can drain the pool."""
     cpu_limit, gpu_limit, *memory = limits or (None, None, None)
     memory_limit = memory[0] if memory else None
 
     def request(key):
+        if planned_usage is not None and key in planned_usage:
+            return planned_usage[key]
         stage = resources[key]
         spec = stage.get("resources", {})
         gpu = spec.get("min_gpus", 1) if spec.get("gpu") or spec.get("min_gpu_memory_gb") else 0
@@ -19,7 +21,7 @@ def next_ready(ready, active_keys, resources, limits, *, depth=None, bypasses=No
             ram = ram << retries if retries < memory_limit.bit_length() else memory_limit + 1
         return spec.get("min_cpu", 1), gpu, ram
 
-    used = [request(key) for key in active_keys]
+    used = list(active_usage) if active_usage is not None else [request(key) for key in active_keys]
     available = [
         None if limit is None else limit - sum(row[i] for row in used)
         for i, limit in enumerate((cpu_limit, gpu_limit, memory_limit))
@@ -242,7 +244,19 @@ class PlacementTrace:
             self.decide(key, "teardown", "worker teardown " + teardown, **fields)
 
 
-def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff=None, limits=None, quota=None):
+def dispatch_ready(
+    stages,
+    functions,
+    cleanup,
+    max_workers=8,
+    emit=None,
+    handoff=None,
+    limits=None,
+    quota=None,
+    *,
+    on_publication=None,
+    quota_wait_seconds=300,
+):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
     import time
     from collections import deque
@@ -289,7 +303,31 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
     # No extra status transitions. Observers can attach a separate trace.
     decide = getattr(emit, "decision", None)
     blocked = {}
-    trace = PlacementTrace(decide, stages)
+    trace = PlacementTrace(decide, stages, on_publication=on_publication)
+
+    def _active_resource_usage():
+        usage = []
+        for job_key, _, _, _ in active:
+            fn = functions.get(job_key)
+            sel = getattr(fn, "selected_resources", None)
+            chosen = sel() if callable(sel) else None
+            if chosen is not None:
+                usage.append(chosen)
+            else:
+                spec = stages[job_key].get("resources", {})
+                gpu = spec.get("min_gpus", 1) if spec.get("gpu") or spec.get("min_gpu_memory_gb") else 0
+                usage.append((spec.get("min_cpu", 1), gpu, spec.get("min_memory_gb", 1)))
+        return usage
+
+    def _planned_resource_usage():
+        planned = {}
+        for r_key in ready:
+            fn = functions.get(r_key)
+            getter = getattr(fn, "planned_resources", None)
+            res = getter() if callable(getter) else None
+            if res is not None:
+                planned[r_key] = res
+        return planned or None
 
     def explain(key, action, reason, **fields):
         if not decide:
@@ -356,6 +394,8 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                     key = next_ready(
                         ready, (job[0] for job in active), stages, limits, depth=depth, bypasses=bypasses,
                         explain=explain if decide else None,
+                        active_usage=_active_resource_usage(),
+                        planned_usage=_planned_resource_usage(),
                     )
                 if key is None:
                     break
@@ -380,9 +420,16 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                                 k, "placement" if data.pop("eligible", True) else "excluded", event, machine=machine, **data,
                             )
                         handle = functions[key].spawn(*args)
-                    except Exception:
+                    except Exception as exc:
                         if quota is not None and token is not None:
                             quota.release(token)
+                        if getattr(exc, "is_quota_backpressure", False):
+                            if (key, shard) not in waiting:
+                                explain(key, "waiting", "quota backpressure")
+                                emit(key, shard, "quota_wait", None)
+                                waiting.add((key, shard))
+                            deferred[key] = time.monotonic() + 5
+                            continue
                         raise
                 except BaseException:
                     emit(key, shard, "failed", None)
@@ -400,10 +447,11 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
             if decide and len(active) >= max_workers:
                 for pending in ready:
                     explain(pending, "waiting", "worker limit")
-            if quota is not None and deferred and not active:
+            if deferred and not active:
+                wait_limit = quota.wait_seconds if quota is not None else quota_wait_seconds
                 if stalled_since is None:
                     stalled_since = time.monotonic()
-                if time.monotonic() - stalled_since >= quota.wait_seconds:
+                if time.monotonic() - stalled_since >= wait_limit:
                     key = next(iter(deferred))
                     emit(key, shards[key][0], "failed", None)
                     raise TimeoutError(f"{key}: GCE quota exhausted, check usage and pending reservations")
@@ -486,8 +534,23 @@ def dispatch_ready(stages, functions, cleanup, max_workers=8, emit=None, handoff
                 emit(key, shard, state, receipt)
 
 
-def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id, handoff=None, limits=None, quota_db=None, quota_wait=300):
+def observe_run(
+    dispatch,
+    stages,
+    functions,
+    cleanup,
+    max_workers,
+    root,
+    run_id,
+    handoff=None,
+    limits=None,
+    quota_db=None,
+    quota_wait=300,
+    *,
+    on_publication=None,
+):
     """Keep a driver-local, append-only history without arguments or worker logs."""
+    import inspect
     import json
     import time
     from datetime import UTC, datetime
@@ -556,12 +619,19 @@ def observe_run(dispatch, stages, functions, cleanup, max_workers, root, run_id,
         if stream.tell():
             stream.write("\n")
         emit(None, None, "started", None)
+        extra_kw = {}
+        if on_publication is not None:
+            sig = inspect.signature(dispatch)
+            if "on_publication" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                extra_kw["on_publication"] = on_publication
         try:
             if quota_db is not None:
                 guard = GcpQuota(functions, stages, quota_db, quota_wait)
-                dispatch(stages, functions, cleanup, max_workers, emit, handoff, limits, guard)
-            elif handoff or limits:
-                dispatch(stages, functions, cleanup, max_workers, emit, handoff, limits)
+                dispatch(stages, functions, cleanup, max_workers, emit, handoff, limits, guard, **extra_kw)
+            elif handoff or limits or extra_kw:
+                dispatch(stages, functions, cleanup, max_workers, emit, handoff, limits, **extra_kw)
             else:
                 dispatch(stages, functions, cleanup, max_workers, emit)
         except BaseException:

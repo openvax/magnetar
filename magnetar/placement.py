@@ -6,6 +6,7 @@ import json
 import threading
 import time
 from contextlib import suppress
+from typing import Any
 
 _GCE_CLOUD_QUOTAS_V2_ONLY_METRICS: tuple[str, ...] = (
     "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS",
@@ -59,6 +60,20 @@ def _only_unreported_cloud_quota_metrics(assessment: dict, snapshot: object) -> 
             return []
         unreported.append(metric)
     return unreported
+
+
+class QuotaBackpressureError(RuntimeError):
+    """Raised when all eligible placements are transiently blocked by active sibling reservations.
+
+    Distinct from permanent quota exhaustion: ``dispatch_ready`` pauses admission in
+    ``quota_wait`` and retries as soon as a running worker releases its reservation.
+    """
+
+    is_quota_backpressure: bool = True
+
+    def __init__(self, message: str, *, blocked_candidates: tuple[dict, ...] = ()):
+        super().__init__(message)
+        self.blocked_candidates = blocked_candidates
 
 
 class StockoutLedger:
@@ -158,6 +173,7 @@ class PlacementPool:
         self.remaining = list(choices)
         self.selected = None
         self._last_candidate = None
+        self._active_candidate = None
         self._reservation_token = None
         self.unknown_priority = None
         self.placement_observer = None
@@ -319,26 +335,74 @@ class PlacementPool:
             out_plan["_flex_start_slow"] = bool(has_slow and not has_fast)
         return out_plan
 
+    @staticmethod
+    def _candidate_resources(candidate: dict) -> tuple[int, int, int]:
+        vcpus = int(candidate.get("vcpus") or 1)
+        gpu_count = int(candidate.get("gpu_count") or 0) if candidate.get("gpu") else 0
+        ram_gib = int(candidate.get("memory_gb") or 1)
+        return (vcpus, gpu_count, ram_gib)
+
+    def planned_resources(self) -> tuple[int, int, int] | None:
+        """Return ``(vcpus, gpu_count, ram_gib)`` for the next primary candidate (not fallback max)."""
+        if self._last_candidate is not None:
+            return self._candidate_resources(self._last_candidate)
+        if not self.remaining:
+            return None
+        return self._candidate_resources(self.remaining[0][1]["candidates"][0])
+
+    def selected_resources(self) -> tuple[int, int, int] | None:
+        """Return ``(vcpus, gpu_count, ram_gib)`` for the currently allocated candidate, if any."""
+        if self._active_candidate is None:
+            return None
+        return self._candidate_resources(self._active_candidate)
+
     def release_reservation(self):
         token = self._reservation_token
         self._reservation_token = None
+        self._active_candidate = None
         if token is not None and self.reservations is not None:
             with suppress(OSError, RuntimeError, ValueError):
                 self.reservations.release(token)
 
-    def _reserve_candidate(self, candidate, snapshot):
+    def _reserve_candidate(self, candidate, snapshot) -> str:
+        """Reserve quota tokens for ``candidate``. Returns ``'reserved'``, ``'backpressure'``, or ``'blocked'``."""
         if self.reservations is None:
-            return True
+            return "reserved"
         res = self.reservations.reserve(candidate, snapshot, max_age=60)
         if res.get("status") == "fits" and res.get("reservation"):
             self._reservation_token = res["reservation"]
-            return True
+            return "reserved"
         if _only_unreported_cloud_quota_metrics(res, snapshot):
             # Cloud Quotas v2 metrics (e.g. G4 RTX PRO 6000) are not in regions describe;
             # allow admission without poisoning legacy quota reservations.
-            return True
-        self.record("quota reservation full", region=candidate.get("region"), eligible=False)
-        return False
+            return "reserved"
+        status = res.get("status")
+        if status == "exhausted" and self.reservations.pending():
+            self.record(
+                "quota reservation full",
+                region=candidate.get("region"),
+                gpu=candidate.get("gpu"),
+                gpus=candidate.get("gpu_count") or 0,
+                eligible=False,
+            )
+            return "backpressure"
+        self.record(
+            "quota reservation full",
+            region=candidate.get("region"),
+            gpu=candidate.get("gpu"),
+            gpus=candidate.get("gpu_count") or 0,
+            eligible=False,
+        )
+        return "blocked"
+
+    def _is_transient_reservation_exhaustion(self, candidate, snapshot) -> bool:
+        """True when ``candidate`` fits project quota alone and is blocked solely by active sibling reservations."""
+        if self.reservations is None or not self.reservations.pending():
+            return False
+        from runplz import quota
+
+        alone = quota.assess(candidate, snapshot, pending=(), max_age=60)
+        return alone.get("status") == "fits" or bool(_only_unreported_cloud_quota_metrics(alone, snapshot))
 
     def check_quota(self, plan, snapshot, priority, *, recheck=False):
         import re
@@ -388,6 +452,8 @@ class PlacementPool:
         snapshots = {}
         demoted_ids: set[int] = set()
         deferred_ids: set[int] = set()
+        quota_blocked: list[tuple[Any, dict]] = []
+        spillover_from: dict | None = None
         while self.remaining:
             fn, plan = self.remaining.pop(0)
             candidate = plan["candidates"][0]
@@ -440,6 +506,7 @@ class PlacementPool:
                 if self.before_submit:
                     self.before_submit(plan, *args)
                 self._last_candidate = candidate
+                self._active_candidate = candidate
                 return fn.spawn(*args, retries=0)
             if scope_key not in snapshots:
                 if provider == "aws":
@@ -474,10 +541,47 @@ class PlacementPool:
                     else:
                         snapshots[scope_key] = quota.snapshot(plan["candidates"][0])
                     if not self.check_quota(plan, snapshots[scope_key], priority, recheck=True):
+                        if self._is_transient_reservation_exhaustion(plan["candidates"][0], snapshots[scope_key]):
+                            quota_blocked.append((fn, plan))
+                            if spillover_from is None:
+                                spillover_from = plan["candidates"][0]
                         continue
                 chosen_cand = plan["candidates"][0]
-                if not self._reserve_candidate(chosen_cand, snapshots[scope_key]):
+                res_status = self._reserve_candidate(chosen_cand, snapshots[scope_key])
+                if res_status != "reserved":
+                    if res_status == "backpressure":
+                        quota_blocked.append((fn, plan))
+                        if spillover_from is None:
+                            spillover_from = chosen_cand
                     continue
+                if self.reservations is not None:
+                    self.record(
+                        "quota reserved",
+                        region=chosen_cand.get("region"),
+                        provisioning=chosen_cand.get("provisioning"),
+                        gpu=chosen_cand.get("gpu"),
+                        gpus=chosen_cand.get("gpu_count") or 0,
+                        eligible=True,
+                    )
+                if spillover_from is not None and (
+                    spillover_from.get("gpu") != chosen_cand.get("gpu")
+                    or spillover_from.get("region") != chosen_cand.get("region")
+                    or spillover_from.get("machine") != chosen_cand.get("machine")
+                ):
+                    self.record(
+                        "quota spillover",
+                        region=chosen_cand.get("region"),
+                        provisioning=chosen_cand.get("provisioning"),
+                        gpu=chosen_cand.get("gpu"),
+                        gpus=chosen_cand.get("gpu_count") or 0,
+                        from_machine=spillover_from.get("machine"),
+                        from_gpu=spillover_from.get("gpu"),
+                        from_region=spillover_from.get("region"),
+                        to_machine=chosen_cand.get("machine"),
+                        to_gpu=chosen_cand.get("gpu"),
+                        to_region=chosen_cand.get("region"),
+                        eligible=True,
+                    )
                 if self.before_submit:
                     try:
                         self.before_submit(plan, *args)
@@ -485,11 +589,32 @@ class PlacementPool:
                         self.release_reservation()
                         raise
                 self._last_candidate = chosen_cand
+                self._active_candidate = chosen_cand
                 try:
                     return fn.spawn(*args, retries=0)
                 except BaseException:
                     self.release_reservation()
                     raise
+            elif self._is_transient_reservation_exhaustion(candidate, snapshots[scope_key]):
+                quota_blocked.append((fn, plan))
+                if spillover_from is None:
+                    spillover_from = candidate
+        if quota_blocked:
+            self.remaining = quota_blocked
+            self.selected = None
+            blocked_cands = tuple(p["candidates"][0] for _, p in quota_blocked)
+            first_blocked = blocked_cands[0]
+            self.record(
+                "quota backpressure",
+                region=first_blocked.get("region"),
+                gpu=first_blocked.get("gpu"),
+                gpus=first_blocked.get("gpu_count") or 0,
+                eligible=False,
+            )
+            raise QuotaBackpressureError(
+                "All eligible placements transiently blocked by active sibling quota reservations",
+                blocked_candidates=blocked_cands,
+            )
         raise RuntimeError("No placement with verified quota headroom")
 
     def retry_placement(self, exc):
@@ -579,3 +704,25 @@ class PrewarmController:
             if self.record:
                 self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
         return started
+
+
+def build_prewarm_triggers(stages, functions) -> dict[str, tuple[tuple[str, object], ...]]:
+    """Derive upstream -> downstream ``PrewarmController`` trigger mapping from stage DAG dependencies.
+
+    For each stage that depends on one or more parent stages, resolves the primary callable
+    target (either the direct ``runplz`` function or ``pool.remaining[0][0]`` for a
+    :class:`PlacementPool`) and registers it against each parent so Wave 2 GPU VMs warm as
+    soon as Wave 1 begins uploading handoff artifacts.
+    """
+    triggers: dict[str, list[tuple[str, object]]] = {}
+    for stage_id, stage in stages.items():
+        deps = stage.get("depends_on") or ()
+        if not deps:
+            continue
+        fn = functions.get(stage_id)
+        if fn is None:
+            continue
+        warm_target = fn.remaining[0][0] if isinstance(fn, PlacementPool) and fn.remaining else fn
+        for parent in deps:
+            triggers.setdefault(str(parent), []).append((stage_id, warm_target))
+    return {parent: tuple(targets) for parent, targets in triggers.items()}

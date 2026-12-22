@@ -54,6 +54,139 @@ def _safe_load_json(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def summarize_quota_events(decisions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize quota reservations, GPU-family spillovers, backpressure waits, and stockout deferrals."""
+    reservations = 0
+    backpressure_waits = 0
+    stockout_deferrals = 0
+    spillovers: list[dict[str, Any]] = []
+    for row in decisions:
+        reason = str(row.get("reason") or "")
+        decision = str(row.get("decision") or "")
+        if reason == "quota reserved":
+            reservations += 1
+        elif reason in ("quota backpressure", "quota exhausted", "quota reservation full"):
+            backpressure_waits += 1
+        elif reason == "deferred via shared stockout ledger":
+            stockout_deferrals += 1
+        elif reason == "quota spillover" or decision == "quota spillover":
+            spillovers.append({
+                "at": row.get("at"),
+                "stage": row.get("stage"),
+                "from_machine": row.get("from_machine"),
+                "from_gpu": row.get("from_gpu"),
+                "from_region": row.get("from_region"),
+                "to_machine": row.get("to_machine") or row.get("machine"),
+                "to_gpu": row.get("to_gpu") or row.get("gpu"),
+                "to_region": row.get("to_region") or row.get("region"),
+                "gpus": row.get("gpus"),
+            })
+    return {
+        "reservations": reservations,
+        "spillovers": spillovers,
+        "backpressure_waits": backpressure_waits,
+        "stockout_deferrals": stockout_deferrals,
+    }
+
+
+def summarize_bandwidth_and_stalls(
+    stage_rows: list[dict[str, Any]],
+    decisions: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Attribute per-stage I/O bandwidth (GCS read/write MiB/s) and compute vs I/O stall tier."""
+    by_stage: dict[str, dict[str, Any]] = {}
+    for row in decisions:
+        sid = row.get("stage")
+        if not isinstance(sid, str):
+            continue
+        acc = by_stage.setdefault(sid, {
+            "read_bytes": 0,
+            "read_s": 0.0,
+            "write_bytes": 0,
+            "write_s": 0.0,
+            "cpu_samples": [],
+            "gpu_samples": [],
+            "idle_gpu_samples": 0,
+            "cpu_feeding_gpu_samples": 0,
+        })
+        decision = row.get("decision")
+        if decision == "verified" and isinstance(row.get("verified_bytes"), (int, float)):
+            acc["read_bytes"] = max(acc["read_bytes"], int(row["verified_bytes"]))
+            if isinstance(row.get("elapsed_s"), (int, float)) and row["elapsed_s"] > 0:
+                acc["read_s"] = max(acc["read_s"], float(row["elapsed_s"]))
+        elif decision == "publication" and isinstance(row.get("uploaded_bytes"), (int, float)):
+            acc["write_bytes"] = max(acc["write_bytes"], int(row["uploaded_bytes"]))
+            if isinstance(row.get("elapsed_s"), (int, float)) and row["elapsed_s"] > 0:
+                acc["write_s"] = max(acc["write_s"], float(row["elapsed_s"]))
+        elif decision == "telemetry":
+            cpu = row.get("cpu_percent")
+            gpu = row.get("gpu_percent")
+            if isinstance(cpu, (int, float)):
+                acc["cpu_samples"].append(float(cpu))
+            if isinstance(gpu, (int, float)):
+                acc["gpu_samples"].append(float(gpu))
+            if isinstance(cpu, (int, float)) and isinstance(gpu, (int, float)):
+                if cpu >= 85.0 and gpu <= 30.0:
+                    acc["cpu_feeding_gpu_samples"] += 1
+                elif gpu <= 10.0 and cpu < 50.0:
+                    acc["idle_gpu_samples"] += 1
+
+    per_stage: list[dict[str, Any]] = []
+    total_read_bytes = 0
+    total_read_s = 0.0
+    total_write_bytes = 0
+    total_write_s = 0.0
+    for st in stage_rows:
+        sid = st["stage_id"]
+        acc = by_stage.get(sid, {})
+        rb = int(acc.get("read_bytes") or 0)
+        rs = float(acc.get("read_s") or 0.0)
+        wb = int(acc.get("write_bytes") or 0)
+        ws = float(acc.get("write_s") or 0.0)
+        total_read_bytes += rb
+        total_read_s += rs
+        total_write_bytes += wb
+        total_write_s += ws
+        read_mib_s = round((rb / (1 << 20)) / rs, 1) if rb > 0 and rs > 0 else None
+        write_mib_s = round((wb / (1 << 20)) / ws, 1) if wb > 0 and ws > 0 else None
+        cpu_samples = acc.get("cpu_samples") or []
+        gpu_samples = acc.get("gpu_samples") or []
+        mean_cpu = round(sum(cpu_samples) / len(cpu_samples), 1) if cpu_samples else None
+        mean_gpu = round(sum(gpu_samples) / len(gpu_samples), 1) if gpu_samples else None
+        elapsed = float(st.get("elapsed_s") or 0.0)
+        io_time_s = rs + ws
+        io_stall_pct = round(min(100.0, (io_time_s / elapsed) * 100.0), 1) if elapsed > 0 and io_time_s > 0 else 0.0
+        uses_gpu = st.get("accelerator_mode") == "gpu"
+        if io_stall_pct >= 35.0 or (write_mib_s is not None and write_mib_s < 50.0):
+            dominant_tier = "gcs_network"
+        elif uses_gpu and acc.get("cpu_feeding_gpu_samples", 0) > 0:
+            dominant_tier = "cpu_feeding_gpu"
+        elif uses_gpu and acc.get("idle_gpu_samples", 0) > 0:
+            dominant_tier = "gpu_idle_io_wait"
+        elif uses_gpu and mean_gpu is not None and mean_gpu >= 50.0:
+            dominant_tier = "gpu_compute"
+        elif mean_cpu is not None and mean_cpu >= 60.0:
+            dominant_tier = "cpu_compute"
+        elif cpu_samples or gpu_samples or rb or wb:
+            dominant_tier = "balanced"
+        else:
+            dominant_tier = "unknown"
+        per_stage.append({
+            "stage_id": sid,
+            "gcs_read_mib_s": read_mib_s,
+            "gcs_write_mib_s": write_mib_s,
+            "mean_cpu_percent": mean_cpu,
+            "mean_gpu_percent": mean_gpu,
+            "estimated_io_stall_pct": io_stall_pct,
+            "dominant_tier": dominant_tier,
+        })
+    return {
+        "aggregate_gcs_read_mib_s": round((total_read_bytes / (1 << 20)) / total_read_s, 1) if total_read_bytes > 0 and total_read_s > 0 else None,
+        "aggregate_gcs_write_mib_s": round((total_write_bytes / (1 << 20)) / total_write_s, 1) if total_write_bytes > 0 and total_write_s > 0 else None,
+        "stages": per_stage,
+    }
+
+
 def build_run_report(
     run_dir: str | Path,
     *,
@@ -261,6 +394,8 @@ def build_run_report(
         key=lambda r: float(r["elapsed_s"]),
         default=None,
     )
+    quota_events = summarize_quota_events(decisions)
+    io_attribution = summarize_bandwidth_and_stalls(stage_rows, decisions)
 
     return {
         "schema": RUN_REPORT_SCHEMA,
@@ -292,9 +427,13 @@ def build_run_report(
             "throughput_gib_per_min": throughput_gib_per_min,
             "bottleneck_stage": bottleneck_stage["stage_id"] if bottleneck_stage else None,
             "bottleneck_elapsed_s": bottleneck_stage["elapsed_s"] if bottleneck_stage else None,
+            "quota_spillovers": len(quota_events["spillovers"]),
+            "quota_backpressure_waits": quota_events["backpressure_waits"],
         },
         "machines": machine_rows,
         "stages": stage_rows,
+        "quota_events": quota_events,
+        "io_attribution": io_attribution,
         "normalization_actions": normalization_rows,
         "waves": sched_doc.get("waves", []),
         "warnings": sched_doc.get("warnings", []),
@@ -366,6 +505,43 @@ def render_run_report_markdown(report: dict[str, Any]) -> str:
             f"`{r['accelerator_mode']}` | {canon_str} | `{r['acceleration_policy']}` | "
             f"{_fmt_duration(r['elapsed_s'])} | {data_str} | {reason_clean} |"
         )
+
+    if report.get("quota_events"):
+        qe = report["quota_events"]
+        if qe.get("reservations") or qe.get("spillovers") or qe.get("backpressure_waits"):
+            lines.extend([
+                "",
+                "## Quota Admissions & GPU-Family Spillovers",
+                "",
+                (
+                    f"- **Reservations:** {qe['reservations']} · **Spillovers:** {len(qe['spillovers'])} · "
+                    f"**Backpressure waits:** {qe['backpressure_waits']} · **Stockout deferrals:** {qe['stockout_deferrals']}"
+                ),
+            ])
+            for sp in qe["spillovers"]:
+                lines.append(
+                    f"  - `{sp['stage']}`: `{sp.get('from_gpu') or sp.get('from_machine')}` ({sp.get('from_region')}) "
+                    f"-> `{sp.get('to_gpu') or sp.get('to_machine')}` ({sp.get('to_region')})"
+                )
+
+    io_attr = report.get("io_attribution") or {}
+    io_stages = [r for r in io_attr.get("stages", []) if r.get("dominant_tier") != "unknown"]
+    if io_stages:
+        lines.extend([
+            "",
+            "## Bandwidth & Bottleneck Tier Attribution",
+            "",
+            "| Stage | GCS Read (MiB/s) | GCS Write (MiB/s) | Mean CPU % | Mean GPU % | I/O Stall % | Dominant Tier |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
+        ])
+        for r in io_stages:
+            r_mib = f"{r['gcs_read_mib_s']:.1f}" if r.get("gcs_read_mib_s") is not None else "-"
+            w_mib = f"{r['gcs_write_mib_s']:.1f}" if r.get("gcs_write_mib_s") is not None else "-"
+            m_cpu = f"{r['mean_cpu_percent']:.1f}%" if r.get("mean_cpu_percent") is not None else "-"
+            m_gpu = f"{r['mean_gpu_percent']:.1f}%" if r.get("mean_gpu_percent") is not None else "-"
+            lines.append(
+                f"| `{r['stage_id']}` | {r_mib} | {w_mib} | {m_cpu} | {m_gpu} | {r['estimated_io_stall_pct']:.1f}% | `{r['dominant_tier']}` |"
+            )
 
     if report.get("normalization_actions"):
         lines.extend([

@@ -156,6 +156,9 @@ class MachineOfferingSpec:
         return tuple(z for z in requested_zones if z in allowed_set)
 
 
+DEFAULT_FLEX_START_WAIT_SECONDS: int = 180
+
+
 @dataclass(frozen=True)
 class GcpSite:
     """Approved GCE execution site (project, region, private subnet, zones, provisioning policy)."""
@@ -168,7 +171,7 @@ class GcpSite:
     iap_tunnel: bool = True
     scopes: str = "storage-rw"
     provisioning_by_gpu: Mapping[str, str] = field(default_factory=lambda: {"G4": "flex_start", "H100": "flex_start"})
-    flex_start_wait_seconds: int = 180
+    flex_start_wait_seconds: int = DEFAULT_FLEX_START_WAIT_SECONDS
     boot_disk_gb: int = 1000
     is_home: bool = True
 
