@@ -25,6 +25,12 @@ from pathlib import Path
 
 from magnetar.admission import Task, schedule
 from magnetar.handoff import fetch_handoff
+from magnetar.io_architecture import (
+    advise_path_dontneed,
+    build_native_htslib_binary,
+    merge_inline_qc_reports,
+    parse_inline_qc_json,
+)
 
 IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
 IMAGE_DIGEST = "sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
@@ -232,24 +238,77 @@ def pump_reads(item, sink):
             raise ValueError("Read stream checksum mismatch")
 
 
+def sa_stream_fix_mode(binary: Path) -> str:
+    """Return ``'htslib'`` or ``'sam-text'`` for a compiled ``sa_stream_fix`` binary."""
+    try:
+        out = subprocess.check_output([str(binary), "--print-mode"], text=True, stderr=subprocess.DEVNULL).strip()
+        if out in ("htslib", "sam-text"):
+            return out
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "sam-text"
+
+
 def ensure_sa_stream_fix() -> Path | None:
-    """Return path to compiled C99 sa_stream_fix binary (prebaked or compiled on-the-fly in <0.2s)."""
+    """Return path to compiled C99 ``sa_stream_fix`` binary (prebaked or compiled on-the-fly).
+
+    Prefers direct ``htslib`` binary BGZF/BAM I/O mode when ``libhts`` headers/libs are
+    present, falling back transparently to pure-C99 SAM-text mode otherwise.
+    """
     existing = shutil.which("sa_stream_fix")
     if existing:
         return Path(existing)
     src = BASE / "sa_stream_fix.c"
     if not src.is_file():
         return None
-    compiler = shutil.which("gcc") or shutil.which("cc")
-    if not compiler:
-        return None
     binary = Path("sa_stream_fix").resolve()
-    if not binary.is_file():
-        run(compiler, "-std=c99", "-O3", "-Wall", src, "-o", binary)
-    return binary
+    if binary.is_file():
+        return binary
+    try:
+        built, _ = build_native_htslib_binary(
+            src,
+            binary,
+            define_use_htslib=True,
+            allow_pure_c_fallback=True,
+        )
+        return built
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
 
 
-def pbrun_minimap2(role: str, n: int, cpus: int, *, in_bam: Path | None = None, in_fq: Path | None = None, index_mmi: Path | None = None) -> list[str]:
+def ensure_bam_reset_fastq() -> Path | None:
+    """Return path to compiled single-pass C99+htslib ``bam_reset_fastq`` binary if available."""
+    existing = shutil.which("bam_reset_fastq")
+    if existing:
+        return Path(existing)
+    src = BASE / "bam_reset_fastq.c"
+    if not src.is_file():
+        return None
+    binary = Path("bam_reset_fastq").resolve()
+    if binary.is_file():
+        return binary
+    try:
+        built, _ = build_native_htslib_binary(
+            src,
+            binary,
+            define_use_htslib=True,
+            allow_pure_c_fallback=False,
+        )
+        return built
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        return None
+
+
+def pbrun_minimap2(
+    role: str,
+    n: int,
+    cpus: int,
+    *,
+    in_bam: Path | None = None,
+    in_fq: Path | None = None,
+    index_mmi: Path | None = None,
+    use_gds: bool | None = None,
+) -> list[str]:
     """Build Parabricks 4.8+ GPU minimap2 argv for PacBio HiFi DNA or spliced Kinnex RNA."""
     if not in_bam and not in_fq:
         raise ValueError("pbrun_minimap2 requires in_bam or in_fq")
@@ -257,6 +316,11 @@ def pbrun_minimap2(role: str, n: int, cpus: int, *, in_bam: Path | None = None, 
     group = "COLO829_RNA" if role == "rna" else sample
     rna = role == "rna"
     preset = "splice:hq" if rna else "map-hifi"
+    enable_gds = (
+        bool(use_gds)
+        if use_gds is not None
+        else os.environ.get("MAGNETAR_USE_GDS", "").strip().lower() in ("1", "true", "yes")
+    )
     cmd = [
         "pbrun",
         "minimap2",
@@ -287,6 +351,8 @@ def pbrun_minimap2(role: str, n: int, cpus: int, *, in_bam: Path | None = None, 
         "--out-bam",
         f"/work/{role}.bam",
     ]
+    if enable_gds:
+        cmd.append("--use-gds")
     if index_mmi is not None:
         cmd.extend(["--index", f"/work/{index_mmi.name}"])
     if in_fq is not None:
@@ -300,9 +366,67 @@ def pbrun_minimap2(role: str, n: int, cpus: int, *, in_bam: Path | None = None, 
     return cmd
 
 
-def _reset_to_fastq(in_fq: Path, cpus: int, stream=None) -> int:
-    """Stream or read an aligned/unaligned BAM through samtools reset -> FASTQ with MM/ML comments, counting reads."""
+def _reset_to_fastq(in_fq: Path, cpus: int, stream=None, *, qc_out: Path | None = None) -> int:
+    """Stream or read an aligned/unaligned BAM into unaligned FASTQ with MM/ML comments, counting reads.
+
+    Prefers single-pass ``bam_reset_fastq`` (direct ``htslib`` binary BAM read -> FASTQ +
+    inline QC without an intermediate uncompressed BAM pipe), falling back to
+    ``samtools reset | samtools fastq`` when unavailable.
+    """
     reads = "-" if stream else "input.bam"
+    reset_bin = ensure_bam_reset_fastq()
+    if reset_bin is not None:
+        t_reset = min(16, max(2, cpus // 2))
+        if stream is None:
+            cmd = [str(reset_bin), "--input", reads, "--output", str(in_fq), "--threads", str(t_reset)]
+            if qc_out is not None:
+                cmd.extend(["--qc-out", str(qc_out)])
+            run(*cmd)
+            advise_path_dontneed(in_fq)
+            if qc_out is not None and qc_out.is_file():
+                qc = parse_inline_qc_json(qc_out)
+                if qc.primary_reads <= 0:
+                    raise ValueError(f"Empty FASTQ output from bam_reset_fastq: {qc.primary_reads}")
+                return qc.primary_reads
+            lines = 0
+            with in_fq.open("rb", buffering=4 << 20) as src:
+                while True:
+                    chunk = src.read(4 << 20)
+                    if not chunk:
+                        break
+                    lines += chunk.count(b"\n")
+            if lines == 0 or lines % 4 != 0:
+                raise ValueError(f"Malformed FASTQ line count from bam_reset_fastq: {lines}")
+            return lines // 4
+        cmd = [str(reset_bin), "--input", "-", "--output", str(in_fq), "--threads", str(t_reset)]
+        if qc_out is not None:
+            cmd.extend(["--qc-out", str(qc_out)])
+        with (
+            ThreadPoolExecutor(max_workers=1) as writer,
+            subprocess.Popen(cmd, stdin=subprocess.PIPE, bufsize=4 << 20) as proc,
+        ):
+            assert proc.stdin is not None
+            feeding = writer.submit(pump_reads, stream, proc.stdin)
+            feeding.result()
+            if proc.wait():
+                raise RuntimeError("Single-pass bam_reset_fastq streaming failed")
+        advise_path_dontneed(in_fq)
+        if qc_out is not None and qc_out.is_file():
+            qc = parse_inline_qc_json(qc_out)
+            if qc.primary_reads <= 0:
+                raise ValueError(f"Empty FASTQ output from bam_reset_fastq: {qc.primary_reads}")
+            return qc.primary_reads
+        lines = 0
+        with in_fq.open("rb", buffering=4 << 20) as src:
+            while True:
+                chunk = src.read(4 << 20)
+                if not chunk:
+                    break
+                lines += chunk.count(b"\n")
+        if lines == 0 or lines % 4 != 0:
+            raise ValueError(f"Malformed FASTQ line count from bam_reset_fastq: {lines}")
+        return lines // 4
+
     reset_threads = min(16, max(4, cpus // 3))
     fastq_threads = min(16, max(4, cpus // 3))
     lines = 0
@@ -335,6 +459,7 @@ def _reset_to_fastq(in_fq: Path, cpus: int, stream=None) -> int:
             feeding.result()
         if source.wait():
             raise RuntimeError("Read reset or FASTQ conversion failed")
+    advise_path_dontneed(in_fq)
     if lines == 0 or lines % 4 != 0:
         raise ValueError(f"Malformed FASTQ line count from samtools reset/fastq: {lines}")
     return lines // 4
@@ -355,7 +480,8 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None, *, emit_chr_shards=No
     # Reset aligned/unaligned input BAM cleanly to unaligned FASTQ with MM/ML comments preserved
     # so secondary/supplementary alignments from upstream BAMs are stripped and -y forwards 5mC tags.
     in_fq = Path("input.fq")
-    count = _reset_to_fastq(in_fq, cpus, stream=stream)
+    reset_qc = None if tiny else (out / f"{role}.reset-qc.json")
+    count = _reset_to_fastq(in_fq, cpus, stream=stream, qc_out=reset_qc)
     if not stream:
         Path("input.bam").unlink(missing_ok=True)
     pb_tmp = Path("pb_tmp")
@@ -468,6 +594,11 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
     if rna and not tiny:
         options += " --junc-bed junctions.bed"
     sa_fix_bin = ensure_sa_stream_fix() if (rna and not tiny) else None
+    sa_fix_mode = sa_stream_fix_mode(sa_fix_bin) if sa_fix_bin is not None else "none"
+    skip_collated_bam = (
+        rna
+        and os.environ.get("MAGNETAR_SKIP_COLLATED_BAM", "").strip().lower() in ("1", "true", "yes")
+    )
     children = []
     queues = [queue.Queue(maxsize=16) for _ in range(pieces)]
     writer_errors: list[BaseException] = []
@@ -493,22 +624,50 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
         for i in range(pieces):
             if sa_fix_bin is not None:
                 # Single-pass streaming RNA: emit canonical rna part, fusion-safe EQX-SA part,
-                # and already name-grouped collated part for oarfish in ONE pass (zero samtools collate,
-                # zero 2-pass Python fusion_input.py!).
-                command = (
-                    f"rm -f fus_fifo_{i} col_fifo_{i}\n"
-                    f"mkfifo fus_fifo_{i} col_fifo_{i}\n"
-                    f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
-                    f"PID_FUS=$!\n"
-                    f"samtools view -b -1 -@ 1 -o collated_part{i}.bam col_fifo_{i} &\n"
-                    f"PID_COL=$!\n"
-                    f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
-                    f'-ax {preset} -R "$1" ref.mmi - '
-                    f"| {sa_fix_bin} --fusion-out fus_fifo_{i} --collated-out col_fifo_{i} --metrics-out fusion_metrics_{i}.json "
-                    f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
-                    f"wait $PID_FUS $PID_COL\n"
-                    f"rm -f fus_fifo_{i} col_fifo_{i}"
-                )
+                # optional collated part for oarfish, and inline alignment QC in ONE pass.
+                # When built with htslib, collated_part{i}.bam is written directly as binary BGZF
+                # inside sa_stream_fix (eliminating col_fifo_{i} and its samtools view subprocess).
+                if sa_fix_mode == "htslib":
+                    col_flag = "" if skip_collated_bam else f"--collated-out collated_part{i}.bam "
+                    command = (
+                        f"rm -f fus_fifo_{i}\n"
+                        f"mkfifo fus_fifo_{i}\n"
+                        f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
+                        f"PID_FUS=$!\n"
+                        f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
+                        f'-ax {preset} -R "$1" ref.mmi - '
+                        f"| {sa_fix_bin} --threads 2 --fusion-out fus_fifo_{i} {col_flag}"
+                        f"--metrics-out fusion_metrics_{i}.json --qc-out align_qc_{i}.json "
+                        f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
+                        f"wait $PID_FUS\n"
+                        f"rm -f fus_fifo_{i}"
+                    )
+                else:
+                    col_setup = (
+                        ""
+                        if skip_collated_bam
+                        else (
+                            f"mkfifo col_fifo_{i}\n"
+                            f"samtools view -b -1 -@ 1 -o collated_part{i}.bam col_fifo_{i} &\n"
+                            f"PID_COL=$!\n"
+                        )
+                    )
+                    col_flag = "" if skip_collated_bam else f"--collated-out col_fifo_{i} "
+                    col_wait = "$PID_FUS" if skip_collated_bam else "$PID_FUS $PID_COL"
+                    command = (
+                        f"rm -f fus_fifo_{i} col_fifo_{i}\n"
+                        f"mkfifo fus_fifo_{i}\n"
+                        f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
+                        f"PID_FUS=$!\n"
+                        f"{col_setup}"
+                        f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
+                        f'-ax {preset} -R "$1" ref.mmi - '
+                        f"| {sa_fix_bin} --fusion-out fus_fifo_{i} {col_flag}"
+                        f"--metrics-out fusion_metrics_{i}.json --qc-out align_qc_{i}.json "
+                        f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
+                        f"wait {col_wait}\n"
+                        f"rm -f fus_fifo_{i} col_fifo_{i}"
+                    )
             else:
                 if emit_chr_shards:
                     # Index every sorted partition inline so 6 parallel whole-chromosome
@@ -527,16 +686,24 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
             feeders.append(t)
         reads = "-" if stream else "input.bam"
         batch_records = 1 if tiny else 500
+        reset_bin = ensure_bam_reset_fastq()
+        reset_qc_path = None if tiny else (out / f"{role}.reset-qc.json")
+        if reset_bin is not None:
+            reset_argv = [str(reset_bin), "--input", reads, "--output", "-", "--threads", str(min(12, max(2, cpus // 8)))]
+            if reset_qc_path is not None:
+                reset_argv.extend(["--qc-out", str(reset_qc_path)])
+        else:
+            reset_argv = [
+                "bash",
+                "-euo",
+                "pipefail",
+                "-c",
+                f"samtools reset -@ 6 -O bam,level=0 --no-PG {reads} | samtools fastq -@ 6 -T MM,ML,Mm,Ml -",
+            ]
         with (
             ThreadPoolExecutor(max_workers=1) as writer,
             subprocess.Popen(
-                [
-                    "bash",
-                    "-euo",
-                    "pipefail",
-                    "-c",
-                    f"samtools reset -@ 6 -O bam,level=0 --no-PG {reads} | samtools fastq -@ 6 -T MM,ML,Mm,Ml -",
-                ],
+                reset_argv,
                 stdin=subprocess.PIPE if stream else None,
                 stdout=subprocess.PIPE,
                 bufsize=1 << 20,
@@ -675,7 +842,10 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
             run("samtools", "cat", "-o", "collated.bam", *[f"collated_part{i}.bam" for i in range(pieces)])
             run("samtools", "quickcheck", "-v", "collated.bam")
 
-        parallel(_merge_main, _merge_fusion, _cat_collated)
+        if skip_collated_bam:
+            parallel(_merge_main, _merge_fusion)
+        else:
+            parallel(_merge_main, _merge_fusion, _cat_collated)
         # Aggregate per-partition streaming fusion metrics into fusion-input.json.
         agg_metrics: dict[str, int] = defaultdict(int)
         for i in range(pieces):
@@ -684,6 +854,10 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
                 for k, v in json.loads(mp.read_text()).items():
                     agg_metrics[k] += int(v)
         (out / "fusion-input.json").write_text(json.dumps(dict(agg_metrics)) + "\n")
+        qc_parts = [parse_inline_qc_json(Path(f"align_qc_{i}.json")) for i in range(pieces) if Path(f"align_qc_{i}.json").is_file()]
+        if qc_parts:
+            merged_qc = merge_inline_qc_reports(qc_parts)
+            (out / f"{role}.inline-qc.json").write_text(json.dumps(merged_qc.to_dict(), indent=2) + "\n")
     else:
         _merge_main()
     qc_calls = [
@@ -705,51 +879,134 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
     return count
 
 
-def quantify(out, genes, cpus):
+def build_rna_quant_command(
+    out: Path,
+    cpus: int,
+    *,
+    quant_mode: str = "oarfish",
+    collated_bam: Path = Path("collated.bam"),
+    reads_fq: Path | None = None,
+    gtf: Path = Path("genes.gtf"),
+    ref_fa: Path = Path("ref.fa"),
+) -> list[str]:
+    """Build RNA expression quantification argv (``oarfish`` aligned or ``oarfish-reads`` direct)."""
+    threads = str(min(64, max(4, cpus // 2)))
+    if quant_mode == "oarfish-reads":
+        if reads_fq is None:
+            raise ValueError("oarfish-reads mode requires reads_fq")
+        return [
+            "oarfish",
+            "--reads",
+            str(reads_fq),
+            "--seq-tech",
+            "pac-bio-hifi",
+            "--annotation",
+            str(gtf),
+            "--genome-fasta",
+            str(ref_fa),
+            "--output",
+            str(out / "oarfish"),
+            "--model-coverage",
+            "--threads",
+            threads,
+        ]
+    if quant_mode == "oarfish":
+        return [
+            "oarfish",
+            "--genome-alignments",
+            str(collated_bam),
+            "--annotation",
+            str(gtf),
+            "--genome-fasta",
+            str(ref_fa),
+            "--output",
+            str(out / "oarfish"),
+            "--model-coverage",
+            "--threads",
+            threads,
+        ]
+    raise ValueError(f"Unsupported RNA quant mode {quant_mode!r}; expected 'oarfish' or 'oarfish-reads'")
+
+
+def quantify(out, genes, cpus, *, quant_mode: str | None = None):
+    mode = (quant_mode or os.environ.get("MAGNETAR_RNA_QUANT", "oarfish")).strip().lower()
     # If GPU alignment produced only coordinate-sorted rna.bam (neither collated.bam nor fusion.bam yet),
     # run a single-pass C99 sa_stream_fix over samtools collate to emit BOTH collated.bam and fusion.bam
-    # (+ .bai + metrics) in one pass — eliminating slow Python fusion_input.py on GPU RNA too!
+    # (+ .bai + metrics + inline QC) in one pass — eliminating slow Python fusion_input.py on GPU RNA too!
     if not Path("collated.bam").is_file() and not Path("fusion.bam").is_file():
         sa_fix_bin = ensure_sa_stream_fix()
         if sa_fix_bin is not None:
+            sa_mode = sa_stream_fix_mode(sa_fix_bin)
             t_in = min(16, max(4, cpus // 4))
             t_sort = min(16, max(4, cpus // 3))
             t_col = min(8, max(2, cpus // 6))
-            script(
-                f"rm -f fus_fifo_q col_fifo_q\n"
-                f"mkfifo fus_fifo_q col_fifo_q\n"
-                f"samtools sort --write-index -l 1 -@ {t_sort} -m 2G -o fusion.bam##idx##fusion.bam.bai fus_fifo_q &\n"
-                f"PID_FUS=$!\n"
-                f"samtools view -b -1 -@ {t_col} -o collated.bam col_fifo_q &\n"
-                f"PID_COL=$!\n"
-                f'samtools collate -O -u -@ {t_in} "$1" collate_tmp '
-                f"| samtools view -h -@ {t_in} - "
-                f'| {sa_fix_bin} --fusion-out fus_fifo_q --collated-out col_fifo_q --metrics-out "$2" >/dev/null\n'
-                f"wait $PID_FUS $PID_COL\n"
-                f"rm -f fus_fifo_q col_fifo_q",
-                out / "rna.bam",
-                out / "fusion-input.json",
-            )
+            if sa_mode == "htslib":
+                col_arg = "" if mode == "oarfish-reads" else "--collated-out collated.bam "
+                script(
+                    f"rm -f fus_fifo_q\n"
+                    f"mkfifo fus_fifo_q\n"
+                    f"samtools sort --write-index -l 1 -@ {t_sort} -m 2G -o fusion.bam##idx##fusion.bam.bai fus_fifo_q &\n"
+                    f"PID_FUS=$!\n"
+                    f'samtools collate -O -u -@ {t_in} "$1" collate_tmp '
+                    f'| {sa_fix_bin} --input - --no-stdout --threads {t_col} --fusion-out fus_fifo_q {col_arg}'
+                    f'--metrics-out "$2" --qc-out "$3"\n'
+                    f"wait $PID_FUS\n"
+                    f"rm -f fus_fifo_q",
+                    out / "rna.bam",
+                    out / "fusion-input.json",
+                    out / "rna.inline-qc.json",
+                )
+            else:
+                col_setup = (
+                    ""
+                    if mode == "oarfish-reads"
+                    else (
+                        f"mkfifo col_fifo_q\n"
+                        f"samtools view -b -1 -@ {t_col} -o collated.bam col_fifo_q &\n"
+                        f"PID_COL=$!\n"
+                    )
+                )
+                col_arg = "" if mode == "oarfish-reads" else "--collated-out col_fifo_q "
+                col_wait = "$PID_FUS" if mode == "oarfish-reads" else "$PID_FUS $PID_COL"
+                script(
+                    f"rm -f fus_fifo_q col_fifo_q\n"
+                    f"mkfifo fus_fifo_q\n"
+                    f"samtools sort --write-index -l 1 -@ {t_sort} -m 2G -o fusion.bam##idx##fusion.bam.bai fus_fifo_q &\n"
+                    f"PID_FUS=$!\n"
+                    f"{col_setup}"
+                    f'samtools collate -O -u -@ {t_in} "$1" collate_tmp '
+                    f"| samtools view -h -@ {t_in} - "
+                    f'| {sa_fix_bin} --fusion-out fus_fifo_q {col_arg}--metrics-out "$2" --qc-out "$3" >/dev/null\n'
+                    f"wait {col_wait}\n"
+                    f"rm -f fus_fifo_q col_fifo_q",
+                    out / "rna.bam",
+                    out / "fusion-input.json",
+                    out / "rna.inline-qc.json",
+                )
             if not Path("fusion.bam.bai").is_file():
                 run("samtools", "index", "-@", t_sort, "fusion.bam")
 
     def expression():
-        if not Path("collated.bam").is_file():
-            run("samtools", "collate", "-@", min(32, max(12, cpus // 4)), "-o", "collated.bam", out / "rna.bam")
-        run(
-            "oarfish",
-            "--genome-alignments",
-            "collated.bam",
-            "--annotation",
-            "genes.gtf",
-            "--genome-fasta",
-            "ref.fa",
-            "--output",
-            out / "oarfish",
-            "--model-coverage",
-            "--threads",
-            min(64, max(4, cpus // 2)),
-        )
+        if mode == "oarfish-reads":
+            reads_fq = Path("rna_quant_reads.fq")
+            reset_bin = ensure_bam_reset_fastq()
+            if reset_bin is not None:
+                run(reset_bin, "--input", out / "rna.bam", "--output", reads_fq, "--threads", min(16, max(2, cpus // 4)))
+            else:
+                script(
+                    f'samtools reset -@ {min(16, max(2, cpus // 4))} -O bam,level=0 --no-PG "$1" '
+                    f'| samtools fastq -@ {min(16, max(2, cpus // 4))} - > "$2"',
+                    out / "rna.bam",
+                    reads_fq,
+                )
+            try:
+                run(*build_rna_quant_command(out, cpus, quant_mode=mode, reads_fq=reads_fq))
+            finally:
+                reads_fq.unlink(missing_ok=True)
+        else:
+            if not Path("collated.bam").is_file():
+                run("samtools", "collate", "-@", min(32, max(12, cpus // 4)), "-o", "collated.bam", out / "rna.bam")
+            run(*build_rna_quant_command(out, cpus, quant_mode="oarfish"))
         counts = defaultdict(float)
         with (out / "oarfish.quant").open() as handle:
             for row in csv.DictReader(handle, delimiter="\t"):

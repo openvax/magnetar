@@ -1,0 +1,362 @@
+/*
+ * bam_reset_fastq.c — Single-pass C99 + htslib BAM/uBAM reset + FASTQ emitter + inline QC.
+ *
+ * Eliminates the 2-process uncompressed BAM pipe:
+ *   samtools reset -O bam,level=0 --no-PG IN | samtools fastq -T MM,ML,Mm,Ml -
+ *
+ * Reads aligned or unaligned BAM/uBAM/CRAM from stdin ("-") or --input PATH with
+ * multi-threaded BGZF decode (hts_set_threads), skips secondary/supplementary
+ * alignments, reverse-complements reverse-mapped primary reads back to original
+ * sequenced orientation (leaving SAMtags §1.7 MM/ML/Mm/Ml intact), writes FASTQ
+ * with MM/ML header comments directly into a 4 MiB output buffer, and optionally
+ * emits zero-extra-pass raw-read QC JSON (--qc-out: N50, mean length, GC%, mean Q,
+ * 5mC tag rate, already-unaligned vs reset read counts).
+ *
+ * Build:
+ *   gcc -std=c99 -O3 -Wall -Wextra -Werror bam_reset_fastq.c -lhts -o bam_reset_fastq
+ */
+
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <htslib/hts.h>
+#include <htslib/sam.h>
+
+static const char SEQ_FWD[17] = "=ACMGRSVTWYHKDBN";
+static const char SEQ_COMP[17] = "=TGKCYSBAWRDMHVN";
+
+typedef struct {
+    uint64_t total_records;
+    uint64_t emitted_reads;
+    uint64_t skipped_secondary;
+    uint64_t skipped_supplementary;
+    uint64_t already_unaligned_reads;
+    uint64_t reset_forward_reads;
+    uint64_t reset_reverse_reads;
+    uint64_t mod_5mc_reads;
+    uint64_t total_bases;
+    uint64_t gc_bases;
+    uint64_t qual_sum;
+    uint64_t qual_bases;
+    uint32_t *lengths;
+    size_t n_lengths;
+    size_t cap_lengths;
+} ResetQc;
+
+static void qc_push_len(ResetQc *q, uint32_t rlen) {
+    if (q->n_lengths >= 25000000U) return;
+    if (q->n_lengths == q->cap_lengths) {
+        size_t nc = q->cap_lengths ? q->cap_lengths * 2 : 4096;
+        if (nc > 25000000U) nc = 25000000U;
+        uint32_t *nl = (uint32_t *)realloc(q->lengths, nc * sizeof(uint32_t));
+        if (!nl) return;
+        q->lengths = nl;
+        q->cap_lengths = nc;
+    }
+    q->lengths[q->n_lengths++] = rlen;
+}
+
+static int cmp_u32_desc(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a;
+    uint32_t y = *(const uint32_t *)b;
+    return (y > x) - (y < x);
+}
+
+static uint32_t qc_n50(ResetQc *q) {
+    if (q->n_lengths == 0) return 0;
+    qsort(q->lengths, q->n_lengths, sizeof(uint32_t), cmp_u32_desc);
+    uint64_t half = 0;
+    for (size_t i = 0; i < q->n_lengths; i++) half += q->lengths[i];
+    half = (half + 1) / 2;
+    uint64_t acc = 0;
+    for (size_t i = 0; i < q->n_lengths; i++) {
+        acc += q->lengths[i];
+        if (acc >= half) return q->lengths[i];
+    }
+    return q->lengths[q->n_lengths - 1];
+}
+
+static void write_aux_tag(FILE *out, const bam1_t *b, const char tag[2]) {
+    const uint8_t *aux = bam_aux_get(b, tag);
+    if (!aux) return;
+    char type = (char)aux[0];
+    if (type == 'Z' || type == 'H') {
+        const char *s = bam_aux2Z(aux);
+        if (s) fprintf(out, "\t%c%c:%c:%s", tag[0], tag[1], type, s);
+    } else if (type == 'B') {
+        char subtype = (char)aux[1];
+        uint32_t n = bam_auxB_len(aux);
+        fprintf(out, "\t%c%c:B:%c", tag[0], tag[1], subtype);
+        if (subtype == 'f') {
+            for (uint32_t i = 0; i < n; i++) fprintf(out, ",%g", bam_auxB2f(aux, i));
+        } else {
+            for (uint32_t i = 0; i < n; i++) fprintf(out, ",%lld", (long long)bam_auxB2i(aux, i));
+        }
+    } else if (type == 'i' || type == 'I' || type == 's' || type == 'S' || type == 'c' || type == 'C') {
+        fprintf(out, "\t%c%c:i:%lld", tag[0], tag[1], (long long)bam_aux2i(aux));
+    } else if (type == 'f' || type == 'd') {
+        fprintf(out, "\t%c%c:f:%g", tag[0], tag[1], bam_aux2f(aux));
+    } else if (type == 'A') {
+        fprintf(out, "\t%c%c:A:%c", tag[0], tag[1], bam_aux2A(aux));
+    }
+}
+
+static void advise_dontneed_path(const char *path) {
+#if defined(__linux__) && defined(POSIX_FADV_DONTNEED)
+    if (!path || strcmp(path, "-") == 0) return;
+    int fd = open(path, O_RDONLY);
+    if (fd >= 0) {
+        (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        close(fd);
+    }
+#else
+    (void)path;
+#endif
+}
+
+static int write_reset_qc_json(const char *path, ResetQc *q) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) return -1;
+    uint32_t n50 = qc_n50(q);
+    double mean_len = q->emitted_reads ? (double)q->total_bases / (double)q->emitted_reads : 0.0;
+    double gc_frac = q->total_bases ? (double)q->gc_bases / (double)q->total_bases : 0.0;
+    double mean_q = q->qual_bases ? (double)q->qual_sum / (double)q->qual_bases : 0.0;
+    double mod_rate = q->emitted_reads ? (double)q->mod_5mc_reads / (double)q->emitted_reads : 0.0;
+    fprintf(
+        fp,
+        "{\n"
+        "  \"schema\": \"magnetar.inline_qc.v1\",\n"
+        "  \"tool\": \"bam_reset_fastq\",\n"
+        "  \"io_mode\": \"htslib\",\n"
+        "  \"records\": %llu,\n"
+        "  \"primary_reads\": %llu,\n"
+        "  \"emitted_reads\": %llu,\n"
+        "  \"skipped_secondary\": %llu,\n"
+        "  \"skipped_supplementary\": %llu,\n"
+        "  \"already_unaligned_reads\": %llu,\n"
+        "  \"reset_forward_reads\": %llu,\n"
+        "  \"reset_reverse_reads\": %llu,\n"
+        "  \"total_bases\": %llu,\n"
+        "  \"gc_bases\": %llu,\n"
+        "  \"gc_fraction\": %.6f,\n"
+        "  \"mean_read_length\": %.2f,\n"
+        "  \"read_length_n50\": %u,\n"
+        "  \"mean_base_qual\": %.3f,\n"
+        "  \"mod_5mc_reads\": %llu,\n"
+        "  \"mod_5mc_rate\": %.6f\n"
+        "}\n",
+        (unsigned long long)q->total_records,
+        (unsigned long long)q->emitted_reads,
+        (unsigned long long)q->emitted_reads,
+        (unsigned long long)q->skipped_secondary,
+        (unsigned long long)q->skipped_supplementary,
+        (unsigned long long)q->already_unaligned_reads,
+        (unsigned long long)q->reset_forward_reads,
+        (unsigned long long)q->reset_reverse_reads,
+        (unsigned long long)q->total_bases,
+        (unsigned long long)q->gc_bases,
+        gc_frac,
+        mean_len,
+        (unsigned)n50,
+        mean_q,
+        (unsigned long long)q->mod_5mc_reads,
+        mod_rate
+    );
+    return fclose(fp);
+}
+
+int main(int argc, char **argv) {
+    const char *input_path = "-";
+    const char *output_path = "-";
+    const char *qc_path = NULL;
+    int threads = 4;
+
+    for (int i = 1; i < argc; i++) {
+        if ((strcmp(argv[i], "--input") == 0 || strcmp(argv[i], "-i") == 0) && i + 1 < argc) {
+            input_path = argv[++i];
+        } else if ((strcmp(argv[i], "--output") == 0 || strcmp(argv[i], "-o") == 0) && i + 1 < argc) {
+            output_path = argv[++i];
+        } else if (strcmp(argv[i], "--qc-out") == 0 && i + 1 < argc) {
+            qc_path = argv[++i];
+        } else if ((strcmp(argv[i], "--threads") == 0 || strcmp(argv[i], "-@") == 0) && i + 1 < argc) {
+            threads = atoi(argv[++i]);
+            if (threads < 1) threads = 1;
+        } else if (strcmp(argv[i], "--print-mode") == 0) {
+            puts("htslib");
+            return 0;
+        } else {
+            fprintf(
+                stderr,
+                "Usage: %s [--input PATH|-] [--output PATH|-] [--qc-out PATH] [--threads N]\n",
+                argv[0]
+            );
+            return 2;
+        }
+    }
+
+    samFile *in = sam_open(input_path, "r");
+    if (!in) {
+        fprintf(stderr, "bam_reset_fastq: cannot open input %s: %s\n", input_path, strerror(errno));
+        return 1;
+    }
+    if (threads > 1) hts_set_threads(in, threads);
+
+    sam_hdr_t *hdr = sam_hdr_read(in);
+    if (!hdr) {
+        fprintf(stderr, "bam_reset_fastq: failed to read BAM/SAM header\n");
+        sam_close(in);
+        return 1;
+    }
+
+    FILE *out = stdout;
+    if (strcmp(output_path, "-") != 0) {
+        out = fopen(output_path, "wb");
+        if (!out) {
+            fprintf(stderr, "bam_reset_fastq: cannot open output %s: %s\n", output_path, strerror(errno));
+            sam_hdr_destroy(hdr);
+            sam_close(in);
+            return 1;
+        }
+    }
+    setvbuf(out, NULL, _IOFBF, 4 << 20);
+
+    ResetQc qc = {0};
+    bam1_t *b = bam_init1();
+    if (!b) return 2;
+
+    char *seq_buf = NULL;
+    char *qual_buf = NULL;
+    size_t buf_cap = 0;
+
+    int rc;
+    while ((rc = sam_read1(in, hdr, b)) >= 0) {
+        qc.total_records++;
+        uint16_t flag = b->core.flag;
+        if (flag & BAM_FSECONDARY) {
+            qc.skipped_secondary++;
+            continue;
+        }
+        if (flag & BAM_FSUPPLEMENTARY) {
+            qc.skipped_supplementary++;
+            continue;
+        }
+
+        int unmapped = (flag & BAM_FUNMAP) != 0;
+        int reverse = (!unmapped) && ((flag & BAM_FREVERSE) != 0);
+        if (unmapped) {
+            qc.already_unaligned_reads++;
+        } else if (reverse) {
+            qc.reset_reverse_reads++;
+        } else {
+            qc.reset_forward_reads++;
+        }
+        qc.emitted_reads++;
+
+        int32_t l_qseq = b->core.l_qseq;
+        size_t need = (size_t)(l_qseq > 0 ? l_qseq : 0) + 1;
+        if (need > buf_cap) {
+            size_t nc = buf_cap ? buf_cap * 2 : 65536;
+            while (nc < need) nc *= 2;
+            seq_buf = (char *)realloc(seq_buf, nc);
+            qual_buf = (char *)realloc(qual_buf, nc);
+            if (!seq_buf || !qual_buf) return 2;
+            buf_cap = nc;
+        }
+
+        const uint8_t *seq = bam_get_seq(b);
+        const uint8_t *qual = bam_get_qual(b);
+        int has_qual = (l_qseq > 0 && qual[0] != 0xff);
+        uint64_t gc = 0;
+        uint64_t qsum = 0;
+
+        if (reverse) {
+            for (int32_t i = 0; i < l_qseq; i++) {
+                int32_t src_i = l_qseq - 1 - i;
+                uint8_t code = bam_seqi(seq, src_i);
+                seq_buf[i] = SEQ_COMP[code];
+                if (code == 2 || code == 4) gc++;
+                if (has_qual) {
+                    uint8_t qv = qual[src_i];
+                    qsum += qv;
+                    qual_buf[i] = (char)(qv + 33);
+                } else {
+                    qual_buf[i] = '!';
+                }
+            }
+        } else {
+            for (int32_t i = 0; i < l_qseq; i++) {
+                uint8_t code = bam_seqi(seq, i);
+                seq_buf[i] = SEQ_FWD[code];
+                if (code == 2 || code == 4) gc++;
+                if (has_qual) {
+                    uint8_t qv = qual[i];
+                    qsum += qv;
+                    qual_buf[i] = (char)(qv + 33);
+                } else {
+                    qual_buf[i] = '!';
+                }
+            }
+        }
+        seq_buf[l_qseq] = '\0';
+        qual_buf[l_qseq] = '\0';
+
+        if (l_qseq > 0) {
+            qc.total_bases += (uint64_t)l_qseq;
+            qc.gc_bases += gc;
+            if (qc_path) qc_push_len(&qc, (uint32_t)l_qseq);
+            if (has_qual) {
+                qc.qual_sum += qsum;
+                qc.qual_bases += (uint64_t)l_qseq;
+            }
+        }
+        if (bam_aux_get(b, "MM") != NULL || bam_aux_get(b, "Mm") != NULL) {
+            qc.mod_5mc_reads++;
+        }
+
+        /* Emit @QNAME + preserved base-modification tags (matching samtools fastq -T MM,ML,Mm,Ml) */
+        fputc('@', out);
+        fputs(bam_get_qname(b), out);
+        write_aux_tag(out, b, "MM");
+        write_aux_tag(out, b, "ML");
+        write_aux_tag(out, b, "Mm");
+        write_aux_tag(out, b, "Ml");
+        fputc('\n', out);
+        fwrite(seq_buf, 1, (size_t)l_qseq, out);
+        fwrite("\n+\n", 1, 3, out);
+        fwrite(qual_buf, 1, (size_t)l_qseq, out);
+        fputc('\n', out);
+    }
+
+    bam_destroy1(b);
+    free(seq_buf);
+    free(qual_buf);
+    sam_hdr_destroy(hdr);
+    sam_close(in);
+    advise_dontneed_path(input_path);
+
+    if (rc < -1) {
+        fprintf(stderr, "bam_reset_fastq: truncated or malformed BAM/SAM input\n");
+        if (out != stdout) fclose(out);
+        free(qc.lengths);
+        return 1;
+    }
+    if (fflush(out) != 0 || (out != stdout && fclose(out) != 0)) {
+        fprintf(stderr, "bam_reset_fastq: write error: %s\n", strerror(errno));
+        free(qc.lengths);
+        return 1;
+    }
+    advise_dontneed_path(output_path);
+    if (qc_path && write_reset_qc_json(qc_path, &qc) != 0) {
+        fprintf(stderr, "bam_reset_fastq: failed writing QC JSON %s\n", qc_path);
+        free(qc.lengths);
+        return 1;
+    }
+    free(qc.lengths);
+    return 0;
+}

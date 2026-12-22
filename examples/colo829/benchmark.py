@@ -757,7 +757,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship only the package, the checked-in recipe and public fixture data.
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
+    for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bam_reset_fastq.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
     deps = ["runplz==5.21.2"]
     if stream_reads:
@@ -945,7 +945,7 @@ def bake_colo829_native_image(
         setup_script=(HERE / "prebake.sh").read_text(encoding="utf-8"),
         python=python,
         imports=COLO829_PREBAKED_IMPORTS,
-        assets={name: HERE / name for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh", "sa_stream_fix.c")},
+        assets={name: HERE / name for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh", "sa_stream_fix.c", "bam_reset_fastq.c")},
         env=env,
         output_path=output_path,
         lifetime_seconds=lifetime_seconds,
