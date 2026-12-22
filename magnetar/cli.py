@@ -52,6 +52,12 @@ from .purity import (
     load_purity_evidence_record,
     select_purity_for_dna_ccf,
 )
+from .read_router import (
+    CONSUMER_SUBSET_CONTRACTS,
+    VALID_INPUT_KINDS,
+    SubsetContractViolation,
+    validate_consumer_subset_input,
+)
 from .registry import PRESETS, TOOL_CONTAINER_IMAGES, VALID_BACKENDS, list_presets, list_tools, tool_target
 from .report import build_run_report, render_run_report_html, render_run_report_markdown, write_run_report
 from .runner import run_pipeline
@@ -517,6 +523,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_dossier.add_argument("--run-dir", default=None, help="Optional magnetar run directory for execution/I/O provenance.")
     p_dossier.add_argument("--output-dir", "-o", required=True, help="Directory to write sample_dossier.html and sample_dossier.json.")
     p_dossier.add_argument("--json", dest="output_json", action="store_true", help="Print JSON summary to stdout.")
+
+    p_route = sub.add_parser(
+        "route-check",
+        help="Validate a downstream bioinformatics consumer's read-subset safety contract (#105).",
+    )
+    p_route.add_argument("--consumer", required=True, choices=sorted(CONSUMER_SUBSET_CONTRACTS), help="Downstream tool/consumer name.")
+    p_route.add_argument("--input-kind", required=True, choices=list(VALID_INPUT_KINDS), help="Read subset input kind.")
+    p_route.add_argument("--no-spanning-reads", action="store_true", help="Mark input as lacking reference/spanning reads (blocked by contract).")
+    p_route.add_argument("--post-hiphase", action="store_true", help="Confirm input is post-HiPhase haplotagged (HP/PS tags intact).")
+    p_route.add_argument("--pad-bp", type=int, default=0, help="Window padding in bp around target loci.")
+    p_route.add_argument("--global-stats", default=None, help="Path to global_stats.json computed on 100%% of reads.")
+    p_route.add_argument("--global-tpm", default=None, help="Path to whole-transcriptome expression.tsv computed on 100%% of RNA reads.")
+    p_route.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON result.")
     return parser
 
 
@@ -1188,6 +1207,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError, TypeError) as exc:
             print(f"magnetar report: error: {exc}", file=sys.stderr)
             return 2
+        return 0
+
+    if args.command == "route-check":
+        try:
+            contract = validate_consumer_subset_input(
+                args.consumer,
+                input_kind=args.input_kind,
+                includes_spanning_reads=not args.no_spanning_reads,
+                post_hiphase=bool(args.post_hiphase),
+                global_stats=args.global_stats,
+                pad_bp=args.pad_bp,
+                global_tpm_path=args.global_tpm,
+            )
+        except (SubsetContractViolation, KeyError, ValueError) as exc:
+            if args.output_json:
+                print(json.dumps({"ok": False, "consumer": args.consumer, "error": str(exc)}, indent=2))
+            else:
+                print(f"magnetar route-check: VIOLATION: {exc}", file=sys.stderr)
+            return 2
+        if args.output_json:
+            print(json.dumps({"ok": True, "contract": contract.to_dict()}, indent=2))
+        else:
+            print(f"OK: {contract.consumer} accepts {args.input_kind} ({contract.rationale})")
         return 0
 
     if args.command == "dossier":
