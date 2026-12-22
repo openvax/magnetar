@@ -46,6 +46,7 @@ from .assemble import (
     run_vaxrank,
 )
 from .cloud import (
+    DEFAULT_FLEX_START_WAIT_SECONDS,
     GcpSite,
     MachineOfferingSpec,
     RemoteControllerHandle,
@@ -242,8 +243,11 @@ from .matching import (
 from .operations import (
     PREBAKE_PROGRESS_SCHEMA,
     VALID_PREBAKE_STATUSES,
+    estimate_dag_eta_with_source,
     load_console_status,
+    load_scheduled_durations,
     read_prebake_progress,
+    resolve_stage_estimated_duration,
     serve_dashboard,
 )
 from .parakeet_clonality import (
@@ -254,6 +258,13 @@ from .parakeet_clonality import (
     ParakeetClonalityRunResult,
     resolve_parakeet_clonality_backend,
     run_parakeet_clonality_fit,
+)
+from .placement import (
+    PlacementPool,
+    PrewarmController,
+    QuotaBackpressureError,
+    StockoutLedger,
+    build_prewarm_triggers,
 )
 from .planner import (
     VALID_DEEPSOMATIC_MODELS,
@@ -430,6 +441,8 @@ from .report import (
     build_run_report,
     render_run_report_html,
     render_run_report_markdown,
+    summarize_bandwidth_and_stalls,
+    summarize_quota_events,
     write_run_report,
 )
 from .requirements import (
@@ -702,6 +715,7 @@ __all__ = [
     "DEFAULT_DENY_DIRS",
     "DEFAULT_DENY_SUFFIXES",
     "DEFAULT_FAST_PRESETS",
+    "DEFAULT_FLEX_START_WAIT_SECONDS",
     "DEFAULT_HUMAN_CHROMOSOMES",
     "DEFAULT_MINI_CONTIGS",
     "DISALLOWED_DEFAULT_RUNTIME_TOKENS",
@@ -920,11 +934,13 @@ __all__ = [
     "PipelineRunResult",
     "PipelineStage",
     "PipelineTemplate",
+    "PlacementPool",
     "PostprocessResult",
     "PrefetchStats",
     "PreflightFinding",
     "PreflightReport",
     "PresetSpec",
+    "PrewarmController",
     "PublishReceipt",
     "PurityCCFSensitivity",
     "PurityConflict",
@@ -944,6 +960,7 @@ __all__ = [
     "PyCloneVIResults",
     "PyCloneVIRunResult",
     "PyCloneVIVaxrankExport",
+    "QuotaBackpressureError",
     "QuotaPool",
     "RangeReadResult",
     "ReadFilterStats",
@@ -1002,6 +1019,7 @@ __all__ = [
     "StageSpec",
     "StagedFallbackDecision",
     "StagedFallbackPolicy",
+    "StockoutLedger",
     "StrategyMetrics",
     "StreamCancelledError",
     "StreamIntegrityError",
@@ -1069,6 +1087,7 @@ __all__ = [
     "build_padded_shards",
     "build_patient_snv_union",
     "build_plan",
+    "build_prewarm_triggers",
     "build_purple_command",
     "build_pyclone_vi_commands",
     "build_pyclone_vi_matrix",
@@ -1116,6 +1135,7 @@ __all__ = [
     "detect_vendor_hint",
     "discover_outputs",
     "dumps_yaml",
+    "estimate_dag_eta_with_source",
     "evaluate_property_equivalence",
     "evaluate_with_vaxrank_estimator",
     "exact_binomial_two_sided_pvalue",
@@ -1162,6 +1182,7 @@ __all__ = [
     "load_patient_manifest",
     "load_purity_evidence_record",
     "load_runtime_profile",
+    "load_scheduled_durations",
     "load_sleuth_gene_panels",
     "load_trufflepig_sleuthing_summary",
     "load_workflow_spec",
@@ -1233,6 +1254,7 @@ __all__ = [
     "resolve_s3_endpoint_url",
     "resolve_specimen_aliquot_purity",
     "resolve_stage_acceleration_policy",
+    "resolve_stage_estimated_duration",
     "resolve_staged_fallback_policy",
     "rollup_gencode_quant_to_gene_tsv",
     "rollup_oarfish_gencode_to_gene_tsv",
@@ -1265,6 +1287,8 @@ __all__ = [
     "split_stage_into_phases",
     "stage_implementations",
     "subtract_intervals",
+    "summarize_bandwidth_and_stalls",
+    "summarize_quota_events",
     "task",
     "temp",
     "tool_inputs_satisfied",

@@ -1306,7 +1306,7 @@ def extract_depth_bins_from_idxstats_and_vcf(
                     pts: list[tuple[int, str, str]] = []
                     try:
                         for rec in vf.fetch(chrom):
-                            if len(rec.ref) != 1 or not rec.alts or len(rec.alts[0]) != 1:
+                            if not rec.ref or len(rec.ref) != 1 or not rec.alts or len(rec.alts[0]) != 1:
                                 continue
                             if rec.filter and "PASS" not in rec.filter:
                                 continue
@@ -1346,7 +1346,10 @@ def extract_depth_bins_from_idxstats_and_vcf(
                             for pr in col.pileups:
                                 if pr.is_del or pr.is_refskip or pr.query_position is None:
                                     continue
-                                base = pr.alignment.query_sequence[pr.query_position].upper()
+                                seq = pr.alignment.query_sequence
+                                if not seq:
+                                    continue
+                                base = seq[pr.query_position].upper()
                                 if base == r_b:
                                     r_n += 1
                                 elif base == a_b:

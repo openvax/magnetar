@@ -23,6 +23,7 @@ from runplz.storage import publication
 import magnetar
 from examples.colo829 import evidence, sharding, worker
 from magnetar.cloud import (
+    DEFAULT_FLEX_START_WAIT_SECONDS,
     GcpSite,
     bake_native_image,
     check_gcs_soft_delete,
@@ -37,7 +38,7 @@ from magnetar.locality import Flow, Locality, Route, Site
 from magnetar.manifest import load_patient_manifest
 from magnetar.matching import capability_rank_key, plan_dag_locality
 from magnetar.operations import worker_decision
-from magnetar.placement import PlacementPool, StockoutLedger
+from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger, build_prewarm_triggers
 from magnetar.preflight import run_preflight_checks
 from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
 
@@ -1041,6 +1042,7 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
         choices = []
         request = stages[role]["resources"]
         has_remote = False
+        primary_cand = resolved[0]
         for cand in resolved:
             suffix = f"_{cand.site.region}_{cand.offering.name}"
             params = {**stage.params, "shape": cand.offering.name}
@@ -1055,8 +1057,15 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
             fn = bind(folder, spec, variant, args, data, links, suffix=suffix, resolved=cand)
             plan = json.loads((folder.parent / f"{role}{suffix}.plan.json").read_text())
             choices.append((fn, plan))
+            if reservations is None:
+                for key in ("min_cpu", "min_memory_gb", "min_gpus"):
+                    request[key] = max(request[key], getattr(variant.resources, key))
+        if reservations is not None:
+            # With per-family runplz.quota.Reservations active, charge the primary target's
+            # resources instead of inflating every shard to the worst-case fallback max (e.g. 8 L4s).
+            primary_res = concrete_resources(primary_cand)
             for key in ("min_cpu", "min_memory_gb", "min_gpus"):
-                request[key] = max(request[key], getattr(variant.resources, key))
+                request[key] = getattr(primary_res, key)
         path = folder.parent / f"{role}.placements.jsonl"
         discover = args.mode in ("probe", "full")
         rank_key = lambda candidate, _plan: capability_rank_key(candidate, profile=stage.resources)
@@ -1215,7 +1224,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
             "fallback_zones": fallbacks,
         }
         if is_g4 and g4_provision == "flex_start":
-            gcp["flex_start"] = FlexStart(660, stage.resources.timeout_seconds)
+            gcp["flex_start"] = FlexStart(DEFAULT_FLEX_START_WAIT_SECONDS, stage.resources.timeout_seconds)
             provision = "flex_start"
         elif is_g4 and g4_provision == "spot":
             gcp["spot"] = True
@@ -1594,6 +1603,16 @@ class Delivery(ReceiptHandoff):
         print("VERIFIED", key, self.metrics[key], flush=True)
 
 
+def build_colo829_prewarm_controller(pool, stages, functions, *, record=None) -> PrewarmController | None:
+    """Create a ``PrewarmController`` wired to Wave 1 -> Wave 2/3 publication transitions when supported."""
+    if pool is None or not callable(getattr(pool, "warm", None)):
+        return None
+    triggers = build_prewarm_triggers(stages, functions)
+    if not triggers:
+        return None
+    return PrewarmController(pool, triggers, record=record)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("fixture", "plan", "probe", "full"))
@@ -1775,10 +1794,18 @@ def main():
     record = root / "submission.json"
     record.write_text(json.dumps(progress))
     start = time.monotonic()
+    on_publication = None
+    if not local and args.pipeline_profile in ("fast", "ultra"):
+        first_fn = next(iter(functions.values()), None)
+        first_callable = first_fn.remaining[0][0] if isinstance(first_fn, PlacementPool) and first_fn.remaining else first_fn
+        pool_obj = getattr(getattr(first_callable, "app", None), "pool", None)
+        prewarm = build_colo829_prewarm_controller(pool_obj, stages, functions)
+        if prewarm is not None:
+            on_publication = prewarm.on_publication
     try:
         observe_run(
             dispatch_ready, stages, functions, None, spec.runtime.max_workers, root, meta["run_id"],
-            delivery, (None, spec.runtime.max_gpus, None),
+            delivery, (None, spec.runtime.max_gpus, None), on_publication=on_publication,
         )
         delivery.save(root, invocation)
         progress.update(state="completed", metrics=delivery.metrics)
