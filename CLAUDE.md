@@ -1,1 +1,3 @@
-See [AGENTS.md](AGENTS.md).
+# Project Instructions
+
+See @AGENTS.md.
