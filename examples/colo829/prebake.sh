@@ -358,9 +358,25 @@ rm -rf /tmp/prebake-combine-lab
 "$TOOLS_DIR/tools/bin/spearfish" --version
 "$TOOLS_DIR/tools/bin/isobath" --version
 if [[ -f "$HERE/sa_stream_fix.c" ]]; then
-  gcc -std=c99 -O3 -Wall -Wextra -Werror "$HERE/sa_stream_fix.c" -o "$TOOLS_DIR/tools/bin/sa_stream_fix"
+  if [[ -f "$TOOLS_DIR/tools/include/htslib/sam.h" ]]; then
+    gcc -std=c99 -O3 -Wall -Wextra -Werror -DUSE_HTSLIB \
+      -I"$TOOLS_DIR/tools/include" "$HERE/sa_stream_fix.c" \
+      -L"$TOOLS_DIR/tools/lib" -Wl,-rpath,"$TOOLS_DIR/tools/lib" -lhts -lm \
+      -o "$TOOLS_DIR/tools/bin/sa_stream_fix"
+  else
+    gcc -std=c99 -O3 -Wall -Wextra -Werror "$HERE/sa_stream_fix.c" -lm \
+      -o "$TOOLS_DIR/tools/bin/sa_stream_fix"
+  fi
   chmod +x "$TOOLS_DIR/tools/bin/sa_stream_fix"
-  test -x "$TOOLS_DIR/tools/bin/sa_stream_fix"
+  "$TOOLS_DIR/tools/bin/sa_stream_fix" --print-mode
+fi
+if [[ -f "$HERE/bam_reset_fastq.c" && -f "$TOOLS_DIR/tools/include/htslib/sam.h" ]]; then
+  gcc -std=c99 -O3 -Wall -Wextra -Werror \
+    -I"$TOOLS_DIR/tools/include" "$HERE/bam_reset_fastq.c" \
+    -L"$TOOLS_DIR/tools/lib" -Wl,-rpath,"$TOOLS_DIR/tools/lib" -lhts -lm \
+    -o "$TOOLS_DIR/tools/bin/bam_reset_fastq"
+  chmod +x "$TOOLS_DIR/tools/bin/bam_reset_fastq"
+  "$TOOLS_DIR/tools/bin/bam_reset_fastq" --print-mode
 fi
 emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 75 "Micromamba, COMBINE-lab Rust tools, sa_stream_fix & Python 3.12 venv ready"
 
