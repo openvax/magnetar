@@ -3,11 +3,21 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
+from contextlib import suppress
 
 _GCE_CLOUD_QUOTAS_V2_ONLY_METRICS: tuple[str, ...] = (
     "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS",
     "NVIDIA_RTX_PRO_6000_GPUS",
+    "PREEMPTIBLE_NVIDIA_H100_GPUS",
+    "NVIDIA_H100_GPUS",
+    "PREEMPTIBLE_NVIDIA_H100_MEGA_GPUS",
+    "NVIDIA_H100_MEGA_GPUS",
+    "PREEMPTIBLE_NVIDIA_H200_GPUS",
+    "NVIDIA_H200_GPUS",
+    "PREEMPTIBLE_NVIDIA_B200_GPUS",
+    "NVIDIA_B200_GPUS",
     "HDB_TOTAL_GB",
     "HDB-TOTAL-GB",
 )
@@ -51,6 +61,50 @@ def _only_unreported_cloud_quota_metrics(assessment: dict, snapshot: object) -> 
     return unreported
 
 
+class StockoutLedger:
+    """Thread-safe TTL ledger of recently stocked-out placements shared across stages.
+
+    When one stage hits a provider stockout on ``(provider, region, machine, provisioning)``,
+    concurrent and downstream stages immediately defer that shape instead of each burning
+    minutes re-probing the same dry pool.
+    """
+
+    def __init__(self, ttl_seconds: float = 900.0):
+        self.ttl_seconds = float(ttl_seconds)
+        self._lock = threading.Lock()
+        self._entries: dict[tuple[str, str, str, str], float] = {}
+
+    @staticmethod
+    def _key(candidate: dict) -> tuple[str, str, str, str]:
+        return (
+            str(candidate.get("provider") or ""),
+            str(candidate.get("region") or ""),
+            str(candidate.get("machine") or ""),
+            str(candidate.get("provisioning") or ""),
+        )
+
+    def mark_stockout(self, candidate: dict | None, *, now: float | None = None) -> None:
+        if not isinstance(candidate, dict):
+            return
+        stamp = time.monotonic() if now is None else now
+        with self._lock:
+            self._entries[self._key(candidate)] = stamp
+
+    def is_stocked_out(self, candidate: dict | None, *, now: float | None = None) -> bool:
+        if not isinstance(candidate, dict):
+            return False
+        stamp = time.monotonic() if now is None else now
+        key = self._key(candidate)
+        with self._lock:
+            seen = self._entries.get(key)
+            if seen is None:
+                return False
+            if stamp - seen > self.ttl_seconds:
+                self._entries.pop(key, None)
+                return False
+            return True
+
+
 class PlacementPool:
     """One unsharded stage. Keep each runplz job and its hardware plan together.
 
@@ -80,6 +134,9 @@ class PlacementPool:
         allow_spot=False,
         rank_key=None,
         check_readiness=False,
+        stockout_ledger=None,
+        reservations=None,
+        demote_slow_flex_start=False,
     ):
         self.locality = locality
         self.flows = flows
@@ -92,11 +149,16 @@ class PlacementPool:
         self.allow_spot = allow_spot
         self.rank_key = rank_key
         self.check_readiness = check_readiness
+        self.stockout_ledger = stockout_ledger
+        self.reservations = reservations
+        self.demote_slow_flex_start = demote_slow_flex_start
         if (locality is None) != (flows is None):
             raise ValueError("A locality policy requires a transfer inventory")
         self.log = log
         self.remaining = list(choices)
         self.selected = None
+        self._last_candidate = None
+        self._reservation_token = None
         self.unknown_priority = None
         self.placement_observer = None
         scopes = set()
@@ -228,9 +290,15 @@ class PlacementPool:
         if first["provider"] != "gcp":
             return plan
         scope = inventory.Scope("gcp", first["project"], first["region"], tuple(c["zone"] for c in group))
+        forecast_events: list[str] = []
+
+        def _record_and_capture(event, **fields):
+            forecast_events.append(str(event))
+            self.record(event, **fields)
+
         order = order_zones(
             scope, group, locality=self.locality, flows=tuple(self.flows(*args)) if self.flows else (),
-            record=self.record,
+            record=_record_and_capture,
         )
         if order != group:
             config = fn.app.gcp_config
@@ -244,7 +312,33 @@ class PlacementPool:
                 raise
         for index, candidate in enumerate(order, 1):
             self.record("approved zone order", zone=candidate["zone"], provisioning=first["provisioning"], preference=index)
-        return {**plan, "candidates": order}
+        out_plan = {**plan, "candidates": order}
+        if first.get("provisioning") == "flex_start":
+            has_fast = any("within 30 min" in ev for ev in forecast_events)
+            has_slow = any("over 30 min" in ev for ev in forecast_events)
+            out_plan["_flex_start_slow"] = bool(has_slow and not has_fast)
+        return out_plan
+
+    def release_reservation(self):
+        token = self._reservation_token
+        self._reservation_token = None
+        if token is not None and self.reservations is not None:
+            with suppress(OSError, RuntimeError, ValueError):
+                self.reservations.release(token)
+
+    def _reserve_candidate(self, candidate, snapshot):
+        if self.reservations is None:
+            return True
+        res = self.reservations.reserve(candidate, snapshot, max_age=60)
+        if res.get("status") == "fits" and res.get("reservation"):
+            self._reservation_token = res["reservation"]
+            return True
+        if _only_unreported_cloud_quota_metrics(res, snapshot):
+            # Cloud Quotas v2 metrics (e.g. G4 RTX PRO 6000) are not in regions describe;
+            # allow admission without poisoning legacy quota reservations.
+            return True
+        self.record("quota reservation full", region=candidate.get("region"), eligible=False)
+        return False
 
     def check_quota(self, plan, snapshot, priority, *, recheck=False):
         import re
@@ -252,7 +346,11 @@ class PlacementPool:
         from runplz import quota
 
         candidate = plan["candidates"][0]
-        assessment = quota.assess(candidate, snapshot, max_age=60)
+        if self.reservations is not None:
+            pending = tuple(self.reservations.pending().values())
+            assessment = quota.assess(candidate, snapshot, pending=pending, max_age=60)
+        else:
+            assessment = quota.assess(candidate, snapshot, max_age=60)
         status = assessment["status"]
         unreported_v2 = _only_unreported_cloud_quota_metrics(assessment, snapshot)
         if unreported_v2:
@@ -288,6 +386,8 @@ class PlacementPool:
             indexed.sort(key=lambda row: row[0])
             self.remaining = [(fn, plan) for _, fn, plan in indexed]
         snapshots = {}
+        demoted_ids: set[int] = set()
+        deferred_ids: set[int] = set()
         while self.remaining:
             fn, plan = self.remaining.pop(0)
             candidate = plan["candidates"][0]
@@ -295,6 +395,22 @@ class PlacementPool:
             provider = candidate["provider"]
             region = candidate.get("region")
             worker = plan["worker"]
+            if (
+                self.stockout_ledger is not None
+                and self.stockout_ledger.is_stocked_out(candidate)
+                and id(fn) not in deferred_ids
+                and self.remaining
+            ):
+                deferred_ids.add(id(fn))
+                self.record(
+                    "deferred via shared stockout ledger",
+                    region=region,
+                    provisioning=candidate.get("provisioning"),
+                    eligible=False,
+                )
+                self.remaining.append((fn, plan))
+                self.selected = None
+                continue
             if worker.get("accelerator_source"):
                 self.record(
                     f"accelerator resolved ({worker['accelerator_source']})",
@@ -323,6 +439,7 @@ class PlacementPool:
             if provider == "slurm":
                 if self.before_submit:
                     self.before_submit(plan, *args)
+                self._last_candidate = candidate
                 return fn.spawn(*args, retries=0)
             if scope_key not in snapshots:
                 if provider == "aws":
@@ -333,6 +450,24 @@ class PlacementPool:
             if self.check_quota(plan, snapshots[scope_key], priority):
                 if self.discover:
                     plan = self.arrange(fn, plan, args)
+                    if (
+                        self.demote_slow_flex_start
+                        and plan.get("_flex_start_slow")
+                        and id(fn) not in demoted_ids
+                        and self.remaining
+                    ):
+                        demoted_ids.add(id(fn))
+                        if self.stockout_ledger is not None:
+                            self.stockout_ledger.mark_stockout(candidate)
+                        self.record(
+                            "demoted slow Flex-start (over 30 min in all zones)",
+                            region=region,
+                            provisioning=candidate.get("provisioning"),
+                            eligible=False,
+                        )
+                        self.remaining.append((fn, plan))
+                        self.selected = None
+                        continue
                     # Catalog probes can take longer than the quota freshness window.
                     if provider == "aws":
                         snapshots[scope_key] = quota.snapshot(plan["candidates"][0], scope=self._resolve_aws_scope(fn))
@@ -340,18 +475,35 @@ class PlacementPool:
                         snapshots[scope_key] = quota.snapshot(plan["candidates"][0])
                     if not self.check_quota(plan, snapshots[scope_key], priority, recheck=True):
                         continue
+                chosen_cand = plan["candidates"][0]
+                if not self._reserve_candidate(chosen_cand, snapshots[scope_key]):
+                    continue
                 if self.before_submit:
-                    self.before_submit(plan, *args)
-                return fn.spawn(*args, retries=0)
+                    try:
+                        self.before_submit(plan, *args)
+                    except BaseException:
+                        self.release_reservation()
+                        raise
+                self._last_candidate = chosen_cand
+                try:
+                    return fn.spawn(*args, retries=0)
+                except BaseException:
+                    self.release_reservation()
+                    raise
         raise RuntimeError("No placement with verified quota headroom")
 
     def retry_placement(self, exc):
         from runplz import CapacityExhausted
 
         if not isinstance(exc, CapacityExhausted) or exc.worker_created is not False:
+            self.release_reservation()
             return False
         self.record("stockout")
+        if self.stockout_ledger is not None and self._last_candidate is not None:
+            self.stockout_ledger.mark_stockout(self._last_candidate)
+        self.release_reservation()
         self.selected = None
+        self._last_candidate = None
         return bool(self.remaining)
 
 

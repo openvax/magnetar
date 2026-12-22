@@ -46,9 +46,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("plan", "probe", "full"), default="full", help="Benchmark mode (default: full).")
     parser.add_argument(
         "--pipeline-profile",
-        choices=("fast", "legacy"),
+        choices=("ultra", "fast", "legacy"),
         default="fast",
-        help="COLO829 pipeline profile (default: fast).",
+        help="COLO829 pipeline profile: ultra (fused chr-sharded <1hr), fast, or legacy (default: fast).",
     )
     parser.add_argument(
         "--accelerator",
@@ -199,7 +199,7 @@ def build_colo829_workflow_command(
         "--prior-usd",
         str(args.prior_usd),
     ]
-    if args.pipeline_profile == "fast":
+    if args.pipeline_profile in ("fast", "ultra"):
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
     if args.coding_first_shard:
         argv.append("--coding-first-shard")
