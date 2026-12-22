@@ -939,13 +939,17 @@ def bake_colo829_native_image(
         env["PREBAKE_PROGRESS_GCS_URI"] = prebake_progress_gcs_uri
     if pyensembl_cache_gcs_uri:
         env["PYENSEMBL_CACHE_GCS_URI"] = pyensembl_cache_gcs_uri
+    native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
+    assets = {name: HERE / name for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh", "sa_stream_fix.c", "bam_reset_fastq.c")}
+    if native_scan_c.is_file():
+        assets["align_profile_scan.c"] = native_scan_c
     return bake_native_image(
         cfg,
         image=image,
         setup_script=(HERE / "prebake.sh").read_text(encoding="utf-8"),
         python=python,
         imports=COLO829_PREBAKED_IMPORTS,
-        assets={name: HERE / name for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh", "sa_stream_fix.c", "bam_reset_fastq.c")},
+        assets=assets,
         env=env,
         output_path=output_path,
         lifetime_seconds=lifetime_seconds,

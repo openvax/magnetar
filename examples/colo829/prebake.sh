@@ -378,6 +378,18 @@ if [[ -f "$HERE/bam_reset_fastq.c" && -f "$TOOLS_DIR/tools/include/htslib/sam.h"
   chmod +x "$TOOLS_DIR/tools/bin/bam_reset_fastq"
   "$TOOLS_DIR/tools/bin/bam_reset_fastq" --print-mode
 fi
+ALIGN_SCAN_SRC="$HERE/align_profile_scan.c"
+if [[ ! -f "$ALIGN_SCAN_SRC" && -f "$HERE/../../magnetar/native/align_profile_scan.c" ]]; then
+  ALIGN_SCAN_SRC="$HERE/../../magnetar/native/align_profile_scan.c"
+fi
+if [[ -f "$ALIGN_SCAN_SRC" && -f "$TOOLS_DIR/tools/include/htslib/sam.h" ]]; then
+  gcc -std=c99 -O3 -Wall -Wextra -Werror \
+    -I"$TOOLS_DIR/tools/include" "$ALIGN_SCAN_SRC" \
+    -L"$TOOLS_DIR/tools/lib" -Wl,-rpath,"$TOOLS_DIR/tools/lib" -lhts -lm \
+    -o "$TOOLS_DIR/tools/bin/align_profile_scan"
+  chmod +x "$TOOLS_DIR/tools/bin/align_profile_scan"
+  "$TOOLS_DIR/tools/bin/align_profile_scan" --print-mode
+fi
 emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 75 "Micromamba, COMBINE-lab Rust tools, sa_stream_fix & Python 3.12 venv ready"
 
 if [[ -n "$PID_PARABRICKS" ]]; then

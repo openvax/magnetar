@@ -29,6 +29,13 @@ from .cloud import GcpSite
 from .compare import benchmark_against_truth, compare_pipeline_runs
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
 from .doctor import run_doctor
+from .dossier import build_sample_dossier, write_sample_dossier
+from .genomics_interpretation import (
+    compute_hrd_scar_scores,
+    compute_variant_qc_and_tmb,
+    decompose_mutational_signatures,
+    extract_sbs96_spectrum_from_vcf,
+)
 from .intake import intake_from_sources
 from .manifest import (
     VALID_MINIMAP2_PRESETS,
@@ -494,6 +501,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_smoke.add_argument("--read-pairs", type=int, default=200, help="Synthetic paired FASTQ read pairs (default: 200).")
     p_smoke.add_argument("--seed", type=int, default=42, help="Deterministic random seed (default: 42).")
     p_smoke.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON benchmark summary.")
+
+    p_dossier = sub.add_parser(
+        "dossier",
+        help="Build a self-contained zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier.",
+    )
+    p_dossier.add_argument("--patient", required=True, help="Patient / sample identifier.")
+    p_dossier.add_argument("--specimen", default=None, help="Optional specimen identifier.")
+    p_dossier.add_argument("--genome-build", default="GRCh38", help="Reference genome build (default: GRCh38).")
+    p_dossier.add_argument("--cancer-type", default=None, help="Optional cancer type label (e.g. SKCM).")
+    p_dossier.add_argument("--align-scan-json", default=None, help="Optional align_profile_scan JSON report.")
+    p_dossier.add_argument("--tumor-profile-json", default=None, help="Optional UnifiedTumorProfile JSON summary.")
+    p_dossier.add_argument("--somatic-vcf", default=None, help="Optional somatic VCF(.gz) for TMB/VAF/signatures.")
+    p_dossier.add_argument("--reference-fasta", default=None, help="Optional reference FASTA(.fai) for COSMIC SBS96 signatures.")
+    p_dossier.add_argument("--run-dir", default=None, help="Optional magnetar run directory for execution/I/O provenance.")
+    p_dossier.add_argument("--output-dir", "-o", required=True, help="Directory to write sample_dossier.html and sample_dossier.json.")
+    p_dossier.add_argument("--json", dest="output_json", action="store_true", help="Print JSON summary to stdout.")
     return parser
 
 
@@ -1166,6 +1189,51 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"magnetar report: error: {exc}", file=sys.stderr)
             return 2
         return 0
+
+    if args.command == "dossier":
+        from pathlib import Path
+
+        from .align_scanner import parse_align_scan_json
+        from .tumor_profiler import CopyNumberSegment
+
+        try:
+            scan = parse_align_scan_json(args.align_scan_json) if args.align_scan_json else None
+            prof_doc = json.loads(Path(args.tumor_profile_json).read_text(encoding="utf-8")) if args.tumor_profile_json else None
+            vqc = None
+            sigs = None
+            if args.somatic_vcf:
+                callable_bp = scan.callable_bp_10x if (scan and scan.callable_bp_10x > 0) else 2_800_000_000
+                vqc = compute_variant_qc_and_tmb(args.somatic_vcf, callable_genome_bp=callable_bp)
+                if args.reference_fasta:
+                    c96, _n, uv_dbs = extract_sbs96_spectrum_from_vcf(args.somatic_vcf, args.reference_fasta)
+                    sigs = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
+            hrd = None
+            raw_segs = (prof_doc or {}).get("cn_segments") or []
+            if raw_segs:
+                hrd = compute_hrd_scar_scores([CopyNumberSegment(**s) for s in raw_segs])
+            run_rep = build_run_report(args.run_dir) if args.run_dir else None
+            dossier = build_sample_dossier(
+                patient_id=args.patient,
+                specimen_id=args.specimen,
+                genome_build=args.genome_build,
+                cancer_type=args.cancer_type,
+                alignment_scan=scan,
+                tumor_profile=prof_doc,
+                cn_segments=raw_segs,
+                variant_qc=vqc,
+                signatures=sigs,
+                hrd=hrd,
+                run_report=run_rep,
+            )
+            written = write_sample_dossier(dossier, args.output_dir)
+            if args.output_json:
+                print(json.dumps({k: str(v) for k, v in written.items()}, indent=2))
+            else:
+                print(f"Sample dossier written: {written['html']} ({written['json']})")
+            return 0
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            print(f"magnetar dossier: error: {exc}", file=sys.stderr)
+            return 2
 
     if args.command == "smoke-test":
         try:

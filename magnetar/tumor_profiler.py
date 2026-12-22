@@ -1261,8 +1261,37 @@ def extract_depth_bins_from_idxstats_and_vcf(
     genome_build: str = "GRCh38",
     max_het_snps_per_chrom: int = 2000,
     chroms: Sequence[str] | None = None,
+    reference_fasta: str | Path | None = None,
+    use_native_scanner: bool = True,
+    threads: int = 4,
 ) -> list[DepthBin]:
-    """Build genome-wide depth + minor-BAF bins in seconds via samtools idxstats + pysam/bcftools."""
+    """Build genome-wide depth + minor-BAF bins from BAM or CRAM alignments.
+
+    Prefers the compiled single-pass C99+``htslib`` ``align_profile_scan`` binary
+    (handling both BAM and CRAM with zero ``pysam.pileup`` overhead), falling back
+    cleanly to ``pysam`` or ``samtools idxstats`` when ``htslib`` is unavailable.
+    """
+    if use_native_scanner:
+        try:
+            from .align_scanner import ensure_align_profile_scan, scan_alignments_single_pass
+
+            scanner = ensure_align_profile_scan()
+            if scanner is not None:
+                scan = scan_alignments_single_pass(
+                    tumor_bam,
+                    normal_align=normal_bam,
+                    reference_fasta=reference_fasta,
+                    phased_germline_vcf=phased_germline_vcf,
+                    bin_size_bp=bin_size_bp,
+                    chroms=chroms,
+                    threads=threads,
+                    scanner_binary=scanner,
+                )
+                if scan.bins:
+                    return list(scan.bins)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            pass
+
     def _idxstats(bam_p: Path) -> dict[str, tuple[int, int]]:
         raw = subprocess.check_output(["samtools", "idxstats", str(bam_p)], text=True)
         out: dict[str, tuple[int, int]] = {}
