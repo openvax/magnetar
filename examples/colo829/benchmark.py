@@ -424,7 +424,13 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_
             cands, _ = resolve_gcp_candidates(prof, sites)
             if not cands:
                 raise ValueError(f"No eligible GCP offering satisfies {role} resource requirements")
-            costs[role] = max(c.upper_usd(prof.timeout_seconds) for c in cands)
+            max_cost = max(c.upper_usd(prof.timeout_seconds) for c in cands)
+            if gpu_align and pinned is None and pkey in ("normal", "tumor", "rna"):
+                cpu_prof = fast_stage_profile(role, gpu_align=False)
+                cpu_cands, _ = resolve_gcp_candidates(cpu_prof, sites)
+                if cpu_cands:
+                    max_cost = max(max_cost, max(c.upper_usd(cpu_prof.timeout_seconds) for c in cpu_cands))
+            costs[role] = max_cost
         total = round(sum(costs.values()) + prior + 25, 2)
         if total > limit:
             raise ValueError(f"Plan including earlier spend and reserve exceeds limit ({total:.2f} USD)")
@@ -902,9 +908,25 @@ def bind_stage(folder, spec, stage, args, data, links, stages):
         resolved, _ = resolve_gcp_candidates(stage.resources, sites)
         if not resolved:
             raise ValueError(f"No GCP offering satisfies {role} property requirements")
+        # When --gpu-align is active in auto mode on Wave 1 (normal/tumor/rna), append the
+        # fast NVMe CPU shape as a last-resort fallback so a regional GPU stockout falls back
+        # seamlessly to 12-way sharded CPU minimap2 + zero-pass C99 sa_stream_fix rather than failing.
+        cpu_fallback_prof = None
+        if (
+            getattr(args, "gpu_align", False)
+            and getattr(args, "accelerator", "auto") == "auto"
+            and pkey in ("normal", "tumor", "rna")
+        ):
+            cpu_fallback_prof = fast_stage_profile(role, gpu_align=False)
+            cpu_cands, _ = resolve_gcp_candidates(cpu_fallback_prof, sites)
+            for c in cpu_cands:
+                if all(existing.offering.name != c.offering.name for existing in resolved):
+                    resolved.append(c)
+
         def concrete_resources(cand):
+            base = cpu_fallback_prof if (cpu_fallback_prof is not None and not cand.offering.gpu) else stage.resources
             return replace(
-                stage.resources,
+                base,
                 min_cpu=cand.offering.vcpus,
                 min_memory_gb=cand.offering.memory_gb,
                 gpu=cand.offering.gpu,

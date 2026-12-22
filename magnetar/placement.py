@@ -5,6 +5,51 @@ from __future__ import annotations
 import json
 import time
 
+_GCE_CLOUD_QUOTAS_V2_ONLY_METRICS: tuple[str, ...] = (
+    "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS",
+    "NVIDIA_RTX_PRO_6000_GPUS",
+    "HDB_TOTAL_GB",
+    "HDB-TOTAL-GB",
+)
+_GCE_CLOUD_QUOTAS_V2_ONLY_PREFIXES: tuple[str, ...] = (
+    "GPU_FAMILY:",
+    "LOCAL_SSD_TOTAL_GB_PER_VM_FAMILY/",
+)
+
+
+def _is_gce_cloud_quotas_v2_only_metric(metric: str) -> bool:
+    return metric in _GCE_CLOUD_QUOTAS_V2_ONLY_METRICS or metric.startswith(_GCE_CLOUD_QUOTAS_V2_ONLY_PREFIXES)
+
+
+def _only_unreported_cloud_quota_metrics(assessment: dict, snapshot: object) -> list[str]:
+    """Return unreported Cloud-Quotas-v2-only metric names if all other GCE quotas fit cleanly.
+
+    ``gcloud compute regions describe`` omits newer Cloud Quotas v2 metrics (such as
+    ``PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS`` and ``HDB_TOTAL_GB`` for Blackwell G4 +
+    Hyperdisk Balanced). When the regional quota snapshot itself succeeded, zero metrics
+    are exhausted, and *only* those Cloud-Quotas-v2-only metrics have unknown headroom,
+    do not silently disqualify G4 before calling GCE.
+    """
+    if assessment.get("status") != "unknown":
+        return []
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("regional_quotas"), dict) or not snapshot["regional_quotas"]:
+        return []
+    checks = assessment.get("checks") or []
+    if not checks:
+        return []
+    unreported: list[str] = []
+    for check in checks:
+        free, need = check.get("headroom"), check.get("requested")
+        if free is not None and need is not None:
+            if free < need:
+                return []
+            continue
+        metric = str(check.get("metric") or "")
+        if not metric or not _is_gce_cloud_quotas_v2_only_metric(metric):
+            return []
+        unreported.append(metric)
+    return unreported
+
 
 class PlacementPool:
     """One unsharded stage. Keep each runplz job and its hardware plan together.
@@ -209,6 +254,15 @@ class PlacementPool:
         candidate = plan["candidates"][0]
         assessment = quota.assess(candidate, snapshot, max_age=60)
         status = assessment["status"]
+        unreported_v2 = _only_unreported_cloud_quota_metrics(assessment, snapshot)
+        if unreported_v2:
+            self.record(
+                ("quota recheck " if recheck else "") + "fits (cloud-quotas v2 unreported)",
+                region=candidate["region"],
+                eligible=True,
+                unreported_metrics=unreported_v2,
+            )
+            return True
         self.record(("quota recheck " if recheck else "") + status, region=candidate["region"], eligible=status == "fits")
         for check in assessment.get("checks", []):
             free, need = check.get("headroom"), check.get("requested")
