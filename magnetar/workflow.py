@@ -720,8 +720,14 @@ class BackendRuntimeConfig:
     gcp_quota_wait_seconds: int = 300
     handoff_grace_seconds: int | None = None
     handoff_concurrency: int = 2
+    use_gds: bool = False
+    use_parabricks_callers: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.use_gds) is not bool:
+            raise ValueError("use_gds must be true or false")
+        if type(self.use_parabricks_callers) is not bool:
+            raise ValueError("use_parabricks_callers must be true or false")
         if type(self.handoff_concurrency) is not int or self.handoff_concurrency < 1:
             raise ValueError("handoff_concurrency must be a positive integer")
         if self.handoff_grace_seconds is not None and (
@@ -1534,7 +1540,9 @@ def compile_manifest_to_workflow(
                         shell=(
                             f"{realign_pipe} -1 \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" -2 \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\"\n"
                             "pbrun fq2bam --ref {ref} --in-fq \"$MAGNETAR_STAGE_TMP/t_R1.fq.gz\" \"$MAGNETAR_STAGE_TMP/t_R2.fq.gz\" "
-                            "--bwa-options \"-Y -K 100000000\" --fix-mate --out-bam {tumor_bam}"
+                            "--bwa-options \"-Y -K 100000000\" --fix-mate"
+                            + (" --use-gds" if rt.use_gds else "")
+                            + " --out-bam {tumor_bam}"
                         ),
                         estimated_duration_s=420.0,
                         throughput_gb_per_min=18.0,
@@ -1589,7 +1597,9 @@ def compile_manifest_to_workflow(
                         output_semantics="Canonical BWA-MEM + coordinate sort + markdup BAM parity with bwa-mem2.",
                         command_template=(
                             "pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", "{tumor_r1}",
-                            "--bwa-options", "-Y -K 100000000", "--fix-mate", "--out-bam", "{tumor_bam}",
+                            "--bwa-options", "-Y -K 100000000", "--fix-mate",
+                            *(("--use-gds",) if rt.use_gds else ()),
+                            "--out-bam", "{tumor_bam}",
                         ),
                         estimated_duration_s=360.0,
                         throughput_gb_per_min=20.0,
@@ -1663,30 +1673,73 @@ def compile_manifest_to_workflow(
                     )
                 )
             else:
-                gpu_snv_impl = StageImplementation(
-                    impl_id="deepsomatic_gpu",
-                    tool="deepsomatic",
-                    container_image=_container_for("deepsomatic"),
-                    resources=ResourceProfile(
-                        min_cpu=12,
-                        min_memory_gb=32,
-                        min_gpu_memory_gb=16,
-                        gpu=rt.gpu_model,
-                        timeout_seconds=7200,
-                    ),
-                    accelerator_mode="gpu",
-                    canonical=True,
-                    output_semantics="DeepSomatic probabilistic QUAL/GQ/VAF somatic calls (single-sample FORMAT without normal AD).",
-                    postprocess_notes=(
-                        "If compared or merged with CPU Strelka2 calls, normalize QUAL/GQ/SomaticEVS and tier counts via "
-                        "magnetar.consensus; recount paired normal depth before feeding PURPLE."
-                    ),
-                    outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
-                    command_template=ds_cmd,
-                    estimated_duration_s=600.0 if tum.assay_type == "wgs" else 180.0,
-                    max_shards=6 if tum.assay_type == "wgs" else 2,
-                    notes=f"GPU DeepSomatic ({ds_model}) somatic SNV/indel calling.",
-                )
+                pb_ds_mode = "shortread"
+                if rt.use_parabricks_callers:
+                    pb_ds_illumina_cmd: tuple[str, ...] = (
+                        "pbrun",
+                        "deepsomatic",
+                        "--mode",
+                        pb_ds_mode,
+                        "--ref",
+                        "{ref}",
+                        "--in-tumor-bam",
+                        "{tumor_bam}",
+                        *(("--in-normal-bam", "{normal_bam}") if norm else ()),
+                        "--num-threads",
+                        "{cpus}",
+                        *(("--use-gds",) if rt.use_gds else ()),
+                        "--out-variants",
+                        "{somatic_vcf}",
+                    )
+                    gpu_snv_impl = StageImplementation(
+                        impl_id="parabricks_deepsomatic_gpu",
+                        tool="parabricks",
+                        container_image=_container_for("parabricks"),
+                        resources=ResourceProfile(
+                            min_cpu=12,
+                            min_memory_gb=32,
+                            min_gpu_memory_gb=16,
+                            gpu=rt.gpu_model,
+                            timeout_seconds=7200,
+                        ),
+                        accelerator_mode="gpu",
+                        canonical=True,
+                        output_semantics="Parabricks 4.8 TensorRT 11.3 DeepSomatic calls (identical model & semantics to GPU DeepSomatic).",
+                        postprocess_notes=(
+                            "If compared or merged with CPU Strelka2 calls, normalize QUAL/GQ/SomaticEVS and tier counts via "
+                            "magnetar.consensus; recount paired normal depth before feeding PURPLE."
+                        ),
+                        outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
+                        command_template=pb_ds_illumina_cmd,
+                        estimated_duration_s=360.0 if tum.assay_type == "wgs" else 120.0,
+                        max_shards=6 if tum.assay_type == "wgs" else 2,
+                        notes=f"NVIDIA Clara Parabricks 4.8 TensorRT DeepSomatic ({ds_model}) somatic SNV/indel calling.",
+                    )
+                else:
+                    gpu_snv_impl = StageImplementation(
+                        impl_id="deepsomatic_gpu",
+                        tool="deepsomatic",
+                        container_image=_container_for("deepsomatic"),
+                        resources=ResourceProfile(
+                            min_cpu=12,
+                            min_memory_gb=32,
+                            min_gpu_memory_gb=16,
+                            gpu=rt.gpu_model,
+                            timeout_seconds=7200,
+                        ),
+                        accelerator_mode="gpu",
+                        canonical=True,
+                        output_semantics="DeepSomatic probabilistic QUAL/GQ/VAF somatic calls (single-sample FORMAT without normal AD).",
+                        postprocess_notes=(
+                            "If compared or merged with CPU Strelka2 calls, normalize QUAL/GQ/SomaticEVS and tier counts via "
+                            "magnetar.consensus; recount paired normal depth before feeding PURPLE."
+                        ),
+                        outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
+                        command_template=ds_cmd,
+                        estimated_duration_s=600.0 if tum.assay_type == "wgs" else 180.0,
+                        max_shards=6 if tum.assay_type == "wgs" else 2,
+                        notes=f"GPU DeepSomatic ({ds_model}) somatic SNV/indel calling.",
+                    )
                 if not norm:
                     cpu_snv_impl = StageImplementation(
                         impl_id="deepsomatic_cpu",
@@ -1772,20 +1825,78 @@ def compile_manifest_to_workflow(
             ):
                 germline_added_normals.add(norm.assay_id)
                 germ_id = f"germline_{mod_slug}"
-                stages.append(
-                    StageSpec(
-                        stage_id=germ_id,
+                if rt.use_parabricks_callers:
+                    germ_pol = resolve_stage_acceleration_policy(germ_id, merged_stage_accel, tool="deepvariant")
+                    gpu_germ_impl = StageImplementation(
+                        impl_id="parabricks_deepvariant_gpu",
+                        tool="parabricks",
+                        container_image=_container_for("parabricks"),
+                        resources=ResourceProfile(
+                            min_cpu=12,
+                            min_memory_gb=32,
+                            min_gpu_memory_gb=16,
+                            gpu=rt.gpu_model,
+                            timeout_seconds=7200,
+                        ),
+                        accelerator_mode="gpu",
+                        canonical=True,
+                        output_semantics="Parabricks 4.8 TensorRT 11.3 DeepVariant germline VCF.",
+                        command_template=(
+                            "pbrun",
+                            "deepvariant",
+                            "--mode",
+                            "shortread",
+                            "--ref",
+                            "{ref}",
+                            "--in-bam",
+                            "{normal_bam}",
+                            *(("--use-gds",) if rt.use_gds else ()),
+                            "--out-variants",
+                            "{germline_vcf}",
+                        ),
+                        estimated_duration_s=240.0 if tum.assay_type == "wgs" else 90.0,
+                        notes="NVIDIA Clara Parabricks 4.8 TensorRT DeepVariant matched-normal germline calling.",
+                    )
+                    cpu_germ_impl = StageImplementation(
+                        impl_id="bcftools_germline_cpu",
                         tool="bcftools-germline",
-                        modality=mod_key,
                         container_image=_container_for("bcftools-germline"),
                         resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=10800),
-                        depends_on=aln_deps,
-                        inputs={"normal_bam": norm_bam_ref, "ref": ref_fa},
-                        outputs={"germline_vcf": f"{mod_slug}/germline.vcf.gz"},
+                        accelerator_mode="cpu",
+                        canonical=False,
+                        output_semantics="bcftools mpileup/call matched-normal germline VCF.",
                         command_template=("bcftools", "mpileup", "-f", "{ref}", "{normal_bam}"),
+                        estimated_duration_s=1800.0,
                         notes="Matched-normal germline calling for Isovar cis-phasing.",
                     )
-                )
+                    stages.append(
+                        _build_dual_stage(
+                            stage_id=germ_id,
+                            modality=mod_key,
+                            gpu_impl=gpu_germ_impl,
+                            cpu_impl=cpu_germ_impl,
+                            prefer_gpu=rt.use_gpu,
+                            policy=germ_pol,
+                            depends_on=aln_deps,
+                            inputs={"normal_bam": norm_bam_ref, "ref": ref_fa},
+                            outputs={"germline_vcf": f"{mod_slug}/germline.vcf.gz"},
+                        )
+                    )
+                else:
+                    stages.append(
+                        StageSpec(
+                            stage_id=germ_id,
+                            tool="bcftools-germline",
+                            modality=mod_key,
+                            container_image=_container_for("bcftools-germline"),
+                            resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=10800),
+                            depends_on=aln_deps,
+                            inputs={"normal_bam": norm_bam_ref, "ref": ref_fa},
+                            outputs={"germline_vcf": f"{mod_slug}/germline.vcf.gz"},
+                            command_template=("bcftools", "mpileup", "-f", "{ref}", "{normal_bam}"),
+                            notes="Matched-normal germline calling for Isovar cis-phasing.",
+                        )
+                    )
                 leaf_stage_ids.append(germ_id)
 
             # Specimen-scoped concurrent AMBER + COBALT -> barrier PURPLE -> LILAC
@@ -1921,6 +2032,7 @@ def compile_manifest_to_workflow(
                     "100000",
                     "--gpusort",
                     *(("--gpuwrite", "--gpuwrite-deflate-algo", "1") if gpu_vram_req >= 24 else ()),
+                    *(("--use-gds",) if rt.use_gds else ()),
                     "--out-bam",
                     "{tumor_bam}",
                 )
@@ -2044,25 +2156,56 @@ def compile_manifest_to_workflow(
                     "run_deepsomatic", "--model_type=PACBIO", "--ref={ref}",
                     "--reads_tumor={tumor_bam}", "--reads_normal={normal_bam}", "--output_vcf={somatic_vcf}",
                 )
+                if rt.use_parabricks_callers:
+                    pb_lr_gpu_impl = StageImplementation(
+                        impl_id="parabricks_deepsomatic_pacbio_gpu",
+                        tool="parabricks",
+                        container_image=_container_for("parabricks"),
+                        resources=ResourceProfile(
+                            min_cpu=16, min_memory_gb=32, min_gpu_memory_gb=16, gpu=rt.gpu_model, timeout_seconds=7200,
+                        ),
+                        accelerator_mode="gpu",
+                        canonical=True,
+                        output_semantics="Parabricks 4.8 TensorRT 11.3 DeepSomatic PACBIO model; identical call semantics to CPU DeepSomatic.",
+                        command_template=(
+                            "pbrun",
+                            "deepsomatic",
+                            "--mode",
+                            "pacbio",
+                            "--ref",
+                            "{ref}",
+                            "--in-tumor-bam",
+                            "{tumor_bam}",
+                            *(("--in-normal-bam", "{normal_bam}") if norm else ()),
+                            *(("--use-gds",) if rt.use_gds else ()),
+                            "--out-variants",
+                            "{somatic_vcf}",
+                        ),
+                        estimated_duration_s=480.0,
+                        max_shards=6,
+                        notes="PacBio HiFi Parabricks 4.8 TensorRT DeepSomatic somatic SNV/indel calling (GPU).",
+                    )
+                else:
+                    pb_lr_gpu_impl = StageImplementation(
+                        impl_id="deepsomatic_pacbio_gpu",
+                        tool="deepsomatic",
+                        container_image=_container_for("deepsomatic"),
+                        resources=ResourceProfile(
+                            min_cpu=16, min_memory_gb=32, min_gpu_memory_gb=16, gpu=rt.gpu_model, timeout_seconds=7200,
+                        ),
+                        accelerator_mode="gpu",
+                        canonical=True,
+                        output_semantics="Canonical DeepSomatic PACBIO model; identical call semantics to CPU DeepSomatic.",
+                        command_template=pb_ds_cmd,
+                        estimated_duration_s=720.0,
+                        max_shards=6,
+                        notes="PacBio HiFi DeepSomatic somatic SNV/indel calling (GPU).",
+                    )
                 stages.append(
                     _build_dual_stage(
                         stage_id=snv_id,
                         modality=mod_key,
-                        gpu_impl=StageImplementation(
-                            impl_id="deepsomatic_pacbio_gpu",
-                            tool="deepsomatic",
-                            container_image=_container_for("deepsomatic"),
-                            resources=ResourceProfile(
-                                min_cpu=16, min_memory_gb=32, min_gpu_memory_gb=16, gpu=rt.gpu_model, timeout_seconds=7200,
-                            ),
-                            accelerator_mode="gpu",
-                            canonical=True,
-                            output_semantics="Canonical DeepSomatic PACBIO model; identical call semantics to CPU DeepSomatic.",
-                            command_template=pb_ds_cmd,
-                            estimated_duration_s=720.0,
-                            max_shards=6,
-                            notes="PacBio HiFi DeepSomatic somatic SNV/indel calling (GPU).",
-                        ),
+                        gpu_impl=pb_lr_gpu_impl,
                         cpu_impl=StageImplementation(
                             impl_id="deepsomatic_pacbio_cpu",
                             tool="deepsomatic",
@@ -2231,6 +2374,7 @@ def compile_manifest_to_workflow(
                         "--out-chim-type", "WithinBAM_SoftClip",
                         "--gpusort",
                         "--gpuwrite",
+                        *(("--use-gds",) if rt.use_gds else ()),
                     ),
                     estimated_duration_s=300.0,
                     throughput_gb_per_min=15.0,
