@@ -206,8 +206,8 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
     return {
         "normal": (cpu, 45 if fast else 115),
         "tumor": (cpu, 45 if fast else 115),
-        # Ultra uses n2d-standard-224 (0 C3_CPUS, ~18m RNA); fast keeps 88-vCPU C3-LSSD within 500 C3_CPUS.
-        "rna": ("n2d-standard-224" if ultra else ("c3-standard-88-lssd" if fast else "n2-standard-64"), 45 if ultra else (75 if fast else 155)),
+        # Ultra prefers n2d-standard-224 (0 C3_CPUS, ~24m RNA); keep 75m ceiling for safe headroom on 128-vCPU fallback.
+        "rna": ("n2d-standard-224" if ultra else ("c3-standard-88-lssd" if fast else "n2-standard-64"), 75 if fast else 155),
         "germline": (
             "g4-standard-192"
             if accelerator == "G4"
@@ -277,7 +277,8 @@ def fast_stage_profile(
         )
     if pkey == "rna":
         if pipeline_profile == "ultra":
-            # 224-vCPU N2D (5,000 N2D_CPUS quota) uses zero C3_CPUS and aligns+quants 17M Kinnex reads in ~18m.
+            # 224-vCPU N2D (5,000 N2D_CPUS quota) uses zero C3_CPUS and aligns+quants 17M Kinnex reads in ~24m;
+            # 75m timeout protects 128-vCPU fallback from hitting GCE max-run-duration during upload.
             return ResourceProfile(
                 min_cpu=112,
                 desired_cpu=224,
@@ -286,7 +287,7 @@ def fast_stage_profile(
                 local_nvme_gb=None,
                 max_hourly_usd=11.0,
                 min_disk_gb=1000,
-                timeout_seconds=45 * 60,
+                timeout_seconds=75 * 60,
                 bottleneck="cpu_bound",
                 workload_key=wl_key,
             )
@@ -341,7 +342,7 @@ def fast_stage_profile(
     if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
         # DeepSomatic + fused DeepVariant/HiPhase/Severus shards are CPU-feeding sensitive and need >=340 GiB host RAM.
         is_shard = pkey in ("somatic_shard", "call_phase_shard")
-        timeout_min = 25 if pkey == "probe" else (45 if is_shard else 210)
+        timeout_min = 25 if pkey == "probe" else (60 if pkey == "call_phase_shard" else (45 if is_shard else 210))
         return ResourceProfile(
             min_cpu=48,
             desired_cpu=96 if is_shard else 192,

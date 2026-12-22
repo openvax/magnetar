@@ -82,7 +82,7 @@ class _DummyFn:
 
 def test_cloud_quotas_v2_only_metrics_unblock_g4_and_h100():
     snapshot = {"regional_quotas": {"CPUS": {"limit": 5000, "usage": 0}}}
-    for metric in ("PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS", "PREEMPTIBLE_NVIDIA_H100_GPUS", "NVIDIA_H200_GPUS"):
+    for metric in ("PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS", "PREEMPTIBLE_NVIDIA_H100_GPUS", "NVIDIA_H200_GPUS", "NVIDIA_None_GPUS"):
         assessment = {
             "status": "unknown",
             "checks": [
@@ -167,6 +167,49 @@ def test_demote_slow_flex_start_skips_dry_pool_and_marks_ledger(tmp_path: Path, 
     assert ledger.is_stocked_out(plan_slow["candidates"][0]) is True
 
 
+def test_arrange_trims_slow_flex_start_fallback_zones(tmp_path: Path, monkeypatch):
+    from dataclasses import dataclass
+
+    import magnetar.providers as providers_mod
+
+    @dataclass(frozen=True)
+    class _Cfg:
+        zone: str
+        fallback_zones: tuple[str, ...]
+
+    plan = _fake_plan(
+        machine="g4-standard-96",
+        region="us-central1",
+        zones=("us-central1-b", "us-central1-c", "us-central1-f"),
+        provisioning="flex_start",
+    )
+
+    class _PlanFn:
+        def __init__(self):
+            self.app = SimpleNamespace(gcp_config=_Cfg("us-central1-b", ("us-central1-c", "us-central1-f")))
+
+        def plan(self, backend, *, worker_lifetime_seconds=None):
+            zones = (self.app.gcp_config.zone, *self.app.gcp_config.fallback_zones)
+            cands = [c for c in plan["candidates"] if c["zone"] in zones]
+            return {"ok": True, "candidates": cands, "worker": plan["worker"]}
+
+    def _fake_order_zones(scope, group, *, locality=None, flows=(), record=None):
+        if record:
+            record("catalog listed, Flex-start within 30 min", zone="us-central1-b", provisioning="flex_start")
+            record("catalog listed, Flex-start over 30 min or unknown", zone="us-central1-c", provisioning="flex_start")
+            record("catalog listed, Flex-start over 30 min or unknown", zone="us-central1-f", provisioning="flex_start")
+        return list(group)
+
+    monkeypatch.setattr(providers_mod, "order_zones", _fake_order_zones)
+    fn = _PlanFn()
+    pool = PlacementPool([(fn, plan)], tmp_path / "trim.jsonl", discover=True, demote_slow_flex_start=True)
+    out = pool.arrange(fn, plan, ())
+    assert [c["zone"] for c in out["candidates"]] == ["us-central1-b"]
+    assert fn.app.gcp_config.zone == "us-central1-b"
+    assert fn.app.gcp_config.fallback_zones == ()
+    assert out["_flex_start_slow"] is False
+
+
 def test_shared_reservations_prevent_gpu_family_oversubscription(tmp_path: Path, monkeypatch):
     reservations = quota.Reservations()
     plan_a100 = _fake_plan(machine="a2-highgpu-4g", gpu="A100", gpu_count=4, vcpus=48, memory_gb=340, provisioning="on_demand", boot_type="pd-ssd")
@@ -248,7 +291,7 @@ def test_ultra_profile_build_budget_rna_224_and_1to1_shard_handoffs(tmp_path: Pa
     cap = benchmark.budget(
         roles, "auto", 0.0, 200.0, allow_remote=True, pipeline_profile="ultra", preferred_gpu="G4",
     )
-    assert cap["planned_upper_usd"] < 150.0
+    assert cap["planned_upper_usd"] < 165.0
 
     # Verify RNA resolves to n2d-standard-224 (224 vCPUs, 0 C3_CPUS).
     rna_prof = benchmark.fast_stage_profile("rna", pipeline_profile="ultra")
