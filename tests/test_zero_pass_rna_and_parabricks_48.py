@@ -309,3 +309,47 @@ def test_gpu_align_auto_mode_appends_cpu_nvme_fallback_strictly_after_gpus(tmp_p
     assert machines[0] == "g4-standard-48"
     assert machines[-1] == "c3-standard-176-lssd"
     assert "a2-highgpu-2g" in machines and "g2-standard-24" in machines
+    # Fast profile reserves max_gpus=64 so germline + all 6 somatic_shards dispatch concurrently.
+    assert spec.runtime.max_gpus == 64
+
+
+def test_samtools_view_never_uses_library_filter_l_flag_and_collated_cat_preserves_records(tmp_path: Path):
+    # Regression for COLO829 r7: `samtools view -b -l 1` filters to library LB:1 (dropping 100% of reads),
+    # whereas `-1` sets fast compression level 1.
+    worker_src = (REPO_ROOT / "examples" / "colo829" / "worker.py").read_text(encoding="utf-8")
+    assert "samtools view -b -l " not in worker_src
+    assert "samtools view -b -1 " in worker_src
+
+    from magnetar.cloud import GcpSite
+
+    assert GcpSite(project="p", region="us-east1", zones=("us-east1-b",), subnet="s").flex_start_wait_seconds == 180
+
+    samtools = shutil.which("samtools")
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not (samtools and cc):
+        return
+    binary = tmp_path / "sa_stream_fix"
+    subprocess.run([cc, "-std=c99", "-O3", str(SA_STREAM_FIX_C), "-o", str(binary)], check=True)
+    sam = (
+        "@HD\tVN:1.6\tSO:unsorted\n"
+        "@SQ\tSN:chr1\tLN:10000\n"
+        "r1\t0\tchr1\t100\t60\t10=\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tNM:i:0\n"
+        "r2\t0\tchr1\t200\t60\t10=\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tNM:i:0\n"
+    )
+    for p in range(2):
+        script = (
+            f"mkfifo {tmp_path}/col_{p} {tmp_path}/fus_{p}\n"
+            f"samtools view -b -1 -@ 1 -o {tmp_path}/col_{p}.bam {tmp_path}/col_{p} &\n"
+            f"PID_C=$!\n"
+            f"samtools sort -l 1 -@ 1 -o {tmp_path}/fus_{p}.bam {tmp_path}/fus_{p} &\n"
+            f"PID_F=$!\n"
+            f"{binary} --fusion-out {tmp_path}/fus_{p} --collated-out {tmp_path}/col_{p} "
+            f"| samtools sort -l 1 -@ 1 -o {tmp_path}/main_{p}.bam -\n"
+            f"wait $PID_C $PID_F\n"
+        )
+        subprocess.run(["bash", "-euo", "pipefail", "-c", script], input=sam.encode(), check=True)
+    cat_bam = tmp_path / "collated.bam"
+    subprocess.run([samtools, "cat", "-o", str(cat_bam), str(tmp_path / "col_0.bam"), str(tmp_path / "col_1.bam")], check=True)
+    subprocess.run([samtools, "quickcheck", "-v", str(cat_bam)], check=True)
+    count = int(subprocess.check_output([samtools, "view", "-c", str(cat_bam)], text=True).strip())
+    assert count == 4

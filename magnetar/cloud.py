@@ -165,7 +165,7 @@ class GcpSite:
     iap_tunnel: bool = True
     scopes: str = "storage-rw"
     provisioning_by_gpu: Mapping[str, str] = field(default_factory=lambda: {"G4": "flex_start", "H100": "flex_start"})
-    flex_start_wait_seconds: int = 660
+    flex_start_wait_seconds: int = 180
     boot_disk_gb: int = 1000
     is_home: bool = True
 
