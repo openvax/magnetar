@@ -21,6 +21,8 @@ _GCE_CLOUD_QUOTAS_V2_ONLY_METRICS: tuple[str, ...] = (
     "NVIDIA_B200_GPUS",
     "HDB_TOTAL_GB",
     "HDB-TOTAL-GB",
+    # Workaround for pirl-unc/runplz#353 where non-catalog CPU shapes (e.g. n2d-standard-224) emit NVIDIA_None_GPUS.
+    "NVIDIA_None_GPUS",
 )
 _GCE_CLOUD_QUOTAS_V2_ONLY_PREFIXES: tuple[str, ...] = (
     "GPU_FAMILY:",
@@ -307,15 +309,43 @@ class PlacementPool:
             return plan
         scope = inventory.Scope("gcp", first["project"], first["region"], tuple(c["zone"] for c in group))
         forecast_events: list[str] = []
+        fast_zones: set[str] = set()
+        slow_zones: set[str] = set()
 
         def _record_and_capture(event, **fields):
-            forecast_events.append(str(event))
+            ev = str(event)
+            forecast_events.append(ev)
+            z = fields.get("zone")
+            if isinstance(z, str) and z:
+                if "within 30 min" in ev:
+                    fast_zones.add(z)
+                elif "over 30 min" in ev:
+                    slow_zones.add(z)
             self.record(event, **fields)
 
         order = order_zones(
             scope, group, locality=self.locality, flows=tuple(self.flows(*args)) if self.flows else (),
             record=_record_and_capture,
         )
+        # When some Flex-Start zones are forecast within 30 min and others are over 30 min,
+        # drop the slow fallback zones so we never burn extra 180s waits on dry zones before failing over.
+        if (
+            self.demote_slow_flex_start
+            and first.get("provisioning") == "flex_start"
+            and fast_zones
+            and slow_zones
+        ):
+            trimmed = [c for c in order if c["zone"] not in slow_zones]
+            if trimmed:
+                for dropped in order:
+                    if dropped["zone"] in slow_zones:
+                        self.record(
+                            "trimmed slow Flex-start fallback zone",
+                            zone=dropped["zone"],
+                            provisioning=first["provisioning"],
+                            eligible=False,
+                        )
+                order = trimmed
         if order != group:
             config = fn.app.gcp_config
             fn.app.gcp_config = replace(config, zone=order[0]["zone"], fallback_zones=tuple(c["zone"] for c in order[1:]))
