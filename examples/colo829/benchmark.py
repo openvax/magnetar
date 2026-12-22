@@ -232,9 +232,10 @@ def fast_stage_profile(
             desired_gpus=1,
             min_gpu_memory_gb=24,
             desired_gpu_memory_gb=96,
-            local_nvme_gb=300,
+            local_nvme_gb=None,
+            max_hourly_usd=10.0,
             min_disk_gb=1000,
-            timeout_seconds=35 * 60,
+            timeout_seconds=45 * 60,
             preferred_gpu=None if pinned_gpu else preferred_gpu,
             gpu=pinned_gpu,
             bottleneck="gpu_bound",
@@ -662,7 +663,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.21.1"]
+    deps = ["runplz==5.21.2"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -791,6 +792,7 @@ def plan_colo829_locality(
 
 COLO829_PREBAKED_IMPORTS = (
     "runplz",
+    "parakeet",
     "vaxrank",
     "isovar",
     "topiary",
@@ -844,7 +846,7 @@ def bake_colo829_native_image(
         setup_script=(HERE / "prebake.sh").read_text(encoding="utf-8"),
         python=python,
         imports=COLO829_PREBAKED_IMPORTS,
-        assets={name: HERE / name for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh")},
+        assets={name: HERE / name for name in ("bootstrap.sh", "linux-64.txt", "gpu.sh", "sa_stream_fix.c")},
         env=env,
         output_path=output_path,
         lifetime_seconds=lifetime_seconds,
@@ -1063,7 +1065,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
             capacity_wait_seconds=0 if (suffix or role == "probe" or resolved.provisioning != "on_demand") else (120 if uses_gpu else 0),
         )
     else:
-        family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if uses_gpu else "ubuntu-2404-lts-amd64"
+        family = "ubuntu-accelerator-2404-amd64-with-nvidia-595" if uses_gpu else "ubuntu-2404-lts-amd64"
         g4_local_zones = ("us-east1-b", "us-east1-d")
         zone = "us-east1-b" if gpu == "A100" else (args.zone if not is_g4 or args.zone in g4_local_zones else "us-east1-b")
         if gpu == "A100":

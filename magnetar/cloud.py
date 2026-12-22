@@ -212,7 +212,7 @@ class ResolvedGcpCandidate:
         from runplz import FlexStart
 
         uses_gpu = bool(self.offering.gpu and self.offering.gpu_count > 0)
-        family = "ubuntu-accelerator-2404-amd64-with-nvidia-580" if uses_gpu else "ubuntu-2404-lts-amd64"
+        family = "ubuntu-accelerator-2404-amd64-with-nvidia-595" if uses_gpu else "ubuntu-2404-lts-amd64"
         default_wait = 0 if self.provisioning in ("flex_start", "spot") else (120 if uses_gpu else 0)
         cfg: dict[str, Any] = {
             "project": self.site.project,
@@ -593,7 +593,7 @@ class RemoteControllerSpec:
     gcs_input_files: Mapping[str, str] = field(default_factory=dict)
     repo_url: str = "https://github.com/openvax/magnetar.git"
     repo_ref: str = "main"
-    install_runplz_spec: str = "runplz==5.21.1"
+    install_runplz_spec: str = "runplz==5.21.2"
     extra_pip_packages: tuple[str, ...] = ("google-crc32c==1.9.1",)
     service_account: str | None = None
     scopes: str = "cloud-platform"

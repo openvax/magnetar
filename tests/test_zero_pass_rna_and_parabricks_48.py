@@ -95,24 +95,27 @@ def test_parabricks_48_gpu_minimap2_dna_and_rna_commands(tmp_path: Path, monkeyp
     monkeypatch.chdir(tmp_path)
     (tmp_path / "junctions.bed").write_text("chr1\t10\t20\tj0\t0\t+\n", encoding="utf-8")
 
-    dna_cmd = worker.pbrun_minimap2("tumor", 2, 48, in_bam=Path("input.bam"), index_mmi=Path("ref.map-hifi.mmi"))
+    dna_cmd = worker.pbrun_minimap2("tumor", 2, 48, in_fq=Path("input.fq"), index_mmi=Path("ref.map-hifi.mmi"))
     assert dna_cmd[:2] == ["pbrun", "minimap2"]
     assert "--preset" in dna_cmd and dna_cmd[dna_cmd.index("--preset") + 1] == "map-hifi"
     assert "--seeding-chaining-on-gpu" in dna_cmd and dna_cmd[dna_cmd.index("--seeding-chaining-on-gpu") + 1] == "on"
     assert "--eqx" in dna_cmd and "--md" in dna_cmd
     assert "--gpusort" in dna_cmd and "--gpuwrite" in dna_cmd
-    assert "--in-bam" in dna_cmd and dna_cmd[dna_cmd.index("--in-bam") + 1] == "/work/input.bam"
+    assert "--in-fq" in dna_cmd and dna_cmd[dna_cmd.index("--in-fq") + 1] == "/work/input.fq"
+    assert "-y" in dna_cmd
+    assert "--tmp-dir" in dna_cmd and dna_cmd[dna_cmd.index("--tmp-dir") + 1] == "/work/pb_tmp"
     assert "--index" in dna_cmd and dna_cmd[dna_cmd.index("--index") + 1] == "/work/ref.map-hifi.mmi"
     assert "-uf" not in dna_cmd
 
     rna_cmd = worker.pbrun_minimap2("rna", 1, 48, in_bam=Path("input.bam"), index_mmi=Path("ref.splice-hq.mmi"))
     assert rna_cmd[rna_cmd.index("--preset") + 1] == "splice:hq"
+    assert "--in-bam" in rna_cmd and rna_cmd[rna_cmd.index("--in-bam") + 1] == "/work/input.bam"
     assert "-uf" in rna_cmd
     assert "--junc-bed" in rna_cmd and rna_cmd[rna_cmd.index("--junc-bed") + 1] == "/work/junctions.bed"
 
-    # Benchmark fast_stage_profile supports gpu_align=True cleanly across Wave 1 roles.
+    # Benchmark fast_stage_profile supports gpu_align=True cleanly across Wave 1 roles (with local_nvme_gb=None for Flex-Start safety).
     rna_gpu_prof = benchmark.fast_stage_profile("rna", preferred_gpu="G4", gpu_align=True)
-    assert rna_gpu_prof.uses_gpu is True and rna_gpu_prof.min_gpu_memory_gb == 24
+    assert rna_gpu_prof.uses_gpu is True and rna_gpu_prof.min_gpu_memory_gb == 24 and rna_gpu_prof.local_nvme_gb is None
     rna_cpu_prof = benchmark.fast_stage_profile("rna", preferred_gpu="G4", gpu_align=False)
     assert rna_cpu_prof.timeout_seconds == 75 * 60
 

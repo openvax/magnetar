@@ -5,8 +5,8 @@
 # atomic JSON progress reporting so private-subnet workers boot in <20s with zero
 # runtime apt/conda/pip/Ensembl/reference downloads:
 #   Step 1: System packages & uv bootstrap
-#   Step 2: Parallel micromamba (linux-64.txt) + uv/pip Python 3.12 venv + Parabricks 4.6 pull
-#   Step 3: Parallel MHCflurry models + PyEnsembl GRCh38 release 115 (optional GCS restore) + VXKMER01
+#   Step 2: Parallel micromamba (linux-64.txt) + uv/pip Python 3.12 venv + Parabricks 4.8 pull + COMBINE-lab Rust tools
+#   Step 3: Parallel MHCflurry models + PyEnsembl GRCh38 release 115 (optional GCS restore) + VXKMER01 + Parakeet check
 #   Step 4: GRCh38.d1.vd1 FASTA + parallel split-thread minimap2 (map-hifi & splice:hq) indexing
 #   Step 5: Compatible GENCODE v49 GTF + pbfusion gff-cache + transcripts.fa 1:1 parity (overlapping Step 4)
 #   Step 6: Permissions, /etc/profile.d/magnetar-prebaked.sh, and readiness handoff
@@ -24,11 +24,18 @@ PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
 PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
 PYENSEMBL_CACHE_GCS_URI="${PYENSEMBL_CACHE_GCS_URI:-}"
 PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
+SPEARFISH_VERSION="0.5.1"
+SPEARFISH_URL="https://github.com/COMBINE-lab/spearfish/releases/download/v${SPEARFISH_VERSION}/spearfish-cli-x86_64-unknown-linux-musl.tar.xz"
+SPEARFISH_SHA256="e948b6ea05968383b4f45fbfb365c2630d6ccdc0e1e83202b07497633f84b7bc"
+ISOBATH_VERSION="0.1.1"
+ISOBATH_URL="https://github.com/COMBINE-lab/isobath/releases/download/v${ISOBATH_VERSION}/isobath-cli-x86_64-unknown-linux-musl.tar.xz"
+ISOBATH_SHA256="1926b571fc5c8521941773bd554049b0a2554b40301460110d35fb8fabf8be23"
 PREBAKE_TOTAL_STEPS=6
 
 VENV_PACKAGES=(
-  "runplz==5.21.1"
+  "runplz==5.21.2"
   "google-crc32c==1.9.1"
+  "parakeet==1.55.1"
   "$VAXRANK_PIP_SPEC"
   "isovar==2.19.0"
   "topiary==6.27.0"
@@ -257,7 +264,7 @@ for _i in $(seq 1 60); do
 done
 sudo dpkg --configure -a >/dev/null 2>&1 || true
 sudo apt-get update -qq
-sudo apt-get install -y -q curl gpg git mdadm rsync build-essential python3-venv python3-dev libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
+sudo apt-get install -y -q curl gpg git mdadm rsync xz-utils build-essential python3-venv python3-dev libpango-1.0-0 libpangoft2-1.0-0 libharfbuzz-subset0 fonts-dejavu-core
 sudo mkdir -p "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR/cache/pyensembl" "$PREBAKED_DIR/cache/mhcflurry" "$PREBAKED_DIR/cache/vaxrank"
 sudo chown -R "$(id -un):$(id -gn)" "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 
@@ -273,9 +280,9 @@ fi
 emit_prebake_progress 1 "system_bootstrap" "System packages & uv bootstrap" "done" 100 "apt prerequisites ready; $UV_STATUS"
 
 # =============================================================================
-# Step 2: Parallel environment installation (micromamba + Python 3.12 venv + Parabricks 4.6)
+# Step 2: Parallel environment installation (micromamba + Python 3.12 venv + Parabricks 4.8 + COMBINE-lab Rust tools)
 # =============================================================================
-emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 5 "Launching micromamba, Python 3.12 venv, and Parabricks 4.6 pull concurrently"
+emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 5 "Launching micromamba, Python 3.12 venv, Parabricks 4.8, and COMBINE-lab Rust tools concurrently"
 
 # 2A: Micromamba bioinformatics CLI tools (pinned conda-lock).
 (
@@ -296,12 +303,13 @@ PID_MAMBA=$!
 ) >/tmp/prebake-job-venv.log 2>&1 &
 PID_VENV=$!
 
-# 2C: Clara Parabricks 4.6 container pull + NVIDIA Container Toolkit (only job touching apt/docker).
+# 2C: Clara Parabricks 4.8 container pull + NVIDIA Container Toolkit (only job touching apt/docker).
 PID_PARABRICKS=""
 if [[ "$PULL_PARABRICKS" == "1" ]]; then
   (
     if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
       bash "$HERE/gpu.sh" "$PARABRICKS_REF"
+      sudo docker run --rm --gpus all "$PARABRICKS_REF" pbrun minimap2 --help >/dev/null
     else
       if ! command -v docker >/dev/null 2>&1; then
         sudo apt-get install --no-install-recommends -y -q docker.io
@@ -318,26 +326,48 @@ if [[ "$PULL_PARABRICKS" == "1" ]]; then
       sudo nvidia-ctk runtime configure --runtime=docker
       sudo systemctl restart docker
       sudo docker pull "$PARABRICKS_REF"
+      sudo docker image inspect "$PARABRICKS_REF" >/dev/null
     fi
   ) >/tmp/prebake-job-parabricks.log 2>&1 &
   PID_PARABRICKS=$!
 fi
 
+# 2D: Rob Patro / COMBINE-lab 2026 static Linux x86_64 Rust binaries (spearfish + isobath), SHA256-verified.
+(
+  tmp_rust="/tmp/prebake-combine-lab"
+  rm -rf "$tmp_rust"
+  mkdir -p "$tmp_rust"
+  curl -fsSL --retry 3 "$SPEARFISH_URL" -o "$tmp_rust/spearfish.tar.xz"
+  echo "${SPEARFISH_SHA256}  $tmp_rust/spearfish.tar.xz" | sha256sum -c -
+  tar -xJf "$tmp_rust/spearfish.tar.xz" -C "$tmp_rust"
+  curl -fsSL --retry 3 "$ISOBATH_URL" -o "$tmp_rust/isobath.tar.xz"
+  echo "${ISOBATH_SHA256}  $tmp_rust/isobath.tar.xz" | sha256sum -c -
+  tar -xJf "$tmp_rust/isobath.tar.xz" -C "$tmp_rust"
+) >/tmp/prebake-job-combine-lab.log 2>&1 &
+PID_COMBINE_LAB=$!
+
 wait_checked "$PID_VENV" "python-venv" /tmp/prebake-job-venv.log
-emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 45 "Python 3.12 venv ready; waiting on micromamba & Parabricks"
+emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 45 "Python 3.12 venv (with Parakeet) ready; waiting on micromamba, COMBINE-lab, & Parabricks"
 
 wait_checked "$PID_MAMBA" "micromamba-bootstrap" /tmp/prebake-job-mamba.log
+wait_checked "$PID_COMBINE_LAB" "combine-lab-rust-tools" /tmp/prebake-job-combine-lab.log
 export PATH="$TOOLS_DIR/tools/bin:$PATH"
+install -m 0755 /tmp/prebake-combine-lab/spearfish-cli-x86_64-unknown-linux-musl/spearfish "$TOOLS_DIR/tools/bin/spearfish"
+install -m 0755 /tmp/prebake-combine-lab/isobath-cli-x86_64-unknown-linux-musl/isobath "$TOOLS_DIR/tools/bin/isobath"
+rm -rf /tmp/prebake-combine-lab
+"$TOOLS_DIR/tools/bin/spearfish" --version
+"$TOOLS_DIR/tools/bin/isobath" --version
 if [[ -f "$HERE/sa_stream_fix.c" ]]; then
-  gcc -std=c99 -O3 -Wall "$HERE/sa_stream_fix.c" -o "$TOOLS_DIR/tools/bin/sa_stream_fix"
+  gcc -std=c99 -O3 -Wall -Wextra -Werror "$HERE/sa_stream_fix.c" -o "$TOOLS_DIR/tools/bin/sa_stream_fix"
   chmod +x "$TOOLS_DIR/tools/bin/sa_stream_fix"
+  test -x "$TOOLS_DIR/tools/bin/sa_stream_fix"
 fi
-emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 75 "Micromamba & Python 3.12 venv ready"
+emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "running" 75 "Micromamba, COMBINE-lab Rust tools, sa_stream_fix & Python 3.12 venv ready"
 
 if [[ -n "$PID_PARABRICKS" ]]; then
   wait_checked "$PID_PARABRICKS" "parabricks-pull" /tmp/prebake-job-parabricks.log
 fi
-emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "done" 100 "Micromamba, Python 3.12 venv, and Parabricks container ready"
+emit_prebake_progress 2 "parallel_envs" "Parallel environments (micromamba + Python 3.12 venv + Parabricks)" "done" 100 "Micromamba, Python 3.12 venv, COMBINE-lab Rust tools, and Parabricks 4.8 container ready"
 
 # =============================================================================
 # Step 3: Parallel model & reference caches (MHCflurry + Ensembl 115 + VXKMER01)
@@ -384,6 +414,7 @@ wait_checked "$PID_PYENSEMBL" "pyensembl-install" /tmp/prebake-job-pyensembl.log
 
 emit_prebake_progress 3 "model_caches" "Parallel model & reference caches (MHCflurry + Ensembl 115 + VXKMER01)" "running" 75 "Building & verifying VXKMER01 full + CTA-excluded reference proteomes"
 "$VENV_DIR/bin/python" -c "
+import parakeet
 from pyensembl import EnsemblRelease
 from vaxrank.reference_proteome import ReferenceProteome
 g = EnsemblRelease(115, species='homo_sapiens')
@@ -391,7 +422,7 @@ rp = ReferenceProteome.from_genome(g)
 assert rp.contains('SIINFEKL') is not None
 rp_cta = ReferenceProteome.from_genome(g, exclude_cta_genes=True)
 assert rp_cta.contains('SIINFEKL') is not None
-print('Pre-baked VXKMER01 full + CTA-excluded reference proteome caches verified.')
+print('Pre-baked VXKMER01 full + CTA-excluded reference proteome caches & Parakeet verified:', parakeet.__file__)
 "
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   "$VENV_DIR/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable in prebaked venv'; print('CUDA torch verified:', torch.cuda.get_device_name(0))"
