@@ -568,7 +568,7 @@ def build(root, roles, args, metadata):
         gcp_project=args.project,
         gcp_zone=args.zone,
         gcp_boot_disk_type="pd-ssd",
-        max_gpus=32 if fast else 16,
+        max_gpus=64 if fast else 16,
     )
     sizes = allocations(
         args.accelerator,

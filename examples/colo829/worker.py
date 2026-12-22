@@ -463,7 +463,7 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0):
                     f"mkfifo fus_fifo_{i} col_fifo_{i}\n"
                     f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
                     f"PID_FUS=$!\n"
-                    f"samtools view -b -l 1 -@ 1 -o collated_part{i}.bam col_fifo_{i} &\n"
+                    f"samtools view -b -1 -@ 1 -o collated_part{i}.bam col_fifo_{i} &\n"
                     f"PID_COL=$!\n"
                     f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
                     f'-ax {preset} -R "$1" ref.mmi - '
@@ -583,6 +583,7 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0):
         def _cat_collated():
             # Zero-recompression BGZF block concatenation of already read-name-grouped partitions!
             run("samtools", "cat", "-o", "collated.bam", *[f"collated_part{i}.bam" for i in range(pieces)])
+            run("samtools", "quickcheck", "-v", "collated.bam")
 
         parallel(_merge_main, _merge_fusion, _cat_collated)
         # Aggregate per-partition streaming fusion metrics into fusion-input.json.
@@ -629,7 +630,7 @@ def quantify(out, genes, cpus):
                 f"mkfifo fus_fifo_q col_fifo_q\n"
                 f"samtools sort --write-index -l 1 -@ {t_sort} -m 2G -o fusion.bam##idx##fusion.bam.bai fus_fifo_q &\n"
                 f"PID_FUS=$!\n"
-                f"samtools view -b -l 1 -@ {t_col} -o collated.bam col_fifo_q &\n"
+                f"samtools view -b -1 -@ {t_col} -o collated.bam col_fifo_q &\n"
                 f"PID_COL=$!\n"
                 f'samtools collate -O -u -@ {t_in} "$1" collate_tmp '
                 f"| samtools view -h -@ {t_in} - "
