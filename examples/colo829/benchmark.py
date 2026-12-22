@@ -621,6 +621,10 @@ def build(root, roles, args, metadata):
         deepvariant_t4_cpus=getattr(args, "deepvariant_t4_cpus", None),
         pipeline_profile=profile,
     )
+    wgs_fmt = "bam" if local else (getattr(args, "wgs_format", "bam") or "bam")
+    if wgs_fmt not in ("bam", "cram"):
+        raise ValueError(f"Unsupported wgs_format {wgs_fmt!r}; expected 'bam' or 'cram'")
+    wgs_idx = "bai" if wgs_fmt == "bam" else "crai"
     outputs_by_role: dict[str, list[str]] = {}
     for role in roles:
         if role in shard_map:
@@ -642,8 +646,10 @@ def build(root, roles, args, metadata):
             ]
         elif ultra and role in ("normal", "tumor"):
             outputs_by_role[role] = [
-                f"{role}_{s.shard_id}.{ext}" for s in chr_shards for ext in ("bam", "bam.bai")
+                f"{role}_{s.shard_id}.{ext}" for s in chr_shards for ext in (wgs_fmt, f"{wgs_fmt}.{wgs_idx}")
             ]
+        elif not local and role in ("normal", "tumor") and wgs_fmt == "cram":
+            outputs_by_role[role] = [f"{role}.cram", f"{role}.cram.crai"]
         elif ultra and role == "rank_unified":
             outputs_by_role[role] = [
                 *FILES["rank_unified"],
@@ -678,7 +684,12 @@ def build(root, roles, args, metadata):
         inputs = []
         if role in call_phase_map:
             sid = call_phase_map[role].shard_id
-            inputs = [f"normal_{sid}.bam", f"normal_{sid}.bam.bai", f"tumor_{sid}.bam", f"tumor_{sid}.bam.bai"]
+            inputs = [
+                f"normal_{sid}.{wgs_fmt}",
+                f"normal_{sid}.{wgs_fmt}.{wgs_idx}",
+                f"tumor_{sid}.{wgs_fmt}",
+                f"tumor_{sid}.{wgs_fmt}.{wgs_idx}",
+            ]
         else:
             for parent in deps:
                 if role in ("evidence", "rank_unified") and parent == "phase":
@@ -952,6 +963,77 @@ def bake_colo829_native_image(
         imports=COLO829_PREBAKED_IMPORTS,
         assets=assets,
         env=env,
+        output_path=output_path,
+        lifetime_seconds=lifetime_seconds,
+        profile=profile,
+    )
+
+
+def refresh_colo829_native_image_binaries(
+    cfg,
+    *,
+    image: str,
+    output_path: Path | None = None,
+    python: str = "/opt/magnetar-venv/bin/python",
+    lifetime_seconds: int = 1800,
+    profile=None,
+):
+    """Incrementally re-bake an existing COLO829 GCE image to compile & verify native C99+htslib binaries.
+
+    Boots a lightweight builder VM from ``cfg.native_environment`` (preserving Driver 595,
+    Parabricks 4.8, micromamba, Python 3.12 venv, and all prebaked reference/model caches),
+    compiles ``sa_stream_fix`` (``-DUSE_HTSLIB``), ``bam_reset_fastq``, and ``align_profile_scan``
+    into ``/opt/magnetar-tools/tools/bin/``, verifies ``--print-mode == htslib`` on all three,
+    and snapshots the refreshed image in ~3 minutes with zero GPU or C3 quota usage.
+    """
+    native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
+    assets = {
+        "sa_stream_fix.c": HERE / "sa_stream_fix.c",
+        "bam_reset_fastq.c": HERE / "bam_reset_fastq.c",
+        "align_profile_scan.c": native_scan_c,
+    }
+    setup_script = r"""#!/usr/bin/env bash
+set -euo pipefail
+TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
+HERE="${MAGNETAR_BAKE_ASSET_DIR}"
+INC_DIR="$TOOLS_DIR/tools/include"
+LIB_DIR="$TOOLS_DIR/tools/lib"
+BIN_DIR="$TOOLS_DIR/tools/bin"
+
+if [[ ! -f "$INC_DIR/htslib/sam.h" ]]; then
+  sudo apt-get update -qq
+  sudo apt-get install -y -q libhts-dev
+  INC_DIR="/usr/include"
+  LIB_DIR="/usr/lib/x86_64-linux-gnu"
+fi
+
+compile_hts() {
+  local src="$1"
+  local dst="$2"
+  local extra_def="${3:-}"
+  sudo gcc -std=c99 -O3 -Wall -Wextra -Werror $extra_def \
+    -I"$INC_DIR" "$src" \
+    -L"$LIB_DIR" -Wl,-rpath,"$LIB_DIR" -lhts -lm \
+    -o "$dst"
+  sudo chmod 0755 "$dst"
+  local mode
+  mode="$("$dst" --print-mode)"
+  echo "Verified $(basename "$dst"): mode=$mode"
+  test "$mode" = "htslib"
+}
+
+compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
+compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
+compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
+echo "Incremental native htslib binary refresh complete."
+"""
+    return bake_native_image(
+        cfg,
+        image=image,
+        setup_script=setup_script,
+        python=python,
+        imports=COLO829_PREBAKED_IMPORTS,
+        assets=assets,
         output_path=output_path,
         lifetime_seconds=lifetime_seconds,
         profile=profile,
@@ -1305,6 +1387,10 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "cpus": stage.resources.min_cpu,
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
+        "use_gds": bool(getattr(args, "use_gds", False)),
+        "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
+        "overlap_hiphase": bool(getattr(args, "overlap_hiphase", False)),
+        "gpu_align_chunks": int(getattr(args, "gpu_align_chunks", 1) or 1),
     }
     if is_shard or is_cp_shard:
         config["shard_id"] = stage.params["shard_id"]
@@ -1689,6 +1775,28 @@ def main():
         "--gpu-align",
         action="store_true",
         help="Run Wave 1 normal/tumor/rna long-read alignments on GPU workers via Parabricks 4.8 pbrun minimap2 (--seeding-chaining-on-gpu on --eqx --md --gpusort --gpuwrite).",
+    )
+    parser.add_argument(
+        "--gpu-align-chunks",
+        type=int,
+        default=1,
+        help="Number of double-buffered FASTQ chunks overlapping CPU reset with GPU pbrun minimap2 (default 1 = monolithic; >=2 enables DoubleBufferedChunkStager).",
+    )
+    parser.add_argument(
+        "--use-gds",
+        action="store_true",
+        help="Pass --use-gds to NVIDIA Clara Parabricks 4.8 GPU minimap2, DeepVariant, and DeepSomatic.",
+    )
+    parser.add_argument(
+        "--wgs-format",
+        choices=("bam", "cram"),
+        default="bam",
+        help="WGS alignment handoff format between Wave 1 and Wave 2 ('cram' uses CRAM v3.1 cutting transfer size ~40-60%%; RNA stays BAM).",
+    )
+    parser.add_argument(
+        "--overlap-hiphase",
+        action="store_true",
+        help="Overlap CPU HiPhase with GPU DeepSomatic (and tumor shard fetch under DeepVariant) inside call_phase_shard.",
     )
     parser.add_argument(
         "--stream-reads",

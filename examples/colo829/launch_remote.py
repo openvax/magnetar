@@ -84,6 +84,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--native-image-id", default=None, help="Optional immutable numeric GCE image ID.")
     parser.add_argument("--fixture-receipt", default=None, help="Optional fixture receipt JSON path for --mode full.")
     parser.add_argument("--gpu-align", action="store_true", help="Run Wave 1 normal/tumor/rna long-read alignments on GPU workers via Parabricks 4.8 pbrun minimap2.")
+    parser.add_argument("--gpu-align-chunks", type=int, default=1, help="Double-buffered chunk count overlapping CPU reset with GPU pbrun minimap2 (default: 1).")
+    parser.add_argument("--use-gds", action="store_true", help="Pass --use-gds to Parabricks 4.8 GPU stages.")
+    parser.add_argument("--wgs-format", choices=("bam", "cram"), default="bam", help="WGS alignment format across Wave 1->2 edges (default: bam).")
+    parser.add_argument("--overlap-hiphase", action="store_true", help="Overlap CPU HiPhase with GPU DeepSomatic inside call_phase_shard.")
     parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
     parser.add_argument(
         "--worker-ssh",
@@ -221,6 +225,14 @@ def build_colo829_workflow_command(
         argv.extend(["--fixture-receipt", fixture_arg])
     if getattr(args, "gpu_align", False):
         argv.append("--gpu-align")
+    if getattr(args, "gpu_align_chunks", 1) > 1:
+        argv.extend(["--gpu-align-chunks", str(args.gpu_align_chunks)])
+    if getattr(args, "use_gds", False):
+        argv.append("--use-gds")
+    if getattr(args, "wgs_format", "bam") == "cram":
+        argv.extend(["--wgs-format", "cram"])
+    if getattr(args, "overlap_hiphase", False):
+        argv.append("--overlap-hiphase")
     if args.stream_reads:
         argv.append("--stream-reads")
     if getattr(args, "worker_ssh", "internal") == "internal":

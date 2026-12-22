@@ -26,6 +26,7 @@ from pathlib import Path
 from magnetar.admission import Task, schedule
 from magnetar.handoff import fetch_handoff
 from magnetar.io_architecture import (
+    DoubleBufferedChunkStager,
     advise_path_dontneed,
     build_native_htslib_binary,
     merge_inline_qc_reports,
@@ -308,14 +309,20 @@ def pbrun_minimap2(
     in_fq: Path | None = None,
     index_mmi: Path | None = None,
     use_gds: bool | None = None,
+    out_name: str | None = None,
+    out_format: str = "bam",
 ) -> list[str]:
-    """Build Parabricks 4.8+ GPU minimap2 argv for PacBio HiFi DNA or spliced Kinnex RNA."""
+    """Build Parabricks 4.8+ GPU minimap2 argv for PacBio HiFi DNA (BAM or CRAM v3.1) or Kinnex RNA."""
     if not in_bam and not in_fq:
         raise ValueError("pbrun_minimap2 requires in_bam or in_fq")
+    if out_format not in ("bam", "cram"):
+        raise ValueError(f"Unsupported out_format {out_format!r}; expected 'bam' or 'cram'")
     sample = "COLO829BL" if role == "normal" else "COLO829"
     group = "COLO829_RNA" if role == "rna" else sample
     rna = role == "rna"
     preset = "splice:hq" if rna else "map-hifi"
+    ext = "bam" if rna else out_format
+    target_out = out_name or f"{role}.{ext}"
     enable_gds = (
         bool(use_gds)
         if use_gds is not None
@@ -349,7 +356,7 @@ def pbrun_minimap2(
         "--tmp-dir",
         "/work/pb_tmp",
         "--out-bam",
-        f"/work/{role}.bam",
+        f"/work/{target_out}",
     ]
     if enable_gds:
         cmd.append("--use-gds")
@@ -465,9 +472,186 @@ def _reset_to_fastq(in_fq: Path, cpus: int, stream=None, *, qc_out: Path | None 
     return lines // 4
 
 
-def align_gpu(role, out, cpus, devices, tiny, stream=None, *, emit_chr_shards=None):
+def iter_reset_fastq_chunks(
+    cpus: int,
+    stream=None,
+    *,
+    reads_per_chunk: int = 250_000,
+    qc_out: Path | None = None,
+    dest_dir: Path = Path("."),
+):
+    """Yield ``(chunk_idx, chunk_fq_path, chunk_read_count)`` streaming directly from BAM/uBAM reset."""
+    if reads_per_chunk < 1:
+        raise ValueError("reads_per_chunk must be >= 1")
+    reads = "-" if stream else "input.bam"
+    reset_bin = ensure_bam_reset_fastq()
+    if reset_bin is not None:
+        argv = [str(reset_bin), "--input", reads, "--output", "-", "--threads", str(min(12, max(2, cpus // 3)))]
+        if qc_out is not None:
+            argv.extend(["--qc-out", str(qc_out)])
+    else:
+        t_r = min(12, max(2, cpus // 4))
+        argv = [
+            "bash",
+            "-euo",
+            "pipefail",
+            "-c",
+            f"samtools reset -@ {t_r} -O bam,level=0 --no-PG {reads} | samtools fastq -@ {t_r} -T MM,ML,Mm,Ml -",
+        ]
+    chunk_idx = 0
+    with (
+        ThreadPoolExecutor(max_workers=1) as writer,
+        subprocess.Popen(argv, stdin=subprocess.PIPE if stream else None, stdout=subprocess.PIPE, bufsize=4 << 20) as source,
+    ):
+        assert source.stdout is not None
+        feeding = writer.submit(pump_reads, stream, source.stdin) if stream else None
+        readline = source.stdout.readline
+        buf = bytearray()
+        in_chunk = 0
+        while True:
+            name = readline()
+            if not name:
+                break
+            seq = readline()
+            plus = readline()
+            qual = readline()
+            if not name.startswith(b"@") or not qual:
+                raise ValueError("Partial FASTQ record while chunking")
+            buf.extend(name)
+            buf.extend(seq)
+            buf.extend(plus)
+            buf.extend(qual)
+            in_chunk += 1
+            if in_chunk >= reads_per_chunk:
+                p = dest_dir / f"gpu_chunk_{chunk_idx:03d}.fq"
+                p.write_bytes(buf)
+                advise_path_dontneed(p)
+                yield chunk_idx, p, in_chunk
+                buf.clear()
+                in_chunk = 0
+                chunk_idx += 1
+        if in_chunk > 0:
+            p = dest_dir / f"gpu_chunk_{chunk_idx:03d}.fq"
+            p.write_bytes(buf)
+            advise_path_dontneed(p)
+            yield chunk_idx, p, in_chunk
+            buf.clear()
+        if feeding:
+            feeding.result()
+        if source.wait():
+            raise RuntimeError("Chunked BAM reset or FASTQ conversion failed")
+
+
+def align_gpu_chunked(
+    role,
+    out,
+    cpus,
+    devices,
+    tiny,
+    stream=None,
+    *,
+    num_chunks: int = 4,
+    use_gds: bool | None = None,
+    out_format: str = "bam",
+    emit_chr_shards=None,
+    index_mmi: Path | None = None,
+    docker_base: list[str] | None = None,
+) -> tuple[Path, Path, int]:
+    """Double-buffered CPU-reset || GPU-pbrun-minimap2 alignment overlapping chunk k+1 staging with chunk k GPU align."""
+    rna = role == "rna"
+    ext = "bam" if rna else out_format
+    idx_ext = "bai" if ext == "bam" else "crai"
+    reads_per_chunk = max(1, (1000 if tiny else 4_500_000) // max(1, num_chunks))
+    reset_qc = None if tiny else (out / f"{role}.reset-qc.json")
+    chunks_meta = list(iter_reset_fastq_chunks(cpus, stream=stream, reads_per_chunk=reads_per_chunk, qc_out=reset_qc))
+    if not chunks_meta:
+        raise ValueError(f"No reads produced during chunked GPU reset for {role}")
+    if not stream:
+        Path("input.bam").unlink(missing_ok=True)
+    total_reads = sum(cnt for _, _, cnt in chunks_meta)
+
+    def _stage(idx: int, item: tuple[int, Path, int]) -> Path:
+        _, fq_path, _ = item
+        return fq_path
+
+    def _consume(idx: int, fq_path: Path) -> Path:
+        part_bam = Path(f"{role}_gpu_part{idx:03d}.bam")
+        pb_tmp = Path(f"pb_tmp_{idx:03d}")
+        pb_tmp.mkdir(exist_ok=True)
+        cmd = pbrun_minimap2(
+            role,
+            devices,
+            cpus,
+            in_fq=fq_path,
+            index_mmi=index_mmi,
+            use_gds=use_gds,
+            out_name=part_bam.name,
+            out_format="bam",
+        )
+        for j, tok in enumerate(cmd):
+            if tok == "/work/pb_tmp":
+                cmd[j] = f"/work/{pb_tmp.name}"
+        if idx == 0:
+            (out / f"{role}.minimap2.argv.json").write_text(json.dumps(cmd))
+        try:
+            assert docker_base is not None
+            run_caller(docker_base + cmd, out, memory_log_name=f"align-gpu-part{idx:03d}-memory.jsonl")
+        finally:
+            shutil.rmtree(pb_tmp, ignore_errors=True)
+        if not Path(str(part_bam) + ".bai").is_file():
+            run("samtools", "index", "-@", min(cpus, 16), part_bam)
+        return part_bam
+
+    def _cleanup(idx: int, fq_path: Path) -> None:
+        fq_path.unlink(missing_ok=True)
+
+    stager = DoubleBufferedChunkStager(max_buffered=2)
+    part_bams, overlap_stats = stager.run(
+        chunks_meta,
+        stage_chunk=_stage,
+        consume_chunk=_consume,
+        cleanup_chunk=_cleanup,
+    )
+    (out / f"{role}.overlap-stats.json").write_text(json.dumps(overlap_stats.to_dict(), indent=2) + "\n")
+
+    local_out = Path(f"{role}.{ext}")
+    local_idx = Path(f"{role}.{ext}.{idx_ext}")
+    if len(part_bams) == 1 and ext == "bam":
+        part_bams[0].rename(local_out)
+        Path(str(part_bams[0]) + ".bai").rename(local_idx)
+    else:
+        merge_cmd = ["samtools", "merge", "--write-index", "-@", min(cpus, 32)]
+        if ext == "cram":
+            merge_cmd.extend(["-O", "cram,version=3.1", "--reference", "ref.fa"])
+        else:
+            merge_cmd.extend(["-l", "1"])
+        merge_cmd.extend(["-o", f"{local_out}##idx##{local_idx}", *[str(p) for p in part_bams]])
+        run(*merge_cmd)
+        for p in part_bams:
+            p.unlink(missing_ok=True)
+            Path(str(p) + ".bai").unlink(missing_ok=True)
+    if not local_idx.is_file():
+        run("samtools", "index", "-@", min(cpus, 32), local_out)
+    return local_out, local_idx, total_reads
+
+
+def align_gpu(
+    role,
+    out,
+    cpus,
+    devices,
+    tiny,
+    stream=None,
+    *,
+    emit_chr_shards=None,
+    use_gds: bool | None = None,
+    out_format: str = "bam",
+    gpu_align_chunks: int = 1,
+):
     """Run Parabricks 4.8+ GPU minimap2 (--seeding-chaining-on-gpu on --eqx --md --gpusort --gpuwrite)."""
     rna = role == "rna"
+    ext = "bam" if rna else out_format
+    idx_ext = "bai" if ext == "bam" else "crai"
     preset = "splice:hq" if rna else "map-hifi"
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
     baked_mmi = Path(prebaked) / f"ref.{preset.replace(':', '-')}.mmi" if (prebaked and not tiny) else None
@@ -477,16 +661,6 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None, *, emit_chr_shards=No
         if not mmi_link.exists():
             os.symlink(baked_mmi, mmi_link)
         index_mmi = mmi_link
-    # Reset aligned/unaligned input BAM cleanly to unaligned FASTQ with MM/ML comments preserved
-    # so secondary/supplementary alignments from upstream BAMs are stripped and -y forwards 5mC tags.
-    in_fq = Path("input.fq")
-    reset_qc = None if tiny else (out / f"{role}.reset-qc.json")
-    count = _reset_to_fastq(in_fq, cpus, stream=stream, qc_out=reset_qc)
-    if not stream:
-        Path("input.bam").unlink(missing_ok=True)
-    pb_tmp = Path("pb_tmp")
-    pb_tmp.mkdir(exist_ok=True)
-    cmd = pbrun_minimap2(role, devices, cpus, in_fq=in_fq, index_mmi=index_mmi)
     docker = [
         "sudo",
         "docker",
@@ -501,25 +675,65 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None, *, emit_chr_shards=No
     if prebaked and Path(prebaked).is_dir():
         docker.extend(["-v", f"{prebaked}:{prebaked}:ro"])
     docker.extend(["-w", "/work", IMAGE + "@" + IMAGE_DIGEST])
-    (out / f"{role}.minimap2.argv.json").write_text(json.dumps(cmd))
-    try:
-        run_caller(docker + cmd, out)
-    finally:
-        in_fq.unlink(missing_ok=True)
-        shutil.rmtree(pb_tmp, ignore_errors=True)
-    local_bam = Path(f"{role}.bam")
-    local_bai = Path(f"{role}.bam.bai")
-    if not local_bai.is_file():
-        run("samtools", "index", "-@", min(cpus, 32), local_bam)
+
+    chunks = max(
+        1,
+        int(gpu_align_chunks)
+        if gpu_align_chunks and gpu_align_chunks > 1
+        else int(os.environ.get("MAGNETAR_GPU_ALIGN_CHUNKS", "1") or "1"),
+    )
+    if chunks > 1:
+        local_aln, local_idx, count = align_gpu_chunked(
+            role,
+            out,
+            cpus,
+            devices,
+            tiny,
+            stream=stream,
+            num_chunks=chunks,
+            use_gds=use_gds,
+            out_format=ext,
+            emit_chr_shards=emit_chr_shards,
+            index_mmi=index_mmi,
+            docker_base=docker,
+        )
+    else:
+        in_fq = Path("input.fq")
+        reset_qc = None if tiny else (out / f"{role}.reset-qc.json")
+        count = _reset_to_fastq(in_fq, cpus, stream=stream, qc_out=reset_qc)
+        if not stream:
+            Path("input.bam").unlink(missing_ok=True)
+        pb_tmp = Path("pb_tmp")
+        pb_tmp.mkdir(exist_ok=True)
+        local_ext = "bam" if emit_chr_shards else ext
+        cmd = pbrun_minimap2(
+            role,
+            devices,
+            cpus,
+            in_fq=in_fq,
+            index_mmi=index_mmi,
+            use_gds=use_gds,
+            out_format=local_ext,
+        )
+        (out / f"{role}.minimap2.argv.json").write_text(json.dumps(cmd))
+        try:
+            run_caller(docker + cmd, out)
+        finally:
+            in_fq.unlink(missing_ok=True)
+            shutil.rmtree(pb_tmp, ignore_errors=True)
+        local_aln = Path(f"{role}.{local_ext}")
+        local_idx = Path(f"{role}.{local_ext}.{'bai' if local_ext == 'bam' else 'crai'}")
+        if not local_idx.is_file():
+            run("samtools", "index", "-@", min(cpus, 32), local_aln)
     if emit_chr_shards:
         qc_calls = [
-            lambda: run("samtools", "quickcheck", "-v", local_bam),
-            lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", local_bam])),
+            lambda: run("samtools", "quickcheck", "-v", local_aln),
+            lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", local_aln])),
         ]
         if not tiny:
             def _idxstats():
                 with (out / f"{role}.idxstats.tsv").open("w") as handle:
-                    run("samtools", "idxstats", local_bam, stdout=handle)
+                    run("samtools", "idxstats", local_aln, stdout=handle)
             qc_calls.append(_idxstats)
         results = parallel(*qc_calls)
         primary = results[1]
@@ -530,39 +744,52 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None, *, emit_chr_shards=No
         def _split_one(sid, regions):
             bed = Path(f"shard_{sid}.bed")
             bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
-            sbam = out / f"{role}_{sid}.bam"
-            sbai = out / f"{role}_{sid}.bam.bai"
+            saln = out / f"{role}_{sid}.{ext}"
+            sidx = out / f"{role}_{sid}.{ext}.{idx_ext}"
+            view_fmt = ["-O", "cram,version=3.1", "-T", "ref.fa"] if ext == "cram" else ["-b", "-1"]
             run(
-                "samtools", "view", "-b", "-1", "--write-index",
+                "samtools", "view", *view_fmt, "--write-index",
                 "-@", t_shard, "-L", bed,
-                "-o", f"{sbam}##idx##{sbai}",
-                local_bam,
+                "-o", f"{saln}##idx##{sidx}",
+                local_aln,
             )
-            if not sbai.is_file():
-                run("samtools", "index", "-@", t_shard, sbam)
-            run("samtools", "quickcheck", "-v", sbam)
-            return sid, int(subprocess.check_output(["samtools", "view", "-@", str(max(2, t_shard // 2)), "-c", "-F", "0x900", sbam]))
+            if not sidx.is_file():
+                run("samtools", "index", "-@", t_shard, saln)
+            run("samtools", "quickcheck", "-v", saln)
+            cnt_cmd = ["samtools", "view", "-@", str(max(2, t_shard // 2)), "-c", "-F", "0x900"]
+            if ext == "cram":
+                cnt_cmd.extend(["-T", "ref.fa"])
+            cnt_cmd.append(str(saln))
+            return sid, int(subprocess.check_output(cnt_cmd))
 
         shard_counts = dict(parallel(*[lambda s=sid, r=regs: _split_one(s, r) for sid, regs in emit_chr_shards]))
         (out / f"{role}.shard-counts.json").write_text(json.dumps(shard_counts, indent=2) + "\n")
-        local_bam.unlink(missing_ok=True)
-        local_bai.unlink(missing_ok=True)
+        local_aln.unlink(missing_ok=True)
+        local_idx.unlink(missing_ok=True)
         return primary
-    bam = out / (role + ".bam")
-    bai = out / (role + ".bam.bai")
-    shutil.move(local_bam, bam)
-    shutil.move(local_bai, bai)
+    final_aln = out / f"{role}.{ext}"
+    final_idx = out / f"{role}.{ext}.{idx_ext}"
+    shutil.move(local_aln, final_aln)
+    shutil.move(local_idx, final_idx)
+    cnt_cmd = ["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900"]
+    if ext == "cram":
+        cnt_cmd.extend(["-T", "ref.fa"])
+    cnt_cmd.append(str(final_aln))
     qc_calls = [
-        lambda: run("samtools", "quickcheck", "-v", bam),
-        lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", bam])),
+        lambda: run("samtools", "quickcheck", "-v", final_aln),
+        lambda: int(subprocess.check_output(cnt_cmd)),
     ]
     if not tiny:
         def _cramino():
             with (out / f"{role}.qc.txt").open("w") as handle:
-                run("cramino", "-t", min(24, max(4, cpus // 4)), bam, stdout=handle)
+                cram_args = ["cramino", "-t", min(24, max(4, cpus // 4))]
+                if ext == "cram":
+                    cram_args.extend(["--reference", "ref.fa"])
+                cram_args.append(final_aln)
+                run(*cram_args, stdout=handle)
         def _idxstats():
             with (out / f"{role}.idxstats.tsv").open("w") as handle:
-                run("samtools", "idxstats", bam, stdout=handle)
+                run("samtools", "idxstats", final_aln, stdout=handle)
         qc_calls.extend([_cramino, _idxstats])
     results = parallel(*qc_calls)
     primary = results[1]
@@ -571,15 +798,40 @@ def align_gpu(role, out, cpus, devices, tiny, stream=None, *, emit_chr_shards=No
     return primary
 
 
-def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None):
+def align(
+    role,
+    out,
+    cpus,
+    tiny,
+    stream=None,
+    *,
+    devices=0,
+    emit_chr_shards=None,
+    use_gds: bool | None = None,
+    out_format: str = "bam",
+    gpu_align_chunks: int = 1,
+):
     if devices and not tiny:
-        return align_gpu(role, out, cpus, devices, tiny, stream=stream, emit_chr_shards=emit_chr_shards)
+        return align_gpu(
+            role,
+            out,
+            cpus,
+            devices,
+            tiny,
+            stream=stream,
+            emit_chr_shards=emit_chr_shards,
+            use_gds=use_gds,
+            out_format=out_format,
+            gpu_align_chunks=gpu_align_chunks,
+        )
+    rna = role == "rna"
+    ext = "bam" if rna else out_format
+    idx_ext = "bai" if ext == "bam" else "crai"
     sample = "COLO829BL" if role == "normal" else "COLO829"
     group = "COLO829_RNA" if role == "rna" else sample
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
     pieces = 2 if tiny else min(16, max(1, cpus // 12))
     threads = max(1, cpus // pieces - 2)
-    rna = role == "rna"
     preset = "splice:hq" if rna else "map-hifi"
     minimap2_bin = os.environ.get("MAGNETAR_MINIMAP2_BIN", "minimap2")
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
@@ -773,8 +1025,9 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
         def _merge_chr_shard(sid, regions):
             bed = Path(f"shard_{sid}.bed")
             bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
-            sbam = out / f"{role}_{sid}.bam"
-            sbai = out / f"{role}_{sid}.bam.bai"
+            saln = out / f"{role}_{sid}.{ext}"
+            sidx = out / f"{role}_{sid}.{ext}.{idx_ext}"
+            fmt_args = ["-O", "cram,version=3.1", "--reference", "ref.fa"] if ext == "cram" else ["-l", "1"]
             run(
                 "samtools",
                 "merge",
@@ -783,16 +1036,19 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
                 bed,
                 "-@",
                 t_shard,
-                "-l",
-                1,
+                *fmt_args,
                 "-o",
-                f"{sbam}##idx##{sbai}",
+                f"{saln}##idx##{sidx}",
                 *part_bams,
             )
-            if not sbai.is_file():
-                run("samtools", "index", "-@", t_shard, sbam)
-            run("samtools", "quickcheck", "-v", sbam)
-            cnt = int(subprocess.check_output(["samtools", "view", "-@", str(max(2, t_shard // 2)), "-c", "-F", "0x900", sbam]))
+            if not sidx.is_file():
+                run("samtools", "index", "-@", t_shard, saln)
+            run("samtools", "quickcheck", "-v", saln)
+            cnt_cmd = ["samtools", "view", "-@", str(max(2, t_shard // 2)), "-c", "-F", "0x900"]
+            if ext == "cram":
+                cnt_cmd.extend(["-T", "ref.fa"])
+            cnt_cmd.append(str(saln))
+            cnt = int(subprocess.check_output(cnt_cmd))
             return sid, cnt
 
         shard_counts = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
@@ -800,19 +1056,19 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
         if sum(shard_counts.values()) <= 0:
             raise ValueError("Empty chromosome-sharded alignment output")
         return count
-    bam = out / (role + ".bam")
-    bai = out / (role + ".bam.bai")
+    bam = out / f"{role}.{ext}"
+    bai = out / f"{role}.{ext}.{idx_ext}"
     merge_threads = min(cpus, 48)
 
     def _merge_main():
+        fmt_args = ["-O", "cram,version=3.1", "--reference", "ref.fa"] if ext == "cram" else ["-l", "1"]
         run(
             "samtools",
             "merge",
             "--write-index",
             "-@",
             merge_threads if sa_fix_bin is None else max(4, merge_threads // 2),
-            "-l",
-            1,
+            *fmt_args,
             "-o",
             f"{bam}##idx##{bai}",
             *[f"part{i}.bam" for i in range(pieces)],
@@ -860,14 +1116,22 @@ def align(role, out, cpus, tiny, stream=None, *, devices=0, emit_chr_shards=None
             (out / f"{role}.inline-qc.json").write_text(json.dumps(merged_qc.to_dict(), indent=2) + "\n")
     else:
         _merge_main()
+    cnt_cmd = ["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900"]
+    if ext == "cram":
+        cnt_cmd.extend(["-T", "ref.fa"])
+    cnt_cmd.append(str(bam))
     qc_calls = [
         lambda: run("samtools", "quickcheck", "-v", bam),
-        lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", bam])),
+        lambda: int(subprocess.check_output(cnt_cmd)),
     ]
     if not tiny:
         def _cramino():
             with (out / f"{role}.qc.txt").open("w") as handle:
-                run("cramino", "-t", min(24, max(4, cpus // 4)), bam, stdout=handle)
+                cram_args = ["cramino", "-t", min(24, max(4, cpus // 4))]
+                if ext == "cram":
+                    cram_args.extend(["--reference", "ref.fa"])
+                cram_args.append(bam)
+                run(*cram_args, stdout=handle)
         def _idxstats():
             with (out / f"{role}.idxstats.tsv").open("w") as handle:
                 run("samtools", "idxstats", bam, stdout=handle)
@@ -1100,7 +1364,17 @@ def cpu_threads_per_stream(n):
     return min(8, 48 // n)
 
 
-def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=None, cpus=None, sharded=False):
+def caller_plan(
+    tool,
+    n,
+    host_gib,
+    max_partitions=DEFAULT_DV_PARTITIONS,
+    *,
+    gpu=None,
+    cpus=None,
+    sharded=False,
+    cpu_threads_cap: int | None = None,
+):
     """Use the same memory and GPU allocation at plan time and on the worker."""
     is_a100 = gpu in ("A100", "A100-40GB", "A100-80GB")
     dual_h100 = (tool == "deepsomatic" or sharded) and gpu == "H100" and n == 2
@@ -1141,6 +1415,8 @@ def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=
             threads = min(12, max(6, (cpus - 8) // (n * streams)))
         else:
             partitions = min(max_partitions, 4 if limit >= DEEPVARIANT_BUDGET_GIB[4] else 2)
+    if cpu_threads_cap is not None and cpu_threads_cap > 0:
+        threads = max(2, min(threads, cpu_threads_cap // max(1, streams * n)))
     return {
         "tool": tool,
         "host_gib": host_gib,
@@ -1157,13 +1433,37 @@ def caller_plan(tool, n, host_gib, max_partitions=DEFAULT_DV_PARTITIONS, *, gpu=
     }
 
 
+def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, int]:
+    """Split host vCPUs cleanly between concurrent GPU DeepSomatic and CPU HiPhase."""
+    total = max(8, int(cpus))
+    ds_target = max(min(total - 4, max(12, 12 * max(1, min(n_gpus, 2)))), int(total * 0.55))
+    hiphase_cpus = max(4, total - ds_target)
+    ds_cpus = max(4, total - hiphase_cpus)
+    return ds_cpus, hiphase_cpus
+
+
 def pbrun(
     tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS, gpu=None, cpus=None,
     interval_bed=None, interval_chroms=None, sharded=False,
+    use_gds: bool | None = None,
+    in_normal: str = "normal.bam",
+    in_tumor: str = "tumor.bam",
+    cpu_threads_cap: int | None = None,
 ):
     if host_gib is None and (gpu is not None or (tool == "deepvariant" and not tiny)):
         raise ValueError("Missing COLO829 DeepVariant or DeepSomatic worker shape")
-    plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus, sharded=sharded) if host_gib is not None else None
+    plan = (
+        caller_plan(
+            tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus, sharded=sharded, cpu_threads_cap=cpu_threads_cap,
+        )
+        if host_gib is not None
+        else None
+    )
+    enable_gds = (
+        bool(use_gds)
+        if use_gds is not None
+        else os.environ.get("MAGNETAR_USE_GDS", "").strip().lower() in ("1", "true", "yes")
+    )
     cmd = [
         "pbrun",
         tool,
@@ -1178,8 +1478,10 @@ def pbrun(
         "--ref",
         "ref.fa",
     ]
+    if enable_gds:
+        cmd.append("--use-gds")
     if tool == "deepvariant":
-        cmd += ["--in-bam", "normal.bam", "--out-variants", "germline.vcf"]
+        cmd += ["--in-bam", in_normal, "--out-variants", "germline.vcf"]
         if not tiny and not sharded:
             cmd += ["--run-partition", "--gpu-num-per-partition", str(plan["gpus_per_partition"])]
         if interval_chroms:
@@ -1190,7 +1492,7 @@ def pbrun(
             bed_arg = bed_str if bed_str.startswith("/") else f"/work/{Path(bed_str).name}"
             cmd.extend(["--interval-file", bed_arg])
     elif tool == "deepsomatic":
-        cmd += ["--in-tumor-bam", "tumor.bam", "--in-normal-bam", "normal.bam", "--out-variants", "somatic.vcf.gz"]
+        cmd += ["--in-tumor-bam", in_tumor, "--in-normal-bam", in_normal, "--out-variants", "somatic.vcf.gz"]
         if interval_chroms:
             for chrom in interval_chroms:
                 cmd.extend(["-L", str(chrom)])
@@ -1326,12 +1628,19 @@ def somatic_fingerprint(vcf, count):
 def call(
     role, n, out, tiny, host_gib, max_partitions, *, gpu, cpus,
     interval_bed=None, interval_chroms=None, sharded=False, output_vcf_name=None, metrics_prefix=None,
+    use_gds: bool | None = None,
+    in_normal: str = "normal.bam",
+    in_tumor: str = "tumor.bam",
+    cpu_threads_cap: int | None = None,
 ):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
-    plan = caller_plan(tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus, sharded=sharded)
+    plan = caller_plan(
+        tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus, sharded=sharded, cpu_threads_cap=cpu_threads_cap,
+    )
     cmd = pbrun(
         tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions, gpu=gpu, cpus=cpus,
         interval_bed=interval_bed, interval_chroms=interval_chroms, sharded=sharded,
+        use_gds=use_gds, in_normal=in_normal, in_tumor=in_tumor, cpu_threads_cap=cpu_threads_cap,
     )
     limit = plan["container_gib"]
     docker = [
@@ -1383,8 +1692,8 @@ def call(
     return count
 
 
-def call_phase_shard(out, config, bindings):
-    """Fused whole-chromosome GPU+CPU worker: DeepVariant + DeepSomatic + HiPhase + Severus + CN bins."""
+def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
+    """Fused whole-chromosome GPU+CPU worker: DeepVariant + (DeepSomatic || HiPhase) + (Severus || CN bins)."""
     from dataclasses import asdict
 
     sid = config["shard_id"]
@@ -1397,16 +1706,28 @@ def call_phase_shard(out, config, bindings):
     tiny = config["tiny"]
     host_gib = config["host_gib"]
     gpu = config["gpu"]
+    use_gds = config.get("use_gds")
+    overlap_hiphase = bool(
+        config.get("overlap_hiphase")
+        or os.environ.get("MAGNETAR_OVERLAP_HIPHASE", "").strip().lower() in ("1", "true", "yes")
+    ) and cpus >= 24
 
-    for prefix in ("normal", "tumor"):
-        src_bam = Path(f"{prefix}_{sid}.bam")
-        src_bai = Path(f"{prefix}_{sid}.bam.bai")
-        dst_bam = Path(f"{prefix}.bam")
-        dst_bai = Path(f"{prefix}.bam.bai")
-        if src_bam.is_file() and not dst_bam.exists():
-            os.symlink(src_bam.resolve(), dst_bam)
-        if src_bai.is_file() and not dst_bai.exists():
-            os.symlink(src_bai.resolve(), dst_bai)
+    def _link_shard_input(prefix: str) -> str:
+        for ext, iext in (("cram", "crai"), ("bam", "bai")):
+            src_aln = Path(f"{prefix}_{sid}.{ext}")
+            src_idx = Path(f"{prefix}_{sid}.{ext}.{iext}")
+            dst_aln = Path(f"{prefix}.{ext}")
+            dst_idx = Path(f"{prefix}.{ext}.{iext}")
+            if src_aln.is_file():
+                if not dst_aln.exists():
+                    os.symlink(src_aln.resolve(), dst_aln)
+                if src_idx.is_file() and not dst_idx.exists():
+                    os.symlink(src_idx.resolve(), dst_idx)
+                return dst_aln.name
+        return f"{prefix}.bam"
+
+    normal_in = _link_shard_input("normal")
+    tumor_in = _link_shard_input("tumor") if tumor_fetch_future is None else ""
 
     timings: dict[str, float] = {}
 
@@ -1424,66 +1745,92 @@ def call_phase_shard(out, config, bindings):
         sharded=True,
         output_vcf_name=f"germline_{sid}.vcf.gz",
         metrics_prefix="deepvariant",
+        use_gds=use_gds,
+        in_normal=normal_in,
     )
     timings["deepvariant_s"] = round(time.monotonic() - t0, 3)
     Path("germline.vcf").unlink(missing_ok=True)
 
-    t1 = time.monotonic()
-    somatic_count = call(
-        "somatic_shard",
-        n,
-        out,
-        tiny,
-        host_gib,
-        1,
-        gpu=gpu,
-        cpus=cpus,
-        interval_chroms=chroms,
-        sharded=True,
-        output_vcf_name=f"somatic_{sid}.vcf.gz",
-        metrics_prefix="deepsomatic",
-    )
-    timings["deepsomatic_s"] = round(time.monotonic() - t1, 3)
-    Path("somatic.vcf.gz").unlink(missing_ok=True)
+    if tumor_fetch_future is not None:
+        t_wait = time.monotonic()
+        tumor_fetch_future.result()
+        timings["tumor_fetch_tail_wait_s"] = round(time.monotonic() - t_wait, 3)
+        tumor_in = _link_shard_input("tumor")
 
-    t2 = time.monotonic()
     phased = out / f"phased_{sid}.vcf.gz"
-    io_threads = min(16, max(4, cpus // 4))
-    emit_telemetry("admit", f"hiphase_{sid}", requested={"cpu": cpus})
-    run(
-        "hiphase",
-        "--threads",
-        max(1, cpus - io_threads),
-        "--io-threads",
-        io_threads,
-        "--ignore-read-groups",
-        "--reference",
-        "ref.fa",
-        "--bam",
-        "normal.bam",
-        "--bam",
-        "tumor.bam",
-        "--output-bam",
-        "normal.ht.bam",
-        "--output-bam",
-        "tumor.ht.bam",
-        "--vcf",
-        out / f"germline_{sid}.vcf.gz",
-        "--output-vcf",
-        phased,
-        "--summary-file",
-        out / f"phase_{sid}.tsv",
-    )
-    emit_telemetry("release", f"hiphase_{sid}")
-    idx_tasks = []
-    for path in ("normal.ht.bam", "tumor.ht.bam"):
-        if not Path(path + ".bai").exists():
-            idx_tasks.append(lambda p=path: run("samtools", "index", "-@", min(24, max(4, cpus // 4)), p))
-    if not Path(str(phased) + ".tbi").exists():
-        idx_tasks.append(lambda: run("tabix", "-p", "vcf", phased))
-    if idx_tasks:
-        parallel(*idx_tasks)
-    timings["hiphase_s"] = round(time.monotonic() - t2, 3)
+
+    def _run_hiphase(hp_cpus: int) -> None:
+        t_hp = time.monotonic()
+        io_threads = min(16, max(4, hp_cpus // 4))
+        emit_telemetry("admit", f"hiphase_{sid}", requested={"cpu": hp_cpus})
+        run(
+            "hiphase",
+            "--threads",
+            max(1, hp_cpus - io_threads),
+            "--io-threads",
+            io_threads,
+            "--ignore-read-groups",
+            "--reference",
+            "ref.fa",
+            "--bam",
+            normal_in,
+            "--bam",
+            tumor_in,
+            "--output-bam",
+            "normal.ht.bam",
+            "--output-bam",
+            "tumor.ht.bam",
+            "--vcf",
+            out / f"germline_{sid}.vcf.gz",
+            "--output-vcf",
+            phased,
+            "--summary-file",
+            out / f"phase_{sid}.tsv",
+        )
+        emit_telemetry("release", f"hiphase_{sid}")
+        idx_tasks = []
+        for path in ("normal.ht.bam", "tumor.ht.bam"):
+            if not Path(path + ".bai").exists():
+                idx_tasks.append(lambda p=path: run("samtools", "index", "-@", min(16, max(2, hp_cpus // 4)), p))
+        if not Path(str(phased) + ".tbi").exists():
+            idx_tasks.append(lambda: run("tabix", "-p", "vcf", phased))
+        if idx_tasks:
+            parallel(*idx_tasks)
+        timings["hiphase_s"] = round(time.monotonic() - t_hp, 3)
+
+    def _run_deepsomatic(ds_cap: int | None) -> int:
+        t_ds = time.monotonic()
+        cnt = call(
+            "somatic_shard",
+            n,
+            out,
+            tiny,
+            host_gib,
+            1,
+            gpu=gpu,
+            cpus=cpus,
+            interval_chroms=chroms,
+            sharded=True,
+            output_vcf_name=f"somatic_{sid}.vcf.gz",
+            metrics_prefix="deepsomatic",
+            use_gds=use_gds,
+            in_normal=normal_in,
+            in_tumor=tumor_in,
+            cpu_threads_cap=ds_cap,
+        )
+        timings["deepsomatic_s"] = round(time.monotonic() - t_ds, 3)
+        Path("somatic.vcf.gz").unlink(missing_ok=True)
+        return cnt
+
+    if overlap_hiphase:
+        ds_cpus, hp_cpus = compute_shard_overlap_thread_budget(cpus, n)
+        t_ov = time.monotonic()
+        somatic_count, _ = parallel(lambda: _run_deepsomatic(ds_cpus), lambda: _run_hiphase(hp_cpus))
+        timings["deepsomatic_and_hiphase_wall_s"] = round(time.monotonic() - t_ov, 3)
+    else:
+        ds_cpus, hp_cpus = cpus, cpus
+        somatic_count = _run_deepsomatic(None)
+        _run_hiphase(hp_cpus)
 
     t3 = time.monotonic()
 
@@ -1519,6 +1866,7 @@ def call_phase_shard(out, config, bindings):
                 bin_size_bp=1_000_000,
                 genome_build="GRCh38",
                 chroms=chroms,
+                reference_fasta="ref.fa",
             )
             bins_path.write_text(json.dumps([asdict(b) for b in bins]) + "\n")
             return len(bins)
@@ -1537,6 +1885,11 @@ def call_phase_shard(out, config, bindings):
         "somatic_count": somatic_count,
         "sv_count": sv_count,
         "cn_bin_count": cn_bin_count,
+        "hiphase_overlapped": overlap_hiphase,
+        "deepsomatic_cpus": ds_cpus,
+        "hiphase_cpus": hp_cpus,
+        "normal_input": normal_in,
+        "tumor_input": tumor_in,
         "timings": timings,
     }
     (out / f"shard-summary-{sid}.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -2203,6 +2556,60 @@ def rank_unified(out, config, bindings):
             }
     except (OSError, ValueError, RuntimeError) as exc:
         audit["tumor_profile_note"] = str(exc)
+
+    # Emit static zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier (#95 §4)
+    try:
+        from magnetar.dossier import VaccineCandidateRow, build_sample_dossier, write_sample_dossier
+        from magnetar.genomics_interpretation import (
+            compute_hrd_scar_scores,
+            compute_variant_qc_and_tmb,
+            decompose_mutational_signatures,
+            extract_sbs96_spectrum_from_vcf,
+        )
+
+        vqc = compute_variant_qc_and_tmb("somatic.vcf.gz", coding_vcf=coding) if Path("somatic.vcf.gz").is_file() else None
+        sigs = None
+        if Path("somatic.vcf.gz").is_file() and Path("ref.fa").is_file():
+            c96, _n_snv, uv_dbs = extract_sbs96_spectrum_from_vcf("somatic.vcf.gz", "ref.fa")
+            sigs = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
+        hrd_scores = compute_hrd_scar_scores(cn_result.segments) if ("cn_result" in locals() and cn_result.segments) else None
+        cands: list[VaccineCandidateRow] = []
+        if (all_five / "ranked.csv").is_file():
+            with (all_five / "ranked.csv").open(newline="") as fh:
+                for rank_i, row in enumerate(csv.DictReader(fh), start=1):
+                    if rank_i > 25:
+                        break
+                    cands.append(
+                        VaccineCandidateRow(
+                            rank=rank_i,
+                            peptide=row.get("mutant_amino_acids") or row.get("peptide") or row.get("epitope") or "",
+                            gene=row.get("gene_name") or row.get("gene") or "",
+                            mutation=row.get("variant") or row.get("mutation") or "",
+                            presenting_hla=row.get("allele") or "",
+                        )
+                    )
+        prof_summary = (
+            {"copy_number": audit.get("copy_number_loh"), "hla_apm": audit.get("hla_apm_summary")}
+            if ("copy_number_loh" in audit or "hla_apm_summary" in audit)
+            else None
+        )
+        dossier = build_sample_dossier(
+            patient_id="COLO829",
+            specimen_id="COLO829",
+            genome_build="GRCh38",
+            cancer_type="SKCM",
+            tumor_profile=prof_summary,
+            cn_segments=cn_result.segments if "cn_result" in locals() else (),
+            variant_qc=vqc,
+            signatures=sigs,
+            hrd=hrd_scores,
+            vaccine_candidates=cands,
+        )
+        dossier_paths = write_sample_dossier(dossier, out)
+        audit["sample_dossier"] = {k: str(v.name) for k, v in dossier_paths.items()}
+    except (OSError, ValueError, RuntimeError) as exc:
+        audit["sample_dossier_note"] = str(exc)
+
     (out / "audit.json").write_text(json.dumps(audit, indent=2))
     emit_telemetry("release", "rank_unified")
     return audit["all-five/ranked.csv"]["rows"]
@@ -2401,6 +2808,13 @@ def execute(config, bindings):
             record["fetch_started"] = time.time()
             tasks = {}
             slice_bams = role == "somatic_shard" and bool(config.get("shard_regions")) and not tiny
+            defer_tumor_fetch = (
+                role == "call_phase_shard"
+                and not tiny
+                and bool(config.get("overlap_hiphase") or config.get("overlap_tumor_fetch"))
+                and bool(bindings)
+            )
+            deferred_tumor_bindings: dict = {}
             if bindings and slice_bams:
                 # Fetch only the shard's BGZF byte ranges via BAI (~16-20 GiB vs 129 GiB full BAMs).
                 other_bindings = {k: v for k, v in bindings.items() if k not in ("normal.bam", "normal.bam.bai", "tumor.bam", "tumor.bam.bai")}
@@ -2415,6 +2829,16 @@ def execute(config, bindings):
                     lambda _: record.setdefault("slice_stats", slice_shard_bams(bindings, regions, Path(root), cpus=cpus)),
                     4, 8, scratch=40, transfers=2, priority=3,
                 )
+            elif bindings and defer_tumor_fetch:
+                normal_bindings = {k: v for k, v in bindings.items() if not k.startswith("tumor_")}
+                deferred_tumor_bindings = {k: v for k, v in bindings.items() if k.startswith("tumor_")}
+                record["handoff_metrics"] = {}
+                if normal_bindings:
+                    total = sum(item["size"] for item in normal_bindings.values())
+                    tasks["handoff-normal"] = Task(
+                        lambda _: fetch_handoff(normal_bindings, Path(root), workers=2, metrics=record["handoff_metrics"]),
+                        4, 8, scratch=(total >> 30) + 1, transfers=2, priority=3,
+                    )
             elif bindings:
                 total = sum(item["size"] for item in bindings.values())
                 record["handoff_metrics"] = {}
@@ -2461,13 +2885,35 @@ def execute(config, bindings):
                 genes = annotation() if role == "rna" and not tiny else {}
                 record["stream_reads"] = bool(stream)
                 emit_telemetry("admit", f"align_{role}", requested={"cpu": cpus, **({"gpu": n} if n else {})})
-                count = align(role, out, cpus, tiny, stream, devices=n, emit_chr_shards=config.get("emit_chr_shards"))
+                count = align(
+                    role,
+                    out,
+                    cpus,
+                    tiny,
+                    stream,
+                    devices=n,
+                    emit_chr_shards=config.get("emit_chr_shards"),
+                    use_gds=config.get("use_gds"),
+                    out_format=config.get("wgs_format", "bam"),
+                    gpu_align_chunks=int(config.get("gpu_align_chunks", 1) or 1),
+                )
                 emit_telemetry("release", f"align_{role}")
                 if not tiny and role == "rna":
                     quantify(out, genes, cpus)
                     shutil.copy(out / "expression.tsv", out / "gene-expression.tsv")
             elif role == "call_phase_shard":
-                count = call_phase_shard(out, config, bindings)
+                if deferred_tumor_bindings:
+                    with ThreadPoolExecutor(max_workers=1) as fetch_pool:
+                        tumor_fut = fetch_pool.submit(
+                            fetch_handoff,
+                            deferred_tumor_bindings,
+                            Path(root),
+                            workers=2,
+                            metrics=record.setdefault("handoff_metrics", {}),
+                        )
+                        count = call_phase_shard(out, config, bindings, tumor_fetch_future=tumor_fut)
+                else:
+                    count = call_phase_shard(out, config, bindings)
                 summary_path = out / f"shard-summary-{config['shard_id']}.json"
                 if summary_path.is_file():
                     record["shard_summary"] = json.loads(summary_path.read_text())
@@ -2496,6 +2942,9 @@ def execute(config, bindings):
                 count = call(
                     role, n, out, tiny, config["host_gib"], config["max_partitions"],
                     gpu=config["gpu"], cpus=cpus, interval_bed=interval_bed, output_vcf_name=out_vcf_name,
+                    use_gds=config.get("use_gds"),
+                    in_normal="normal.cram" if Path("normal.cram").is_file() else "normal.bam",
+                    in_tumor="tumor.cram" if Path("tumor.cram").is_file() else "tumor.bam",
                 )
                 record["caller_s"] = json.loads((out / "caller-timing.json").read_text())["elapsed_s"]
                 if role == "somatic":
