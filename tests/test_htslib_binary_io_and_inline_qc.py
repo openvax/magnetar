@@ -253,13 +253,13 @@ def test_double_buffered_chunk_stager_overlaps_and_bounds_staged_chunks(tmp_path
     cleaned: list[int] = []
 
     def stage(idx: int, item: str) -> Path:
-        time.sleep(0.03)
+        time.sleep(0.05)
         p = tmp_path / f"chunk_{idx}.fq"
         p.write_text(item, encoding="utf-8")
         return p
 
     def consume(idx: int, staged: Path) -> str:
-        time.sleep(0.03)
+        time.sleep(0.05)
         return f"{idx}:{staged.read_text(encoding='utf-8')}"
 
     def cleanup(idx: int, staged: Path) -> None:
