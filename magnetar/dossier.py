@@ -1,0 +1,664 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unified static zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier (#95 §4).
+
+Synthesizes alignment/QC metrics, copy-number/LOH/purity/ploidy, COSMIC v3.4 mutational
+signatures, HRD scar scores, HLA/APM status, canonical drivers/biallelic hits, neoantigen
+vaccine candidates, and pipeline execution/I/O provenance into a self-contained static HTML
+report with independent, readable single-panel inline SVG figures and a companion machine-
+readable JSON summary.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from .align_scanner import AlignmentScanReport
+from .genomics_interpretation import (
+    DriverAnnotation,
+    HrdScarScores,
+    MutationalSignatureReport,
+    VariantQcAndTmb,
+)
+from .tumor_profiler import CopyNumberSegment, UnifiedTumorProfile
+
+SAMPLE_DOSSIER_SCHEMA = "magnetar.sample_dossier.v1"
+
+
+@dataclass(frozen=True)
+class QcBadge:
+    """One executive pass/warn/fail QC badge on the Sample Dossier header card."""
+
+    label: str
+    value: str
+    status: str  # "pass" | "warn" | "fail" | "info"
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class VaccineCandidateRow:
+    """One prioritized vaccine-candidate evidence row linking genomics, RNA, and HLA status."""
+
+    rank: int
+    peptide: str
+    gene: str
+    mutation: str
+    antigen_class: str = "SNV"
+    ccf: float | None = None
+    driver_status: str = ""
+    mutant_rna_reads: int | None = None
+    presenting_hla: str = ""
+    hla_status: str = "intact"
+    presentation_score: float | None = None
+    self_proteome_distance: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class SampleDossier:
+    """Complete structured model for the unified Magnetar Sample Dossier."""
+
+    schema: str
+    generated_at_utc: str
+    patient_id: str
+    specimen_id: str
+    genome_build: str
+    cancer_type: str | None
+    badges: tuple[QcBadge, ...]
+    alignment_scan: dict[str, Any] | None = None
+    tumor_profile: dict[str, Any] | None = None
+    variant_qc: dict[str, Any] | None = None
+    signatures: dict[str, Any] | None = None
+    hrd: dict[str, Any] | None = None
+    drivers: tuple[dict[str, Any], ...] = ()
+    vaccine_candidates: tuple[dict[str, Any], ...] = ()
+    rna_purity_estimate: float | None = None
+    run_report: dict[str, Any] | None = None
+    cn_segments: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "generated_at_utc": self.generated_at_utc,
+            "patient_id": self.patient_id,
+            "specimen_id": self.specimen_id,
+            "genome_build": self.genome_build,
+            "cancer_type": self.cancer_type,
+            "rna_purity_estimate": self.rna_purity_estimate,
+            "badges": [b.to_dict() for b in self.badges],
+            "alignment_scan": self.alignment_scan,
+            "tumor_profile": self.tumor_profile,
+            "variant_qc": self.variant_qc,
+            "signatures": self.signatures,
+            "hrd": self.hrd,
+            "drivers": list(self.drivers),
+            "vaccine_candidates": list(self.vaccine_candidates),
+            "cn_segments": list(self.cn_segments),
+            "run_report": self.run_report,
+        }
+
+
+def build_sample_dossier(
+    *,
+    patient_id: str,
+    specimen_id: str | None = None,
+    genome_build: str = "GRCh38",
+    cancer_type: str | None = None,
+    alignment_scan: AlignmentScanReport | Mapping[str, Any] | None = None,
+    tumor_profile: UnifiedTumorProfile | Mapping[str, Any] | None = None,
+    cn_segments: Sequence[CopyNumberSegment | Mapping[str, Any]] = (),
+    variant_qc: VariantQcAndTmb | Mapping[str, Any] | None = None,
+    signatures: MutationalSignatureReport | Mapping[str, Any] | None = None,
+    hrd: HrdScarScores | Mapping[str, Any] | None = None,
+    drivers: Sequence[DriverAnnotation | Mapping[str, Any]] = (),
+    vaccine_candidates: Sequence[VaccineCandidateRow | Mapping[str, Any]] = (),
+    rna_purity_estimate: float | None = None,
+    run_report: Mapping[str, Any] | None = None,
+) -> SampleDossier:
+    """Assemble a :class:`SampleDossier` with executive pass/warn/fail badges from pipeline artifacts."""
+    spec_id = specimen_id or patient_id
+    scan_d = alignment_scan.to_dict() if isinstance(alignment_scan, AlignmentScanReport) else (dict(alignment_scan) if alignment_scan else None)
+    prof_d = tumor_profile.to_dict() if isinstance(tumor_profile, UnifiedTumorProfile) else (dict(tumor_profile) if tumor_profile else None)
+    vqc_d = variant_qc.to_dict() if isinstance(variant_qc, VariantQcAndTmb) else (dict(variant_qc) if variant_qc else None)
+    sig_d = signatures.to_dict() if isinstance(signatures, MutationalSignatureReport) else (dict(signatures) if signatures else None)
+    hrd_d = hrd.to_dict() if isinstance(hrd, HrdScarScores) else (dict(hrd) if hrd else None)
+    drv_t = tuple(d.to_dict() if isinstance(d, DriverAnnotation) else dict(d) for d in drivers)
+    cand_t = tuple(c.to_dict() if isinstance(c, VaccineCandidateRow) else dict(c) for c in vaccine_candidates)
+
+    segs: list[dict[str, Any]] = []
+    if cn_segments:
+        segs = [s.to_dict() if isinstance(s, CopyNumberSegment) else dict(s) for s in cn_segments]
+    elif isinstance(tumor_profile, UnifiedTumorProfile):
+        segs = [s.to_dict() for s in tumor_profile.copy_number.segments]
+
+    badges: list[QcBadge] = []
+
+    # 1. Sample Identity / Swap QC
+    if scan_d and scan_d.get("identity"):
+        ident = scan_d["identity"]
+        rate = float(ident.get("tumor_normal_rate", 1.0))
+        sites = int(ident.get("tumor_normal_sites", 0))
+        swap = bool(ident.get("swap_alert", False))
+        badges.append(
+            QcBadge(
+                label="Sample Identity",
+                value=f"{rate * 100:.1f}% ({sites} SNPs)" if sites else "No paired SNPs",
+                status="fail" if swap else ("pass" if sites >= 5 else "info"),
+                detail=str(ident.get("alert_reason") or "Tumor/Normal/RNA concordant"),
+            )
+        )
+
+    # 2. Tumor-in-Normal (TiN)
+    if scan_d and scan_d.get("tumor_in_normal"):
+        tin = scan_d["tumor_in_normal"]
+        frac = float(tin.get("median_tin_fraction", 0.0))
+        alert = bool(tin.get("tin_alert", False))
+        badges.append(
+            QcBadge(
+                label="Tumor-in-Normal (TiN)",
+                value=f"{frac * 100:.2f}%",
+                status="warn" if alert else "pass",
+                detail=f"{tin.get('evaluated_clonal_snvs', 0)} clonal SNVs checked",
+            )
+        )
+
+    # 3. Karyotype & Viral Hits
+    if scan_d and scan_d.get("karyotype"):
+        karyo = scan_d["karyotype"]
+        t_sex = str(karyo.get("tumor_inferred_sex", "undetermined"))
+        n_sex = karyo.get("normal_inferred_sex")
+        yloss = bool(karyo.get("somatic_chr_y_loss", False))
+        disc = bool(karyo.get("sex_discordant", False))
+        val = f"{n_sex} -> {t_sex} (chrY loss)" if yloss else (f"N:{n_sex} / T:{t_sex}" if n_sex else t_sex)
+        badges.append(
+            QcBadge(
+                label="Karyotype",
+                value=val,
+                status="fail" if disc else ("warn" if yloss else ("pass" if t_sex != "undetermined" else "info")),
+            )
+        )
+    if scan_d:
+        viruses = dict(scan_d.get("tumor_oncoviruses") or {})
+        for k, v in (scan_d.get("rna_oncoviruses") or {}).items():
+            viruses[k] = max(viruses.get(k, 0), int(v))
+        badges.append(
+            QcBadge(
+                label="Oncoviral Screen",
+                value=", ".join(f"{k}:{v}" for k, v in sorted(viruses.items())) if viruses else "Negative",
+                status="warn" if viruses else "pass",
+            )
+        )
+
+    # 4. Purity, Ploidy & DNA-vs-RNA Concordance
+    if prof_d and prof_d.get("copy_number"):
+        cn = prof_d["copy_number"]
+        dna_p = float(cn.get("purity", 0.0))
+        ploidy = float(cn.get("ploidy", 2.0))
+        wgd = bool(cn.get("wgd_detected", False))
+        p_status = "pass" if dna_p >= 0.20 else "warn"
+        detail = f"Ploidy {ploidy:.2f}{' (WGD)' if wgd else ''}"
+        if rna_purity_estimate is not None:
+            delta = abs(dna_p - rna_purity_estimate)
+            detail += f" | RNA purity {rna_purity_estimate * 100:.0f}%"
+            if delta >= 0.25:
+                p_status = "warn"
+        badges.append(
+            QcBadge(
+                label="DNA Purity & Ploidy",
+                value=f"{dna_p * 100:.1f}% | {ploidy:.2f}n",
+                status=p_status,
+                detail=detail,
+            )
+        )
+
+    # 5. Callable TMB
+    if vqc_d:
+        ctmb = float(vqc_d.get("coding_tmb_per_mb", 0.0))
+        gtmb = float(vqc_d.get("genome_tmb_per_mb", 0.0))
+        badges.append(
+            QcBadge(
+                label="Callable TMB",
+                value=f"{ctmb:.1f} mut/Mb coding",
+                status="pass" if ctmb >= 10.0 else "info",
+                detail=f"Genome {gtmb:.2f}/Mb | Ti/Tv {vqc_d.get('ti_tv_ratio', 0.0):.2f}",
+            )
+        )
+
+    # 6. Top COSMIC Signature
+    if sig_d and sig_d.get("top_signature"):
+        top = sig_d["top_signature"]
+        dbs = int(sig_d.get("uv_dbs1_cc_to_tt_count", 0))
+        badges.append(
+            QcBadge(
+                label="Dominant Signature",
+                value=f"{top['signature']} ({top['fraction'] * 100:.0f}%)",
+                status="info",
+                detail=f"cos={sig_d.get('cosine_similarity', 0.0):.3f}" + (f" | UV CC>TT={dbs}" if dbs else ""),
+            )
+        )
+
+    # 7. HRD Scar Score
+    if hrd_d:
+        hsum = int(hrd_d.get("hrd_sum", 0))
+        hstat = str(hrd_d.get("hrd_status", "low"))
+        badges.append(
+            QcBadge(
+                label="HRD Scar Score",
+                value=f"{hsum} ({hstat.upper()})",
+                status="warn" if hstat == "high" else "pass",
+                detail=f"LOH={hrd_d.get('hrd_loh', 0)} LST={hrd_d.get('lst', 0)} TAI={hrd_d.get('tai', 0)}",
+            )
+        )
+
+    # 8. HLA-LOH & APM
+    if prof_d and prof_d.get("hla_apm"):
+        hla = prof_d["hla_apm"]
+        loh_a = list(hla.get("loh_alleles") or ())
+        b2m_loh = bool(hla.get("b2m_loh", False))
+        som_n = len(hla.get("somatic_variants") or ())
+        val = f"{len(loh_a)} allele(s) lost" if loh_a else "All typed HLA intact"
+        badges.append(
+            QcBadge(
+                label="HLA-LOH & APM",
+                value=val,
+                status="warn" if (loh_a or b2m_loh or som_n > 0) else "pass",
+                detail=f"B2M LOH={b2m_loh} | HLA/APM somatic hits={som_n}",
+            )
+        )
+
+    return SampleDossier(
+        schema=SAMPLE_DOSSIER_SCHEMA,
+        generated_at_utc=datetime.now(UTC).isoformat(),
+        patient_id=patient_id,
+        specimen_id=spec_id,
+        genome_build=genome_build,
+        cancer_type=cancer_type,
+        badges=tuple(badges),
+        alignment_scan=scan_d,
+        tumor_profile=prof_d,
+        variant_qc=vqc_d,
+        signatures=sig_d,
+        hrd=hrd_d,
+        drivers=drv_t,
+        vaccine_candidates=cand_t,
+        rna_purity_estimate=rna_purity_estimate,
+        run_report=dict(run_report) if run_report else None,
+        cn_segments=tuple(segs),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Independent, readable single-panel inline SVG renderers (zero JS)
+# ---------------------------------------------------------------------------
+
+
+def _svg_cn_ideogram(segments: Sequence[Mapping[str, Any]]) -> str:
+    if not segments:
+        return "<p class='muted'>No copy-number segments provided.</p>"
+    w, h = 920, 260
+    pad_l, pad_r, pad_t, pad_b = 54, 18, 24, 42
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+
+    chrom_order: list[str] = []
+    chrom_max: dict[str, int] = {}
+    for seg in segments:
+        c = str(seg["chrom"])
+        if c not in chrom_max:
+            chrom_order.append(c)
+        chrom_max[c] = max(chrom_max.get(c, 0), int(seg["end"]))
+    total_len = max(1, sum(chrom_max.values()))
+    chrom_offset: dict[str, int] = {}
+    acc = 0
+    for c in chrom_order:
+        chrom_offset[c] = acc
+        acc += chrom_max[c]
+
+    max_cn = max(6.0, max(float(s.get("total_cn_continuous", s.get("total_cn", 2))) for s in segments) + 0.5)
+
+    def _x(chrom: str, pos: int) -> float:
+        return pad_l + ((chrom_offset[chrom] + pos) / total_len) * plot_w
+
+    def _y(cn: float) -> float:
+        clamped = max(0.0, min(max_cn, cn))
+        return pad_t + plot_h - (clamped / max_cn) * plot_h
+
+    elems: list[str] = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Genome-wide copy number and LOH ideogram">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff" rx="6"/>',
+    ]
+    # Horizontal CN guide lines
+    for cn_tick in range(int(max_cn) + 1):
+        y = _y(float(cn_tick))
+        dash = "" if cn_tick == 2 else ' stroke-dasharray="3,3"'
+        stroke = "#cbd5e1" if cn_tick == 2 else "#e2e8f0"
+        elems.append(f'<line x1="{pad_l}" y1="{y:.1f}" x2="{w - pad_r}" y2="{y:.1f}" stroke="{stroke}"{dash}/>')
+        elems.append(f'<text x="{pad_l - 8}" y="{y + 4:.1f}" text-anchor="end" font-size="11" fill="#475569">{cn_tick}</text>')
+
+    # Alternating chromosome shading & labels
+    for idx, c in enumerate(chrom_order):
+        x0 = _x(c, 0)
+        x1 = _x(c, chrom_max[c])
+        if idx % 2 == 1:
+            elems.append(f'<rect x="{x0:.1f}" y="{pad_t}" width="{max(1.0, x1 - x0):.1f}" height="{plot_h}" fill="#f8fafc"/>')
+        lbl = c.removeprefix("chr")
+        if (x1 - x0) >= 16:
+            elems.append(f'<text x="{(x0 + x1) / 2:.1f}" y="{h - 14}" text-anchor="middle" font-size="10" fill="#475569">{html.escape(lbl)}</text>')
+
+    # LOH shading + total CN (navy) + minor CN (teal) bars
+    for seg in segments:
+        c = str(seg["chrom"])
+        x0 = _x(c, int(seg["start"]))
+        x1 = max(x0 + 1.5, _x(c, int(seg["end"])))
+        if seg.get("is_loh"):
+            elems.append(f'<rect x="{x0:.1f}" y="{pad_t}" width="{x1 - x0:.1f}" height="{plot_h}" fill="#fef2f2" opacity="0.75"/>')
+        yt = _y(float(seg.get("total_cn_continuous", seg.get("total_cn", 2))))
+        ym = _y(float(seg.get("minor_cn", 1)))
+        elems.append(f'<line x1="{x0:.1f}" y1="{yt:.1f}" x2="{x1:.1f}" y2="{yt:.1f}" stroke="#1e3a8a" stroke-width="3"/>')
+        elems.append(f'<line x1="{x0:.1f}" y1="{ym:.1f}" x2="{x1:.1f}" y2="{ym:.1f}" stroke="#0d9488" stroke-width="2.2"/>')
+
+    # Legend
+    elems.append(f'<text x="{pad_l}" y="15" font-size="11" fill="#1e3a8a" font-weight="600">■ Total CN</text>')
+    elems.append(f'<text x="{pad_l + 85}" y="15" font-size="11" fill="#0d9488" font-weight="600">■ Minor CN</text>')
+    elems.append(f'<text x="{pad_l + 175}" y="15" font-size="11" fill="#dc2626" font-weight="600">■ LOH Region</text>')
+    elems.append("</svg>")
+    return "\n".join(elems)
+
+
+def _svg_vaf_histogram(vaf_hist: Mapping[str, int]) -> str:
+    if not vaf_hist or sum(vaf_hist.values()) == 0:
+        return "<p class='muted'>No somatic VAF distribution available.</p>"
+    w, h = 760, 230
+    pad_l, pad_r, pad_t, pad_b = 56, 20, 20, 44
+    plot_w = w - pad_l - pad_r
+    plot_h = h - pad_t - pad_b
+    items = list(vaf_hist.items())
+    max_v = max(1, max(int(v) for _, v in items))
+    bar_w = plot_w / max(1, len(items))
+
+    elems = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="Somatic VAF distribution">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff" rx="6"/>',
+        f'<line x1="{pad_l}" y1="{pad_t + plot_h}" x2="{w - pad_r}" y2="{pad_t + plot_h}" stroke="#94a3b8"/>',
+    ]
+    for i, (lbl, cnt) in enumerate(items):
+        bh = (int(cnt) / max_v) * plot_h
+        x = pad_l + i * bar_w + 5
+        y = pad_t + plot_h - bh
+        bw = max(6.0, bar_w - 10)
+        elems.append(f'<rect x="{x:.1f}" y="{y:.1f}" width="{bw:.1f}" height="{bh:.1f}" fill="#2563eb" rx="2"/>')
+        if cnt > 0:
+            elems.append(f'<text x="{x + bw / 2:.1f}" y="{max(14.0, y - 4):.1f}" text-anchor="middle" font-size="10" fill="#1e293b">{cnt}</text>')
+        elems.append(f'<text x="{x + bw / 2:.1f}" y="{h - 20}" text-anchor="middle" font-size="10" fill="#475569">{html.escape(lbl)}</text>')
+    elems.append(f'<text x="{pad_l - 8}" y="{pad_t + 8}" text-anchor="end" font-size="10" fill="#475569">{max_v}</text>')
+    elems.append(f'<text x="{pad_l - 8}" y="{pad_t + plot_h}" text-anchor="end" font-size="10" fill="#475569">0</text>')
+    elems.append("</svg>")
+    return "\n".join(elems)
+
+
+def _svg_signatures_barplot(sig_doc: Mapping[str, Any] | None) -> str:
+    if not sig_doc:
+        return "<p class='muted'>No mutational signature decomposition available.</p>"
+    exposures = list(sig_doc.get("exposures") or ())
+    if not exposures:
+        return "<p class='muted'>No mutational signature decomposition available.</p>"
+    top = exposures[:8]
+    w, row_h = 760, 30
+    pad_l, pad_r, pad_t, pad_b = 110, 120, 26, 18
+    h = pad_t + pad_b + len(top) * row_h
+    plot_w = w - pad_l - pad_r
+    palette = ["#2563eb", "#0d9488", "#d97706", "#7c3aed", "#dc2626", "#059669", "#4f46e5", "#64748b"]
+
+    elems = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="COSMIC v3.4 mutational signature exposures">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff" rx="6"/>',
+        f'<text x="{pad_l}" y="16" font-size="11" fill="#475569">Cosine similarity: {float(sig_doc.get("cosine_similarity", 0.0)):.3f} | Total SNVs: {int(sig_doc.get("total_snvs", 0))} | UV CC&gt;TT (DBS1): {int(sig_doc.get("uv_dbs1_cc_to_tt_count", 0))}</text>',
+    ]
+    for i, exp in enumerate(top):
+        frac = max(0.0, min(1.0, float(exp.get("fraction", 0.0))))
+        y = pad_t + i * row_h
+        bw = frac * plot_w
+        color = palette[i % len(palette)]
+        elems.append(f'<text x="{pad_l - 10}" y="{y + 17}" text-anchor="end" font-size="12" font-weight="600" fill="#0f172a">{html.escape(str(exp["signature"]))}</text>')
+        elems.append(f'<rect x="{pad_l}" y="{y + 4}" width="{plot_w}" height="18" fill="#f1f5f9" rx="3"/>')
+        elems.append(f'<rect x="{pad_l}" y="{y + 4}" width="{max(2.0, bw):.1f}" height="18" fill="{color}" rx="3"/>')
+        elems.append(f'<text x="{pad_l + plot_w + 8}" y="{y + 17}" font-size="11" fill="#334155">{frac * 100:.1f}% ({float(exp.get("estimated_mutations", 0)):.0f})</text>')
+    elems.append("</svg>")
+    return "\n".join(elems)
+
+
+def _svg_hla_apm_matrix(hla_doc: Mapping[str, Any] | None) -> str:
+    if not hla_doc:
+        return "<p class='muted'>No HLA/APM profiling data available.</p>"
+    alleles = list(hla_doc.get("allele_statuses") or ())
+    apm = dict(hla_doc.get("apm_gene_tpm") or {})
+    if not alleles and not apm:
+        return "<p class='muted'>No HLA alleles or APM TPM records available.</p>"
+    rows = len(alleles)
+    w = 780
+    row_h = 28
+    pad_l, pad_r, pad_t = 175, 160, 26
+    h = max(90, pad_t + rows * row_h + 24)
+    bar_w = w - pad_l - pad_r
+    status_color = {
+        "intact": "#16a34a",
+        "lost_dna": "#dc2626",
+        "silenced_rna": "#d97706",
+        "mutated": "#9333ea",
+        "low_expression": "#f59e0b",
+    }
+    elems = [
+        f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="HLA allele DNA CN and RNA ASE status">',
+        f'<rect x="0" y="0" width="{w}" height="{h}" fill="#ffffff" rx="6"/>',
+        f'<text x="{pad_l}" y="16" font-size="11" fill="#475569">HLA Allele Status (bar = RNA ASE fraction when available; color = integrity state)</text>',
+    ]
+    for i, a in enumerate(alleles):
+        y = pad_t + i * row_h
+        st = str(a.get("status", "intact"))
+        col = status_color.get(st, "#64748b")
+        rna_f = a.get("rna_allele_fraction")
+        dna_cn = a.get("dna_copy_number")
+        frac = float(rna_f) if rna_f is not None else (0.0 if a.get("loh_lost") else 0.5)
+        elems.append(f'<text x="{pad_l - 10}" y="{y + 17}" text-anchor="end" font-size="11" font-weight="600" fill="#0f172a">{html.escape(str(a.get("allele", "")))}</text>')
+        elems.append(f'<rect x="{pad_l}" y="{y + 4}" width="{bar_w}" height="16" fill="#f1f5f9" rx="3"/>')
+        elems.append(f'<rect x="{pad_l}" y="{y + 4}" width="{max(4.0, min(1.0, frac) * bar_w):.1f}" height="16" fill="{col}" rx="3"/>')
+        cn_txt = f"CN={float(dna_cn):.1f}" if dna_cn is not None else "CN=n/a"
+        elems.append(f'<text x="{pad_l + bar_w + 8}" y="{y + 16}" font-size="11" fill="#334155">{html.escape(st)} ({cn_txt})</text>')
+    elems.append("</svg>")
+    return "\n".join(elems)
+
+
+def render_sample_dossier_html(dossier: SampleDossier) -> str:
+    """Render a self-contained zero-JS HTML/SVG 'Make Sense of the Sample' Dossier."""
+    badge_html: list[str] = []
+    for b in dossier.badges:
+        badge_html.append(
+            f"<div class='badge badge-{html.escape(b.status)}'>"
+            f"<div class='badge-label'>{html.escape(b.label)}</div>"
+            f"<div class='badge-val'>{html.escape(b.value)}</div>"
+            + (f"<div class='badge-detail'>{html.escape(b.detail)}</div>" if b.detail else "")
+            + "</div>"
+        )
+
+    vaf_hist = (dossier.variant_qc or {}).get("vaf_histogram") or {}
+    hla_doc = (dossier.tumor_profile or {}).get("hla_apm")
+
+    # Driver table
+    driver_rows = []
+    for d in dossier.drivers:
+        bi = "YES (biallelic)" if d.get("biallelic_inactivation") else "no"
+        vaf_s = "" if d.get("vaf") is None else f"{float(d['vaf']):.2f}"
+        cn_s = ("" if d.get("total_cn") is None else str(d["total_cn"])) + (" (LOH)" if d.get("is_loh") else "")
+        tpm_s = "" if d.get("rna_tpm") is None else f"{float(d['rna_tpm']):.1f}"
+        driver_rows.append(
+            "<tr>"
+            f"<td><strong>{html.escape(str(d.get('gene', '')))}</strong></td>"
+            f"<td>{html.escape(str(d.get('role', '')))}</td>"
+            f"<td>{html.escape(str(d.get('protein_change', '')))}</td>"
+            f"<td>{html.escape(str(d.get('consequence', '')))}</td>"
+            f"<td>{vaf_s}</td>"
+            f"<td>{html.escape(cn_s)}</td>"
+            f"<td>{tpm_s}</td>"
+            f"<td>{html.escape(bi)}</td>"
+            f"<td>{html.escape(str(d.get('hotspot_note') or ''))}</td>"
+            "</tr>"
+        )
+
+    # Vaccine candidates table
+    cand_rows = []
+    for c in dossier.vaccine_candidates:
+        ccf_s = "" if c.get("ccf") is None else f"{float(c['ccf']):.2f}"
+        rna_s = "" if c.get("mutant_rna_reads") is None else str(c["mutant_rna_reads"])
+        score_s = "" if c.get("presentation_score") is None else f"{float(c['presentation_score']):.3f}"
+        dist_s = "" if c.get("self_proteome_distance") is None else str(c["self_proteome_distance"])
+        cand_rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(c.get('rank', '')))}</td>"
+            f"<td><code>{html.escape(str(c.get('peptide', '')))}</code></td>"
+            f"<td>{html.escape(str(c.get('gene', '')))}</td>"
+            f"<td>{html.escape(str(c.get('mutation', '')))}</td>"
+            f"<td>{html.escape(str(c.get('antigen_class', '')))}</td>"
+            f"<td>{ccf_s}</td>"
+            f"<td>{rna_s}</td>"
+            f"<td>{html.escape(str(c.get('presenting_hla', '')))} ({html.escape(str(c.get('hla_status', 'intact')))})</td>"
+            f"<td>{score_s}</td>"
+            f"<td>{dist_s}</td>"
+            "</tr>"
+        )
+
+    # Provenance & I/O attribution section
+    prov_html = "<p class='muted'>No execution run report attached.</p>"
+    if dossier.run_report:
+        rr = dossier.run_report
+        io_rows = rr.get("bandwidth_and_stalls") or []
+        io_tr = "".join(
+            f"<tr><td>{html.escape(str(r.get('stage_id', '')))}</td>"
+            f"<td>{r.get('gcs_read_mib_s', '')}</td>"
+            f"<td>{r.get('gcs_write_mib_s', '')}</td>"
+            f"<td>{r.get('mean_cpu_pct', '')}</td>"
+            f"<td>{r.get('mean_gpu_pct', '')}</td>"
+            f"<td>{r.get('estimated_io_stall_pct', '')}%</td>"
+            f"<td>{html.escape(str(r.get('dominant_tier', '')))}</td></tr>"
+            for r in io_rows
+        )
+        prov_html = (
+            f"<p>Run ID: <code>{html.escape(str(rr.get('run_id', 'n/a')))}</code> | "
+            f"Elapsed: <strong>{rr.get('wall_clock_s', 'n/a')} s</strong> | "
+            f"Estimated Cost: <strong>${rr.get('estimated_total_usd', 'n/a')}</strong></p>"
+            + (
+                "<table><thead><tr><th>Stage</th><th>GCS Read MiB/s</th><th>GCS Write MiB/s</th>"
+                "<th>Mean CPU %</th><th>Mean GPU %</th><th>Est. I/O Stall</th><th>Dominant Tier</th></tr></thead>"
+                f"<tbody>{io_tr}</tbody></table>"
+                if io_tr
+                else ""
+            )
+        )
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Magnetar Sample Dossier — {html.escape(dossier.patient_id)}</title>
+<style>
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; background: #f8fafc; margin: 0; padding: 24px; line-height: 1.45; }}
+  .wrap {{ max-width: 1040px; margin: 0 auto; }}
+  header {{ background: #0f172a; color: #f8fafc; padding: 20px 24px; border-radius: 10px; margin-bottom: 20px; }}
+  header h1 {{ margin: 0 0 6px 0; font-size: 22px; }}
+  header .sub {{ font-size: 13px; color: #cbd5e1; }}
+  .badges {{ display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; margin-bottom: 22px; }}
+  .badge {{ background: #fff; border-radius: 8px; padding: 12px 14px; border-left: 5px solid #64748b; box-shadow: 0 1px 2px rgba(15,23,42,0.06); }}
+  .badge-pass {{ border-left-color: #16a34a; }}
+  .badge-warn {{ border-left-color: #d97706; }}
+  .badge-fail {{ border-left-color: #dc2626; background: #fef2f2; }}
+  .badge-info {{ border-left-color: #2563eb; }}
+  .badge-label {{ font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; font-weight: 600; }}
+  .badge-val {{ font-size: 16px; font-weight: 700; margin-top: 2px; }}
+  .badge-detail {{ font-size: 11px; color: #475569; margin-top: 3px; }}
+  section {{ background: #fff; border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; box-shadow: 0 1px 2px rgba(15,23,42,0.06); }}
+  h2 {{ margin: 0 0 12px 0; font-size: 16px; border-bottom: 1px solid #e2e8f0; padding-bottom: 6px; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 12.5px; }}
+  th, td {{ text-align: left; padding: 7px 8px; border-bottom: 1px solid #e2e8f0; }}
+  th {{ background: #f1f5f9; font-weight: 600; color: #334155; }}
+  code {{ background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-size: 12px; }}
+  .muted {{ color: #64748b; font-size: 13px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Magnetar Sample Dossier: {html.escape(dossier.patient_id)}</h1>
+    <div class="sub">Specimen: {html.escape(dossier.specimen_id)} | Build: {html.escape(dossier.genome_build)} | Cancer Type: {html.escape(dossier.cancer_type or "unspecified")} | Generated: {html.escape(dossier.generated_at_utc)}</div>
+  </header>
+
+  <div class="badges">{"".join(badge_html)}</div>
+
+  <section>
+    <h2>1. Genome-Wide Copy Number &amp; LOH Ideogram</h2>
+    {_svg_cn_ideogram(dossier.cn_segments)}
+  </section>
+
+  <section>
+    <h2>2. Somatic VAF Distribution</h2>
+    {_svg_vaf_histogram(vaf_hist)}
+  </section>
+
+  <section>
+    <h2>3. COSMIC v3.4 Mutational Signature Decomposition</h2>
+    {_svg_signatures_barplot(dossier.signatures)}
+  </section>
+
+  <section>
+    <h2>4. HLA Allele Copy Number, LOH &amp; RNA ASE Integrity</h2>
+    {_svg_hla_apm_matrix(hla_doc)}
+  </section>
+
+  <section>
+    <h2>5. Canonical Drivers, Tumor Suppressors &amp; Biallelic Inactivation</h2>
+    {("<table><thead><tr><th>Gene</th><th>Role</th><th>Change</th><th>Consequence</th><th>VAF</th><th>CN / LOH</th><th>RNA TPM</th><th>Biallelic</th><th>Note</th></tr></thead><tbody>" + "".join(driver_rows) + "</tbody></table>") if driver_rows else "<p class='muted'>No canonical driver variants annotated.</p>"}
+  </section>
+
+  <section>
+    <h2>6. Prioritized Vaccine-Candidate Evidence</h2>
+    {("<table><thead><tr><th>Rank</th><th>Peptide</th><th>Gene</th><th>Mutation</th><th>Class</th><th>CCF</th><th>Mut RNA Reads</th><th>Presenting HLA</th><th>Score</th><th>Self Dist</th></tr></thead><tbody>" + "".join(cand_rows) + "</tbody></table>") if cand_rows else "<p class='muted'>No vaccine candidates provided.</p>"}
+  </section>
+
+  <section>
+    <h2>7. Pipeline Execution, Cost &amp; I/O Provenance</h2>
+    {prov_html}
+  </section>
+</div>
+</body>
+</html>
+"""
+
+
+def write_sample_dossier(dossier: SampleDossier, output_dir: str | Path) -> dict[str, Path]:
+    """Write ``sample_dossier.html`` (zero-JS) and ``sample_dossier.json`` to ``output_dir``."""
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    html_path = out / "sample_dossier.html"
+    json_path = out / "sample_dossier.json"
+    html_path.write_text(render_sample_dossier_html(dossier), encoding="utf-8")
+    json_path.write_text(json.dumps(dossier.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return {"html": html_path, "json": json_path}
