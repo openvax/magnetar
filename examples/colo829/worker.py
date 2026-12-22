@@ -254,11 +254,15 @@ def ensure_sa_stream_fix() -> Path | None:
     """Return path to compiled C99 ``sa_stream_fix`` binary (prebaked or compiled on-the-fly).
 
     Prefers direct ``htslib`` binary BGZF/BAM I/O mode when ``libhts`` headers/libs are
-    present, falling back transparently to pure-C99 SAM-text mode otherwise.
+    present, falling back transparently to pure-C99 SAM-text mode otherwise. Rejects older
+    prebaked binaries that do not support ``--print-mode`` / ``--qc-out`` and compiles the
+    bundled ``sa_stream_fix.c`` instead.
     """
     existing = shutil.which("sa_stream_fix")
     if existing:
-        return Path(existing)
+        probe = subprocess.run([existing, "--print-mode"], capture_output=True, text=True, check=False)
+        if probe.returncode == 0 and probe.stdout.strip() in ("htslib", "sam-text"):
+            return Path(existing)
     src = BASE / "sa_stream_fix.c"
     if not src.is_file():
         return None
@@ -884,6 +888,8 @@ def align(
                     command = (
                         f"rm -f fus_fifo_{i}\n"
                         f"mkfifo fus_fifo_{i}\n"
+                        f"PID_FUS=\n"
+                        f"trap 'rc=$?; if [ $rc -ne 0 ] && [ -n \"$PID_FUS\" ]; then kill \"$PID_FUS\" 2>/dev/null || true; fi; rm -f fus_fifo_{i}' EXIT\n"
                         f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
                         f"PID_FUS=$!\n"
                         f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
@@ -891,8 +897,7 @@ def align(
                         f"| {sa_fix_bin} --threads 2 --fusion-out fus_fifo_{i} {col_flag}"
                         f"--metrics-out fusion_metrics_{i}.json --qc-out align_qc_{i}.json "
                         f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
-                        f"wait $PID_FUS\n"
-                        f"rm -f fus_fifo_{i}"
+                        f"wait $PID_FUS"
                     )
                 else:
                     col_setup = (
@@ -909,6 +914,8 @@ def align(
                     command = (
                         f"rm -f fus_fifo_{i} col_fifo_{i}\n"
                         f"mkfifo fus_fifo_{i}\n"
+                        f"PID_FUS=; PID_COL=\n"
+                        f"trap 'rc=$?; if [ $rc -ne 0 ]; then kill ${{PID_FUS:-}} ${{PID_COL:-}} 2>/dev/null || true; fi; rm -f fus_fifo_{i} col_fifo_{i}' EXIT\n"
                         f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
                         f"PID_FUS=$!\n"
                         f"{col_setup}"
@@ -917,8 +924,7 @@ def align(
                         f"| {sa_fix_bin} --fusion-out fus_fifo_{i} {col_flag}"
                         f"--metrics-out fusion_metrics_{i}.json --qc-out align_qc_{i}.json "
                         f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
-                        f"wait {col_wait}\n"
-                        f"rm -f fus_fifo_{i} col_fifo_{i}"
+                        f"wait {col_wait}"
                     )
             else:
                 if emit_chr_shards:
@@ -2739,6 +2745,31 @@ def _activate_prebaked_environment(
             os.environ.setdefault("VAXRANK_REF_PEPTIDES_DIR", str(vaxrank_cache))
 
 
+def _ensure_worker_dns(host: str = "storage.googleapis.com") -> None:
+    """Verify cloud DNS resolution before staging; fall back to public DNS via NAT if stub/peered DNS fails."""
+    import socket
+
+    for attempt in range(3):
+        try:
+            socket.getaddrinfo(host, 443)
+            return
+        except OSError:
+            if attempt < 2:
+                time.sleep(2)
+    with suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(
+            [
+                "sudo",
+                "bash",
+                "-c",
+                "rm -f /etc/resolv.conf && printf 'nameserver 8.8.8.8\\nnameserver 8.8.4.4\\nnameserver 169.254.169.254\\n' > /etc/resolv.conf",
+            ],
+            check=False,
+            timeout=10,
+        )
+    socket.getaddrinfo(host, 443)
+
+
 def execute(config, bindings):
     """Bind only declared immutable inputs and write only within the assigned worker."""
     role = config["role"]
@@ -2750,6 +2781,8 @@ def execute(config, bindings):
     prebaked = bool(config.get("native_prebaked"))
     if prebaked and not tiny:
         _activate_prebaked_environment()
+    if not tiny:
+        _ensure_worker_dns()
     out = Path(os.environ["RUNPLZ_OUT"]).resolve()
     out.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()

@@ -217,8 +217,6 @@ class DoubleBufferedChunkStager:
                     with lock:
                         live_staged[0] += 1
                         peak_staged[0] = max(peak_staged[0], live_staged[0])
-                    if isinstance(staged, (str, Path)):
-                        advise_path_dontneed(staged)
                     q.put((idx, staged))
             except Exception as exc:  # noqa: BLE001
                 producer_exc.append(exc)
@@ -241,6 +239,8 @@ class DoubleBufferedChunkStager:
                     consumer_time[0] += time.monotonic() - t0
                     results.append(res)
                 finally:
+                    if isinstance(staged, (str, Path)):
+                        advise_path_dontneed(staged)
                     if cleanup_chunk is not None:
                         cleanup_chunk(idx, staged)
                     with lock:

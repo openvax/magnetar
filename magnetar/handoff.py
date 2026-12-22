@@ -157,7 +157,24 @@ def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
         ref = storage.ref(
             item["uri"], kind="file", digest=item["sha256"], version=item.get("version"), profile=item.get("profile")
         )
-        result = ref.materialize(path, verify_digest=True)
+        transient_types: tuple[type[BaseException], ...] = (ConnectionError, TimeoutError, OSError)
+        try:
+            storage_errors = import_module("runplz.storage.errors")
+            transient_cls = getattr(storage_errors, "StorageTransientError", None)
+            if isinstance(transient_cls, type) and issubclass(transient_cls, BaseException):
+                transient_types = (transient_cls, *transient_types)
+        except ImportError:
+            pass
+        result = None
+        for attempt in range(4):
+            try:
+                result = ref.materialize(path, verify_digest=True)
+                break
+            except transient_types:
+                if attempt == 3:
+                    raise
+                path.unlink(missing_ok=True)
+                time.sleep(2**attempt)
         # Only verified_digest attests to actual bytes. A plain digest can be metadata.
         digest = getattr(result, "verified_digest", None)
         if digest is None:
