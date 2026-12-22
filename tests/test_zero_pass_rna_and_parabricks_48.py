@@ -172,3 +172,140 @@ def test_operations_transfer_usd_does_not_double_count_repeated_poll_events(tmp_
     st = submission_status(wf, tmp_path)
     assert st["budget"] is not None
     assert st["budget"]["transfer_usd"] == pytest.approx(2.50)
+
+
+def test_placement_pool_allows_g4_cloud_quotas_v2_unreported_metrics(tmp_path: Path, monkeypatch):
+    from runplz import quota
+
+    from magnetar.placement import PlacementPool
+
+    spawned = []
+
+    class _FakeFn:
+        def __init__(self, label):
+            self.label = label
+
+        def spawn(self, *args, **kwargs):
+            spawned.append(self.label)
+            return self.label
+
+    def _plan(machine, gpu, provisioning):
+        return {
+            "ok": True,
+            "worker": {
+                "detached": False,
+                "reuse": False,
+                "on_finish": "delete",
+                "lifetime": {"survives_launcher_loss": True, "termination_action": "DELETE"},
+            },
+            "candidates": [
+                {
+                    "provider": "gcp",
+                    "project": "demo",
+                    "region": "us-east1",
+                    "zone": "us-east1-b",
+                    "machine": machine,
+                    "gpu": gpu,
+                    "gpu_count": 1 if gpu else 0,
+                    "boot_type": "hyperdisk-balanced" if gpu == "G4" else "pd-ssd",
+                    "boot_gb": 1000,
+                    "provisioning": provisioning,
+                }
+            ],
+        }
+
+    # 1. G4 with valid regional snapshot where ONLY Cloud-Quotas-v2-only metrics have unknown headroom -> allowed!
+    pool = PlacementPool([(_FakeFn("g4"), _plan("g4-standard-48", "G4", "flex_start"))], tmp_path / "p1.jsonl")
+    monkeypatch.setattr(
+        quota,
+        "snapshot",
+        lambda c: {"regional_quotas": {"INSTANCES": {"limit": 24000, "usage": 1}}, "global_quotas": {}},
+    )
+    monkeypatch.setattr(
+        quota,
+        "assess",
+        lambda c, snap, **kw: {
+            "status": "unknown",
+            "checks": [
+                {"metric": "INSTANCES", "headroom": 23999, "requested": 1},
+                {"metric": "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS", "headroom": None, "requested": 1},
+                {"metric": "HDB_TOTAL_GB", "headroom": None, "requested": 1000},
+            ],
+        },
+    )
+    assert pool.spawn() == "g4"
+    assert spawned == ["g4"]
+    assert "fits (cloud-quotas v2 unreported)" in (tmp_path / "p1.jsonl").read_text(encoding="utf-8")
+
+    # 2. If any standard Compute Engine metric is exhausted alongside G4 Cloud-Quotas-v2 metrics -> STILL blocked!
+    pool2 = PlacementPool([(_FakeFn("g4"), _plan("g4-standard-48", "G4", "flex_start"))], tmp_path / "p2.jsonl")
+    monkeypatch.setattr(
+        quota,
+        "assess",
+        lambda c, snap, **kw: {
+            "status": "unknown",
+            "checks": [
+                {"metric": "INSTANCES", "headroom": 0, "requested": 1},
+                {"metric": "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS", "headroom": None, "requested": 1},
+            ],
+        },
+    )
+    with pytest.raises(RuntimeError, match="headroom"):
+        pool2.spawn()
+
+    # 3. If regional_quotas snapshot itself failed (None/empty) -> STILL blocked!
+    pool3 = PlacementPool([(_FakeFn("g4"), _plan("g4-standard-48", "G4", "flex_start"))], tmp_path / "p3.jsonl")
+    monkeypatch.setattr(quota, "snapshot", lambda c: {"regional_quotas": None, "global_quotas": None})
+    monkeypatch.setattr(
+        quota,
+        "assess",
+        lambda c, snap, **kw: {
+            "status": "unknown",
+            "checks": [{"metric": "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS", "headroom": None, "requested": 1}],
+        },
+    )
+    with pytest.raises(RuntimeError, match="headroom"):
+        pool3.spawn()
+
+
+def test_gpu_align_auto_mode_appends_cpu_nvme_fallback_strictly_after_gpus(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from magnetar.matching import capability_rank_key
+
+    args = SimpleNamespace(
+        mode="plan",
+        project="example",
+        subnet="private",
+        storage="gs://example/results",
+        zone="us-east1-b",
+        pipeline_profile="fast",
+        accelerator="auto",
+        preferred_gpu="G4",
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+        somatic_shards=6,
+        gpu_align=True,
+        stream_reads=True,
+        internal_ssh=True,
+        image="magnetar-smoke:local",
+    )
+    roles = benchmark.fast_roles(6)
+    cap = benchmark.budget(roles, "auto", 0, 200, allow_remote=False, pipeline_profile="fast", preferred_gpu="G4", gpu_align=True)
+    assert cap["planned_upper_usd"] <= 200
+    root = tmp_path / "run"
+    root.mkdir()
+    benchmark.prepare_code(root / "code", stream_reads=True)
+    spec = benchmark.build(root, roles, args, {"run_id": "demo-gpu-align"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    links = benchmark.handoffs(stages, spec, args)
+    data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
+    normal_stage = spec.stage_map()["normal"]
+    pool = benchmark.bind_stage(root / "code", spec, normal_stage, args, data, links, stages)
+    ranked = sorted(
+        [(capability_rank_key(p["candidates"][0], profile=normal_stage.resources), p["candidates"][0]["machine"]) for _, p in pool.remaining]
+    )
+    machines = [m for _, m in ranked]
+    assert machines[0] == "g4-standard-48"
+    assert machines[-1] == "c3-standard-176-lssd"
+    assert "a2-highgpu-2g" in machines and "g2-standard-24" in machines
