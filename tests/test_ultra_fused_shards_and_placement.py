@@ -424,3 +424,61 @@ def test_local_chr_shard_merge_gather_and_chrom_filtered_bins(tmp_path: Path, mo
     with gzip.open(gather_out / "somatic.vcf.gz", "rt") as fh:
         data_rows = [line for line in fh if not line.startswith("#")]
     assert len(data_rows) == 2
+
+
+def test_ensure_sa_stream_fix_recompiles_when_prebaked_lacks_print_mode(tmp_path: Path, monkeypatch):
+    prebaked_dir = tmp_path / "prebaked"
+    prebaked_dir.mkdir()
+    stale = prebaked_dir / "sa_stream_fix"
+    stale.write_text("#!/bin/sh\necho 'Unknown option: --print-mode' >&2\nexit 2\n")
+    stale.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(shutil, "which", lambda name: str(stale) if name == "sa_stream_fix" else None)
+
+    recompiled = tmp_path / "sa_stream_fix_new"
+    recompiled.write_text("#!/bin/sh\necho sam-text\n")
+    recompiled.chmod(0o755)
+    called: list[Path] = []
+
+    def _fake_build(src, dst, **kw):
+        called.append(Path(src))
+        return recompiled, "sam-text"
+
+    monkeypatch.setattr(worker, "build_native_htslib_binary", _fake_build)
+    resolved = worker.ensure_sa_stream_fix()
+    assert resolved == recompiled
+    assert len(called) == 1
+
+
+def test_fetch_handoff_retries_transient_errors(tmp_path: Path, monkeypatch):
+    import hashlib
+    import sys
+
+    from magnetar.handoff import fetch_handoff
+
+    payload = b"hello handoff"
+    digest = "sha256:" + hashlib.sha256(payload).hexdigest()
+    attempts = {"n": 0}
+
+    class _FakeResult:
+        verified_digest = digest
+
+    class _FakeRef:
+        def materialize(self, path: Path, verify_digest=True):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise ConnectionError("transient DNS blip")
+            path.write_bytes(payload)
+            return _FakeResult()
+
+    fake_storage = SimpleNamespace(ref=lambda *a, **kw: _FakeRef())
+    monkeypatch.setitem(sys.modules, "runplz.storage", fake_storage)
+    monkeypatch.setattr("time.sleep", lambda _s: None)
+
+    out = fetch_handoff(
+        {"a.bin": {"uri": "gs://b/a.bin", "sha256": digest, "size": len(payload), "version": "1"}},
+        tmp_path,
+    )
+    assert attempts["n"] == 3
+    assert Path(out["a.bin"]).read_bytes() == payload
+
