@@ -309,6 +309,7 @@ if [[ "$PULL_PARABRICKS" == "1" ]]; then
   (
     if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
       bash "$HERE/gpu.sh" "$PARABRICKS_REF"
+      sudo docker run --rm --gpus all "$PARABRICKS_REF" pbrun minimap2 --help >/dev/null
     else
       if ! command -v docker >/dev/null 2>&1; then
         sudo apt-get install --no-install-recommends -y -q docker.io
@@ -325,8 +326,8 @@ if [[ "$PULL_PARABRICKS" == "1" ]]; then
       sudo nvidia-ctk runtime configure --runtime=docker
       sudo systemctl restart docker
       sudo docker pull "$PARABRICKS_REF"
+      sudo docker image inspect "$PARABRICKS_REF" >/dev/null
     fi
-    sudo docker run --rm "$PARABRICKS_REF" pbrun minimap2 --help >/dev/null
   ) >/tmp/prebake-job-parabricks.log 2>&1 &
   PID_PARABRICKS=$!
 fi
