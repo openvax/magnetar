@@ -401,7 +401,7 @@ def fast_stage_profile(
             min_memory_gb=96 if is_ultra else 64,
             desired_memory_gb=192 if is_ultra else 96,
             min_gpus=1,
-            desired_gpus=2,
+            desired_gpus=1,
             min_gpu_memory_gb=16,
             desired_gpu_memory_gb=24,
             min_tensor_core_gen=3 if (is_ultra and pinned_gpu != "T4") else 2,
@@ -1287,6 +1287,29 @@ def handoffs(stages, spec, args):
             "attempt_id": uuid.uuid4().hex,
             "consumer": phase_consumer,
         }
+    # Publish verified small-variant shard checkpoints after HiPhase+DeepSomatic while Severus/CN continues (#158).
+    if (
+        spec.runtime.backend == "gcp"
+        and spec.runtime.max_workers > 1
+        and "rank_unified" in stages
+        and not stages["rank_unified"].get("retries")
+    ):
+        for role, st in stages.items():
+            if not is_call_phase_shard(role) or st.get("retries") or st.get("scatter_by"):
+                continue
+            sid = st.get("params", {}).get("shard_id")
+            if not sid:
+                continue
+            sv_files = list(worker.shard_small_variant_files(sid))
+            if role in plans and set(sv_files).issubset(set(plans[role].get("files", {}).get("rank_unified", {}).get("None", ()))):
+                plans[role]["checkpoint"] = {
+                    "prefix": checkpoint_prefix(spec.runtime.handoff_root, role),
+                    "run_id": spec.metadata["run_id"],
+                    "attempt_id": uuid.uuid4().hex,
+                    "consumer": "rank_unified",
+                    "shard_id": sid,
+                    "files": sv_files,
+                }
     return plans
 
 
@@ -1658,6 +1681,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         worker_env["RUNPLZ_GCS_COMPOSITE_PARTS"] = str(composite_parts)
     if role == "phase" and links.get(role, {}).get("checkpoint"):
         config["phase_checkpoint"] = links[role]["checkpoint"]
+    if is_cp_shard and links.get(role, {}).get("checkpoint"):
+        config["shard_checkpoint"] = links[role]["checkpoint"]
     caller = None
     if not local and pkey in ("germline", "somatic", "somatic_shard", "call_phase_shard"):
         if pkey == "call_phase_shard":
@@ -1851,6 +1876,7 @@ class Delivery(ReceiptHandoff):
         self.local = local
         self.metrics = {}
         self.early_phase = {}
+        self.early_shards = {}
 
     def inputs(self, key, shard):
         selected = super().inputs(key, shard)
@@ -1868,12 +1894,20 @@ class Delivery(ReceiptHandoff):
         return selected
 
     def try_early_handoff(self, parent, child):
-        if parent != "phase" or child not in ("evidence", "rank_unified"):
-            return False
         checkpoint = self.plans.get(parent, {}).get("checkpoint")
         if not checkpoint or checkpoint.get("consumer", "evidence") != child:
             return False
-        dest = worker.phase_destination(checkpoint["prefix"])
+        if parent == "phase" and child in ("evidence", "rank_unified"):
+            expected_files = tuple(worker.PHASE_INPUTS)
+            dest = worker.phase_destination(checkpoint["prefix"])
+        elif is_call_phase_shard(parent) and child == "rank_unified":
+            sid = checkpoint.get("shard_id")
+            if not sid:
+                return False
+            expected_files = tuple(checkpoint.get("files") or worker.shard_small_variant_files(sid))
+            dest = worker.shard_checkpoint_destination(checkpoint["prefix"], sid)
+        else:
+            return False
         root = dest.attempt_root(checkpoint["run_id"], checkpoint["attempt_id"])
         marker = root.join(publication.MANIFEST_FILENAME, kind="file")
         manifest = read_phase_manifest(marker)
@@ -1887,12 +1921,12 @@ class Delivery(ReceiptHandoff):
             or manifest.get("complete") is not True
             or manifest.get("compute_status") != "succeeded"
         ):
-            raise ValueError("Invalid phased VCF checkpoint")
+            raise ValueError(f"Invalid {parent} early checkpoint manifest")
         files = {}
         for item in manifest["files"]:
             name = item["path"]
             if (
-                name not in worker.PHASE_INPUTS
+                name not in expected_files
                 or name in files
                 or item["uri"] != root.join(name, kind="file").uri
                 or item.get("profile") is not None
@@ -1901,14 +1935,22 @@ class Delivery(ReceiptHandoff):
                 or not re.fullmatch(r"sha256:[0-9a-f]{64}", item["sha256"])
                 or item["size"] <= 0
             ):
-                raise ValueError("Invalid phased VCF checkpoint file")
+                raise ValueError(f"Invalid {parent} early checkpoint file: {name!r}")
             files[name] = item
-        needed = self.plans[parent]["files"][child]["None"]
-        if set(files) != set(needed) or set(files) != set(worker.PHASE_INPUTS):
-            raise ValueError("Incomplete phased VCF checkpoint")
-        (self.root / "phase-early.json").write_text(json.dumps(manifest, indent=2))
-        self.early_phase = files
-        self.artifacts.update(files)
+        if set(files) != set(expected_files):
+            raise ValueError(f"Incomplete {parent} early checkpoint")
+        if parent == "phase":
+            needed = self.plans[parent]["files"][child]["None"]
+            if set(files) != set(needed):
+                raise ValueError("Incomplete phased VCF checkpoint")
+            (self.root / "phase-early.json").write_text(json.dumps(manifest, indent=2))
+            self.early_phase = files
+            self.artifacts.update(files)
+            return True
+        # Shard small-variant checkpoint (#158): record verified early files while keeping full-shard
+        # completion mandatory before final rank_unified release (so SV/CN/late failures remain gated).
+        (self.root / f"{parent}-early.json").write_text(json.dumps(manifest, indent=2))
+        self.early_shards[parent] = files
         return True
 
     def commit(self, key, shard, future):
@@ -1922,6 +1964,12 @@ class Delivery(ReceiptHandoff):
             for field in ("size", "sha256")
         ):
             raise ValueError("Final phased callset differs from the ranking checkpoint")
+        if key in self.early_shards and any(
+            self.artifacts[name][field] != item[field]
+            for name, item in self.early_shards[key].items()
+            for field in ("size", "sha256")
+        ):
+            raise ValueError(f"Final {key} small-variant outputs differ from the early checkpoint")
         receipt = publication.read_publication_receipt(
             Path(future.outputs_dir) / publication.PUBLICATION_RECEIPT_RELPATH
         )
@@ -1963,14 +2011,39 @@ class Delivery(ReceiptHandoff):
         print("VERIFIED", key, self.metrics[key], flush=True)
 
 
-def build_colo829_prewarm_controller(pool, stages, functions, *, record=None) -> PrewarmController | None:
-    """Create a ``PrewarmController`` wired to Wave 1 -> Wave 2/3 publication transitions when supported."""
-    if pool is None or not callable(getattr(pool, "warm", None)):
-        return None
+def build_colo829_prewarm_controller(
+    pool,
+    stages,
+    functions,
+    *,
+    record=None,
+    unsupported: dict[str, str] | None = None,
+) -> PrewarmController | None:
+    """Create a ``PrewarmController`` wired to live per-app ``worker_pool`` scopes and final-parent gates (#159)."""
     triggers = build_prewarm_triggers(stages, functions)
     if not triggers:
         return None
-    return PrewarmController(pool, triggers, record=record)
+    has_app_pools = any(
+        getattr(getattr(fn, "app", None), "worker_pool", None) is not None
+        for targets in triggers.values()
+        for _, fn in targets
+    )
+    if pool is None and not has_app_pools and not unsupported:
+        return None
+    if pool is not None and not callable(getattr(pool, "warm", None)) and not has_app_pools and not unsupported:
+        return None
+    req_parents = {
+        str(sid): tuple(str(p) for p in (st.get("depends_on") or ()))
+        for sid, st in stages.items()
+        if st.get("depends_on")
+    }
+    return PrewarmController(
+        pool,
+        triggers,
+        record=record,
+        required_parents=req_parents,
+        unsupported=unsupported,
+    )
 
 
 def main():
@@ -2219,11 +2292,18 @@ def main():
     record.write_text(json.dumps(progress))
     start = time.monotonic()
     on_publication = None
+    prewarm = None
+    prewarm_stack = None
     if not local and args.pipeline_profile in ("fast", "ultra"):
-        first_fn = next(iter(functions.values()), None)
-        first_callable = first_fn.remaining[0][0] if isinstance(first_fn, PlacementPool) and first_fn.remaining else first_fn
-        pool_obj = getattr(getattr(first_callable, "app", None), "pool", None)
-        prewarm = build_colo829_prewarm_controller(pool_obj, stages, functions)
+        from magnetar.placement import open_prewarm_scopes
+
+        prewarm_stack, prewarm_statuses = open_prewarm_scopes(functions, lifetime_seconds=3600, idle_seconds=300)
+        unsupported_map = {
+            sid: msg.removeprefix("unsupported: ")
+            for sid, msg in prewarm_statuses.items()
+            if msg.startswith("unsupported:")
+        }
+        prewarm = build_colo829_prewarm_controller(None, stages, functions, unsupported=unsupported_map)
         if prewarm is not None:
             on_publication = prewarm.on_publication
     try:
@@ -2239,6 +2319,12 @@ def main():
         progress["state"] = "failed"
         raise
     finally:
+        if prewarm_stack is not None:
+            prewarm_stack.close()
+        if prewarm is not None:
+            prewarm_summary = prewarm.summary()
+            (root / "prewarm-summary.json").write_text(json.dumps(prewarm_summary, indent=2) + "\n")
+            progress["prewarm"] = prewarm_summary
         progress.update(ended_at=datetime.now(UTC).isoformat(), elapsed_seconds=round(time.monotonic() - start, 3))
         record.write_text(json.dumps(progress, indent=2))
         print(progress, flush=True)

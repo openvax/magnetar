@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from typing import Any
 
 _GCE_CLOUD_QUOTAS_V2_ONLY_METRICS: tuple[str, ...] = (
@@ -755,17 +755,56 @@ def expand_accelerator_plans(
 
 
 class PrewarmController:
-    """Trigger bounded runplz 5.20+ ``pool.warm(fn)`` calls when upstream stages begin uploading.
+    """Trigger bounded runplz 5.20+ ``pool.warm(fn)`` calls near downstream readiness (#159).
 
-    Each downstream target is warmed at most once so Wave 2 GPU VM provisioning
-    overlaps with Wave 1 upload tails without exceeding pool concurrency caps.
+    Supports both a single shared pool and per-function ``fn.app.worker_pool`` scopes
+    created via ``App.reuse_workers(...)``. For multi-parent stages (e.g., ``rank_unified``
+    depending on 6 DNA shards + RNA), waits until all parents have entered publication
+    rather than firing on the first parent (which would warm rank ~40 minutes early).
+    Records ``attempted``, ``skipped``, ``reused``, ``unsupported``, and ``idle_seconds``.
     """
 
-    def __init__(self, pool, triggers, *, record=None):
+    def __init__(
+        self,
+        pool,
+        triggers,
+        *,
+        record=None,
+        required_parents: dict[str, tuple[str, ...]] | None = None,
+        resolve_pool=None,
+        budget_guard=None,
+        unsupported: dict[str, str] | None = None,
+    ):
         self.pool = pool
         self.triggers = {k: tuple(v) for k, v in triggers.items()}
         self.record = record
+        self.required_parents: dict[str, frozenset[str]] = {
+            str(target): frozenset(str(p) for p in parents)
+            for target, parents in (required_parents or {}).items()
+            if parents
+        }
+        self.resolve_pool = resolve_pool
+        self.budget_guard = budget_guard
         self.warmed: dict[str, object] = {}
+        self.seen_parents: dict[str, set[str]] = {}
+        self.attempted: list[dict[str, Any]] = []
+        self.skipped: list[dict[str, Any]] = []
+        self.reused: list[dict[str, Any]] = []
+        self.unsupported: dict[str, str] = dict(unsupported or {})
+        self.warm_started_at: dict[str, float] = {}
+        self.idle_seconds: dict[str, float] = {}
+        self._lock = threading.Lock()
+
+    def _pool_for(self, fn):
+        if self.resolve_pool is not None:
+            resolved = self.resolve_pool(fn)
+            if resolved is not None:
+                return resolved
+        app = getattr(fn, "app", None)
+        app_pool = getattr(app, "worker_pool", None)
+        if app_pool is not None:
+            return app_pool
+        return self.pool
 
     def on_publication(self, upstream_stage: str, shard=None, fields=None):
         """Callback suitable for ``PlacementTrace(..., on_publication=ctrl.on_publication)``."""
@@ -774,19 +813,135 @@ class PrewarmController:
             return []
         started = []
         for target_stage, fn in targets:
-            if target_stage in self.warmed:
-                continue
-            try:
-                future = self.pool.warm(fn)
-            except ValueError as exc:
+            with self._lock:
+                if target_stage in self.warmed:
+                    continue
+                req = self.required_parents.get(target_stage)
+                if req and len(req) > 1:
+                    seen = self.seen_parents.setdefault(target_stage, set())
+                    seen.add(upstream_stage)
+                    remaining = req - seen
+                    if remaining:
+                        self.skipped.append(
+                            {
+                                "stage": target_stage,
+                                "upstream": upstream_stage,
+                                "reason": f"waiting for remaining parents: {sorted(remaining)}",
+                            }
+                        )
+                        continue
+                if target_stage in self.unsupported:
+                    reason = self.unsupported[target_stage]
+                    self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": reason})
+                    if self.record:
+                        self.record(target_stage, "prewarm unsupported", reason)
+                    continue
+                if self.budget_guard is not None:
+                    allowed, why = self.budget_guard(target_stage, fn)
+                    if not allowed:
+                        self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": why})
+                        if self.record:
+                            self.record(target_stage, "prewarm skipped", why)
+                        continue
+                pool = self._pool_for(fn)
+                if pool is None or not callable(getattr(pool, "warm", None)):
+                    reason = "no active runplz worker_pool on target app"
+                    self.unsupported[target_stage] = reason
+                    self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": reason})
+                    if self.record:
+                        self.record(target_stage, "prewarm unsupported", reason)
+                    continue
+                try:
+                    future = pool.warm(fn)
+                except (ValueError, RuntimeError) as exc:
+                    self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": str(exc)})
+                    if self.record:
+                        self.record(target_stage, "prewarm skipped", str(exc))
+                    continue
+                now = time.monotonic()
+                self.warmed[target_stage] = future
+                self.warm_started_at[target_stage] = now
+                self.attempted.append({"stage": target_stage, "upstream": upstream_stage, "at": time.time()})
+                started.append((target_stage, future))
                 if self.record:
-                    self.record(target_stage, "prewarm skipped", str(exc))
-                continue
-            self.warmed[target_stage] = future
-            started.append((target_stage, future))
-            if self.record:
-                self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
+                    self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
         return started
+
+    def record_reuse(self, target_stage: str) -> float | None:
+        """Record that ``target_stage`` leased its warmed worker and return elapsed idle seconds."""
+        with self._lock:
+            t0 = self.warm_started_at.get(target_stage)
+            if t0 is None:
+                return None
+            idle = round(max(0.0, time.monotonic() - t0), 3)
+            self.idle_seconds[target_stage] = idle
+            self.reused.append({"stage": target_stage, "idle_seconds": idle, "at": time.time()})
+            return idle
+
+    def summary(self) -> dict[str, Any]:
+        """Return structured prewarming telemetry for run audit and benchmarking (#159)."""
+        with self._lock:
+            now = time.monotonic()
+            idle_map = dict(self.idle_seconds)
+            for stage, t0 in self.warm_started_at.items():
+                if stage not in idle_map:
+                    idle_map[stage] = round(max(0.0, now - t0), 3)
+            return {
+                "attempted_count": len(self.attempted),
+                "skipped_count": len(self.skipped),
+                "reused_count": len(self.reused),
+                "unsupported_count": len(self.unsupported),
+                "attempted": list(self.attempted),
+                "skipped": list(self.skipped),
+                "reused": list(self.reused),
+                "unsupported": dict(self.unsupported),
+                "idle_seconds": idle_map,
+                "total_idle_seconds": round(sum(idle_map.values()), 3),
+            }
+
+
+def open_prewarm_scopes(
+    functions: dict[str, object],
+    *,
+    lifetime_seconds: int = 3600,
+    idle_seconds: int = 300,
+    max_concurrency: int = 1,
+) -> tuple[ExitStack, dict[str, str]]:
+    """Open live ``runplz`` ``App.reuse_workers(...)`` scopes for eligible target stages (#159).
+
+    Returns ``(stack, status_by_stage)``. Callers must close ``stack`` (e.g. via ``with stack:``)
+    so unused warmed workers are always expired cleanly when the run ends. Any stage whose backend
+    or config does not support worker reuse is recorded explicitly as ``"unsupported: <reason>"``.
+    """
+    stack = ExitStack()
+    status_by_stage: dict[str, str] = {}
+    entered_apps: set[int] = set()
+    for stage_id, fn_or_pool in functions.items():
+        target = (
+            fn_or_pool.remaining[0][0]
+            if isinstance(fn_or_pool, PlacementPool) and fn_or_pool.remaining
+            else fn_or_pool
+        )
+        app = getattr(target, "app", None)
+        reuse_fn = getattr(app, "reuse_workers", None) if app is not None else None
+        if app is None or not callable(reuse_fn):
+            status_by_stage[stage_id] = "unsupported: target function has no runplz App.reuse_workers"
+            continue
+        if id(app) in entered_apps:
+            status_by_stage[stage_id] = "active"
+            continue
+        try:
+            ctx = reuse_fn(
+                lifetime_seconds=int(lifetime_seconds),
+                idle_seconds=int(idle_seconds),
+                max_concurrency=int(max_concurrency),
+            )
+            stack.enter_context(ctx)
+            entered_apps.add(id(app))
+            status_by_stage[stage_id] = "active"
+        except (ValueError, RuntimeError, TypeError) as exc:
+            status_by_stage[stage_id] = f"unsupported: {exc}"
+    return stack, status_by_stage
 
 
 def build_prewarm_triggers(stages, functions) -> dict[str, tuple[tuple[str, object], ...]]:
@@ -794,8 +949,8 @@ def build_prewarm_triggers(stages, functions) -> dict[str, tuple[tuple[str, obje
 
     For each stage that depends on one or more parent stages, resolves the primary callable
     target (either the direct ``runplz`` function or ``pool.remaining[0][0]`` for a
-    :class:`PlacementPool`) and registers it against each parent so Wave 2 GPU VMs warm as
-    soon as Wave 1 begins uploading handoff artifacts.
+    :class:`PlacementPool`) and registers it against each parent so Wave 2/3 VMs can be
+    warmed once the final parent enters publication.
     """
     triggers: dict[str, list[tuple[str, object]]] = {}
     for stage_id, stage in stages.items():

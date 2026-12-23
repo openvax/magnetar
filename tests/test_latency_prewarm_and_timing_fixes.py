@@ -1,0 +1,649 @@
+"""Regression tests for Batch 6 performance, prewarming, streaming, and timing fixes (#158-#165, #175, #178)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from examples.colo829 import benchmark, worker
+from magnetar.handoff import combine_handoff_metrics
+from magnetar.placement import open_prewarm_scopes
+from magnetar.read_router import compute_global_alignment_stats, save_global_stats
+from magnetar.rna_subset import (
+    RnaSubsetPolicy,
+    build_antigen_locus_rna_subset,
+    extract_rna_exceptional_reads,
+    is_coordinate_sorted_alignment,
+)
+
+# ---------------------------------------------------------------------------
+# #158: Early small-variant shard checkpoints + retry/mismatch gating
+# ---------------------------------------------------------------------------
+
+
+def test_shard_small_variant_checkpoint_publish_verify_and_retry_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from runplz import storage
+    from runplz.storage import publication
+
+    sid = "shard_00"
+    stage_name = "call_phase_shard_00"
+    out_dir = tmp_path / "worker_out"
+    out_dir.mkdir()
+    for fname in worker.shard_small_variant_files(sid):
+        (out_dir / fname).write_bytes(f"payload-{fname}\n".encode())
+
+    prefix = str(tmp_path / "scratch_cp")
+    checkpoint = {
+        "prefix": prefix,
+        "run_id": "run-158",
+        "attempt_id": "attempt-aaa",
+        "consumer": "rank_unified",
+        "shard_id": sid,
+        "files": list(worker.shard_small_variant_files(sid)),
+    }
+    receipt = worker.publish_shard_small_variants(out_dir, sid, checkpoint)
+    assert receipt["delivery_ok"] is True
+    assert (out_dir / f"shard-checkpoint-{sid}.json").is_file()
+
+    # Delivery accepts the exact attempt_id checkpoint and records verified early files.
+    run_root = tmp_path / "driver_root"
+    run_root.mkdir()
+    plans = {
+        stage_name: {
+            "prefix": str(tmp_path / "final_stage"),
+            "checkpoint": checkpoint,
+            "files": {"rank_unified": {"None": list(worker.shard_small_variant_files(sid))}},
+        }
+    }
+    stages = {
+        stage_name: {"stage_id": stage_name, "outputs": {f: f for f in worker.shard_small_variant_files(sid)}},
+        "rank_unified": {"stage_id": "rank_unified", "depends_on": [stage_name], "outputs": {}},
+    }
+    delivery = benchmark.Delivery(run_root, plans, stages, local=True)
+    assert delivery.try_early_handoff(stage_name, "rank_unified") is True
+    assert set(delivery.early_shards[stage_name]) == set(worker.shard_small_variant_files(sid))
+    assert (run_root / f"{stage_name}-early.json").is_file()
+
+    # Retry invalidation: a stale attempt_id marker MUST NOT satisfy a new attempt!
+    plans_retry = {
+        stage_name: {
+            "prefix": str(tmp_path / "final_stage"),
+            "checkpoint": {**checkpoint, "attempt_id": "attempt-bbb"},
+            "files": {"rank_unified": {"None": list(worker.shard_small_variant_files(sid))}},
+        }
+    }
+    delivery_retry = benchmark.Delivery(run_root, plans_retry, stages, local=True)
+    assert delivery_retry.try_early_handoff(stage_name, "rank_unified") is False
+
+    # Tampering with checkpoint manifest attempt_id raises loudly.
+    dest = worker.shard_checkpoint_destination(prefix, sid)
+    marker = dest.attempt_root("run-158", "attempt-aaa").join(publication.MANIFEST_FILENAME, kind="file")
+    with marker.open() as fh:
+        bad_manifest = json.load(fh)
+    bad_manifest["attempt_id"] = "tampered"
+    tampered_path = tmp_path / "tampered_manifest.json"
+    tampered_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    storage.ref(marker.uri, kind="file").put(tampered_path, overwrite=True)
+    with pytest.raises(ValueError, match="Invalid call_phase_shard_00 early checkpoint manifest"):
+        delivery.try_early_handoff(stage_name, "rank_unified")
+
+
+# ---------------------------------------------------------------------------
+# #159: Live runplz App.reuse_workers / worker_pool prewarming + final-parent gate
+# ---------------------------------------------------------------------------
+
+
+def test_prewarm_controller_uses_live_app_worker_pool_and_waits_for_final_parent():
+    warmed_calls: list[str] = []
+
+    class _FakePool:
+        def __init__(self, label: str):
+            self.label = label
+            self.expired = False
+
+        def warm(self, fn):
+            warmed_calls.append(f"{self.label}:{fn.name}")
+            return f"future-{fn.name}"
+
+    class _FakeApp:
+        def __init__(self, label: str, *, supported: bool = True):
+            self.label = label
+            self.supported = supported
+            self.worker_pool = None
+            self.closed_scopes = 0
+
+        def reuse_workers(self, **limits):
+            app = self
+
+            class _Scope:
+                def __enter__(self):
+                    if not app.supported:
+                        raise ValueError("Worker reuse requires attached GCE Docker or a NativeEnvironment")
+                    app.worker_pool = _FakePool(app.label)
+                    return app.worker_pool
+
+                def __exit__(self, *exc):
+                    app.worker_pool = None
+                    app.closed_scopes += 1
+
+            return _Scope()
+
+    shard_app = _FakeApp("shard")
+    rank_app = _FakeApp("rank")
+    unsupported_app = _FakeApp("plain", supported=False)
+
+    fn_shard = SimpleNamespace(name="shard_00", app=shard_app)
+    fn_rank = SimpleNamespace(name="rank_unified", app=rank_app)
+    fn_other = SimpleNamespace(name="other", app=unsupported_app)
+
+    stages = {
+        "normal": {"depends_on": []},
+        "tumor": {"depends_on": []},
+        "rna": {"depends_on": []},
+        "call_phase_shard_00": {"depends_on": ["normal", "tumor"]},
+        "rank_unified": {"depends_on": ["call_phase_shard_00", "rna"]},
+        "other": {"depends_on": ["rna"]},
+    }
+    functions = {
+        "call_phase_shard_00": fn_shard,
+        "rank_unified": fn_rank,
+        "other": fn_other,
+    }
+
+    stack, statuses = open_prewarm_scopes(functions, lifetime_seconds=3600, idle_seconds=300)
+    with stack:
+        assert statuses["call_phase_shard_00"] == "active"
+        assert statuses["rank_unified"] == "active"
+        assert statuses["other"].startswith("unsupported:")
+
+        unsupported = {
+            k: v.removeprefix("unsupported: ") for k, v in statuses.items() if v.startswith("unsupported:")
+        }
+        ctrl = benchmark.build_colo829_prewarm_controller(None, stages, functions, unsupported=unsupported)
+        assert ctrl is not None
+
+        # When RNA finishes FIRST (40 min early!), rank_unified MUST NOT warm yet!
+        assert ctrl.on_publication("rna") == []
+        assert "rank:rank_unified" not in warmed_calls
+        assert "other" in ctrl.unsupported
+
+        # When normal publishes (1 of 2 parents for shard_00), shard_00 waits for tumor.
+        assert ctrl.on_publication("normal") == []
+        # When tumor begins publishing (final parent of shard_00), shard_00 warms via shard_app.worker_pool!
+        started_shard = ctrl.on_publication("tumor")
+        assert [s for s, _ in started_shard] == ["call_phase_shard_00"]
+        assert warmed_calls == ["shard:shard_00"]
+
+        # When call_phase_shard_00 begins publishing (final parent of rank_unified), rank_unified warms!
+        started_rank = ctrl.on_publication("call_phase_shard_00")
+        assert [s for s, _ in started_rank] == ["rank_unified"]
+        assert warmed_calls == ["shard:shard_00", "rank:rank_unified"]
+
+        ctrl.record_reuse("rank_unified")
+        summary = ctrl.summary()
+        assert summary["attempted_count"] == 2
+        assert summary["reused_count"] == 1
+        assert summary["unsupported_count"] == 1
+        assert "rank_unified" in summary["idle_seconds"]
+
+    # Scopes closed cleanly -> worker pools released on exit.
+    assert shard_app.worker_pool is None and shard_app.closed_scopes == 1
+    assert rank_app.worker_pool is None and rank_app.closed_scopes == 1
+
+
+# ---------------------------------------------------------------------------
+# #160: Streaming chunked GPU alignment (one-ahead queue, <=2 chunks, bidirectional errors)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
+def test_streaming_align_gpu_chunked_overlaps_bounds_disk_and_propagates_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    work = tmp_path / "gpu_stream"
+    out_dir = tmp_path / "gpu_out"
+    work.mkdir()
+    out_dir.mkdir()
+    monkeypatch.chdir(work)
+
+    # Create a 12-read BAM -> 4 chunks of 3 reads each (including modification tags).
+    sam = ["@HD\tVN:1.6\tSO:coordinate", "@SQ\tSN:chr1\tLN:10000"]
+    for i in range(12):
+        sam.append(f"r_{i:02d}\t0\tchr1\t{100 + i * 20}\t60\t10=\t*\t0\t0\tACGTACGTAC\tIIIIIIIIII\tMM:Z:C+m,0;\tML:B:C,200")
+    subprocess.run(["samtools", "view", "-bo", "input.bam", "-"], input=("\n".join(sam) + "\n").encode(), check=True)
+
+    seen_chunks: list[tuple[int, int]] = []
+    max_live_fq = 0
+
+    def _fake_consume(idx: int, fq_path: Path) -> Path:
+        nonlocal max_live_fq
+        live_now = len(list(work.glob("gpu_chunk_*.fq")))
+        max_live_fq = max(max_live_fq, live_now)
+        fq_lines = fq_path.read_text(encoding="utf-8").splitlines()
+        assert len(fq_lines) % 4 == 0
+        assert all("MM:Z:C+m,0;" in fq_lines[j] for j in range(0, len(fq_lines), 4))
+        seen_chunks.append((idx, len(fq_lines) // 4))
+        time.sleep(0.02)
+        part_bam = work / f"tumor_gpu_part{idx:03d}.bam"
+        part_sam = ["@HD\tVN:1.6\tSO:coordinate", "@SQ\tSN:chr1\tLN:10000"]
+        for j in range(0, len(fq_lines), 4):
+            qname = fq_lines[j].split("\t")[0].lstrip("@")
+            part_sam.append(f"{qname}\t0\tchr1\t{100 + idx * 100 + j}\t60\t10=\t*\t0\t0\t{fq_lines[j+1]}\t{fq_lines[j+3]}\tMM:Z:C+m,0;\tML:B:C,200")
+        subprocess.run(
+            ["samtools", "view", "-b", "--write-index", "-o", f"{part_bam}##idx##{part_bam}.bai", "-"],
+            input=("\n".join(part_sam) + "\n").encode(),
+            check=True,
+        )
+        return part_bam
+
+    aln, idx, total = worker.align_gpu_chunked(
+        "tumor",
+        out_dir,
+        cpus=4,
+        devices=1,
+        tiny=True,
+        num_chunks=4,
+        reads_per_chunk=3,
+        chunk_consumer=_fake_consume,
+    )
+    assert total == 12
+    assert seen_chunks == [(0, 3), (1, 3), (2, 3), (3, 3)]
+    assert aln.is_file() and idx.is_file()
+    # All temporary FASTQ chunks cleaned immediately!
+    assert list(work.glob("gpu_chunk_*.fq")) == []
+    stats = json.loads((out_dir / "tumor.overlap-stats.json").read_text(encoding="utf-8"))
+    assert stats["peak_staged_chunks"] <= 2
+    assert stats["chunks_processed"] == 4
+
+    # Bidirectional error propagation: consumer crash on chunk 1 aborts producer promptly & cleans chunks!
+    subprocess.run(["samtools", "view", "-bo", "input.bam", "-"], input=("\n".join(sam) + "\n").encode(), check=True)
+
+    def _failing_consume(idx: int, fq_path: Path) -> Path:
+        if idx == 1:
+            raise RuntimeError("GPU_OOM_CHUNK_1")
+        return _fake_consume(idx, fq_path)
+
+    with pytest.raises(RuntimeError, match="GPU_OOM_CHUNK_1"):
+        worker.align_gpu_chunked(
+            "tumor",
+            out_dir,
+            cpus=4,
+            devices=1,
+            tiny=True,
+            num_chunks=4,
+            reads_per_chunk=3,
+            chunk_consumer=_failing_consume,
+        )
+    assert list(work.glob("gpu_chunk_*.fq")) == []
+
+
+# ---------------------------------------------------------------------------
+# #161: Indexed -M -L GPU splitting & residual partition accounting
+# ---------------------------------------------------------------------------
+
+
+def test_align_gpu_uses_indexed_multi_region_split_without_redundant_recount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    recorded_cmds: list[tuple] = []
+    work = tmp_path / "gpu_idx_split"
+    out_dir = tmp_path / "gpu_idx_out"
+    work.mkdir()
+    out_dir.mkdir()
+    monkeypatch.chdir(work)
+    (work / "ref.fa").write_text(">chr1\n" + "ACGT" * 250 + "\n>chr2\n" + "TGCA" * 250 + "\n", encoding="utf-8")
+
+    if shutil.which("samtools") is None:
+        pytest.skip("samtools not installed")
+    subprocess.run(["samtools", "faidx", "ref.fa"], check=True)
+    sam = (
+        "@HD\tVN:1.6\tSO:coordinate\n"
+        "@SQ\tSN:chr1\tLN:1000\n"
+        "@SQ\tSN:chr2\tLN:1000\n"
+        "@SQ\tSN:chrM\tLN:1000\n"
+        "r1\t0\tchr1\t10\t60\t20=\t*\t0\t0\t" + "ACGT" * 5 + "\t" + "I" * 20 + "\n"
+        "r2\t0\tchr2\t20\t60\t20=\t*\t0\t0\t" + "TGCA" * 5 + "\t" + "I" * 20 + "\n"
+        "r_mito\t0\tchrM\t30\t60\t20=\t*\t0\t0\t" + "ACGT" * 5 + "\t" + "I" * 20 + "\n"
+        "r_unmap\t4\t*\t0\t0\t*\t*\t0\t0\t" + "ACGT" * 5 + "\t" + "I" * 20 + "\n"
+    )
+    subprocess.run(
+        ["samtools", "view", "-b", "--write-index", "-o", "tumor.bam##idx##tumor.bam.bai", "-"],
+        input=sam.encode(),
+        check=True,
+    )
+
+    orig_run = worker.run
+
+    def _spy_run(*argv, **kw):
+        recorded_cmds.append(tuple(str(a) for a in argv))
+        return orig_run(*argv, **kw)
+
+    monkeypatch.setattr(worker, "_reset_to_fastq", lambda *a, **kw: 4)
+    monkeypatch.setattr(worker, "run_caller", lambda *a, **kw: None)
+    monkeypatch.setattr(worker, "run", _spy_run)
+    # Prevent input.bam unlink error
+    (work / "input.bam").write_bytes(b"placeholder")
+
+    shards = [("shard_00", [("chr1", 0, 1000)]), ("shard_01", [("chr2", 0, 1000)])]
+    primary = worker.align_gpu("tumor", out_dir, cpus=4, devices=1, tiny=True, emit_chr_shards=shards)
+    assert primary == 4
+    view_cmds = [c for c in recorded_cmds if c[:2] == ("samtools", "view") and "-L" in c]
+    assert len(view_cmds) == 2
+    assert all("-M" in c for c in view_cmds)
+    rec = json.loads((out_dir / "tumor.shard-counts.json").read_text(encoding="utf-8"))
+    assert rec["indexed_multi_region"] is True
+    assert rec["sharded_primary_total"] == 2
+    assert rec["excluded_noncanonical_primary"] == 1
+    assert rec["excluded_noncanonical_by_contig"] == {"chrM": 1}
+    assert rec["excluded_unmapped_primary"] == 1
+
+
+# ---------------------------------------------------------------------------
+# #162: Coordinate-order-preserving RNA subset (skips samtools sort) + exceptional stream
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
+def test_rna_subset_skips_redundant_sort_on_coordinate_bam_and_extracts_exceptional_reads(tmp_path: Path):
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">chr1\n" + "ACGT" * 500 + "\n>NC_007605\n" + "ACGT" * 200 + "\n", encoding="utf-8")
+    subprocess.run(["samtools", "faidx", str(ref)], check=True)
+
+    sam = (
+        "@HD\tVN:1.6\tSO:coordinate\n"
+        "@SQ\tSN:chr1\tLN:2000\n"
+        "@SQ\tSN:NC_007605\tLN:800\n"
+        "r_target\t0\tchr1\t100\t60\t20=\t*\t0\t0\t" + "ACGT" * 5 + "\t" + "I" * 20 + "\n"
+        "r_sa\t0\tchr1\t1500\t60\t20=\t*\t0\t0\t" + "ACGT" * 5 + "\t" + "I" * 20 + "\tSA:Z:chr1,100,+,20=,60,0;\n"
+        "r_far\t0\tchr1\t1800\t60\t20=\t*\t0\t0\t" + "ACGT" * 5 + "\t" + "I" * 20 + "\n"
+        "r_ebv\t0\tNC_007605\t50\t60\t20=\t*\t0\t0\t" + "ACGT" * 5 + "\t" + "I" * 20 + "\n"
+        "r_unmap\t4\t*\t0\t0\t*\t*\t0\t0\t" + "ACGT" * 5 + "\t" + "I" * 20 + "\n"
+    )
+    rna_bam = tmp_path / "rna.bam"
+    subprocess.run(
+        ["samtools", "view", "-b", "--write-index", "-o", f"{rna_bam}##idx##{rna_bam}.bai", "-"],
+        input=sam.encode(),
+        check=True,
+    )
+    assert is_coordinate_sorted_alignment(rna_bam) is True
+
+    # Producer-side exceptional read extraction retains unmapped + viral + SA split reads without resort.
+    exc_bam = tmp_path / "rna_exceptional.bam"
+    exc_info = extract_rna_exceptional_reads(rna_bam, exc_bam, threads=2)
+    assert exc_info["skipped_resort"] is True
+    assert exc_info["total_retained_reads"] == 3
+    exc_qnames = [ln.split("\t")[0] for ln in subprocess.check_output(["samtools", "view", str(exc_bam)], text=True).splitlines()]
+    assert exc_qnames == ["r_sa", "r_ebv", "r_unmap"]
+
+    # Full antigen-locus subset also skips redundant sort on SO:coordinate input.
+    expr_tsv = tmp_path / "expression.tsv"
+    expr_tsv.write_text("gene_id\ttpm\nENSG00001\t12.5\n", encoding="utf-8")
+    som_vcf = tmp_path / "somatic.vcf"
+    som_vcf.write_text(
+        "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\nchr1\t110\t.\tA\tG\t60\tPASS\t.\n",
+        encoding="utf-8",
+    )
+    gstats = compute_global_alignment_stats(rna_bam, sample_id="P1")
+    gstats_path = save_global_stats(gstats, tmp_path / "rna.gstats.json")
+    sub_bam = tmp_path / "rna_subset.bam"
+    res = build_antigen_locus_rna_subset(
+        rna_bam,
+        sub_bam,
+        expression_tsv=expr_tsv,
+        global_stats=gstats_path,
+        policy=RnaSubsetPolicy(somatic_pad_bp=100),
+        somatic_vcf=som_vcf,
+        threads=2,
+    )
+    assert res.skipped_resort is True
+    assert res.total_retained_reads == 4  # r_target + r_sa + r_ebv + r_unmap (r_far excluded)
+    sub_qnames = [ln.split("\t")[0] for ln in subprocess.check_output(["samtools", "view", str(sub_bam)], text=True).splitlines()]
+    assert sub_qnames == ["r_target", "r_sa", "r_ebv", "r_unmap"]
+
+
+# ---------------------------------------------------------------------------
+# #163: Reusable validated coding.bed & streamed uncompressed-BCF gather
+# ---------------------------------------------------------------------------
+
+
+def test_coding_bed_reuse_and_streamed_vcf_gather(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    baked = tmp_path / "baked"
+    baked.mkdir()
+    ref_fa = baked / "ref.fa"
+    ref_fai = baked / "ref.fa.fai"
+    gtf = baked / "genes.gtf"
+    ref_fa.write_text(">chr1\n" + "ACGT" * 250 + "\n", encoding="utf-8")
+    ref_fai.write_text("chr1\t1000\t6\t1000\t1001\n", encoding="utf-8")
+    gtf.write_text(
+        'chr1\tsrc\tCDS\t100\t200\t.\t+\t0\tgene_id "ENSG1"; transcript_id "ENST1";\n'
+        'chr1\tsrc\texon\t50\t250\t.\t+\t.\tgene_id "ENSG1"; transcript_id "ENST1";\n',
+        encoding="utf-8",
+    )
+
+    work = tmp_path / "rank_work"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    shutil.copy(ref_fa, work / "ref.fa")
+    shutil.copy(ref_fai, work / "ref.fa.fai")
+    shutil.copy(gtf, work / "genes.gtf")
+
+    # 1. Build fresh coding.bed (fast CDS-only pass) -> exact [100-1-25, 200+25] = [74, 225].
+    info1 = worker.build_coding_bed_only("genes.gtf", ref_fai="ref.fa.fai", out_bed="coding.bed")
+    assert info1["reused"] is False and info1["intervals"] == 1
+    assert (work / "coding.bed").read_text(encoding="utf-8") == "chr1\t74\t225\n"
+
+    # 2. Seed matching prebaked coding.bed + coding-bed-identity.json -> reused in O(1)!
+    shutil.copy(work / "coding.bed", baked / "coding.bed")
+    (baked / "coding-bed-identity.json").write_text(
+        json.dumps(
+            {
+                "schema": "magnetar.coding_bed.v1",
+                "ref_sha256": "sha256:" + hashlib.sha256(ref_fa.read_bytes()).hexdigest(),
+                "gtf_sha256": "sha256:" + hashlib.sha256(gtf.read_bytes()).hexdigest(),
+                "bed_sha256": "sha256:" + hashlib.sha256((baked / "coding.bed").read_bytes()).hexdigest(),
+                "pad_bp": 25,
+                "intervals": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MAGNETAR_PREBAKED_DIR", str(baked))
+    (work / "coding.bed").unlink()
+    info2 = worker.build_coding_bed_only("genes.gtf", ref_fai="ref.fa.fai", out_bed="coding.bed")
+    assert info2["reused"] is True
+    assert (work / "coding.bed").is_symlink()
+
+    # 3. Verify _gather_vcf_family invokes streamed uncompressed BCF pipe (no intermediate .vcf.gz temp files).
+    seen_scripts: list[str] = []
+    monkeypatch.setattr(worker, "script", lambda cmd, *a: seen_scripts.append(cmd))
+    monkeypatch.setattr(worker, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(worker.subprocess, "check_output", lambda *a, **kw: b"42")
+    out_dir = tmp_path / "gather_out"
+    out_dir.mkdir()
+    (out_dir / "somatic.vcf.gz").write_bytes(b"bgzf")
+    (out_dir / "somatic.vcf.gz.tbi").write_bytes(b"tbi")
+    timings: dict = {}
+    cnt = worker._gather_vcf_family(
+        "somatic", ["somatic_shard_00.vcf.gz", "somatic_shard_01.vcf.gz"], out_dir, cpus=8, pass_only=True, timing_out=timings
+    )
+    assert cnt == 42
+    assert len(seen_scripts) == 1
+    assert "bcftools concat" in seen_scripts[0] and "-Ou" in seen_scripts[0]
+    assert "| bcftools sort -Ou" in seen_scripts[0]
+    assert "| bcftools view" in seen_scripts[0] and "-f PASS -Ou" in seen_scripts[0]
+    assert "-Oz -o" in seen_scripts[0]
+    assert "somatic" in timings and timings["somatic"]["records"] == 42
+
+
+# ---------------------------------------------------------------------------
+# #164: Right-sized rank_unified 1-GPU profile
+# ---------------------------------------------------------------------------
+
+
+def test_rank_unified_profile_requests_one_gpu_with_explicit_cpu_and_ram():
+    for profile in ("fast", "ultra"):
+        prof = benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile=profile)
+        assert prof.min_gpus == 1
+        assert prof.desired_gpus == 1
+        assert prof.min_cpu >= 16 and prof.min_memory_gb >= 64
+
+
+# ---------------------------------------------------------------------------
+# #165: Durable step timings through failure & separate normal/tumor handoff metrics
+# ---------------------------------------------------------------------------
+
+
+def test_step_timing_log_persists_partial_work_and_combine_handoff_metrics_keeps_batches_separate(tmp_path: Path):
+    tlog = worker.StepTimingLog(tmp_path / "step-timings.jsonl")
+    with tlog.step("gather_small_variants", input_bytes=1024) as st:
+        st["output_bytes"] = 512
+    with pytest.raises(TimeoutError, match="forced timeout"), tlog.step("vaxrank_all_five", input_bytes=4096):
+        raise TimeoutError("forced timeout")
+
+    events = [json.loads(ln) for ln in (tmp_path / "step-timings.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(e["step"], e["phase"]) for e in events] == [
+        ("gather_small_variants", "start"),
+        ("gather_small_variants", "end"),
+        ("vaxrank_all_five", "start"),
+        ("vaxrank_all_five", "error"),
+    ]
+    assert events[1]["output_bytes"] == 512
+    assert "TimeoutError" in events[3]["error"]
+
+    # Overlapping normal + tumor transfers with unequal sizes and missing optional counter on one batch.
+    combined = combine_handoff_metrics(
+        {
+            "normal": {
+                "started_at": 100.0,
+                "at": 110.0,
+                "elapsed_s": 10.0,
+                "files": 2,
+                "verified_bytes": 1000,
+                "bytes_transferred": 1000,
+                "retries": 1,
+            },
+            "tumor": {
+                "started_at": 104.0,
+                "at": 120.0,
+                "elapsed_s": 16.0,
+                "files": 2,
+                "verified_bytes": 3000,
+                # Intentionally omit bytes_transferred to verify missing counter isn't fabricated!
+                "retries": 2,
+            },
+        }
+    )
+    assert combined["files"] == 4
+    assert combined["verified_bytes"] == 4000
+    assert combined["wall_elapsed_s"] == pytest.approx(20.0)
+    assert combined["cumulative_elapsed_s"] == pytest.approx(26.0)
+    assert combined["retries"] == 3
+    assert "bytes_transferred" not in combined
+    assert combined["batches"]["normal"]["verified_bytes"] == 1000
+    assert combined["batches"]["tumor"]["verified_bytes"] == 3000
+
+
+# ---------------------------------------------------------------------------
+# #175: Unified host RAM + tmpfs admission budget
+# ---------------------------------------------------------------------------
+
+
+def test_ramdisk_budget_enforces_unified_ram_and_scratch_admission(tmp_path: Path):
+    # 1. Normal 896 GiB RNA host with 820 GiB MemAvailable -> mounts bounded tmpfs within 85% unified budget!
+    ok_896 = worker.evaluate_ramdisk_budget(896, role="rna", available_ram_gib=820.0, fallback_free_gib=900.0)
+    assert ok_896["use_ramdisk"] is True
+    assert 180 <= ok_896["tmpfs_gib"] <= 280
+    assert ok_896["tmpfs_gib"] + ok_896["process_ram_budget_gib"] <= int(820.0 * 0.85)
+
+    # 2. Constrained 448 GiB fallback host with only 320 GiB MemAvailable -> falls back to disk BEFORE starting!
+    constrained = worker.evaluate_ramdisk_budget(448, role="rna", available_ram_gib=320.0, fallback_free_gib=850.0)
+    assert constrained["use_ramdisk"] is False
+    assert constrained["tmpfs_gib"] == 0
+    assert constrained["scratch_budget_gib"] == 850
+
+    # 3. Existing mount with insufficient free space -> falls back to disk!
+    small_mount = worker.evaluate_ramdisk_budget(896, role="rna", available_ram_gib=820.0, mount_free_gib=60.0, fallback_free_gib=700.0)
+    assert small_mount["use_ramdisk"] is False
+
+    # 4. Ineligible non-RNA role -> always disk.
+    dna_host = worker.evaluate_ramdisk_budget(896, role="tumor", available_ram_gib=820.0, fallback_free_gib=900.0)
+    assert dna_host["use_ramdisk"] is False
+
+    # 5. Live /proc/meminfo parser reads MemAvailable cleanly.
+    fake_meminfo = tmp_path / "meminfo"
+    fake_meminfo.write_text("MemTotal:       939524096 kB\nMemAvailable:   859832320 kB\n", encoding="utf-8")
+    assert worker.read_meminfo_available_gib(fake_meminfo) == pytest.approx(820.0, abs=0.1)
+
+
+# ---------------------------------------------------------------------------
+# #178: Window-filtered phased.vcf.gz and no --output-LOH for #102 cross-shard Severus
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
+def test_translocation_severus_window_filters_phased_vcf_and_omits_output_loh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    work = tmp_path / "tx_work"
+    out_dir = tmp_path / "tx_out"
+    work.mkdir()
+    out_dir.mkdir()
+    monkeypatch.chdir(work)
+
+    sam = (
+        "@HD\tVN:1.6\tSO:coordinate\n"
+        "@SQ\tSN:chr1\tLN:500000\n"
+        "@SQ\tSN:chr2\tLN:500000\n"
+        "bnd1\t0\tchr1\t100000\t60\t50=\t*\t0\t0\t" + "A" * 50 + "\t" + "I" * 50 + "\n"
+        "bnd1\t2048\tchr2\t250000\t60\t50=\t*\t0\t0\t" + "C" * 50 + "\t" + "I" * 50 + "\n"
+    )
+    sidecar = work / "tumor_transloc.bam"
+    subprocess.run(["samtools", "view", "-bo", str(sidecar), "-"], input=sam.encode(), check=True)
+    win_bed = work / "windows.bed"
+    n_win = worker.build_sidecar_phasing_windows_bed(sidecar, win_bed, pad_bp=10_000, threads=2)
+    assert n_win == 2
+    lines = win_bed.read_text(encoding="utf-8").splitlines()
+    assert lines == ["chr1\t89999\t110049", "chr2\t239999\t260049"]
+
+    # Verify gather_ultra_sv_and_translocations subsets phased.vcf.gz and calls severus WITHOUT --output-LOH!
+    (work / "sv_shard_00.vcf.gz").write_bytes(b"sv0")
+    (work / "tumor_transloc_shard_00.bam").write_bytes(b"t0")
+    (work / "normal_transloc_shard_00.bam").write_bytes(b"n0")
+    (out_dir / "phased.vcf.gz").write_bytes(b"phased")
+
+    import magnetar.translocation_recovery as tr
+
+    monkeypatch.setattr(tr, "merge_translocation_sidecar_bams", lambda bams, dst, threads=4: (sidecar, 2))
+    monkeypatch.setattr(
+        tr,
+        "merge_sharded_and_translocation_sv_vcfs",
+        lambda *a, **kw: {"total_merged_records": 5, "translocation_records": 1},
+    )
+    called_cmds: list[tuple[str, ...]] = []
+
+    def _fake_run(*argv, **kw):
+        called_cmds.append(tuple(str(x) for x in argv))
+
+    monkeypatch.setattr(worker, "run", _fake_run)
+    sv_cnt, _ = worker.gather_ultra_sv_and_translocations(
+        out_dir, cpus=8, recover_translocations=True, shard_chrom_map={"chr1": "shard_00"}
+    )
+    assert sv_cnt == 5
+    bcftools_cmds = [c for c in called_cmds if c[0] == "bcftools" and "-R" in c]
+    assert len(bcftools_cmds) == 1
+    assert "transloc_phasing_windows.bed" in bcftools_cmds[0]
+    severus_cmds = [c for c in called_cmds if c[0] == "severus"]
+    assert len(severus_cmds) == 1
+    assert "--output-LOH" not in severus_cmds[0]
+    assert "transloc_phased.vcf.gz" in severus_cmds[0]
+    meta = json.loads((out_dir / "translocation-recovery.json").read_text(encoding="utf-8"))
+    assert meta["phasing_windows"] == 2
