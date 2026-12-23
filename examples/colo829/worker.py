@@ -141,7 +141,13 @@ def annotation():
             if kind == "exon":
                 exons[(chrom, strand, transcript)].append((int(start) - 1, int(end)))
             else:
-                genes[transcript] = attrs["gene_id"].split(".")[0], attrs.get("gene_name", "")
+                from magnetar.assemble import normalize_ensembl_id
+
+                gid_norm = normalize_ensembl_id(attrs["gene_id"])
+                gsym = attrs.get("gene_name", "")
+                genes[transcript] = (gid_norm, gsym)
+                tx_norm = normalize_ensembl_id(transcript)
+                genes.setdefault(tx_norm, (gid_norm, gsym))
     junctions = set()
     for (chrom, strand, _), spans in exons.items():
         spans.sort()
@@ -639,6 +645,156 @@ def align_gpu_chunked(
     return local_out, local_idx, total_reads
 
 
+def _count_primary_reads_by_contig(
+    align_paths: list[str | Path],
+    *,
+    reference_fasta: str | Path | None = None,
+    threads: int = 4,
+) -> tuple[int, int, dict[str, int]]:
+    """Count primary reads (``-F 0x900``) returning ``(total_primary, unmapped_primary, mapped_by_contig)`` (#132)."""
+    total_primary = 0
+    unmapped_primary = 0
+    mapped_by_contig: dict[str, int] = defaultdict(int)
+    t_str = str(max(1, threads))
+    for p in align_paths:
+        cmd = ["samtools", "view", "-@", t_str, "-F", "0x900"]
+        if reference_fasta and str(p).endswith(".cram"):
+            cmd.extend(["-T", str(reference_fasta)])
+        cmd.append(str(p))
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                fields = line.split("\t", 4)
+                if len(fields) < 3:
+                    continue
+                flag = int(fields[1])
+                rname = fields[2]
+                total_primary += 1
+                if (flag & 0x4) or rname == "*":
+                    unmapped_primary += 1
+                else:
+                    mapped_by_contig[rname] += 1
+            if proc.wait() != 0:
+                raise RuntimeError(f"samtools view failed counting primary reads on {p}")
+    return total_primary, unmapped_primary, dict(mapped_by_contig)
+
+
+def reconcile_chr_shard_alignments(
+    source_aligns: list[str | Path],
+    shard_outputs: dict[str, Path],
+    emit_chr_shards: list[tuple[str, list[tuple[str, int, int]]]],
+    *,
+    expected_input_primary: int,
+    ext: str = "bam",
+    reference_fasta: str | Path | None = None,
+    threads: int = 4,
+) -> dict:
+    """Reconcile primary counts across disjoint chromosome shards and explicitly account for excluded reads (#132).
+
+    Verifies disjoint chromosome ownership, per-shard quickcheck + index existence, exact per-shard
+    primary-read parity against source contigs (never using idxstats segment totals which double-count
+    split supplementary records), and explicit accounting for unmapped and non-sharded contigs
+    (e.g. chrM, decoys, viral, unplaced contigs).
+    """
+    assigned_owner: dict[str, str] = {}
+    shard_chroms: dict[str, list[str]] = {}
+    for sid, regions in emit_chr_shards:
+        chroms_here: list[str] = []
+        for r in regions:
+            c = str(r[0])
+            if c in assigned_owner and assigned_owner[c] != sid:
+                raise ValueError(
+                    f"Overlapping chromosome shard ownership: contig {c!r} assigned to both {assigned_owner[c]!r} and {sid!r}"
+                )
+            assigned_owner[c] = sid
+            if c not in chroms_here:
+                chroms_here.append(c)
+        shard_chroms[sid] = chroms_here
+
+    idx_ext = "bai" if ext == "bam" else "crai"
+    src_total, src_unmapped, src_by_contig = _count_primary_reads_by_contig(
+        source_aligns,
+        reference_fasta=reference_fasta,
+        threads=threads,
+    )
+    if src_total != expected_input_primary:
+        raise ValueError(
+            f"Alignment lost primary reads before shard reconciliation: input={expected_input_primary} aligned={src_total}"
+        )
+
+    expected_shard_counts: dict[str, int] = {}
+    actual_shard_counts: dict[str, int] = {}
+    mismatches: list[str] = []
+
+    for sid, chroms_here in shard_chroms.items():
+        saln = shard_outputs.get(sid)
+        if saln is None or not saln.is_file():
+            raise FileNotFoundError(f"Missing emitted shard alignment for {sid}: {saln}")
+        sidx = Path(f"{saln}.{idx_ext}")
+        if not sidx.is_file():
+            raise FileNotFoundError(f"Missing companion index for shard {sid}: {sidx}")
+        run("samtools", "quickcheck", "-v", saln)
+        cnt_cmd = ["samtools", "view", "-@", str(max(1, threads)), "-c", "-F", "0x900"]
+        if ext == "cram" and reference_fasta:
+            cnt_cmd.extend(["-T", str(reference_fasta)])
+        cnt_cmd.append(str(saln))
+        actual_n = int(subprocess.check_output(cnt_cmd, text=True).strip())
+        exp_n = sum(src_by_contig.get(c, 0) for c in chroms_here)
+        expected_shard_counts[sid] = exp_n
+        actual_shard_counts[sid] = actual_n
+        if actual_n != exp_n:
+            mismatches.append(f"{sid}: expected={exp_n} actual={actual_n} chroms={chroms_here}")
+
+    excluded_by_contig = {c: n for c, n in sorted(src_by_contig.items()) if c not in assigned_owner and n > 0}
+    excluded_noncanonical_total = sum(excluded_by_contig.values())
+    sharded_total = sum(actual_shard_counts.values())
+
+    if mismatches:
+        raise ValueError("Whole-chromosome shard reconciliation mismatch: " + "; ".join(mismatches))
+    if sharded_total + excluded_noncanonical_total + src_unmapped != src_total:
+        raise ValueError(
+            f"Primary read conservation failed: sharded={sharded_total} + excluded_noncanonical={excluded_noncanonical_total} "
+            f"+ unmapped={src_unmapped} != source_primary={src_total}"
+        )
+    if sharded_total == 0 and sum(expected_shard_counts.values()) == 0 and src_total == 0:
+        raise ValueError("Empty chromosome-sharded alignment output")
+
+    return {
+        "schema": "magnetar.chr_shard_reconciliation.v1",
+        "scope": "primary_nuclear_chromosomes_assigned_to_shards",
+        "reconciled": True,
+        "input_primary_total": src_total,
+        "sharded_primary_total": sharded_total,
+        "excluded_unmapped_primary": src_unmapped,
+        "excluded_noncanonical_primary": excluded_noncanonical_total,
+        "excluded_noncanonical_by_contig": excluded_by_contig,
+        "shard_primary_counts": actual_shard_counts,
+        "expected_shard_primary_counts": expected_shard_counts,
+        "shard_chroms": shard_chroms,
+    }
+
+
+def _emit_whole_sample_global_stats(
+    align_path: Path,
+    out: Path,
+    role: str,
+    *,
+    reference_fasta: str | Path | None = None,
+    threads: int = 4,
+) -> None:
+    """Compute true whole-sample GlobalAlignmentStats before sharding/release (#156)."""
+    from magnetar.read_router import compute_global_alignment_stats, save_global_stats
+
+    gstats = compute_global_alignment_stats(
+        align_path,
+        sample_id=f"COLO829_{role}",
+        reference_fasta=reference_fasta,
+        scope="whole_sample",
+        threads=threads,
+    )
+    save_global_stats(gstats, out / f"{role}.global-stats.json")
+
+
 def align_gpu(
     role,
     out,
@@ -759,15 +915,21 @@ def align_gpu(
             )
             if not sidx.is_file():
                 run("samtools", "index", "-@", t_shard, saln)
-            run("samtools", "quickcheck", "-v", saln)
-            cnt_cmd = ["samtools", "view", "-@", str(max(2, t_shard // 2)), "-c", "-F", "0x900"]
-            if ext == "cram":
-                cnt_cmd.extend(["-T", "ref.fa"])
-            cnt_cmd.append(str(saln))
-            return sid, int(subprocess.check_output(cnt_cmd))
+            return sid, saln
 
-        shard_counts = dict(parallel(*[lambda s=sid, r=regs: _split_one(s, r) for sid, regs in emit_chr_shards]))
-        (out / f"{role}.shard-counts.json").write_text(json.dumps(shard_counts, indent=2) + "\n")
+        shard_paths = dict(parallel(*[lambda s=sid, r=regs: _split_one(s, r) for sid, regs in emit_chr_shards]))
+        reconcil = reconcile_chr_shard_alignments(
+            [local_aln],
+            shard_paths,
+            emit_chr_shards,
+            expected_input_primary=count,
+            ext=ext,
+            reference_fasta="ref.fa",
+            threads=min(cpus, 16),
+        )
+        if not tiny:
+            _emit_whole_sample_global_stats(local_aln, out, role, reference_fasta="ref.fa", threads=min(cpus, 16))
+        (out / f"{role}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
         local_aln.unlink(missing_ok=True)
         local_idx.unlink(missing_ok=True)
         return primary
@@ -1103,18 +1265,19 @@ def align(
             )
             if not sidx.is_file():
                 run("samtools", "index", "-@", t_shard, saln)
-            run("samtools", "quickcheck", "-v", saln)
-            cnt_cmd = ["samtools", "view", "-@", str(t_shard), "-c", "-F", "0x900"]
-            if ext == "cram":
-                cnt_cmd.extend(["-T", "ref.fa"])
-            cnt_cmd.append(str(saln))
-            cnt = int(subprocess.check_output(cnt_cmd, text=True).strip())
-            return sid, cnt
+            return sid, saln
 
-        shard_counts = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
-        (out / f"{role}.shard-counts.json").write_text(json.dumps(shard_counts, indent=2) + "\n")
-        if sum(shard_counts.values()) <= 0:
-            raise ValueError("Empty chromosome-sharded alignment output")
+        shard_paths = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
+        reconcil = reconcile_chr_shard_alignments(
+            part_bams,
+            shard_paths,
+            emit_chr_shards,
+            expected_input_primary=count,
+            ext=ext,
+            reference_fasta="ref.fa",
+            threads=min(cpus, 16),
+        )
+        (out / f"{role}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
         return count
     bam = out / f"{role}.{ext}"
     bai = out / f"{role}.{ext}.{idx_ext}"
@@ -1338,20 +1501,14 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
             if not Path("collated.bam").is_file():
                 run("samtools", "collate", "-@", min(32, max(12, cpus // 4)), "-o", "collated.bam", out / "rna.bam")
             run(*build_rna_quant_command(out, cpus, quant_mode="oarfish"))
-        counts = defaultdict(float)
-        with (out / "oarfish.quant").open() as handle:
-            for row in csv.DictReader(handle, delimiter="\t"):
-                tx = row["tname"].split("|")[0]
-                if float(row["num_reads"]) > 0:
-                    counts[genes.get(tx, (tx, ""))] += float(row["num_reads"])
-        total = sum(counts.values())
-        if not total or not any(sym for _, sym in counts):
-            raise ValueError("No usable expression records")
-        with (out / "expression.tsv").open("w") as handle:
-            writer = csv.writer(handle, delimiter="\t")
-            writer.writerow(["gene_id", "gene_symbol", "tpm"])
-            for (gene, symbol), value in sorted(counts.items(), key=lambda item: -item[1]):
-                writer.writerow([gene, symbol, f"{value * 1e6 / total:.6f}"])
+        from magnetar.assemble import rollup_oarfish_quant_to_gene_tsv
+
+        rollup_summary = rollup_oarfish_quant_to_gene_tsv(
+            out / "oarfish.quant",
+            out / "expression.tsv",
+            transcript_to_gene=genes,
+        )
+        (out / "expression-rollup-summary.json").write_text(json.dumps(rollup_summary, indent=2) + "\n")
 
     parallel(expression, lambda: fusions(out, cpus))
 
@@ -2023,10 +2180,8 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     sv_count = 0
     cn_bin_count = 0
     transloc_info: dict = {}
-    recover_translocations = bool(
-        config.get("recover_translocations")
-        or os.environ.get("MAGNETAR_RECOVER_TRANSLOCATIONS", "").strip().lower() in ("1", "true", "yes")
-    )
+    # Resolve recover_translocations strictly from the plan-time config (never ad-hoc worker env drift; #173).
+    recover_translocations = bool(config.get("recover_translocations", False))
 
     def _extract_transloc_sidecars() -> dict:
         from magnetar.read_router import compute_global_alignment_stats, save_global_stats
@@ -2035,10 +2190,28 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             extract_full_pileup_window_sidecar,
         )
 
-        gstats_path = out / f"global_stats_{sid}.json"
-        gstats = compute_global_alignment_stats("tumor.ht.bam", sample_id=f"COLO829_{sid}", reference_fasta="ref.fa")
-        save_global_stats(gstats, gstats_path)
         t_threads = min(8, max(2, cpus // 8))
+        # Compute SEPARATE sample-specific stats for tumor and normal (never attach tumor stats to normal; #156).
+        tum_gstats_path = out / f"tumor_global_stats_{sid}.json"
+        norm_gstats_path = out / f"normal_global_stats_{sid}.json"
+        tum_gstats, norm_gstats = parallel(
+            lambda: compute_global_alignment_stats(
+                "tumor.ht.bam",
+                sample_id=f"COLO829_tumor_{sid}",
+                reference_fasta="ref.fa",
+                scope="shard_only",
+                threads=t_threads,
+            ),
+            lambda: compute_global_alignment_stats(
+                "normal.ht.bam",
+                sample_id=f"COLO829_normal_{sid}",
+                reference_fasta="ref.fa",
+                scope="shard_only",
+                threads=t_threads,
+            ),
+        )
+        save_global_stats(tum_gstats, tum_gstats_path)
+        save_global_stats(norm_gstats, norm_gstats_path)
         clusters, windows = discover_cross_shard_breakend_windows(
             "tumor.ht.bam",
             chroms,
@@ -2051,7 +2224,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             windows,
             out / f"tumor_transloc_{sid}.bam",
             name=f"tumor_transloc_{sid}",
-            global_stats=gstats_path,
+            global_stats=tum_gstats_path,
             pad_bp=10_000,
             post_hiphase=True,
             reference_fasta="ref.fa",
@@ -2062,7 +2235,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             windows,
             out / f"normal_transloc_{sid}.bam",
             name=f"normal_transloc_{sid}",
-            global_stats=gstats_path,
+            global_stats=norm_gstats_path,
             pad_bp=10_000,
             post_hiphase=True,
             reference_fasta="ref.fa",
@@ -2073,6 +2246,8 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             "windows": len(windows),
             "tumor_reads": t_art.read_count,
             "normal_reads": n_art.read_count,
+            "tumor_global_stats": tum_gstats_path.name,
+            "normal_global_stats": norm_gstats_path.name,
         }
 
     if recover_translocations:
@@ -2128,106 +2303,30 @@ def _gather_vcf_family(kind, shard_vcfs, out, cpus, *, pass_only=False):
     return count
 
 
-def _gather_ultra_shards(out, cpus, *, recover_translocations: bool = False, shard_chrom_map=None):
-    """Gather all 4 canonical whole-genome VCFs (germline, somatic, phased, sv) inline in ~5s.
-
-    When ``recover_translocations`` is enabled and per-shard full-pileup translocation sidecars
-    (``tumor_transloc_shard_*.bam`` / ``normal_transloc_shard_*.bam``) are staged, merges them,
-    runs ``Severus`` on the small full-pileup breakend windows, and merges ONLY cross-shard
-    inter-chromosomal ``BND`` calls with intact ``MATEID``/``DV``/``DR``/``VAF``/``HP`` into
-    ``out/sv.vcf.gz``.
-    """
+def gather_ultra_small_variant_shards(out: Path, cpus: int) -> dict[str, int]:
+    """Production gather for sharded germline, somatic, and phased VCFs (#173)."""
     germline_vcfs = sorted(str(p) for p in Path.cwd().glob("germline_shard_*.vcf.gz"))
     somatic_vcfs = sorted(str(p) for p in Path.cwd().glob("somatic_shard_*.vcf.gz"))
     phased_vcfs = sorted(str(p) for p in Path.cwd().glob("phased_shard_*.vcf.gz"))
-    sv_vcfs = sorted(str(p) for p in Path.cwd().glob("sv_shard_*.vcf.gz"))
-    tumor_transloc_bams = sorted(str(p) for p in Path.cwd().glob("tumor_transloc_shard_*.bam"))
-    normal_transloc_bams = sorted(str(p) for p in Path.cwd().glob("normal_transloc_shard_*.bam"))
+    if not germline_vcfs or not somatic_vcfs or not phased_vcfs:
+        raise FileNotFoundError(
+            f"Incomplete ultra small-variant shards: germline={len(germline_vcfs)}, "
+            f"somatic={len(somatic_vcfs)}, phased={len(phased_vcfs)}"
+        )
 
-    def _gather_somatic():
+    def _gather_somatic_fast() -> int:
         cnt = _gather_vcf_family("somatic", somatic_vcfs, out, cpus, pass_only=True)
         fp = somatic_fingerprint(out / "somatic.vcf.gz", cnt)
         (out / "somatic-fingerprint.json").write_text(json.dumps(fp))
         run("bcftools", "view", "-r", "chr1", "-H", out / "somatic.vcf.gz", stdout=subprocess.DEVNULL)
         return cnt
 
-    if recover_translocations and tumor_transloc_bams and normal_transloc_bams:
-        from magnetar.translocation_recovery import (
-            merge_sharded_and_translocation_sv_vcfs,
-            merge_translocation_sidecar_bams,
-        )
-
-        m_threads = min(8, max(2, cpus // 4))
-        g_cnt, s_cnt, p_cnt, t_side, n_side = parallel(
-            lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus),
-            _gather_somatic,
-            lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus),
-            lambda: merge_translocation_sidecar_bams(tumor_transloc_bams, "tumor_transloc.bam", threads=m_threads),
-            lambda: merge_translocation_sidecar_bams(normal_transloc_bams, "normal_transloc.bam", threads=m_threads),
-        )
-        t_bam_path, t_reads = t_side
-        n_bam_path, n_reads = n_side
-        if t_reads > 0:
-            run(
-                "severus",
-                "--target-bam",
-                t_bam_path,
-                "--control-bam",
-                n_bam_path,
-                "--out-dir",
-                "severus_transloc",
-                "--threads",
-                max(2, cpus // 2),
-                "--phasing-vcf",
-                out / "phased.vcf.gz",
-                "--output-LOH",
-            )
-            transloc_vcf = Path("severus_transloc/somatic_SVs/severus_somatic.vcf")
-            resolved_map = dict(shard_chrom_map or {})
-            merge_stats = merge_sharded_and_translocation_sv_vcfs(
-                sv_vcfs,
-                transloc_vcf if transloc_vcf.is_file() else None,
-                out / "sv.vcf.gz",
-                shard_chrom_map=resolved_map,
-                pass_only=True,
-            )
-            for name in ("sv.vcf.gz", "sv.vcf.gz.tbi"):
-                dst = Path(name)
-                if (out / name).is_file() and not dst.exists():
-                    os.symlink((out / name).resolve(), dst)
-            sv_cnt = merge_stats["total_merged_records"]
-        else:
-            sv_cnt = _gather_vcf_family("sv", sv_vcfs, out, cpus, pass_only=True)
-            merge_stats = {
-                "intra_and_same_shard_records": sv_cnt,
-                "cross_shard_bnd_records": 0,
-                "total_merged_records": sv_cnt,
-                "cross_shard_mate_refs": 0,
-                "mate_pairs_intact": 0,
-            }
-        (out / "translocation-recovery.json").write_text(
-            json.dumps({"tumor_sidecar_reads": t_reads, "normal_sidecar_reads": n_reads, **merge_stats}, indent=2) + "\n"
-        )
-        return {
-            "germline": g_cnt,
-            "somatic": s_cnt,
-            "phased": p_cnt,
-            "sv": sv_cnt,
-            "translocation_recovery": merge_stats,
-        }
-
-    counts = parallel(
+    g_cnt, s_cnt, p_cnt = parallel(
         lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus),
-        _gather_somatic,
+        _gather_somatic_fast,
         lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus),
-        lambda: _gather_vcf_family("sv", sv_vcfs, out, cpus, pass_only=True),
     )
-    return {
-        "germline": counts[0],
-        "somatic": counts[1],
-        "phased": counts[2],
-        "sv": counts[3],
-    }
+    return {"germline": g_cnt, "somatic": s_cnt, "phased": p_cnt}
 
 
 def gather_somatic_shards(shard_vcfs, out, cpus):
@@ -2886,18 +2985,30 @@ def gather_ultra_sv_and_translocations(
     recover_translocations: bool = False,
     shard_chrom_map: dict[str, str] | None = None,
 ) -> tuple[int, dict | None]:
-    """Gather sharded SV VCFs and optionally run #102 full-pileup cross-shard Severus recovery.
+    """Gather sharded SV VCFs and run #102 full-pileup cross-shard Severus recovery when requested (#134, #173).
 
-    Safe to execute concurrently alongside Vaxrank once ``out/phased.vcf.gz`` has been gathered.
+    Always namespaces per-shard SV IDs and verifies sample header compatibility via
+    :func:`merge_sharded_and_translocation_sv_vcfs`. Fails loudly if translocation recovery is
+    enabled but sidecar BAMs or Severus recovery outputs are missing (never silently falling back
+    to shard-only SVs).
     """
+    from magnetar.translocation_recovery import (
+        merge_sharded_and_translocation_sv_vcfs,
+        merge_translocation_sidecar_bams,
+    )
+
     sv_vcfs = sorted(str(p) for p in Path.cwd().glob("sv_shard_*.vcf.gz"))
-    tumor_transloc_bams = sorted(str(p) for p in Path.cwd().glob("tumor_transloc_shard_*.bam"))
-    normal_transloc_bams = sorted(str(p) for p in Path.cwd().glob("normal_transloc_shard_*.bam"))
-    if recover_translocations and tumor_transloc_bams and normal_transloc_bams:
-        from magnetar.translocation_recovery import (
-            merge_sharded_and_translocation_sv_vcfs,
-            merge_translocation_sidecar_bams,
-        )
+    if not sv_vcfs:
+        raise FileNotFoundError("No sharded SV VCFs (sv_shard_*.vcf.gz) found to gather.")
+    resolved_map = dict(shard_chrom_map or {})
+    if recover_translocations:
+        tumor_transloc_bams = sorted(str(p) for p in Path.cwd().glob("tumor_transloc_shard_*.bam"))
+        normal_transloc_bams = sorted(str(p) for p in Path.cwd().glob("normal_transloc_shard_*.bam"))
+        if len(tumor_transloc_bams) != len(sv_vcfs) or len(normal_transloc_bams) != len(sv_vcfs):
+            raise FileNotFoundError(
+                f"recover_translocations=True requires paired sidecar BAMs for all {len(sv_vcfs)} shards; "
+                f"found tumor={len(tumor_transloc_bams)}, normal={len(normal_transloc_bams)}."
+            )
 
         m_threads = min(8, max(2, cpus // 4))
         t_side, n_side = parallel(
@@ -2922,34 +3033,47 @@ def gather_ultra_sv_and_translocations(
                 "--output-LOH",
             )
             transloc_vcf = Path("severus_transloc/somatic_SVs/severus_somatic.vcf")
-            resolved_map = dict(shard_chrom_map or {})
             merge_stats = merge_sharded_and_translocation_sv_vcfs(
                 sv_vcfs,
-                transloc_vcf if transloc_vcf.is_file() else None,
+                transloc_vcf,
                 out / "sv.vcf.gz",
                 shard_chrom_map=resolved_map,
                 pass_only=True,
+                require_transloc_vcf=True,
             )
-            for name in ("sv.vcf.gz", "sv.vcf.gz.tbi"):
-                dst = Path(name)
-                if (out / name).is_file() and not dst.exists():
-                    os.symlink((out / name).resolve(), dst)
-            sv_cnt = merge_stats["total_merged_records"]
         else:
-            sv_cnt = _gather_vcf_family("sv", sv_vcfs, out, cpus, pass_only=True)
-            merge_stats = {
-                "intra_and_same_shard_records": sv_cnt,
-                "cross_shard_bnd_records": 0,
-                "total_merged_records": sv_cnt,
-                "cross_shard_mate_refs": 0,
-                "mate_pairs_intact": 0,
-            }
+            merge_stats = merge_sharded_and_translocation_sv_vcfs(
+                sv_vcfs,
+                None,
+                out / "sv.vcf.gz",
+                shard_chrom_map=resolved_map,
+                pass_only=True,
+                require_transloc_vcf=False,
+            )
+            merge_stats["cross_shard_bnd_scope"] = "recovered_zero_candidate_sidecar_reads"
+        for name in ("sv.vcf.gz", "sv.vcf.gz.tbi"):
+            dst = Path(name)
+            if (out / name).is_file() and not dst.exists():
+                os.symlink((out / name).resolve(), dst)
+        sv_cnt = int(merge_stats["total_merged_records"])
         (out / "translocation-recovery.json").write_text(
             json.dumps({"tumor_sidecar_reads": t_reads, "normal_sidecar_reads": n_reads, **merge_stats}, indent=2) + "\n"
         )
         return sv_cnt, merge_stats
-    sv_cnt = _gather_vcf_family("sv", sv_vcfs, out, cpus, pass_only=True)
-    return sv_cnt, None
+
+    merge_stats = merge_sharded_and_translocation_sv_vcfs(
+        sv_vcfs,
+        None,
+        out / "sv.vcf.gz",
+        shard_chrom_map=resolved_map,
+        pass_only=True,
+        require_transloc_vcf=False,
+    )
+    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi"):
+        dst = Path(name)
+        if (out / name).is_file() and not dst.exists():
+            os.symlink((out / name).resolve(), dst)
+    return int(merge_stats["total_merged_records"]), merge_stats
 
 
 def rank_unified(out, config, bindings):
@@ -2966,23 +3090,7 @@ def rank_unified(out, config, bindings):
     callset_counts: dict | None = None
     has_ultra_shards = not Path("somatic.vcf.gz").is_file() and bool(sorted(Path.cwd().glob("somatic_shard_*.vcf.gz")))
     if has_ultra_shards:
-        germline_vcfs = sorted(str(p) for p in Path.cwd().glob("germline_shard_*.vcf.gz"))
-        somatic_vcfs = sorted(str(p) for p in Path.cwd().glob("somatic_shard_*.vcf.gz"))
-        phased_vcfs = sorted(str(p) for p in Path.cwd().glob("phased_shard_*.vcf.gz"))
-
-        def _gather_somatic_fast():
-            cnt = _gather_vcf_family("somatic", somatic_vcfs, out, cpus, pass_only=True)
-            fp = somatic_fingerprint(out / "somatic.vcf.gz", cnt)
-            (out / "somatic-fingerprint.json").write_text(json.dumps(fp))
-            run("bcftools", "view", "-r", "chr1", "-H", out / "somatic.vcf.gz", stdout=subprocess.DEVNULL)
-            return cnt
-
-        g_cnt, s_cnt, p_cnt = parallel(
-            lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus),
-            _gather_somatic_fast,
-            lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus),
-        )
-        callset_counts = {"germline": g_cnt, "somatic": s_cnt, "phased": p_cnt}
+        callset_counts = gather_ultra_small_variant_shards(out, cpus)
 
     filter_for_evidence(out)
     coding = out / "coding.vcf.gz"

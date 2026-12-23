@@ -430,8 +430,13 @@ def test_local_chr_shard_merge_gather_and_chrom_filtered_bins(tmp_path: Path, mo
             raw_vcf.unlink()
 
     monkeypatch.chdir(work_dir)
-    counts = worker._gather_ultra_shards(gather_out, cpus=4)
-    assert counts == {"germline": 2, "somatic": 2, "phased": 2, "sv": 2}
+    small_counts = worker.gather_ultra_small_variant_shards(gather_out, cpus=4)
+    sv_cnt, sv_stats = worker.gather_ultra_sv_and_translocations(
+        gather_out, cpus=4, recover_translocations=False, shard_chrom_map={"chr1": "shard_00", "chr2": "shard_01"}
+    )
+    assert small_counts == {"germline": 2, "somatic": 2, "phased": 2}
+    assert sv_cnt == 2
+    assert sv_stats is not None and sv_stats["cross_shard_bnd_scope"] == "shard_only_cross_shard_unrecovered"
     for kind in ("germline", "somatic", "phased", "sv"):
         assert (gather_out / f"{kind}.vcf.gz").is_file()
         assert (gather_out / f"{kind}.vcf.gz.tbi").is_file()
@@ -728,5 +733,6 @@ def test_ultra_chr_shard_align_bam_and_cram_primary_counts(tmp_path: Path, monke
     assert (out / f"normal_shard_00.{out_format}").is_file()
     assert (out / f"normal_shard_00.{out_format}.{idx_ext}").is_file()
     shard_counts = json.loads((out / "normal.shard-counts.json").read_text())
-    assert shard_counts == {"shard_00": 8}
+    assert shard_counts["reconciled"] is True
+    assert shard_counts["shard_primary_counts"] == {"shard_00": 8}
 

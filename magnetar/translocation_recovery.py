@@ -57,6 +57,84 @@ TRANSLOC_SIDECAR_SCHEMA = "magnetar.transloc_sidecar.v1"
 SV_BENCHMARK_SCHEMA = "magnetar.sv_truth_benchmark.v1"
 
 _BND_MATE_RE = re.compile(r"[\[\]]([^:\[\]]+):(\d+)[\[\]]")
+_CIGAR_OP_RE = re.compile(r"(\d+)([MIDNSHP=X])")
+_SINGLE_BND_ALT_RE = re.compile(r"^(?:\.[ACGTNacgtn]+|[ACGTNacgtn]+\.)$")
+
+
+def _cigar_stats(cigar: str) -> tuple[int, int, int, int]:
+    """Return ``(left_clip, right_clip, ref_span, query_aligned)`` for a SAM CIGAR string."""
+    if not cigar or cigar == "*":
+        return 0, 0, 0, 0
+    ops = [(int(n), op) for n, op in _CIGAR_OP_RE.findall(cigar)]
+    if not ops:
+        return 0, 0, 0, 0
+    left_clip = 0
+    for n, op in ops:
+        if op in ("S", "H"):
+            left_clip += n
+        else:
+            break
+    right_clip = 0
+    for n, op in reversed(ops):
+        if op in ("S", "H"):
+            right_clip += n
+        else:
+            break
+    ref_span = sum(n for n, op in ops if op in ("M", "D", "N", "=", "X"))
+    q_aligned = sum(n for n, op in ops if op in ("M", "I", "=", "X"))
+    return left_clip, right_clip, ref_span, q_aligned
+
+
+def _query_interval(left_clip: int, right_clip: int, q_aligned: int, is_reverse: bool) -> tuple[int, int]:
+    """Return 0-based ``(q_start, q_end)`` on the original forward read strand."""
+    q_start = right_clip if is_reverse else left_clip
+    return q_start, q_start + q_aligned
+
+
+def infer_local_breakend_positions(
+    pos0: int,
+    flag: int,
+    cigar: str,
+    *,
+    mate_strand: str | None = None,
+    mate_cigar: str | None = None,
+    min_clip_bp: int = 20,
+) -> tuple[int, ...]:
+    """Infer local 0-based breakend coordinate(s) for a split-read alignment (#133).
+
+    Uses segment reference extent, soft/hard clipping, strand, and mate query-coordinate
+    ordering rather than blindly using the read alignment start ``POS``. When both ends are
+    clipped and query adjacency to the mate is ambiguous (or neither end is clipped),
+    conservatively covers both alignment ends so the true breakend is never excluded.
+    """
+    left_clip, right_clip, ref_span, q_aligned = _cigar_stats(cigar)
+    aligned_left = max(0, pos0)
+    aligned_right = aligned_left + max(1, ref_span)
+    if ref_span <= 0:
+        return (aligned_left,)
+
+    has_left = left_clip >= min_clip_bp
+    has_right = right_clip >= min_clip_bp
+    if has_right and not has_left:
+        return (aligned_right,)
+    if has_left and not has_right:
+        return (aligned_left,)
+
+    if has_left and has_right and mate_cigar:
+        is_rev = bool(flag & 0x10)
+        q_s, q_e = _query_interval(left_clip, right_clip, q_aligned, is_rev)
+        m_lc, m_rc, _m_ref, m_qa = _cigar_stats(mate_cigar)
+        if m_qa > 0:
+            m_rev = (mate_strand == "-")
+            mq_s, mq_e = _query_interval(m_lc, m_rc, m_qa, m_rev)
+            dist_to_q_left = abs(q_s - mq_e)
+            dist_to_q_right = abs(mq_s - q_e)
+            if dist_to_q_right + min_clip_bp < dist_to_q_left:
+                return (aligned_left if is_rev else aligned_right,)
+            if dist_to_q_left + min_clip_bp < dist_to_q_right:
+                return (aligned_right if is_rev else aligned_left,)
+
+    return (aligned_left, aligned_right) if aligned_right != aligned_left else (aligned_left,)
 
 
 @dataclass(frozen=True)
@@ -80,11 +158,10 @@ def _iter_cross_shard_sa_hits(
     reference_fasta: str | Path | None = None,
     threads: int = 4,
 ) -> list[tuple[str, int, str]]:
-    """Return deduplicated ``(chrom, pos0, mate_chrom)`` hits for primary & supplementary cross-shard ``SA:Z:`` reads.
+    """Return deduplicated ``(chrom, breakend_pos0, mate_chrom)`` hits for cross-shard ``SA:Z:`` reads (#133).
 
-    Excludes unmapped (``0x4``) and secondary (``0x100``) alignments while intentionally keeping
-    supplementary (``0x800``) chimeric segments so BOTH the primary breakend shard and the
-    supplementary mate breakend shard discover their respective ``±pad_bp`` windows.
+    Anchors each hit at the clipped/split breakend coordinate inferred from CIGAR extent,
+    strand, and mate query ordering rather than read alignment start ``POS``.
     """
     cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0x104"]
     if reference_fasta:
@@ -92,7 +169,7 @@ def _iter_cross_shard_sa_hits(
     cmd.append(str(tumor_align))
 
     hits: list[tuple[str, int, str]] = []
-    seen_per_read: set[tuple[str, str, str]] = set()
+    seen_per_read: set[tuple[str, str, int, str]] = set()
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
         assert proc.stdout is not None
         for line in proc.stdout:
@@ -102,22 +179,35 @@ def _iter_cross_shard_sa_hits(
             if len(fields) < 12:
                 continue
             qname = fields[0]
+            flag = int(fields[1])
             chrom = fields[2]
             if chrom not in shard_chroms:
                 continue
             pos0 = max(0, int(fields[3]) - 1)
+            cigar = fields[5]
             for tag in fields[11:]:
                 if not tag.startswith("SA:Z:"):
                     continue
                 for entry in tag[5:].split(";"):
                     if not entry:
                         continue
-                    mate_chrom = entry.split(",", 1)[0]
+                    sa_parts = entry.split(",")
+                    mate_chrom = sa_parts[0]
                     if mate_chrom and mate_chrom != "*" and mate_chrom not in shard_chroms:
-                        dedup_key = (qname, chrom, mate_chrom)
-                        if dedup_key not in seen_per_read:
-                            seen_per_read.add(dedup_key)
-                            hits.append((chrom, pos0, mate_chrom))
+                        mate_strand = sa_parts[2] if len(sa_parts) >= 3 else None
+                        mate_cigar = sa_parts[3] if len(sa_parts) >= 4 else None
+                        bnds = infer_local_breakend_positions(
+                            pos0,
+                            flag,
+                            cigar,
+                            mate_strand=mate_strand,
+                            mate_cigar=mate_cigar,
+                        )
+                        for b_pos in bnds:
+                            dedup_key = (qname, chrom, b_pos, mate_chrom)
+                            if dedup_key not in seen_per_read:
+                                seen_per_read.add(dedup_key)
+                                hits.append((chrom, b_pos, mate_chrom))
         if proc.wait() != 0:
             raise RuntimeError(f"samtools view failed scanning cross-shard SA tags on {tumor_align}")
     return hits
@@ -353,6 +443,31 @@ def _open_vcf_text(path: Path):
     return gzip.open(path, "rt", encoding="utf-8", errors="replace") if path.suffix == ".gz" else path.open("r", encoding="utf-8", errors="replace")
 
 
+def _namespace_sv_record(cols: list[str], prefix: str) -> tuple[str, list[str], str]:
+    """Namespace an SV record's ID and INFO MATEID/MATE_ID/EVENT tags for collision-free multi-run merges (#134)."""
+    raw_id = cols[2]
+    new_id = f"{prefix}_{raw_id}" if raw_id and raw_id != "." else raw_id
+    cols[2] = new_id
+    info_raw = cols[7]
+    mates: list[str] = []
+    if info_raw and info_raw != ".":
+        new_toks: list[str] = []
+        for tok in info_raw.split(";"):
+            if tok.startswith(("MATEID=", "MATE_ID=")):
+                key, val = tok.split("=", 1)
+                vals = [v.strip() for v in val.split(",") if v.strip()]
+                prefixed = [f"{prefix}_{v}" if v != "." else v for v in vals]
+                mates.extend(p for p in prefixed if p and p != ".")
+                new_toks.append(f"{key}={','.join(prefixed)}")
+            elif tok.startswith("EVENT="):
+                key, val = tok.split("=", 1)
+                new_toks.append(f"{key}={prefix}_{val.strip()}" if val.strip() and val.strip() != "." else tok)
+            else:
+                new_toks.append(tok)
+        cols[7] = ";".join(new_toks)
+    return new_id, mates, "\t".join(cols) + "\n"
+
+
 def merge_sharded_and_translocation_sv_vcfs(
     shard_sv_vcfs: Sequence[str | Path],
     transloc_sv_vcf: str | Path | None,
@@ -360,40 +475,82 @@ def merge_sharded_and_translocation_sv_vcfs(
     *,
     shard_chrom_map: Mapping[str, str],
     pass_only: bool = True,
-) -> dict[str, int]:
+    require_transloc_vcf: bool = False,
+) -> dict[str, Any]:
     """Merge intra-chromosomal/same-shard SVs with cross-shard inter-chromosomal BNDs from sidecar Severus.
 
-    Preserves exact ``MATEID``, ``DV``, ``DR``, ``VAF``, and ``HP`` tags and verifies mate-pair integrity.
+    Enforces complete shard inventory (raising ``FileNotFoundError`` on missing shard or required
+    recovery VCFs), validates ``#CHROM`` sample column compatibility across every input VCF,
+    namespaces per-invocation IDs/``MATEID``s to prevent collisions, preserves legitimate single
+    breakends, and rejects orphan or non-reciprocal cross-shard BND mate pairs (#134).
     """
+    if not shard_sv_vcfs and transloc_sv_vcf is None:
+        raise ValueError("At least one input SV VCF (shard_sv_vcfs or transloc_sv_vcf) is required")
+
+    shard_paths = [Path(p) for p in shard_sv_vcfs]
+    missing_shards = [str(p) for p in shard_paths if not p.is_file()]
+    if missing_shards:
+        raise FileNotFoundError(f"Missing expected shard SV VCF(s): {', '.join(missing_shards)}")
+
+    transloc_path: Path | None = None
+    if transloc_sv_vcf is not None:
+        tp = Path(transloc_sv_vcf)
+        if not tp.is_file():
+            raise FileNotFoundError(f"Expected translocation recovery SV VCF not found: {tp}")
+        transloc_path = tp
+    elif require_transloc_vcf:
+        raise FileNotFoundError("Translocation recovery SV VCF is required but was None.")
+
     header_lines: list[str] = []
     chrom_header: str | None = None
+    expected_samples: list[str] | None = None
     contig_order: dict[str, int] = {}
     intra_records: list[tuple[str, int, str]] = []
     cross_records: list[tuple[str, int, str]] = []
-    seen_keys: set[tuple[str, int, str, str]] = set()
-    cross_ids: set[str] = set()
-    cross_mate_ids: list[str] = []
+    seen_ids: set[str] = set()
+    cross_mate_map: dict[str, set[str]] = {}
+    single_breakend_records = 0
 
-    def _collect_header(vcf_p: Path) -> None:
-        nonlocal chrom_header
-        if header_lines:
-            return
+    def _validate_and_collect_header(vcf_p: Path) -> None:
+        nonlocal chrom_header, expected_samples
+        local_headers: list[str] = []
+        local_chrom_hdr: str | None = None
         with _open_vcf_text(vcf_p) as fh:
             for line in fh:
                 if line.startswith("##"):
-                    header_lines.append(line)
-                    if line.startswith("##contig=<ID="):
-                        cid = line.split("ID=", 1)[1].split(",", 1)[0].split(">", 1)[0]
-                        contig_order.setdefault(cid, len(contig_order))
+                    local_headers.append(line)
                 elif line.startswith("#CHROM"):
-                    chrom_header = line
+                    local_chrom_hdr = line
                     break
+        if local_chrom_hdr is None:
+            raise ValueError(f"SV VCF {vcf_p} is missing a #CHROM header line.")
+        cols = local_chrom_hdr.rstrip("\r\n").split("\t")
+        local_samples = cols[9:] if len(cols) >= 10 else []
+        if expected_samples is None:
+            expected_samples = local_samples
+            chrom_header = local_chrom_hdr
+            header_lines.extend(local_headers)
+            for hline in local_headers:
+                if hline.startswith("##contig=<ID="):
+                    cid = hline.split("ID=", 1)[1].split(",", 1)[0].split(">", 1)[0]
+                    contig_order.setdefault(cid, len(contig_order))
+        else:
+            if local_samples != expected_samples:
+                raise ValueError(
+                    f"Incompatible sample columns in SV VCF {vcf_p}: expected {expected_samples}, got {local_samples}"
+                )
+            existing_set = set(header_lines)
+            for hline in local_headers:
+                if hline.startswith("##contig=<ID="):
+                    cid = hline.split("ID=", 1)[1].split(",", 1)[0].split(">", 1)[0]
+                    contig_order.setdefault(cid, len(contig_order))
+                    if hline not in existing_set:
+                        header_lines.append(hline)
+                        existing_set.add(hline)
 
-    for p_raw in shard_sv_vcfs:
-        p = Path(p_raw)
-        if not p.is_file():
-            continue
-        _collect_header(p)
+    for shard_idx, p in enumerate(shard_paths):
+        _validate_and_collect_header(p)
+        prefix = f"sh{shard_idx:02d}"
         with _open_vcf_text(p) as fh:
             for line in fh:
                 if not line or line.startswith("#"):
@@ -403,18 +560,19 @@ def merge_sharded_and_translocation_sv_vcfs(
                     continue
                 if pass_only and cols[6] not in ("PASS", "."):
                     continue
-                chrom, pos_s, vid, _, alt = cols[:5]
+                chrom, pos_s = cols[0], cols[1]
                 pos = int(pos_s)
-                key = (chrom, pos, vid, alt)
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                intra_records.append((chrom, pos, line if line.endswith("\n") else line + "\n"))
+                new_id, _mates, out_line = _namespace_sv_record(list(cols), prefix)
+                if new_id != "." and new_id in seen_ids:
+                    raise ValueError(f"Duplicate SV ID {new_id!r} within shard VCF {p}")
+                if new_id != ".":
+                    seen_ids.add(new_id)
+                intra_records.append((chrom, pos, out_line))
 
-    if transloc_sv_vcf and Path(transloc_sv_vcf).is_file():
-        tp = Path(transloc_sv_vcf)
-        _collect_header(tp)
-        with _open_vcf_text(tp) as fh:
+    if transloc_path is not None:
+        _validate_and_collect_header(transloc_path)
+        tx_prefix = "tx"
+        with _open_vcf_text(transloc_path) as fh:
             for line in fh:
                 if not line or line.startswith("#"):
                     continue
@@ -423,19 +581,48 @@ def merge_sharded_and_translocation_sv_vcfs(
                     continue
                 if pass_only and cols[6] not in ("PASS", "."):
                     continue
-                chrom, pos_s, vid, _, alt, _, _, info = cols[:8]
-                if not is_cross_shard_interchromosomal_bnd(chrom, alt, info, shard_chrom_map):
+                chrom, pos_s, _vid, _, alt, _, _, info = cols[:8]
+                is_single_bnd = bool(_SINGLE_BND_ALT_RE.match(alt.strip()))
+                if not is_single_bnd and not is_cross_shard_interchromosomal_bnd(chrom, alt, info, shard_chrom_map):
                     continue
                 pos = int(pos_s)
-                key = (chrom, pos, vid, alt)
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                cross_ids.add(vid)
-                for tok in info.split(";"):
-                    if tok.startswith(("MATEID=", "MATE_ID=")):
-                        cross_mate_ids.append(tok.split("=", 1)[1].strip())
-                cross_records.append((chrom, pos, line if line.endswith("\n") else line + "\n"))
+                new_id, mates, out_line = _namespace_sv_record(list(cols), tx_prefix)
+                if new_id != "." and new_id in seen_ids:
+                    raise ValueError(f"Duplicate SV ID {new_id!r} in translocation recovery VCF {transloc_path}")
+                if new_id != ".":
+                    seen_ids.add(new_id)
+                if is_single_bnd and not mates:
+                    single_breakend_records += 1
+                else:
+                    if new_id == ".":
+                        raise ValueError(
+                            f"Cross-shard BND at {chrom}:{pos} in {transloc_path} is missing a record ID."
+                        )
+                    cross_mate_map[new_id] = set(mates)
+                cross_records.append((chrom, pos, out_line))
+
+    orphan_or_nonreciprocal: list[str] = []
+    reciprocal_pairs: set[tuple[str, str]] = set()
+    total_mate_refs = 0
+    for vid, mates in sorted(cross_mate_map.items()):
+        if not mates:
+            orphan_or_nonreciprocal.append(f"{vid}:missing_MATEID")
+            continue
+        for mid in sorted(mates):
+            total_mate_refs += 1
+            if mid not in cross_mate_map:
+                orphan_or_nonreciprocal.append(f"{vid}->{mid}(missing_mate)")
+            elif vid not in cross_mate_map[mid]:
+                orphan_or_nonreciprocal.append(f"{vid}->{mid}(non_reciprocal)")
+            else:
+                pair = (vid, mid) if vid <= mid else (mid, vid)
+                reciprocal_pairs.add(pair)
+
+    if orphan_or_nonreciprocal:
+        raise ValueError(
+            "Refusing to emit incomplete cross-shard SV merge with orphan/non-reciprocal BND mate(s): "
+            + ", ".join(orphan_or_nonreciprocal[:10])
+        )
 
     all_recs = intra_records + cross_records
     all_recs.sort(key=lambda r: (contig_order.get(r[0], 10_000), r[0], r[1], r[2]))
@@ -464,13 +651,15 @@ def merge_sharded_and_translocation_sv_vcfs(
     else:
         out_p.write_text(header_text + body_text, encoding="utf-8")
 
-    intact_mates = sum(1 for mid in cross_mate_ids if mid in cross_ids)
     return {
         "intra_and_same_shard_records": len(intra_records),
         "cross_shard_bnd_records": len(cross_records),
+        "single_breakend_records": single_breakend_records,
         "total_merged_records": len(all_recs),
-        "cross_shard_mate_refs": len(cross_mate_ids),
-        "mate_pairs_intact": intact_mates // 2,
+        "cross_shard_mate_refs": total_mate_refs,
+        "mate_pairs_intact": len(reciprocal_pairs),
+        "shard_vcfs_merged": len(shard_paths),
+        "cross_shard_bnd_scope": "recovered" if transloc_path is not None else "shard_only_cross_shard_unrecovered",
     }
 
 
