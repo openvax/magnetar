@@ -1883,7 +1883,67 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             bins_path.write_text("[]\n")
             return 0
 
-    sv_count, cn_bin_count = parallel(_run_shard_severus, _extract_shard_cn_bins)
+    sv_count = 0
+    cn_bin_count = 0
+    transloc_info: dict = {}
+    recover_translocations = bool(
+        config.get("recover_translocations")
+        or os.environ.get("MAGNETAR_RECOVER_TRANSLOCATIONS", "").strip().lower() in ("1", "true", "yes")
+    )
+
+    def _extract_transloc_sidecars() -> dict:
+        from magnetar.read_router import compute_global_alignment_stats, save_global_stats
+        from magnetar.translocation_recovery import (
+            discover_cross_shard_breakend_windows,
+            extract_full_pileup_window_sidecar,
+        )
+
+        gstats_path = out / f"global_stats_{sid}.json"
+        gstats = compute_global_alignment_stats("tumor.ht.bam", sample_id=f"COLO829_{sid}", reference_fasta="ref.fa")
+        save_global_stats(gstats, gstats_path)
+        t_threads = min(8, max(2, cpus // 8))
+        clusters, windows = discover_cross_shard_breakend_windows(
+            "tumor.ht.bam",
+            chroms,
+            pad_bp=10_000,
+            reference_fasta="ref.fa",
+            threads=t_threads,
+        )
+        t_art = extract_full_pileup_window_sidecar(
+            "tumor.ht.bam",
+            windows,
+            out / f"tumor_transloc_{sid}.bam",
+            name=f"tumor_transloc_{sid}",
+            global_stats=gstats_path,
+            pad_bp=10_000,
+            post_hiphase=True,
+            reference_fasta="ref.fa",
+            threads=t_threads,
+        )
+        n_art = extract_full_pileup_window_sidecar(
+            "normal.ht.bam",
+            windows,
+            out / f"normal_transloc_{sid}.bam",
+            name=f"normal_transloc_{sid}",
+            global_stats=gstats_path,
+            pad_bp=10_000,
+            post_hiphase=True,
+            reference_fasta="ref.fa",
+            threads=t_threads,
+        )
+        return {
+            "clusters": len(clusters),
+            "windows": len(windows),
+            "tumor_reads": t_art.read_count,
+            "normal_reads": n_art.read_count,
+        }
+
+    if recover_translocations:
+        sv_count, cn_bin_count, transloc_info = parallel(
+            _run_shard_severus, _extract_shard_cn_bins, _extract_transloc_sidecars,
+        )
+    else:
+        sv_count, cn_bin_count = parallel(_run_shard_severus, _extract_shard_cn_bins)
     timings["severus_and_cn_s"] = round(time.monotonic() - t3, 3)
 
     summary = {
@@ -1894,6 +1954,8 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
         "sv_count": sv_count,
         "cn_bin_count": cn_bin_count,
         "hiphase_overlapped": overlap_hiphase,
+        "recover_translocations": recover_translocations,
+        "transloc_sidecar": transloc_info,
         "deepsomatic_cpus": ds_cpus,
         "hiphase_cpus": hp_cpus,
         "normal_input": normal_in,
@@ -1929,12 +1991,21 @@ def _gather_vcf_family(kind, shard_vcfs, out, cpus, *, pass_only=False):
     return count
 
 
-def _gather_ultra_shards(out, cpus):
-    """Gather all 4 canonical whole-genome VCFs (germline, somatic, phased, sv) inline in ~5s."""
+def _gather_ultra_shards(out, cpus, *, recover_translocations: bool = False, shard_chrom_map=None):
+    """Gather all 4 canonical whole-genome VCFs (germline, somatic, phased, sv) inline in ~5s.
+
+    When ``recover_translocations`` is enabled and per-shard full-pileup translocation sidecars
+    (``tumor_transloc_shard_*.bam`` / ``normal_transloc_shard_*.bam``) are staged, merges them,
+    runs ``Severus`` on the small full-pileup breakend windows, and merges ONLY cross-shard
+    inter-chromosomal ``BND`` calls with intact ``MATEID``/``DV``/``DR``/``VAF``/``HP`` into
+    ``out/sv.vcf.gz``.
+    """
     germline_vcfs = sorted(str(p) for p in Path.cwd().glob("germline_shard_*.vcf.gz"))
     somatic_vcfs = sorted(str(p) for p in Path.cwd().glob("somatic_shard_*.vcf.gz"))
     phased_vcfs = sorted(str(p) for p in Path.cwd().glob("phased_shard_*.vcf.gz"))
     sv_vcfs = sorted(str(p) for p in Path.cwd().glob("sv_shard_*.vcf.gz"))
+    tumor_transloc_bams = sorted(str(p) for p in Path.cwd().glob("tumor_transloc_shard_*.bam"))
+    normal_transloc_bams = sorted(str(p) for p in Path.cwd().glob("normal_transloc_shard_*.bam"))
 
     def _gather_somatic():
         cnt = _gather_vcf_family("somatic", somatic_vcfs, out, cpus, pass_only=True)
@@ -1942,6 +2013,71 @@ def _gather_ultra_shards(out, cpus):
         (out / "somatic-fingerprint.json").write_text(json.dumps(fp))
         run("bcftools", "view", "-r", "chr1", "-H", out / "somatic.vcf.gz", stdout=subprocess.DEVNULL)
         return cnt
+
+    if recover_translocations and tumor_transloc_bams and normal_transloc_bams:
+        from magnetar.translocation_recovery import (
+            merge_sharded_and_translocation_sv_vcfs,
+            merge_translocation_sidecar_bams,
+        )
+
+        m_threads = min(8, max(2, cpus // 4))
+        g_cnt, s_cnt, p_cnt, t_side, n_side = parallel(
+            lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus),
+            _gather_somatic,
+            lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus),
+            lambda: merge_translocation_sidecar_bams(tumor_transloc_bams, "tumor_transloc.bam", threads=m_threads),
+            lambda: merge_translocation_sidecar_bams(normal_transloc_bams, "normal_transloc.bam", threads=m_threads),
+        )
+        t_bam_path, t_reads = t_side
+        n_bam_path, n_reads = n_side
+        if t_reads > 0:
+            run(
+                "severus",
+                "--target-bam",
+                t_bam_path,
+                "--control-bam",
+                n_bam_path,
+                "--out-dir",
+                "severus_transloc",
+                "--threads",
+                max(2, cpus // 2),
+                "--phasing-vcf",
+                out / "phased.vcf.gz",
+                "--output-LOH",
+            )
+            transloc_vcf = Path("severus_transloc/somatic_SVs/severus_somatic.vcf")
+            resolved_map = dict(shard_chrom_map or {})
+            merge_stats = merge_sharded_and_translocation_sv_vcfs(
+                sv_vcfs,
+                transloc_vcf if transloc_vcf.is_file() else None,
+                out / "sv.vcf.gz",
+                shard_chrom_map=resolved_map,
+                pass_only=True,
+            )
+            for name in ("sv.vcf.gz", "sv.vcf.gz.tbi"):
+                dst = Path(name)
+                if (out / name).is_file() and not dst.exists():
+                    os.symlink((out / name).resolve(), dst)
+            sv_cnt = merge_stats["total_merged_records"]
+        else:
+            sv_cnt = _gather_vcf_family("sv", sv_vcfs, out, cpus, pass_only=True)
+            merge_stats = {
+                "intra_and_same_shard_records": sv_cnt,
+                "cross_shard_bnd_records": 0,
+                "total_merged_records": sv_cnt,
+                "cross_shard_mate_refs": 0,
+                "mate_pairs_intact": 0,
+            }
+        (out / "translocation-recovery.json").write_text(
+            json.dumps({"tumor_sidecar_reads": t_reads, "normal_sidecar_reads": n_reads, **merge_stats}, indent=2) + "\n"
+        )
+        return {
+            "germline": g_cnt,
+            "somatic": s_cnt,
+            "phased": p_cnt,
+            "sv": sv_cnt,
+            "translocation_recovery": merge_stats,
+        }
 
     counts = parallel(
         lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus),
@@ -2404,7 +2540,12 @@ def rank_unified(out, config, bindings):
     emit_telemetry("admit", "rank_unified", requested={"cpu": config["cpus"]})
     callset_counts = None
     if not Path("somatic.vcf.gz").is_file() and sorted(Path.cwd().glob("somatic_shard_*.vcf.gz")):
-        callset_counts = _gather_ultra_shards(out, config["cpus"])
+        callset_counts = _gather_ultra_shards(
+            out,
+            config["cpus"],
+            recover_translocations=bool(config.get("recover_translocations")),
+            shard_chrom_map=config.get("shard_chrom_map"),
+        )
     filter_for_evidence(out)
     coding = out / "coding.vcf.gz"
     context = out / "germline-context.vcf"

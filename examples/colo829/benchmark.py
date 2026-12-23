@@ -625,6 +625,7 @@ def build(root, roles, args, metadata):
     if wgs_fmt not in ("bam", "cram"):
         raise ValueError(f"Unsupported wgs_format {wgs_fmt!r}; expected 'bam' or 'cram'")
     wgs_idx = "bai" if wgs_fmt == "bam" else "crai"
+    recover_transloc = bool(getattr(args, "recover_translocations", False)) and ultra
     outputs_by_role: dict[str, list[str]] = {}
     for role in roles:
         if role in shard_map:
@@ -632,7 +633,7 @@ def build(root, roles, args, metadata):
             outputs_by_role[role] = [f"{sid}.vcf.gz", f"{sid}.vcf.gz.tbi"]
         elif role in call_phase_map:
             sid = call_phase_map[role].shard_id
-            outputs_by_role[role] = [
+            shard_outs = [
                 f"germline_{sid}.vcf.gz",
                 f"germline_{sid}.vcf.gz.tbi",
                 f"somatic_{sid}.vcf.gz",
@@ -644,6 +645,15 @@ def build(root, roles, args, metadata):
                 f"phase_{sid}.tsv",
                 f"cn_bins_{sid}.json",
             ]
+            if recover_transloc:
+                shard_outs.extend([
+                    f"tumor_transloc_{sid}.bam",
+                    f"tumor_transloc_{sid}.bam.bai",
+                    f"normal_transloc_{sid}.bam",
+                    f"normal_transloc_{sid}.bam.bai",
+                    f"global_stats_{sid}.json",
+                ])
+            outputs_by_role[role] = shard_outs
         elif ultra and role in ("normal", "tumor"):
             outputs_by_role[role] = [
                 f"{role}_{s.shard_id}.{ext}" for s in chr_shards for ext in (wgs_fmt, f"{wgs_fmt}.{wgs_idx}")
@@ -743,6 +753,10 @@ def build(root, roles, args, metadata):
             params["shard_regions_json"] = json.dumps(call_phase_map[role].regions)
         elif ultra and role in ("normal", "tumor"):
             params["emit_chr_shards_json"] = json.dumps([[s.shard_id, [list(r) for r in s.regions]] for s in chr_shards])
+        elif ultra and role == "rank_unified" and chr_shards:
+            params["shard_chrom_map_json"] = json.dumps(
+                {r[0]: s.shard_id for s in chr_shards for r in s.regions}
+            )
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
         stages.append(
@@ -1390,6 +1404,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "use_gds": bool(getattr(args, "use_gds", False)),
         "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
         "overlap_hiphase": bool(getattr(args, "overlap_hiphase", False)),
+        "recover_translocations": bool(getattr(args, "recover_translocations", False)),
         "gpu_align_chunks": int(getattr(args, "gpu_align_chunks", 1) or 1),
     }
     if is_shard or is_cp_shard:
@@ -1397,6 +1412,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         config["shard_regions"] = json.loads(stage.params["shard_regions_json"])
     if "emit_chr_shards_json" in stage.params:
         config["emit_chr_shards"] = json.loads(stage.params["emit_chr_shards_json"])
+    if "shard_chrom_map_json" in stage.params:
+        config["shard_chrom_map"] = json.loads(stage.params["shard_chrom_map_json"])
     if role in ("rank", "evidence", "rank_unified"):
         use_latest = getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
         config["pins"] = evidence.LATEST_PINS if use_latest else evidence.PINS
@@ -1797,6 +1814,11 @@ def main():
         "--overlap-hiphase",
         action="store_true",
         help="Overlap CPU HiPhase with GPU DeepSomatic (and tumor shard fetch under DeepVariant) inside call_phase_shard.",
+    )
+    parser.add_argument(
+        "--recover-translocations",
+        action="store_true",
+        help="Opt-in (#102): emit full-pileup haplotagged ±10 kb breakpoint sidecars per ultra shard and recover cross-shard inter-chromosomal BNDs in rank_unified.",
     )
     parser.add_argument(
         "--stream-reads",
