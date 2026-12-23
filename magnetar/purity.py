@@ -128,6 +128,14 @@ def _opt_float(value: Any, *, field_name: str) -> float | None:
     return num
 
 
+def _require_bool(value: Any, *, field_name: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(
+            f"{field_name} must be a boolean (true/false), not {type(value).__name__}: {value!r}"
+        )
+    return value
+
+
 def _str_tuple(values: Sequence[Any] | None) -> tuple[str, ...]:
     if not values:
         return ()
@@ -231,11 +239,12 @@ class PurityUncertainty:
                 raise ValueError(
                     f"uncertainty.interval_type must be one of {VALID_INTERVAL_TYPES}; got {self.interval_type!r}"
                 )
+        is_cal = _require_bool(self.is_calibrated_ci, field_name="uncertainty.is_calibrated_ci")
         object.__setattr__(self, "lower", lo)
         object.__setattr__(self, "upper", hi)
         object.__setattr__(self, "interval_type", itype)
         object.__setattr__(self, "confidence_level", conf)
-        object.__setattr__(self, "is_calibrated_ci", bool(self.is_calibrated_ci))
+        object.__setattr__(self, "is_calibrated_ci", is_cal)
         object.__setattr__(self, "notes", str(self.notes or "").strip())
 
         if status_norm == "interval":
@@ -272,13 +281,14 @@ class PurityUncertainty:
     def from_dict(cls, data: Mapping[str, Any]) -> PurityUncertainty:
         if not isinstance(data, Mapping):
             raise TypeError("uncertainty must be a mapping")
+        raw_cal = data.get("is_calibrated_ci", False)
         return cls(
             status=str(data.get("status") or ""),
             lower=_opt_float(data.get("lower"), field_name="uncertainty.lower"),
             upper=_opt_float(data.get("upper"), field_name="uncertainty.upper"),
             interval_type=_opt_str(data.get("interval_type")),
             confidence_level=_opt_float(data.get("confidence_level"), field_name="uncertainty.confidence_level"),
-            is_calibrated_ci=bool(data.get("is_calibrated_ci", False)),
+            is_calibrated_ci=_require_bool(raw_cal, field_name="uncertainty.is_calibrated_ci"),
             notes=str(data.get("notes") or ""),
         )
 
@@ -567,23 +577,23 @@ def detect_purity_conflicts(
     usable = [e for e in estimates if e.is_usable_for_ccf and e.point_estimate is not None]
     conflicts: list[PurityConflict] = []
 
-    # 1. Within-aliquot DNA caller discordance
-    dna_by_aliquot: dict[tuple[str, str | None, str | None, str | None, str | None], list[PurityEstimate]] = {}
+    # 1. Within-aliquot DNA or RNA caller discordance
+    by_mod_aliquot: dict[tuple[str, tuple[str, str | None, str | None, str | None, str | None]], list[PurityEstimate]] = {}
     for est in usable:
-        if est.modality == "dna":
-            dna_by_aliquot.setdefault(est.specimen.aliquot_key(), []).append(est)
-    for key, group in dna_by_aliquot.items():
+        if est.modality in ("dna", "rna"):
+            by_mod_aliquot.setdefault((est.modality, est.specimen.aliquot_key()), []).append(est)
+    for (mod, key), group in by_mod_aliquot.items():
         if len(group) >= 2:
             pts = [float(e.point_estimate) for e in group if e.point_estimate is not None]
             diff = round(max(pts) - min(pts), 4)
             if diff >= discordance_threshold:
                 conflicts.append(
                     PurityConflict(
-                        kind="within_aliquot_dna_discordance",
+                        kind=f"within_aliquot_{mod}_discordance",
                         estimate_ids=tuple(e.estimate_id for e in group),
                         max_difference=diff,
                         summary=(
-                            f"Matched DNA estimates on specimen={key[0]!r} aliquot={key[1]!r} "
+                            f"Matched {mod.upper()} estimates on specimen={key[0]!r} aliquot={key[1]!r} "
                             f"disagree by {diff:.2f} ({min(pts):.2f} vs {max(pts):.2f}); "
                             f"do not silently average."
                         ),
@@ -874,8 +884,9 @@ def compute_ccf_purity_sensitivity(
             )
         )
 
+    is_cal = _require_bool(is_calibrated_ci, field_name="is_calibrated_ci")
     notes: list[str] = []
-    if not is_calibrated_ci:
+    if not is_cal:
         notes.append(
             f"Purity interval ({interval_type or effective_source}) is not a calibrated confidence interval; "
             f"CCF bounds reflect sensitivity across the supplied purity range."
@@ -889,7 +900,7 @@ def compute_ccf_purity_sensitivity(
         upper_purity=round(p_hi, 4),
         interval_source=effective_source,
         interval_type=interval_type,
-        is_calibrated_ci=bool(is_calibrated_ci),
+        is_calibrated_ci=is_cal,
         clonal_threshold=float(clonal_threshold),
         profiles=tuple(profiles),
         notes=tuple(notes),
@@ -1055,9 +1066,17 @@ def select_purity_for_dna_ccf(
         )
     ]
 
-    # Check whether matched DNA estimates span distinct aliquots or enrichment fractions
+    # Check whether matched DNA estimates span distinct aliquots, enrichment fractions, timepoints, or regions
     if dna_matched:
-        distinct_dna_aliquots = {(e.specimen.aliquot_id, e.specimen.fraction) for e in dna_matched}
+        distinct_dna_aliquots = {
+            (
+                e.specimen.aliquot_id,
+                e.specimen.fraction,
+                e.specimen.collection_timepoint,
+                e.specimen.anatomic_region,
+            )
+            for e in dna_matched
+        }
         if len(distinct_dna_aliquots) > 1:
             amb = PurityConflict(
                 kind="ambiguous_aliquot_mapping",
@@ -1182,7 +1201,46 @@ def select_purity_for_dna_ccf(
         )
 
     if dna_usable and allow_unmatched_dna_aliquot:
-        if len({(e.specimen.aliquot_id, e.specimen.fraction) for e in dna_usable}) > 1:
+        dna_scope_matched = [
+            e
+            for e in dna_usable
+            if _matches_target(
+                e,
+                target_aliquot_id=None,
+                target_fraction=t_fraction,
+                target_timepoint=t_timepoint,
+                target_region=t_region,
+            )
+        ]
+        if not dna_scope_matched:
+            warnings_list.append(
+                f"No DNA estimate matched requested scope (fraction={t_fraction!r}, "
+                f"timepoint={t_timepoint!r}, region={t_region!r}); refusing out-of-scope DNA fallback."
+            )
+            return PuritySelectionResult(
+                status="missing",
+                specimen_id=record.specimen_id,
+                target_aliquot_id=t_aliquot,
+                selected=None,
+                selected_purity=None,
+                selected_interval=None,
+                vaxrank_purity_modality=None,
+                vaxrank_allow_rna_purity_proxy=False,
+                candidate_estimate_ids=(),
+                conflicts=tuple(detected_conflicts),
+                warnings=tuple(warnings_list),
+            )
+        if len(
+            {
+                (
+                    e.specimen.aliquot_id,
+                    e.specimen.fraction,
+                    e.specimen.collection_timepoint,
+                    e.specimen.anatomic_region,
+                )
+                for e in dna_scope_matched
+            }
+        ) > 1:
             warnings_list.append("Multiple unmatched DNA aliquots exist; refusing ambiguous unmatched fallback.")
             return PuritySelectionResult(
                 status="ambiguous",
@@ -1193,11 +1251,34 @@ def select_purity_for_dna_ccf(
                 selected_interval=None,
                 vaxrank_purity_modality=None,
                 vaxrank_allow_rna_purity_proxy=False,
-                candidate_estimate_ids=tuple(e.estimate_id for e in dna_usable),
+                candidate_estimate_ids=tuple(e.estimate_id for e in dna_scope_matched),
                 conflicts=tuple(detected_conflicts),
                 warnings=tuple(warnings_list),
             )
-        chosen = min(dna_usable, key=lambda e: _method_rank(e, preferred_dna_methods))
+        dna_pts = [float(e.point_estimate) for e in dna_scope_matched if e.point_estimate is not None]
+        if (
+            len(dna_scope_matched) > 1
+            and (max(dna_pts) - min(dna_pts)) >= discordance_threshold
+            and policy_norm == "fail_ambiguous"
+        ):
+            warnings_list.append(
+                f"Unmatched DNA fallback estimates disagree by {max(dna_pts) - min(dna_pts):.2f}; "
+                "refusing silent averaging (set conflict_policy='precedence' to pick by caller order)."
+            )
+            return PuritySelectionResult(
+                status="ambiguous",
+                specimen_id=record.specimen_id,
+                target_aliquot_id=t_aliquot,
+                selected=None,
+                selected_purity=None,
+                selected_interval=None,
+                vaxrank_purity_modality=None,
+                vaxrank_allow_rna_purity_proxy=False,
+                candidate_estimate_ids=tuple(e.estimate_id for e in dna_scope_matched),
+                conflicts=tuple(detected_conflicts),
+                warnings=tuple(warnings_list),
+            )
+        chosen = min(dna_scope_matched, key=lambda e: _method_rank(e, preferred_dna_methods))
         assert chosen.point_estimate is not None
         interval = (
             (chosen.uncertainty.lower, chosen.uncertainty.upper)
@@ -1223,22 +1304,40 @@ def select_purity_for_dna_ccf(
             warnings=tuple(warnings_list),
         )
 
-    # No DNA estimate available: check RNA-derived proxy candidates
+    # No DNA estimate available: check RNA-derived proxy candidates strictly within requested scope (#181)
     rna_usable = [e for e in usable if e.modality == "rna"]
-    rna_matched = [
+    rna_scope_matched = [
         e
         for e in rna_usable
         if _matches_target(
             e,
-            target_aliquot_id=t_aliquot,
+            target_aliquot_id=None,
             target_fraction=t_fraction,
             target_timepoint=t_timepoint,
             target_region=t_region,
         )
     ]
-    rna_pool = rna_matched if rna_matched else (rna_usable if t_aliquot is None and t_fraction is None else [])
 
-    if rna_usable and not allow_rna_proxy:
+    if rna_usable and not rna_scope_matched:
+        warnings_list.append(
+            f"No RNA purity proxy estimate matched requested scope (fraction={t_fraction!r}, "
+            f"timepoint={t_timepoint!r}, region={t_region!r}); refusing to borrow an out-of-scope RNA estimate."
+        )
+        return PuritySelectionResult(
+            status="missing",
+            specimen_id=record.specimen_id,
+            target_aliquot_id=t_aliquot,
+            selected=None,
+            selected_purity=None,
+            selected_interval=None,
+            vaxrank_purity_modality=None,
+            vaxrank_allow_rna_purity_proxy=False,
+            candidate_estimate_ids=(),
+            conflicts=tuple(detected_conflicts),
+            warnings=tuple(warnings_list),
+        )
+
+    if rna_scope_matched and not allow_rna_proxy:
         warnings_list.append(
             "No usable DNA purity estimate found; RNA-derived tumor content estimate is present "
             "but differs from DNA cellularity and requires explicit allow_rna_proxy=True."
@@ -1252,28 +1351,48 @@ def select_purity_for_dna_ccf(
             selected_interval=None,
             vaxrank_purity_modality=None,
             vaxrank_allow_rna_purity_proxy=False,
-            candidate_estimate_ids=tuple(e.estimate_id for e in rna_usable),
+            candidate_estimate_ids=tuple(e.estimate_id for e in rna_scope_matched),
             conflicts=tuple(detected_conflicts),
             warnings=tuple(warnings_list),
         )
 
-    if rna_usable and allow_rna_proxy:
-        if not rna_pool:
+    if rna_scope_matched and allow_rna_proxy:
+        rna_matched = [
+            e
+            for e in rna_scope_matched
+            if t_aliquot is None or e.specimen.aliquot_id == t_aliquot
+        ]
+        if rna_matched:
+            rna_pool = rna_matched
+        else:
             # Target DNA aliquot didn't match an RNA aliquot ID directly (normal when DNA & RNA are separate aliquots
-            # from the same specimen/fraction). Allow same-specimen RNA proxy only if unambiguous across fractions!
-            distinct_rna_fracs = {(e.specimen.aliquot_id, e.specimen.fraction) for e in rna_usable}
-            if len(distinct_rna_fracs) == 1:
-                rna_pool = rna_usable
+            # from the same specimen/fraction/timepoint/region). Allow cross-aliquot RNA proxy ONLY within the
+            # matching scope and ONLY when unambiguous!
+            distinct_rna_scopes = {
+                (
+                    e.specimen.aliquot_id,
+                    e.specimen.fraction,
+                    e.specimen.collection_timepoint,
+                    e.specimen.anatomic_region,
+                )
+                for e in rna_scope_matched
+            }
+            if len(distinct_rna_scopes) == 1:
+                rna_pool = rna_scope_matched
                 warnings_list.append(
-                    f"RNA proxy estimate {rna_usable[0].estimate_id!r} comes from aliquot "
-                    f"{rna_usable[0].specimen.aliquot_id!r} (distinct from DNA aliquot {t_aliquot!r})."
+                    f"RNA proxy estimate {rna_scope_matched[0].estimate_id!r} comes from aliquot "
+                    f"{rna_scope_matched[0].specimen.aliquot_id!r} (distinct from DNA aliquot {t_aliquot!r}) "
+                    "within matching specimen scope."
                 )
             else:
                 amb = PurityConflict(
                     kind="ambiguous_aliquot_mapping",
-                    estimate_ids=tuple(e.estimate_id for e in rna_usable),
+                    estimate_ids=tuple(e.estimate_id for e in rna_scope_matched),
                     max_difference=None,
-                    summary="Multiple RNA aliquots/fractions exist; specify target_aliquot_id or target_fraction for RNA proxy fallback.",
+                    summary=(
+                        "Multiple RNA aliquots/scopes match the query; specify target_aliquot_id, "
+                        "target_fraction, target_timepoint, or target_region for RNA proxy fallback."
+                    ),
                 )
                 detected_conflicts.append(amb)
                 warnings_list.append(amb.summary)
@@ -1286,17 +1405,30 @@ def select_purity_for_dna_ccf(
                     selected_interval=None,
                     vaxrank_purity_modality=None,
                     vaxrank_allow_rna_purity_proxy=False,
-                    candidate_estimate_ids=tuple(e.estimate_id for e in rna_usable),
+                    candidate_estimate_ids=tuple(e.estimate_id for e in rna_scope_matched),
                     conflicts=tuple(detected_conflicts),
                     warnings=tuple(warnings_list),
                 )
 
-        if len({(e.specimen.aliquot_id, e.specimen.fraction) for e in rna_pool}) > 1:
+        if len(
+            {
+                (
+                    e.specimen.aliquot_id,
+                    e.specimen.fraction,
+                    e.specimen.collection_timepoint,
+                    e.specimen.anatomic_region,
+                )
+                for e in rna_pool
+            }
+        ) > 1:
             amb = PurityConflict(
                 kind="ambiguous_aliquot_mapping",
                 estimate_ids=tuple(e.estimate_id for e in rna_pool),
                 max_difference=None,
-                summary="Multiple RNA aliquots/fractions match; specify target_aliquot_id or target_fraction.",
+                summary=(
+                    "Multiple RNA aliquots/fractions/timepoints/regions match; specify explicit scope "
+                    "parameters so distinct RNA subsets are never conflated."
+                ),
             )
             detected_conflicts.append(amb)
             warnings_list.append(amb.summary)
@@ -1310,6 +1442,44 @@ def select_purity_for_dna_ccf(
                 vaxrank_purity_modality=None,
                 vaxrank_allow_rna_purity_proxy=False,
                 candidate_estimate_ids=tuple(e.estimate_id for e in rna_pool),
+                conflicts=tuple(detected_conflicts),
+                warnings=tuple(warnings_list),
+            )
+
+        rna_pts = [float(e.point_estimate) for e in rna_pool if e.point_estimate is not None]
+        if (
+            len(rna_pool) > 1
+            and (max(rna_pts) - min(rna_pts)) >= discordance_threshold
+            and policy_norm == "fail_ambiguous"
+        ):
+            diff = round(max(rna_pts) - min(rna_pts), 4)
+            rna_ids = tuple(e.estimate_id for e in rna_pool)
+            if not any(c.estimate_ids == rna_ids for c in detected_conflicts):
+                detected_conflicts.append(
+                    PurityConflict(
+                        kind="within_aliquot_rna_discordance",
+                        estimate_ids=rna_ids,
+                        max_difference=diff,
+                        summary=(
+                            f"Matched RNA purity proxy estimates disagree by {diff:.2f} "
+                            f"({min(rna_pts):.2f} vs {max(rna_pts):.2f}); refusing silent averaging."
+                        ),
+                    )
+                )
+            warnings_list.append(
+                f"Matched RNA purity proxy estimates disagree by {max(rna_pts) - min(rna_pts):.2f}; "
+                "refusing silent averaging (set conflict_policy='precedence' to pick by caller order)."
+            )
+            return PuritySelectionResult(
+                status="ambiguous",
+                specimen_id=record.specimen_id,
+                target_aliquot_id=t_aliquot,
+                selected=None,
+                selected_purity=None,
+                selected_interval=None,
+                vaxrank_purity_modality=None,
+                vaxrank_allow_rna_purity_proxy=False,
+                candidate_estimate_ids=rna_ids,
                 conflicts=tuple(detected_conflicts),
                 warnings=tuple(warnings_list),
             )

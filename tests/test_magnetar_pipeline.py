@@ -390,7 +390,11 @@ def test_assemble_and_par_y_safe_gencode_rollup(tmp_path):
     (out_dir / "star").mkdir()
     (out_dir / "star" / "P1.Aligned.sortedByCoord.out.bam").write_bytes(b"bam")
     (out_dir / "arriba").mkdir()
-    (out_dir / "arriba" / "fusions.tsv").write_text("#gene1\tgene2\nBRAF\tAKAP9\n", encoding="utf-8")
+    (out_dir / "arriba" / "fusions.tsv").write_text(
+        "#gene1\tgene2\tsplit_reads1\tsplit_reads2\tpeptide_sequence\n"
+        "BRAF\tAKAP9\t12\t8\tMAAAAK|LLLLVV\n",
+        encoding="utf-8",
+    )
     (out_dir / "lilac").mkdir()
     (out_dir / "lilac" / "P1.lilac.tsv").write_text(
         "Genes\tAllele\tRefTotal\tTumorTotal\tTumorCopyNumber\n"
@@ -420,15 +424,20 @@ def test_assemble_and_par_y_safe_gencode_rollup(tmp_path):
 
     assembled = assemble_vaxrank_inputs(out_dir, sample="P1", cloud_output_uri="s3://results/P1")
     flags = list(assembled.recommended_vaxrank_flags)
-    for flag in ("--vcf", "--germline-vcf", "--bam", "--fusions", "--mhc-alleles-file", "--gene-expression", "--reference-fallback"):
+    for flag in ("--vcf", "--germline-vcf", "--bam", "--input-manifest", "--mhc-alleles-file", "--gene-expression", "--reference-fallback"):
         assert flag in flags
+    assert "--fusions" not in flags
     assert "--sv-vcf" not in flags
     assert "--gene-expression-table" not in flags
     vcf_values = [flags[i + 1] for i, tok in enumerate(flags) if tok == "--vcf"]
     assert any(v.endswith("P1.mutect2.somatic_snv_indel.vcf.gz") for v in vcf_values)
     assert any(v.endswith("P1.manta.somaticSV.vcf.gz") for v in vcf_values)
-    fusions_values = [flags[i + 1] for i, tok in enumerate(flags) if tok == "--fusions"]
-    assert len(fusions_values) == 1 and fusions_values[0].endswith("fusions.tsv")
+    manifest_idx = flags.index("--input-manifest")
+    assert assembled.vaxrank_input_manifest_path == flags[manifest_idx + 1]
+    manifest_doc = json.loads(Path(flags[manifest_idx + 1]).read_text(encoding="utf-8"))
+    assert manifest_doc["schema"] == "vaxrank.input_manifest.v1"
+    assert manifest_doc["inputs"][0]["format"] == "fusions"
+    assert manifest_doc["inputs"][0]["path"].endswith("fusions.tsv")
     fb_idx = flags.index("--reference-fallback")
     assert flags[fb_idx + 1] == "always"
     assert assembled.cloud_output_uri == "s3://results/P1"

@@ -1003,7 +1003,12 @@ def run_postprocess_pipeline(
     extra_list = [str(tok) for tok in vaxrank_extra_args if str(tok)]
     if mhc_predictor and "--mhc-predictor" not in extra_list:
         extra_list.extend(["--mhc-predictor", mhc_predictor])
-    elif (assembled.mhc_alleles or assembled.mhc_allele_status_path) and "--mhc-predictor" not in extra_list:
+    elif (
+        assembled.mhc_alleles
+        or assembled.mhc_allele_status_path
+        or assembled.fusions_paths
+        or assembled.vaxrank_input_manifest_path
+    ) and "--mhc-predictor" not in extra_list:
         extra_list.extend(["--mhc-predictor", "mhcflurry"])
 
     if preserve_isovar_topiary:
