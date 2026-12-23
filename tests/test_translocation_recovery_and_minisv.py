@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,7 +26,9 @@ import pytest
 from examples.colo829 import benchmark as colo_bench
 from examples.colo829 import launch_remote as colo_launch
 from magnetar import (
+    GLOBAL_STATS_SCHEMA,
     SV_BENCHMARK_SCHEMA,
+    GlobalAlignmentStats,
     SubsetContractViolation,
     benchmark_sv_vcf_against_truth,
     build_minisv_tier_commands,
@@ -57,6 +60,7 @@ def _write_ref_fa(path: Path) -> Path:
     return path
 
 
+@pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
 def test_discover_and_extract_full_pileup_translocation_sidecar_both_shards(tmp_path: Path):
     ref_fa = _write_ref_fa(tmp_path / "ref.fa")
     hdr = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:60000\n@SQ\tSN:chr2\tLN:60000\n@SQ\tSN:chr3\tLN:60000\n"
@@ -163,10 +167,19 @@ def test_discover_and_extract_full_pileup_translocation_sidecar_both_shards(tmp_
 
 
 def test_translocation_sidecar_enforces_subset_safety_contracts(tmp_path: Path):
-    ref_fa = _write_ref_fa(tmp_path / "ref.fa")
-    hdr = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:60000\n"
-    bam = _write_indexed_bam(hdr + f"r1\t0\tchr1\t1000\t60\t100M\t*\t0\t0\t{'A'*100}\t{'I'*100}\n", tmp_path / "t.bam")
-    gstats = compute_global_alignment_stats(bam, sample_id="S1", reference_fasta=ref_fa)
+    bam = tmp_path / "t.bam"
+    bam.write_bytes(b"placeholder")
+    gstats = GlobalAlignmentStats(
+        schema=GLOBAL_STATS_SCHEMA,
+        sample_id="S1",
+        source_alignment=str(bam),
+        total_reads=100,
+        mapped_reads=98,
+        unmapped_count=2,
+        median_depth=30.0,
+        per_contig_depth={"chr1": 30.0},
+        contig_lengths={"chr1": 60_000},
+    )
 
     with pytest.raises(SubsetContractViolation, match="pad_bp"):
         extract_full_pileup_window_sidecar(
