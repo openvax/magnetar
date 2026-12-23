@@ -173,6 +173,7 @@ class PlacementPool:
             raise ValueError("A locality policy requires a transfer inventory")
         self.log = log
         self.remaining = list(choices)
+        self._quota_blocked: list[tuple[Any, dict]] = []
         self.selected = None
         self._last_candidate = None
         self._active_candidate = None
@@ -311,12 +312,18 @@ class PlacementPool:
         forecast_events: list[str] = []
         fast_zones: set[str] = set()
         slow_zones: set[str] = set()
+        listed_zones: set[str] = set()
+        unlisted_zones: set[str] = set()
 
         def _record_and_capture(event, **fields):
             ev = str(event)
             forecast_events.append(ev)
             z = fields.get("zone")
             if isinstance(z, str) and z:
+                if ev.startswith("catalog listed,"):
+                    listed_zones.add(z)
+                elif ev.startswith(("catalog unlisted,", "catalog attachment unsupported,")):
+                    unlisted_zones.add(z)
                 if "within 30 min" in ev:
                     fast_zones.add(z)
                 elif "over 30 min" in ev:
@@ -327,6 +334,20 @@ class PlacementPool:
             scope, group, locality=self.locality, flows=tuple(self.flows(*args)) if self.flows else (),
             record=_record_and_capture,
         )
+        # Drop zones confirmed by the live GCE catalog as not offering this machine/GPU so
+        # a capacity stockout on listed zones never falls into a fatal GCE validation error.
+        if listed_zones and unlisted_zones:
+            trimmed_listed = [c for c in order if c["zone"] not in unlisted_zones]
+            if trimmed_listed:
+                for dropped in order:
+                    if dropped["zone"] in unlisted_zones:
+                        self.record(
+                            "trimmed unlisted zone (machine unsupported in zone catalog)",
+                            zone=dropped["zone"],
+                            provisioning=first["provisioning"],
+                            eligible=False,
+                        )
+                order = trimmed_listed
         # When some Flex-Start zones are forecast within 30 min and others are over 30 min,
         # drop the slow fallback zones so we never burn extra 180s waits on dry zones before failing over.
         if (
@@ -359,6 +380,8 @@ class PlacementPool:
         for index, candidate in enumerate(order, 1):
             self.record("approved zone order", zone=candidate["zone"], provisioning=first["provisioning"], preference=index)
         out_plan = {**plan, "candidates": order}
+        if not listed_zones and unlisted_zones and len(unlisted_zones) >= len(group):
+            out_plan["_all_zones_unlisted"] = True
         if first.get("provisioning") == "flex_start":
             has_fast = any("within 30 min" in ev for ev in forecast_events)
             has_slow = any("over 30 min" in ev for ev in forecast_events)
@@ -473,6 +496,15 @@ class PlacementPool:
 
         if self.selected is not None:
             raise RuntimeError("Placement already submitted")
+        if self._quota_blocked:
+            # Re-admit previously sibling-blocked placements so if a sibling freed quota during a
+            # spillover stockout we reclaim the preferred shape, or pause cleanly in quota_wait.
+            existing_ids = {id(fn) for fn, _ in self.remaining}
+            for item in self._quota_blocked:
+                if id(item[0]) not in existing_ids:
+                    self.remaining.append(item)
+                    existing_ids.add(id(item[0]))
+            self._quota_blocked.clear()
         if self.locality:
             self.prioritize(*args)
         elif self.rank_key is not None:
@@ -547,6 +579,15 @@ class PlacementPool:
             if self.check_quota(plan, snapshots[scope_key], priority):
                 if self.discover:
                     plan = self.arrange(fn, plan, args)
+                    if plan.get("_all_zones_unlisted"):
+                        self.record(
+                            "skipped placement (all zones unlisted in catalog)",
+                            region=region,
+                            provisioning=candidate.get("provisioning"),
+                            eligible=False,
+                        )
+                        self.selected = None
+                        continue
                     if (
                         self.demote_slow_flex_start
                         and plan.get("_flex_start_slow")
@@ -620,6 +661,7 @@ class PlacementPool:
                         raise
                 self._last_candidate = chosen_cand
                 self._active_candidate = chosen_cand
+                self._quota_blocked = list(quota_blocked)
                 try:
                     return fn.spawn(*args, retries=0)
                 except BaseException:
@@ -659,7 +701,7 @@ class PlacementPool:
         self.release_reservation()
         self.selected = None
         self._last_candidate = None
-        return bool(self.remaining)
+        return bool(self.remaining or self._quota_blocked)
 
 
 def expand_accelerator_plans(
