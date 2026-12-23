@@ -5,169 +5,95 @@
 [![Zero core dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)](https://github.com/openvax/magnetar/blob/main/pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/openvax/magnetar/blob/main/LICENSE)
 
-**Fast low-bloat multi-modality cancer NGS pipeline** from [OpenVax](https://github.com/openvax) for turning raw DNA & RNA reads in cloud buckets into [`vaxrank`](https://github.com/openvax/vaxrank)/[`topiary`](https://github.com/openvax/topiary)/[`isovar`](https://github.com/openvax/isovar) tumor-specific antigen (TSA) predictions on using any of [Slurm HPC](https://slurm.schedmd.com/) ([Apptainer](https://apptainer.org/)/Singularity), [Google Cloud (GCP)](https://cloud.google.com/compute), [Modal](https://modal.com/), [NVIDIA Brev](https://brev.nvidia.com/), [AWS](https://aws.amazon.com/ec2/), [Google Colab](https://colab.research.google.com/), SSH, and local machines.
+Multi-modality cancer NGS pipeline from [OpenVax](https://github.com/openvax) for turning raw DNA and RNA sequencing data in local storage or cloud buckets into reconciled inputs for [`vaxrank`](https://github.com/openvax/vaxrank) (vaccine peptide ranking), [`isovar`](https://github.com/openvax/isovar) (RNA-supported mutant protein assembly), and [`topiary`](https://github.com/openvax/topiary) (MHC epitope prediction). All remote execution compiles to a single backend, [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.21.0`), supporting Slurm HPC (Apptainer/Singularity), GCP, Modal, NVIDIA Brev, AWS, Google Colab, SSH, and local execution.
 
 ## Mission & Speed Target
 
-> **Goal:** Take a full ~30× normal/~60× tumor WGS + tumor RNA sample (short **or** long read) from a cloud bucket (`gs://`, `s3://`, `r2://`), perform holistic QC then identify germline/somatic SNVs/indels/SVs, quantify their expression RNA, identify HLA type and get outputs from Isovar / Topiary / Vaxrank in **under 1 hour on GPU** (and **under 30 minutes** on 4–8× GPU with pre-baked images and RAM-pinned indexes) — while streaming only final curated artifacts back to a result bucket.
+> **Engineering target:** Process paired ~30x normal / ~60x tumor WGS plus tumor RNA (short or long read) from cloud object storage (`gs://`, `s3://`, `r2://`) through QC, germline/somatic SNV/indel/SV calling, RNA quantification, HLA typing, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only final curated artifacts back to the result bucket.
 
-See **[Live Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** for real measured stage-by-stage wall-clock timings, RAM/VRAM/SSD peaks, SMaHT/Hartwig precision/recall/F1, and DIA-MS peptide recovery on COLO829, showing exactly where we stand against the `< 60 min` / `< 30 min` targets and what bottlenecks remain.
+See the **[Living Benchmark Report (`docs/benchmarks.md`)](docs/benchmarks.md)** for dated, version-stamped measurements across completed runs (`v7`, Dec 19 T4, Dec 20 two-H100), failed/incomplete traces (Dec 23 `r13` 4-shard `ultra`), and re-scored structural-variant benchmarks, keeping engineering targets distinct from verified end-to-end results.
 
-## One Command. One Default Fast Pipeline.
+## Entry Points: Planning, Inspection, Local Fixtures, and Cloud Execution
 
-Point **`openvax`** (or **`magnetar`**) at a patient YAML manifest and one output directory or cloud bucket:
+Magnetar exposes five distinct workflows. Use the non-spending commands first before authorizing paid cloud compute:
+
+| Workflow | Command / API | Spends cloud? | What it does |
+|---|---|---|---|
+| **General preset runner (plan)** | `magnetar run --manifest examples/pacbio_wgs_kinnex.yaml --gpu --dry-run -o ./out` | No | Validates manifest, expands inputs (including PacBio uBAMs), writes `magnetar_plan.json` and `magnetar_pipeline.py` without executing tools |
+| **General preset runner (execute)** | `magnetar run --manifest patient.yaml --gpu --run-vaxrank -o gs://my-bucket/PT01` | Yes (remote backends) | Executes planned stages via `runplz`, runs holistic QC (`sleuth`), assembles `vaxrank_inputs.json` (and `vaxrank_input_manifest.json` when combining direct VCF/BAM with translated fusions), and optionally invokes Vaxrank |
+| **Typed Python inspection** | `DefaultFastPipeline.from_manifest("examples/pacbio_wgs_kinnex.yaml", ...)` | No | Pure-Python inspection of selected typed `Stage` classes, GPU flags, and streaming modes; does not submit jobs |
+| **Compiled workflow (`WorkflowSpec`)** | `magnetar workflow build --manifest examples/pacbio_wgs_kinnex.yaml --gpu -o ./plan` then `magnetar tools --workflow ./plan/workflow_spec.json` | No (`build`); Yes (`submit`) | Compiles a portable `WorkflowSpec` JSON + `runplz` driver bound to an explicit `RuntimeProfile` YAML (`--profile`) |
+| **Local COLO829 smoke fixture** | `python -m examples.colo829.benchmark fixture --directory "$dir" --image magnetar-smoke:local` | No | Runs isolated local alignment, read reset, indexing, tag preservation (`MM`/`ML`), and handoff integrity checks without GPU callers |
+| **COLO829 cloud benchmark** | `python -m examples.colo829.benchmark plan ...` (defaults to `--pipeline-profile legacy`) vs `python -m examples.colo829.launch_remote ...` (defaults to `--mode full --pipeline-profile fast --somatic-shards 6`) | No (`benchmark plan`); Yes (`probe`, `full`, `launch_remote`) | Dedicated COLO829 research workers; note that `benchmark.py` defaults to `legacy` while `launch_remote.py` defaults to `fast` with 6 somatic shards. Default ranking scope is `coding_small_variants_baseline` unless `--include-sv-fusion-candidates` is passed. |
+
+Standalone post-NGS subcommands (`magnetar preflight`, `magnetar finalize`, `magnetar assemble`, `magnetar sleuth`, `magnetar consensus`, `magnetar benchmark`, `magnetar purity`, `magnetar intake`, `magnetar doctor`) operate on local or staged outputs without launching compute clusters.
+
+## Supported Modalities & Input Requirements
+
+- **DNA (short and long read)**: Illumina WES/WGS (`Parabricks` GPU / `bwa-mem2` + `DeepSomatic` GPU + `Manta`), PacBio HiFi WGS (`minimap2` preserving `MM`/`ML` modification tags + `DeepVariant`/`DeepSomatic` GPU + `HiPhase` + `Severus`), and ONT R10.4.1 WGS (`minimap2` + `ClairS` GPU + `Severus`).
+- **RNA (bulk, single-cell, and TIL V(D)J)**: Illumina bulk (`STAR` + `Arriba -d` + `piscem`), PacBio Kinnex / ONT bulk (`minimap2` + `oarfish` + `pbfusion`), 10x Illumina scRNA (`simpleaf` / `STARsolo` + `cellsnp-lite`), PacBio Kinnex scRNA (`skera` -> `isoseq` + `oarfish` + `longcallR`), and 10x 5' TIL V(D)J/GEX -> [`tcrsift`](https://github.com/pirl-unc/tcrsift).
+- **Specimen & format rules**: Declare `role` (`tumor` / `normal`), `specimen_type`, `platform`, `assay`, and input paths (`r1`/`r2` FASTQs, `bam`, `cram`, or `ubam`; set `realign: true` when resetting aligned BAM/CRAM inputs). Cross-patient inputs raise `CrossPatientError`.
+- **Expected curated artifacts**: `magnetar_manifest.json` (stage statuses and committed outputs), `vaxrank_inputs.json` (assembled inputs and flags), `vaxrank_input_manifest.json` (`vaxrank.input_manifest.v1` emitted automatically when direct VCF/BAM inputs coexist with translated fusion tables), `purity_evidence.json` (`openvax2.purity_evidence.v1`), and optional `sleuth/` and `benchmark/` reports. Scratch `_work/` and `_staging/` directories are excluded from curated publication.
+- **Pre-run and failure checks**: Run `magnetar preflight --manifest patient.yaml` (validates paired FASTQs, BGZF EOF, headers, and build alignment) and `magnetar doctor` before executing; stage failures propagate non-zero exit status and stop downstream ranking.
+
+## Non-Spending Quickstart Examples
+
+### 1. Plan & Inspect the PacBio HiFi WGS + Kinnex Example ([`examples/pacbio_wgs_kinnex.yaml`](examples/pacbio_wgs_kinnex.yaml))
 
 ```bash
-# Recommended front door (runs Magnetar NGS + Sleuth QC + Vaxrank preserving Isovar & Topiary outputs)
-openvax run --manifest patient.yaml --gpu -o gs://my-bucket/PT01
+# 1. Dry-run through the general preset runner (writes magnetar_plan.json + magnetar_pipeline.py; no compute spent)
+magnetar run --manifest examples/pacbio_wgs_kinnex.yaml --gpu --dry-run -o ./pacbio_plan
 
-# Or invoke magnetar directly
-magnetar run --manifest patient.yaml --gpu --run-vaxrank -o gs://my-bucket/PT01
+# 2. Compile a portable WorkflowSpec and inspect resolved images/commands
+magnetar workflow build --manifest examples/pacbio_wgs_kinnex.yaml --gpu -o ./pacbio_wf
+magnetar tools --workflow ./pacbio_wf/workflow_spec.json
 ```
 
-That single default pipeline automatically adapts to **whatever data your patient has**:
+Replace the placeholder `gs://my-bucket/...` URIs in [`examples/pacbio_wgs_kinnex.yaml`](examples/pacbio_wgs_kinnex.yaml) with reachable inputs before omitting `--dry-run`. To reproduce the COLO829 benchmark on real public inputs instead, use [`examples/colo829/colo829-gdc-v49.yaml`](examples/colo829/colo829-gdc-v49.yaml) and follow [`docs/colo829-recipe.md`](docs/colo829-recipe.md).
 
-- **Short reads AND long reads**: Illumina WES/WGS (`Parabricks` GPU / `bwa-mem2` + `DeepSomatic` GPU + `Manta`), PacBio HiFi WGS (`minimap2` streaming preserving 5mC `MM`/`ML` + `DeepVariant`/`DeepSomatic` GPU + Rust `HiPhase` + `Severus` + Rust `modkit`), and ONT R10.4.1 WGS (`minimap2` + `ClairS` GPU + `Severus`).
-- **Bulk RNA AND single-cell RNA + TIL V(D)J**: Illumina bulk (`STAR` Pass-1 tee-streaming + `Arriba -d` + Rust `piscem`), PacBio Kinnex / ONT RNA (single-pass genome+transcriptome `tee` + Rust `oarfish` + Rust `pbfusion`), 10x Illumina scRNA (Rust `simpleaf` / `STARsolo` + `cellsnp-lite`), PacBio Kinnex scRNA (`skera` -> `lima` -> `isoseq` + `oarfish` + `longcallR`), and 10x 5' TIL V(D)J/GEX -> [`tcrsift`](https://github.com/pirl-unc/tcrsift).
-- **Multi-site, multi-timepoint, multiple normals & cancer-type priors**: Automatically checks sample swaps & tumor-in-normal contamination across multiple normals and tumor biopsies, measures short-vs-long concordance, splits somatic variants into truncal vs branch vs private across sites/timepoints, verifies lineage expression & coding drivers/immune-escape against cancer-type priors via [`pirlygenes`](https://github.com/pirl-unc/pirlygenes) + [`trufflepig`](https://github.com/pirl-unc/trufflepig) deconvolution.
-- **Overlapped streaming I/O with zero bucket bloat**: Streams inputs from `gs://`, `s3://`, `r2://` (Cloudflare R2 zero-egress), or `https://`; starts fast RNA/QC stages while WGS is still aligning; continuously publishes **only final curated artifacts + live logs & RAM/VRAM/disk telemetry** back to your bucket (never scratch BAM/FASTQ/TFRecord/CellRanger bloat); and runs [`vaxrank`](https://github.com/openvax/vaxrank) preserving standalone [`isovar`](https://github.com/openvax/isovar) (`isovar/*.csv`) and [`topiary`](https://github.com/openvax/topiary) (`topiary/*.tsv`) outputs in a single pass.
+### 2. Inspect Typed Stages in Python (No Submission)
 
-## Minimal Standard Examples
+```python
+from magnetar.stages import DefaultFastPipeline
 
-### 1. Paired Illumina WES/WGS + Bulk RNA ([`examples/illumina_wes_rna.yaml`](examples/illumina_wes_rna.yaml))
-
-```yaml
-patient:
-  id: PT01
-  cancer_type: LUAD
-
-reference:
-  build: GRCh38
-  genome: gs://my-bucket/ref/GRCh38.fa
-  gtf: gs://my-bucket/ref/gencode.v46.gtf
-
-samples:
-  - id: tumor_wes
-    role: tumor
-    specimen_type: fresh_frozen
-    platform: illumina
-    assay: wes
-    r1: gs://my-bucket/PT01/tumor_L{001..004}_R1.fq.gz
-    r2: gs://my-bucket/PT01/tumor_L{001..004}_R2.fq.gz
-
-  - id: normal_blood
-    role: normal
-    specimen_type: whole_blood
-    platform: illumina
-    assay: wes
-    r1: gs://my-bucket/PT01/normal_L{001..004}_R1.fq.gz
-    r2: gs://my-bucket/PT01/normal_L{001..004}_R2.fq.gz
-
-  - id: tumor_rna
-    role: tumor
-    specimen_type: fresh_frozen
-    platform: illumina
-    assay: bulk_rna
-    r1: gs://my-bucket/PT01/rna_R1.fq.gz
-    r2: gs://my-bucket/PT01/rna_R2.fq.gz
+pipe = DefaultFastPipeline.from_manifest(
+    "examples/pacbio_wgs_kinnex.yaml",
+    output_uri="gs://my-bucket/COLO829",
+    gpu=True,
+)
+for st in pipe.stages:
+    print(f"{st.__class__.__name__:<26s} tool={st.tool:<22s} gpu={st.gpu_accelerated!s:<5s} stream={st.streaming_mode}")
 ```
 
-### 2. PacBio HiFi WGS + PacBio Kinnex RNA ([`examples/pacbio_wgs_kinnex.yaml`](examples/pacbio_wgs_kinnex.yaml))
+### 3. Paired Illumina WES/WGS + Bulk RNA and Multi-Site Manifests
 
-```yaml
-patient:
-  id: COLO829
-  cancer_type: SKCM
-  hla: [HLA-A*01:01, HLA-B*08:01, HLA-B*40:02, HLA-C*03:04, HLA-C*07:06]
+- [`examples/illumina_wes_rna.yaml`](examples/illumina_wes_rna.yaml): paired Illumina WES + bulk RNA with brace-expanded lane files (`L{001..004}`).
+- [`examples/multisite_multimodal.yaml`](examples/multisite_multimodal.yaml): multi-site, longitudinal, multiple normals, short+long read, scRNA, and TIL V(D)J manifest.
 
-reference:
-  build: GRCh38
-  genome: gs://raft-refs/references/Homo_sapiens.assembly38.fa
-  gtf: gs://igi-sbx-984037-refs/raft/references/gencode.v44.annotation.gtf
-
-samples:
-  - id: colo829_hifi_wgs
-    role: tumor
-    specimen_type: cell_line
-    tumor_purity: 1.0
-    platform: pacbio_hifi
-    assay: wgs
-    ubam: gs://my-bucket/COLO829/COLO829.hifi_reads.ubam
-
-  - id: colo829bl_hifi_wgs
-    role: normal
-    specimen_type: lcl
-    platform: pacbio_hifi
-    assay: wgs
-    ubam: gs://my-bucket/COLO829/COLO829BL.hifi_reads.ubam
-
-  - id: colo829_kinnex_rna
-    role: tumor
-    specimen_type: cell_line
-    platform: pacbio_hifi
-    assay: bulk_rna
-    ubam: gs://my-bucket/COLO829/COLO829.kinnex_flnc.ubam
-```
-
-### 3. Multi-Site, Longitudinal, Multiple Normals + Short/Long + scRNA & TIL V(D)J
-
-See [`examples/multisite_multimodal.yaml`](examples/multisite_multimodal.yaml) — runs with the **exact same single command** (`openvax run --manifest examples/multisite_multimodal.yaml --gpu -o gs://my-bucket/PT42`).
-
-## Documentation & Complete Stage Reference
+## Documentation
 
 | Guide | What it covers |
 |---|---|
-| **[Live Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** | COLO829 timings, estimated cloud costs, resource use and accuracy |
-| **[Scheduling and storage](docs/execution-and-storage.md)** | Sortable run IDs with `--run-name`, CLI status, worker handoffs and proposed storage policies |
-| **[Tool versions and compatibility](docs/compatibility.md)** | Image defaults, versions used in the benchmark and the proposed policy for CLI changes |
-| **[Stage & Tool Reference (`docs/stages.md`)](docs/stages.md)** | Every typed `Stage` class and its exact properties (tool, language/Rust/CUDA, GPU speedup, streaming mode, CRAM & 5mC support, CPU/RAM/VRAM defaults, runtime, repo & paper links) |
-| **[Curated Tool Catalog (`docs/tools.md`)](docs/tools.md)** | Full citations, DOIs, container images, and external production benchmarks |
-| **[Patient Manifests & Preflight (`docs/manifests.md`)](docs/manifests.md)** | `patient:` + `samples:` YAML schema, brace ranges (`L{001..024}`), cloud globs, GCS/R2 mirrors, multiple normals, and preflight checks |
-| **[Holistic QC (`sleuth`) & Benchmarking (`docs/sleuth.md`)](docs/sleuth.md)** | Sample-swap/TiN checks, short-vs-long concordance, multi-site/timepoint clonality, `pirlygenes` cancer-type priors, `trufflepig` TME deconvolution, and truth-set scoring |
-| **[CRAM & uBAM Guide (`docs/cram-and-ubam.md`)](docs/cram-and-ubam.md)** | CRAM-native WGS chain, streaming ONT/PacBio uBAM preserving `MM`/`ML`/`RG` tags, and OpenVax downstream support |
-| **[Architecture & Legacy `openvax-v1` (`docs/index.md`)](docs/index.md)** | Multi-container `runplz 5.7` architecture, streaming artifact publisher / watchdog, and legacy parity mode |
-| **[Composing Custom Pipelines (`docs/dsl.md`)](docs/dsl.md)** | Typed `Stage` classes, `@task`/`@workflow`, decoupled `RuntimeProfile` YAML, and `runplz 5.7` primitives |
-
-## Advanced: Composing Custom Pipelines with Typed `Stage` Classes
-
-Use `DefaultFastPipeline` to inspect the stages selected for a manifest. The typed classes describe inputs, outputs and compute requirements. Use `magnetar tools --versions` for workflow defaults or `magnetar tools --workflow ./out/workflow_spec.json` for the images and flags in a compiled plan. See [tool versions and compatibility](docs/compatibility.md) for the differences.
-
-```python
-from magnetar.stages import (
-    AlignLongReads,
-    AlignAndQuantLongRNA,
-    CallGermlineDeepVariant,
-    CallSomaticDeepSomatic,
-    CallSomaticSVSeverus,
-    DefaultFastPipeline,
-    HolisticSleuth,
-    PhaseAndHaplotagHiPhase,
-    RunOpenVax,
-)
-
-# Inspect what the default fast pipeline schedules for any patient YAML:
-pipe = DefaultFastPipeline.from_manifest("examples/pacbio_wgs_kinnex.yaml", output_uri="gs://my-bucket/COLO829", gpu=True)
-for st in pipe.stages:
-    print(f"{st.__class__.__name__:<26s} tool={st.tool:<22s} gpu={st.gpu_accelerated!s:<5s} stream={st.streaming_mode}")
-
-# Inspect individual stage settings independently of the compiled workflow
-align = AlignLongReads(preset="map-hifi", minibatch_size="2G", fast_bam_compression=True)
-germline = CallGermlineDeepVariant(model_type="PACBIO", multi_gpu_shards=True)
-somatic = CallSomaticDeepSomatic(model_type="PACBIO", multi_gpu_shards=True)
-phase = PhaseAndHaplotagHiPhase()
-sv = CallSomaticSVSeverus()
-rna = AlignAndQuantLongRNA()
-sleuth = HolisticSleuth()
-openvax = RunOpenVax(preserve_isovar_topiary=True)
-```
-
-Power-user standalone subcommands (`magnetar preflight`, `magnetar finalize`, `magnetar sleuth`, `magnetar consensus`, `magnetar benchmark`, `magnetar intake`, `magnetar doctor`) remain available whenever you want to re-run or inspect a single phase independently — see **[docs/dsl.md](docs/dsl.md)**.
+| **[Living Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** | Version-stamped COLO829 timings, failed `r13` trace, re-scored SV benchmarks, and historical `v7` baseline |
+| **[Tool Versions & Compatibility (`docs/compatibility.md`)](docs/compatibility.md)** | Canonical install floors (`pyproject.toml`), CI pins, COLO829 worker pins, and `legacy`/`fast`/`ultra` profile DAG table |
+| **[COLO829 Benchmark Recipe (`docs/colo829-recipe.md`)](docs/colo829-recipe.md)** | Local fixture, offline `plan`, profile differences (`legacy`/`fast`/`ultra`), GPU placement, and audit checks |
+| **[Scheduling & Storage (`docs/execution-and-storage.md`)](docs/execution-and-storage.md)** | Sortable run IDs (`--run-name`), CLI status console, worker handoffs, and storage retention |
+| **[Typed Stage & Tool Reference (`docs/stages.md`)](docs/stages.md)** | Generated reference for every typed `Stage` class and workflow registry image default |
+| **[Curated Tool Catalog (`docs/tools.md`)](docs/tools.md)** | Upstream repos, papers/DOIs, containers, and GPU support |
+| **[Patient Manifests & Preflight (`docs/manifests.md`)](docs/manifests.md)** | YAML schema, brace ranges, cloud globs, mirrors, multiple normals, and preflight checks |
+| **[Holistic QC (`sleuth`) & Benchmarking (`docs/sleuth.md`)](docs/sleuth.md)** | Sample-swap/TiN checks, short-vs-long concordance, [`pirlygenes`](https://github.com/pirl-unc/pirlygenes) lineage panels, [`trufflepig`](https://github.com/pirl-unc/trufflepig) deconvolution, and truth scoring |
+| **[CRAM & uBAM Guide (`docs/cram-and-ubam.md`)](docs/cram-and-ubam.md)** | CRAM-native WGS edges and methylation-preserving (`MM`/`ML`) uBAM streaming |
+| **[Architecture & Legacy `openvax-v1` (`docs/index.md`)](docs/index.md)** | Ecosystem layout (`openvax`, `magnetar`, `runplz >= 5.21.0`) and legacy parity preset |
+| **[Workflow DSL & Runtime Profiles (`docs/dsl.md`)](docs/dsl.md)** | `@task`/`@workflow`, `RuntimeProfile` YAML, and `runplz >= 5.21.0` primitives |
 
 ## Installation
 
+Core `magnetar` uses only the Python 3.11+ standard library. Optional extras declare exact minimum floors in [`pyproject.toml`](pyproject.toml):
+
 ```bash
-pip install magnetar                  # zero core dependencies (pure Python stdlib)
-pip install "magnetar[runplz]"        # adds runplz>=5.10.0 cloud/HPC execution
+pip install magnetar                  # Python >= 3.11, stdlib-only core
+pip install "magnetar[runplz]"        # adds runplz>=5.21.0 for cloud/HPC execution
+pip install "magnetar[vaxrank]"       # adds vaxrank>=3.139.4 for downstream ranking
 pip install "magnetar[sleuth]"        # adds pirlygenes biological gene panels
 ```
 

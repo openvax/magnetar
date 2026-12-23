@@ -1,7 +1,10 @@
-# PacBio HiFi WGS and Kinnex workflow planning example.
-# Replace placeholder input URIs and inspect the compiled stages before submission.
-# This example does not reproduce the timed v7 custom workers. See Magnetar issue #29.
-#   magnetar workflow build --manifest examples/pacbio_wgs_kinnex.yaml --gpu -o ./plan
+# PacBio HiFi WGS and Kinnex uBAM workflow planning example.
+# Replace the placeholder gs://my-bucket/... URIs with reachable files before executing.
+# Non-spending planning checks:
+#   magnetar run --manifest examples/pacbio_wgs_kinnex.yaml --gpu --dry-run -o ./pacbio_plan
+#   magnetar workflow build --manifest examples/pacbio_wgs_kinnex.yaml --gpu -o ./pacbio_wf
+# For the dedicated COLO829 benchmark on public inputs, use examples/colo829/colo829-gdc-v49.yaml
+# and follow docs/colo829-recipe.md.
 
 patient:
   id: COLO829

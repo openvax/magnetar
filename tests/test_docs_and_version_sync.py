@@ -1,0 +1,163 @@
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#       http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""CI tests verifying README/quickstart commands, version sync, and living benchmark report (#167, #168, #169)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import tomllib
+from pathlib import Path
+
+from magnetar.cli import main as cli_main
+from magnetar.stages import DefaultFastPipeline
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_colo829(name: str):
+    path = REPO_ROOT / "examples" / "colo829" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"colo829_doccheck_{name}", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_documented_pacbio_non_spending_commands_succeed_and_preserve_inputs(tmp_path: Path, capsys):
+    """#167: Non-spending README commands (DefaultFastPipeline, magnetar run --dry-run, workflow build) succeed."""
+    manifest = REPO_ROOT / "examples" / "pacbio_wgs_kinnex.yaml"
+    assert manifest.is_file()
+
+    # 1. Typed Python inspection snippet from README.md
+    pipe = DefaultFastPipeline.from_manifest(
+        str(manifest),
+        output_uri="gs://my-bucket/COLO829",
+        gpu=True,
+    )
+    assert len(pipe.stages) >= 5
+    assert any(st.tool == "minimap2" for st in pipe.stages)
+
+    # 2. General preset runner dry-run preserves all 3 PacBio uBAMs (#123, #167)
+    run_out = tmp_path / "pacbio_plan"
+    rc_run = cli_main(["run", "--manifest", str(manifest), "--gpu", "--dry-run", "-o", str(run_out)])
+    assert rc_run == 0
+    plan_data = json.loads((run_out / "magnetar_plan.json").read_text(encoding="utf-8"))
+    inp = plan_data["inputs"]
+    assert inp["tumor_dna_ubam"] and inp["tumor_dna_ubam"].endswith("COLO829.hifi_reads.ubam")
+    assert inp["normal_dna_ubam"] and inp["normal_dna_ubam"].endswith("COLO829BL.hifi_reads.ubam")
+    assert inp["rna_ubam"] and inp["rna_ubam"].endswith("COLO829.kinnex_flnc.ubam")
+    assert (run_out / "magnetar_pipeline.py").is_file()
+
+    # 3. Compiled workflow build + tools --workflow inspection
+    wf_out = tmp_path / "pacbio_wf"
+    rc_wf = cli_main(["workflow", "build", "--manifest", str(manifest), "--gpu", "-o", str(wf_out)])
+    assert rc_wf == 0
+    wf_spec_path = wf_out / "workflow_spec.json"
+    assert wf_spec_path.is_file()
+    capsys.readouterr()
+    rc_tools = cli_main(["tools", "--workflow", str(wf_spec_path), "--json"])
+    assert rc_tools == 0
+    tools_payload = json.loads(capsys.readouterr().out)
+    assert isinstance(tools_payload, list) and len(tools_payload) >= 5
+
+    # 4. README and compatibility docs accurately reflect benchmark.py vs launch_remote.py default profiles
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    compat = (REPO_ROOT / "docs" / "compatibility.md").read_text(encoding="utf-8")
+    lr_mod = _load_colo829("launch_remote")
+    lr_defaults = lr_mod.build_parser().parse_args(["--project", "p", "--subnet", "s", "--storage", "gs://b/p"])
+    assert lr_defaults.pipeline_profile == "fast"
+    assert lr_defaults.somatic_shards == 6
+    assert lr_defaults.mode == "full"
+    bm_text = (REPO_ROOT / "examples" / "colo829" / "benchmark.py").read_text(encoding="utf-8")
+    assert 'choices=("legacy", "fast", "ultra"), default="legacy"' in bm_text
+    assert "--pipeline-profile legacy" in readme and "--pipeline-profile fast --somatic-shards 6" in readme
+    assert "legacy" in compat and "fast" in compat and "ultra" in compat
+
+
+def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_docs():
+    """#168: pyproject.toml, CI, COLO829 workers, and docs agree with zero stale 5.7/5.10/3.131 floors."""
+    pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = pyproj["project"]["optional-dependencies"]
+    assert "runplz>=5.21.0" in extras["runplz"]
+    assert "vaxrank>=3.139.4" in extras["vaxrank"]
+
+    ci_yml = (REPO_ROOT / ".github" / "workflows" / "checks.yml").read_text(encoding="utf-8")
+    bm_py = (REPO_ROOT / "examples" / "colo829" / "benchmark.py").read_text(encoding="utf-8")
+    prebake_sh = (REPO_ROOT / "examples" / "colo829" / "prebake.sh").read_text(encoding="utf-8")
+    worker_py = (REPO_ROOT / "examples" / "colo829" / "worker.py").read_text(encoding="utf-8")
+    ev_mod = _load_colo829("evidence")
+
+    # Extract worker runplz pin from benchmark.py and verify CI + prebake.sh + compatibility.md match it
+    m_pin = re.search(r'"runplz==([0-9.]+)"', bm_py)
+    assert m_pin is not None
+    worker_runplz = m_pin.group(1)
+    assert f"runplz=={worker_runplz}" in ci_yml
+    assert f"runplz=={worker_runplz}" in prebake_sh
+
+    # Verify Parabricks image tag in worker.py matches prebake.sh and compatibility.md
+    m_img = re.search(r'IMAGE\s*=\s*"([^"]+)"', worker_py)
+    assert m_img is not None
+    pb_img = m_img.group(1)
+    assert pb_img in prebake_sh
+
+    compat = (REPO_ROOT / "docs" / "compatibility.md").read_text(encoding="utf-8")
+    assert "5.21.0" in compat
+    assert "3.139.4" in compat
+    assert worker_runplz in compat
+    assert pb_img in compat
+    assert ev_mod.PINS["vaxrank"] in compat
+    assert ev_mod.LATEST_PINS["vaxrank"] in compat
+
+    # Active guides must not advertise stale runplz 5.7/5.10 or vaxrank 3.131 install floors
+    for rel in ("README.md", "docs/dsl.md", "docs/index.md", "docs/tools.md"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "5.7.0" not in text, rel
+        assert "5.10.0" not in text, rel
+        assert "runplz 5.7" not in text, rel
+        assert "5.21.0" in text, rel
+
+    recipe = (REPO_ROOT / "docs" / "colo829-recipe.md").read_text(encoding="utf-8")
+    assert "runplz 5.10.0" not in recipe
+    assert worker_runplz in recipe
+    assert "rank_unified" in recipe
+
+
+def test_living_benchmark_report_version_stamp_and_sanitized_timings_json():
+    """#169: docs/benchmarks.md is stamped with version/date matching colo829_timings.json and records failed r13 cleanly."""
+    bench_md = (REPO_ROOT / "docs" / "benchmarks.md").read_text(encoding="utf-8")
+    m_stamp = re.search(r"`?magnetar v(\d+\.\d+\.\d+)`? \(updated (\d{4}-\d{2}-\d{2})\)", bench_md)
+    assert m_stamp is not None
+    assert "FAILED / INCOMPLETE" in bench_md
+    assert "136m 04s" in bench_md
+    assert "colo829_3node_fast_v7" in bench_md
+
+    timings_path = REPO_ROOT / "docs" / "benchmarks" / "colo829_timings.json"
+    assert timings_path.is_file()
+    data = json.loads(timings_path.read_text(encoding="utf-8"))
+    assert data["schema"] == "magnetar.colo829_benchmark_summary.v1"
+    assert data["report_version"] == m_stamp.group(1)
+    assert data["updated_date"] == m_stamp.group(2)
+
+    runs_by_id = {r["run_id"]: r for r in data["runs"]}
+    assert runs_by_id["colo829_3node_fast_v7"]["status"] == "completed"
+    r13 = runs_by_id["colo829_ultra_r13_4shard"]
+    assert r13["status"] == "failed"
+    assert r13["verified_endpoint"] is None
+    assert r13["milestones_elapsed_seconds"]["rank_failed"] == 8164
+
+    sv = data["sv_ablations_svtype_strict"]
+    assert sv["require_matching_svtype"] is True
+    assert sv["methods"]["sharded_plus_sidecar_6shard"]["valle_inclan_2022"]["tp"] == 46
+    assert sv["methods"]["minisv_tier2_chm13_hprc"]["status"] == "failed_build"

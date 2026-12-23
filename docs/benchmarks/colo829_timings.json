@@ -1,0 +1,126 @@
+{
+  "schema": "magnetar.colo829_benchmark_summary.v1",
+  "report_version": "0.2.25",
+  "updated_date": "2026-12-23",
+  "engineering_target_seconds": 3600,
+  "runs": [
+    {
+      "run_id": "colo829_3node_fast_v7",
+      "date_utc": "2026-12-18",
+      "status": "completed",
+      "profile": "legacy_custom_3vm",
+      "magnetar_revision": "v7_historical",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1",
+      "vaxrank_version": "3.134.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "coding_small_variants_baseline",
+      "verified_endpoint": "gcs_primary_tables_and_audit_pass",
+      "elapsed_audit_seconds": 22769,
+      "elapsed_gcs_verified_seconds": 22885,
+      "estimated_cost_usd_window": 97.61,
+      "estimated_cost_usd_session": 123.40
+    },
+    {
+      "run_id": "colo829_t4_rerun_20261219",
+      "date_utc": "2026-12-19",
+      "status": "completed",
+      "profile": "legacy",
+      "runplz_driver_version": "5.7.0",
+      "runplz_worker_version": "5.6.0",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1",
+      "vaxrank_version": "3.134.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "coding_small_variants_baseline",
+      "verified_endpoint": "verified_delivery_and_audit_pass",
+      "elapsed_verified_seconds": 16678
+    },
+    {
+      "run_id": "colo829_h100_rerun_20261220",
+      "date_utc": "2026-12-20",
+      "status": "completed",
+      "profile": "legacy",
+      "runplz_driver_version": "5.7.0",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.6.0-1",
+      "vaxrank_version": "3.134.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "coding_small_variants_baseline",
+      "verified_endpoint": "verified_delivery_and_audit_pass",
+      "elapsed_verified_seconds": 14877,
+      "notes": "Includes one ranking failure and recovery."
+    },
+    {
+      "run_id": "colo829_ultra_r13_4shard",
+      "date_utc": "2026-12-23",
+      "status": "failed",
+      "profile": "ultra",
+      "shard_count": 4,
+      "shard_size_mb_range": [320, 1139],
+      "manifest": "examples/colo829/colo829-gdc-v49.yaml",
+      "runplz_version": "5.21.2",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "vaxrank_version": "3.140.1",
+      "cold_run": true,
+      "resumed": false,
+      "prewarming_effective": false,
+      "ranking_scope": "coding_small_variants_baseline",
+      "omitted_evidence_classes": ["somatic_sv", "rna_fusions"],
+      "verified_endpoint": null,
+      "milestones_elapsed_seconds": {
+        "normal_wgs_complete": 1824,
+        "tumor_wgs_complete": 1938,
+        "rna_complete": 2919,
+        "first_call_phase_shard_complete": 3450,
+        "last_call_phase_shard_complete": 5368,
+        "rank_submitted": 5380,
+        "rank_worker_started": 5790,
+        "rank_failed": 8164
+      },
+      "rank_input_mib": 18833,
+      "rank_rna_bam_bai_mib": 10613,
+      "notes": "Pre-#121 unbalanced 4-shard trace prior to v0.2.17-v0.2.25 correctness and latency fixes; failed during ranking with no verified endpoint."
+    }
+  ],
+  "sv_ablations_svtype_strict": {
+    "evaluator": "magnetar.translocation_recovery.benchmark_sv_vcf_against_truth",
+    "evaluator_version": "0.2.25",
+    "breakpoint_slop_bp": 500,
+    "require_matching_svtype": true,
+    "methods": {
+      "full_severus_baseline": {
+        "status": "evaluated",
+        "called_total": 141,
+        "valle_inclan_2022": {"truth_total": 68, "tp": 46, "precision": 0.3262, "recall": 0.6765, "f1": 0.4402, "tp_interchr_bnd": 5, "truth_interchr_bnd": 13},
+        "smaht_4tech": {"truth_total": 54, "tp": 48, "precision": 0.3404, "recall": 0.8889, "f1": 0.4923, "tp_interchr_bnd": 4, "truth_interchr_bnd": 4}
+      },
+      "sharded_only_6shard": {
+        "status": "evaluated",
+        "called_total": 130,
+        "valle_inclan_2022": {"truth_total": 68, "tp": 41, "precision": 0.3154, "recall": 0.6029, "f1": 0.4141, "tp_interchr_bnd": 0, "truth_interchr_bnd": 13},
+        "smaht_4tech": {"truth_total": 54, "tp": 42, "precision": 0.3231, "recall": 0.7778, "f1": 0.4565, "tp_interchr_bnd": 0, "truth_interchr_bnd": 4}
+      },
+      "sharded_plus_sidecar_6shard": {
+        "status": "evaluated",
+        "called_total": 137,
+        "all_6_shards_wall_seconds": 1604.35,
+        "sidecar_merge_and_severus_seconds": 410.71,
+        "total_sidecar_mib": 8107.91,
+        "valle_inclan_2022": {"truth_total": 68, "tp": 46, "precision": 0.3358, "recall": 0.6765, "f1": 0.4488, "tp_interchr_bnd": 5, "truth_interchr_bnd": 13},
+        "smaht_4tech": {"truth_total": 54, "tp": 46, "precision": 0.3358, "recall": 0.8519, "f1": 0.4817, "tp_interchr_bnd": 4, "truth_interchr_bnd": 4}
+      },
+      "minisv_tier1_grch38": {
+        "status": "evaluated",
+        "called_total": 177,
+        "valle_inclan_2022": {"truth_total": 68, "tp": 42, "precision": 0.2373, "recall": 0.6176, "f1": 0.3429, "tp_interchr_bnd": 10, "truth_interchr_bnd": 13},
+        "smaht_4tech": {"truth_total": 54, "tp": 34, "precision": 0.1921, "recall": 0.6296, "f1": 0.2944, "tp_interchr_bnd": 4, "truth_interchr_bnd": 4}
+      },
+      "minisv_tier2_chm13_hprc": {
+        "status": "failed_build",
+        "called_total": 0,
+        "reason": "Transient GCE VM DNS outage failed upstream git clone (minigraph/hifiasm/minisv, exit 128); unevaluable."
+      }
+    }
+  }
+}
