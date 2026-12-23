@@ -1451,9 +1451,7 @@ def should_overlap_hiphase(config: dict, cpus: int) -> bool:
     if raw is not None:
         return bool(raw)
     env_val = os.environ.get("MAGNETAR_OVERLAP_HIPHASE", "").strip().lower()
-    if env_val in ("0", "false", "no", "off"):
-        return False
-    return True
+    return env_val not in ("0", "false", "no", "off")
 
 
 def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, int]:
