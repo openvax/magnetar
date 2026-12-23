@@ -75,8 +75,8 @@ def test_sa_stream_fix_c_compiles_and_matches_fusion_input_semantics(tmp_path: P
 
 
 def test_deepsomatic_shard_bed_uses_absolute_container_work_path():
-    # Regression test for r5 failure: pbrun executes inner deepsomatic in a tmp subdir,
-    # so relative "-L shard.bed" failed with "Cannot open file shard.bed".
+    # Regression test for r5 failure & #144: Parabricks 4.8 DeepSomatic reserves -L for
+    # coordinates and requires --interval-file with an absolute /work/... BED path.
     cmd = worker.pbrun(
         "deepsomatic",
         4,
@@ -86,8 +86,9 @@ def test_deepsomatic_shard_bed_uses_absolute_container_work_path():
         cpus=64,
         interval_bed=Path("shard.bed"),
     )
-    idx = cmd.index("-L")
+    idx = cmd.index("--interval-file")
     assert cmd[idx + 1] == "/work/shard.bed"
+    assert "-L" not in cmd
 
 
 def test_parabricks_48_gpu_minimap2_dna_and_rna_commands(tmp_path: Path, monkeypatch):

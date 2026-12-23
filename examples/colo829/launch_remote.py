@@ -179,6 +179,15 @@ def build_colo829_workflow_command(
     staged_remote_paths: dict[str, str] | None = None,
 ) -> str:
     """Build the remote COLO829 benchmark command executed inside the controller VM."""
+    if getattr(args, "personal_normal_refine", False) or getattr(args, "pangenome_gfa", None):
+        raise ValueError(
+            "--personal-normal-refine and --pangenome-gfa are not wired into the COLO829 benchmark DAG "
+            "(use `magnetar workflow build` / `compile_manifest_to_workflow()` instead; #104/#146)"
+        )
+    if getattr(args, "use_gds", False) and not getattr(args, "gpu_align", False):
+        raise ValueError(
+            "--use-gds requires --gpu-align (Parabricks 4.8 documents --use-gds only for pbrun minimap2 with --gpuwrite; #144)"
+        )
     staged = staged_remote_paths or {}
     argv = [
         "python",

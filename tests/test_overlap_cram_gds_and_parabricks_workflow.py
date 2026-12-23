@@ -27,7 +27,7 @@ def test_shard_overlap_thread_budget_and_pbrun_gds_cram_flags():
     assert ds_48 + hp_48 == 48
     assert ds_48 >= 24 and hp_48 >= 12
 
-    # Parabricks DeepVariant & DeepSomatic with --use-gds and CRAM v3.1 inputs
+    # Parabricks DeepVariant & DeepSomatic reject undocumented --use-gds (#144) and accept CRAM/BAM paths
     dv_cmd = worker.pbrun(
         "deepvariant",
         2,
@@ -36,10 +36,9 @@ def test_shard_overlap_thread_budget_and_pbrun_gds_cram_flags():
         cpus=96,
         sharded=True,
         interval_chroms=["chr1", "chr2"],
-        use_gds=True,
         in_normal="normal.cram",
     )
-    assert "--use-gds" in dv_cmd
+    assert "--use-gds" not in dv_cmd
     assert "--in-bam" in dv_cmd and "normal.cram" in dv_cmd
 
     ds_cmd = worker.pbrun(
@@ -50,13 +49,16 @@ def test_shard_overlap_thread_budget_and_pbrun_gds_cram_flags():
         cpus=96,
         sharded=True,
         interval_chroms=["chr1"],
-        use_gds=True,
         in_normal="normal.cram",
         in_tumor="tumor.cram",
         cpu_threads_cap=ds_cpus,
     )
-    assert "--use-gds" in ds_cmd
+    assert "--use-gds" not in ds_cmd
     assert "tumor.cram" in ds_cmd and "normal.cram" in ds_cmd
+    with pytest.raises(ValueError, match="does not support --use-gds"):
+        worker.pbrun("deepsomatic", 2, host_gib=360, gpu="G4", cpus=96, sharded=True, use_gds=True)
+    with pytest.raises(ValueError, match="does not support --use-gds"):
+        worker.pbrun("deepvariant", 2, host_gib=360, gpu="G4", cpus=96, sharded=True, use_gds=True)
     # Confirm cpu_threads_cap lowered threads-per-stream cleanly so HiPhase has spare cores
     plan_ov = worker.caller_plan("deepsomatic", 2, 360, 1, gpu="G4", cpus=96, sharded=True, cpu_threads_cap=ds_cpus)
     assert plan_ov["producer_threads"] <= ds_cpus
@@ -205,17 +207,18 @@ def test_workflow_parabricks_callers_and_gds_flags():
     wf = compile_manifest_to_workflow(manifest, runtime=rt)
     st_map = wf.stage_map()
 
-    # Illumina fq2bam, DeepSomatic, DeepVariant, RNA rna_fq2bam, and PacBio minimap2 + DeepSomatic all use Parabricks + --use-gds
+    # Illumina fq2bam, PacBio minimap2 (with --gpuwrite), and RNA rna_fq2bam support --use-gds;
+    # Parabricks 4.8 DeepVariant/DeepSomatic do NOT document --use-gds (#144).
     assert "--use-gds" in st_map["align_illumina_wgs"].command_template
     assert st_map["snv_illumina_wgs"].selected_implementation == "parabricks_deepsomatic_gpu"
     assert "pbrun" in st_map["snv_illumina_wgs"].command_template
-    assert "--use-gds" in st_map["snv_illumina_wgs"].command_template
+    assert "--use-gds" not in st_map["snv_illumina_wgs"].command_template
     assert st_map["germline_illumina_wgs"].selected_implementation == "parabricks_deepvariant_gpu"
-    assert "--use-gds" in st_map["germline_illumina_wgs"].command_template
+    assert "--use-gds" not in st_map["germline_illumina_wgs"].command_template
     assert st_map["align_pacbio_hifi_wgs"].selected_implementation == "parabricks_minimap2"
     assert "--use-gds" in st_map["align_pacbio_hifi_wgs"].command_template
     assert st_map["snv_pacbio_hifi_wgs"].selected_implementation == "parabricks_deepsomatic_pacbio_gpu"
-    assert "--use-gds" in st_map["snv_pacbio_hifi_wgs"].command_template
+    assert "--use-gds" not in st_map["snv_pacbio_hifi_wgs"].command_template
     assert "--use-gds" in st_map["star_rna_t"].command_template
 
     # Roundtrip preserves use_gds and use_parabricks_callers

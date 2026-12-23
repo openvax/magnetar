@@ -258,12 +258,13 @@ def test_workflow_and_launch_remote_opt_in_personal_normal_and_pangenome():
     assert "hifiasm_normal_pacbio_hifi_wgs" in ref_stage.depends_on
     assert "minigraph_pangenome_pacbio_hifi_wgs" in ref_stage.depends_on
 
+    # COLO829 benchmark launcher rejects unwired personal-normal/pangenome options loudly (#146).
     launch_args = colo_launch.build_parser().parse_args([
         "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
         "--personal-normal-refine", "--pangenome-gfa", "gs://hprc/hprc.gfa",
     ])
-    cmd = colo_launch.build_colo829_workflow_command(launch_args)
-    assert "--personal-normal-refine" in cmd and "--pangenome-gfa gs://hprc/hprc.gfa" in cmd
+    with pytest.raises(ValueError, match="not wired into the COLO829 benchmark DAG"):
+        colo_launch.build_colo829_workflow_command(launch_args)
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")

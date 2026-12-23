@@ -37,8 +37,11 @@ typedef struct {
     uint64_t skipped_secondary;
     uint64_t skipped_supplementary;
     uint64_t already_unaligned_reads;
+    uint64_t unmapped_reverse_reads;
     uint64_t reset_forward_reads;
     uint64_t reset_reverse_reads;
+    uint64_t mod_metadata_reads;
+    uint64_t mod_any_reads;
     uint64_t mod_5mc_reads;
     uint64_t total_bases;
     uint64_t gc_bases;
@@ -48,6 +51,88 @@ typedef struct {
     size_t n_lengths;
     size_t cap_lengths;
 } ResetQc;
+
+/* Parse SAMtags §1.7 MM:Z:/Mm:Z: string to distinguish metadata, any mod call, and 5mC calls. */
+static void classify_mm_string(const char *mm, int *has_metadata, int *has_any_call, int *has_5mc_call) {
+    if (!mm || mm[0] == '\0') return;
+    const char *p = mm;
+    while (*p) {
+        const char *semi = strchr(p, ';');
+        size_t seg_len = semi ? (size_t)(semi - p) : strlen(p);
+        if (seg_len > 0) {
+            const char *comma = (const char *)memchr(p, ',', seg_len);
+            size_t hdr_len = comma ? (size_t)(comma - p) : seg_len;
+            if (hdr_len >= 3 && (p[1] == '+' || p[1] == '-')) {
+                char base = p[0];
+                char strand = p[1];
+                const char *codes = p + 2;
+                size_t code_len = hdr_len - 2;
+                if (code_len > 0 && (codes[code_len - 1] == '.' || codes[code_len - 1] == '?')) {
+                    code_len--;
+                }
+                if (code_len > 0) {
+                    *has_metadata = 1;
+                    int has_deltas = 0;
+                    if (comma && (size_t)(comma - p) + 1 < seg_len) {
+                        for (const char *d = comma + 1; d < p + seg_len; d++) {
+                            if (*d >= '0' && *d <= '9') {
+                                has_deltas = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (has_deltas) {
+                        *has_any_call = 1;
+                        int is_c_context = (
+                            ((base == 'C' || base == 'c') && strand == '+') ||
+                            ((base == 'G' || base == 'g') && strand == '-') ||
+                            (base == 'N' || base == 'n')
+                        );
+                        if (is_c_context) {
+                            int is_chebi_5mc = (code_len == 5 && memcmp(codes, "27551", 5) == 0);
+                            int is_letter_5mc = 0;
+                            int all_digits = 1;
+                            for (size_t i = 0; i < code_len; i++) {
+                                if (codes[i] < '0' || codes[i] > '9') {
+                                    all_digits = 0;
+                                    break;
+                                }
+                            }
+                            if (!all_digits) {
+                                for (size_t i = 0; i < code_len; i++) {
+                                    if (codes[i] == 'm') {
+                                        is_letter_5mc = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (is_chebi_5mc || is_letter_5mc) {
+                                *has_5mc_call = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!semi) break;
+        p = semi + 1;
+    }
+}
+
+static void observe_bam_mod_tags(const bam1_t *b, ResetQc *qc) {
+    int has_meta = 0, has_any = 0, has_5mc = 0;
+    const uint8_t *mm = bam_aux_get(b, "MM");
+    if (mm && (char)mm[0] == 'Z') {
+        classify_mm_string(bam_aux2Z(mm), &has_meta, &has_any, &has_5mc);
+    }
+    const uint8_t *mm_old = bam_aux_get(b, "Mm");
+    if (mm_old && (char)mm_old[0] == 'Z') {
+        classify_mm_string(bam_aux2Z(mm_old), &has_meta, &has_any, &has_5mc);
+    }
+    if (has_meta) qc->mod_metadata_reads++;
+    if (has_any) qc->mod_any_reads++;
+    if (has_5mc) qc->mod_5mc_reads++;
+}
 
 static void qc_push_len(ResetQc *q, uint32_t rlen) {
     if (q->n_lengths >= 25000000U) return;
@@ -120,13 +205,14 @@ static void advise_dontneed_path(const char *path) {
 #endif
 }
 
-static int write_reset_qc_json(const char *path, ResetQc *q) {
+static int write_reset_qc_json(const char *path, ResetQc *q, char default_qual) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
     uint32_t n50 = qc_n50(q);
     double mean_len = q->emitted_reads ? (double)q->total_bases / (double)q->emitted_reads : 0.0;
     double gc_frac = q->total_bases ? (double)q->gc_bases / (double)q->total_bases : 0.0;
     double mean_q = q->qual_bases ? (double)q->qual_sum / (double)q->qual_bases : 0.0;
+    double mod_any_rate = q->emitted_reads ? (double)q->mod_any_reads / (double)q->emitted_reads : 0.0;
     double mod_rate = q->emitted_reads ? (double)q->mod_5mc_reads / (double)q->emitted_reads : 0.0;
     fprintf(
         fp,
@@ -134,12 +220,14 @@ static int write_reset_qc_json(const char *path, ResetQc *q) {
         "  \"schema\": \"magnetar.inline_qc.v1\",\n"
         "  \"tool\": \"bam_reset_fastq\",\n"
         "  \"io_mode\": \"htslib\",\n"
+        "  \"default_qual\": \"%c\",\n"
         "  \"records\": %llu,\n"
         "  \"primary_reads\": %llu,\n"
         "  \"emitted_reads\": %llu,\n"
         "  \"skipped_secondary\": %llu,\n"
         "  \"skipped_supplementary\": %llu,\n"
         "  \"already_unaligned_reads\": %llu,\n"
+        "  \"unmapped_reverse_reads\": %llu,\n"
         "  \"reset_forward_reads\": %llu,\n"
         "  \"reset_reverse_reads\": %llu,\n"
         "  \"total_bases\": %llu,\n"
@@ -148,15 +236,20 @@ static int write_reset_qc_json(const char *path, ResetQc *q) {
         "  \"mean_read_length\": %.2f,\n"
         "  \"read_length_n50\": %u,\n"
         "  \"mean_base_qual\": %.3f,\n"
+        "  \"mod_metadata_reads\": %llu,\n"
+        "  \"mod_any_reads\": %llu,\n"
+        "  \"mod_any_rate\": %.6f,\n"
         "  \"mod_5mc_reads\": %llu,\n"
         "  \"mod_5mc_rate\": %.6f\n"
         "}\n",
+        default_qual,
         (unsigned long long)q->total_records,
         (unsigned long long)q->emitted_reads,
         (unsigned long long)q->emitted_reads,
         (unsigned long long)q->skipped_secondary,
         (unsigned long long)q->skipped_supplementary,
         (unsigned long long)q->already_unaligned_reads,
+        (unsigned long long)q->unmapped_reverse_reads,
         (unsigned long long)q->reset_forward_reads,
         (unsigned long long)q->reset_reverse_reads,
         (unsigned long long)q->total_bases,
@@ -165,6 +258,9 @@ static int write_reset_qc_json(const char *path, ResetQc *q) {
         mean_len,
         (unsigned)n50,
         mean_q,
+        (unsigned long long)q->mod_metadata_reads,
+        (unsigned long long)q->mod_any_reads,
+        mod_any_rate,
         (unsigned long long)q->mod_5mc_reads,
         mod_rate
     );
@@ -175,6 +271,7 @@ int main(int argc, char **argv) {
     const char *input_path = "-";
     const char *output_path = "-";
     const char *qc_path = NULL;
+    char default_qual = 'B'; /* Match samtools fastq missing-QUAL policy (Phred 33 -> 'B'). */
     int threads = 4;
 
     for (int i = 1; i < argc; i++) {
@@ -187,13 +284,20 @@ int main(int argc, char **argv) {
         } else if ((strcmp(argv[i], "--threads") == 0 || strcmp(argv[i], "-@") == 0) && i + 1 < argc) {
             threads = atoi(argv[++i]);
             if (threads < 1) threads = 1;
+        } else if (strcmp(argv[i], "--default-qual") == 0 && i + 1 < argc) {
+            const char *dq = argv[++i];
+            if (strlen(dq) != 1 || (unsigned char)dq[0] < 33 || (unsigned char)dq[0] > 126) {
+                fprintf(stderr, "bam_reset_fastq: --default-qual must be a single printable ASCII Phred char (33..126)\n");
+                return 2;
+            }
+            default_qual = dq[0];
         } else if (strcmp(argv[i], "--print-mode") == 0) {
             puts("htslib");
             return 0;
         } else {
             fprintf(
                 stderr,
-                "Usage: %s [--input PATH|-] [--output PATH|-] [--qc-out PATH] [--threads N]\n",
+                "Usage: %s [--input PATH|-] [--output PATH|-] [--qc-out PATH] [--threads N] [--default-qual CHAR]\n",
                 argv[0]
             );
             return 2;
@@ -248,9 +352,11 @@ int main(int argc, char **argv) {
         }
 
         int unmapped = (flag & BAM_FUNMAP) != 0;
-        int reverse = (!unmapped) && ((flag & BAM_FREVERSE) != 0);
+        /* Per SAMv1 spec, 0x10 defines stored SEQ/QUAL orientation even for unmapped records (FLAG 20). */
+        int reverse = (flag & BAM_FREVERSE) != 0;
         if (unmapped) {
             qc.already_unaligned_reads++;
+            if (reverse) qc.unmapped_reverse_reads++;
         } else if (reverse) {
             qc.reset_reverse_reads++;
         } else {
@@ -286,7 +392,7 @@ int main(int argc, char **argv) {
                     qsum += qv;
                     qual_buf[i] = (char)(qv + 33);
                 } else {
-                    qual_buf[i] = '!';
+                    qual_buf[i] = default_qual;
                 }
             }
         } else {
@@ -299,7 +405,7 @@ int main(int argc, char **argv) {
                     qsum += qv;
                     qual_buf[i] = (char)(qv + 33);
                 } else {
-                    qual_buf[i] = '!';
+                    qual_buf[i] = default_qual;
                 }
             }
         }
@@ -315,9 +421,7 @@ int main(int argc, char **argv) {
                 qc.qual_bases += (uint64_t)l_qseq;
             }
         }
-        if (bam_aux_get(b, "MM") != NULL || bam_aux_get(b, "Mm") != NULL) {
-            qc.mod_5mc_reads++;
-        }
+        observe_bam_mod_tags(b, &qc);
 
         /* Emit @QNAME + preserved base-modification tags (matching samtools fastq -T MM,ML,Mm,Ml) */
         fputc('@', out);
@@ -352,7 +456,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     advise_dontneed_path(output_path);
-    if (qc_path && write_reset_qc_json(qc_path, &qc) != 0) {
+    if (qc_path && write_reset_qc_json(qc_path, &qc, default_qual) != 0) {
         fprintf(stderr, "bam_reset_fastq: failed writing QC JSON %s\n", qc_path);
         free(qc.lengths);
         return 1;
