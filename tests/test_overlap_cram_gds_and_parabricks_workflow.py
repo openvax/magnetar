@@ -129,6 +129,37 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
     assert "--wgs-format cram" in cmd_str
     assert "--overlap-hiphase" in cmd_str
 
+    # Default parser enables --overlap-hiphase automatically; --no-overlap-hiphase opts out cleanly.
+    default_parsed = parser.parse_args(
+        ["--project", "p", "--subnet", "s", "--storage", "gs://b/p", "--pipeline-profile", "ultra"]
+    )
+    assert default_parsed.overlap_hiphase is True
+    assert "--overlap-hiphase" in launch_remote.build_colo829_workflow_command(default_parsed)
+
+    disabled_parsed = parser.parse_args(
+        [
+            "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
+            "--pipeline-profile", "ultra", "--no-overlap-hiphase",
+        ]
+    )
+    assert disabled_parsed.overlap_hiphase is False
+    assert "--no-overlap-hiphase" in launch_remote.build_colo829_workflow_command(disabled_parsed)
+
+
+def test_should_overlap_hiphase_auto_policy(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("MAGNETAR_OVERLAP_HIPHASE", raising=False)
+    # Enabled automatically on >=24 vCPU workers even when omitted from config.
+    assert worker.should_overlap_hiphase({}, 96) is True
+    assert worker.should_overlap_hiphase({}, 24) is True
+    # Never enabled on tiny hosts (<24 vCPUs) even if requested.
+    assert worker.should_overlap_hiphase({"overlap_hiphase": True}, 16) is False
+    # Explicit config or env opt-out disables overlap cleanly.
+    assert worker.should_overlap_hiphase({"overlap_hiphase": False}, 96) is False
+    monkeypatch.setenv("MAGNETAR_OVERLAP_HIPHASE", "0")
+    assert worker.should_overlap_hiphase({}, 96) is False
+    # Explicit config True overrides env opt-out.
+    assert worker.should_overlap_hiphase({"overlap_hiphase": True}, 96) is True
+
 
 def test_iter_reset_fastq_chunks_splits_real_bam_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     if shutil.which("samtools") is None:

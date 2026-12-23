@@ -87,7 +87,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gpu-align-chunks", type=int, default=1, help="Double-buffered chunk count overlapping CPU reset with GPU pbrun minimap2 (default: 1).")
     parser.add_argument("--use-gds", action="store_true", help="Pass --use-gds to Parabricks 4.8 GPU stages.")
     parser.add_argument("--wgs-format", choices=("bam", "cram"), default="bam", help="WGS alignment format across Wave 1->2 edges (default: bam).")
-    parser.add_argument("--overlap-hiphase", action="store_true", help="Overlap CPU HiPhase with GPU DeepSomatic inside call_phase_shard.")
+    parser.add_argument(
+        "--overlap-hiphase",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-overlap CPU HiPhase with GPU DeepSomatic inside call_phase_shard on >=24 vCPU workers (default: enabled; pass --no-overlap-hiphase to serialize).",
+    )
     parser.add_argument("--recover-translocations", action="store_true", help="Opt-in (#102): recover cross-shard inter-chromosomal BNDs via full-pileup ±10 kb sidecars.")
     parser.add_argument("--rna-antigen-subset", action="store_true", help="Opt-in (#106): emit & use semantics-preserving antigen-locus RNA subset BAM for isovar/Vaxrank.")
     parser.add_argument("--personal-normal-refine", action="store_true", help="Opt-in (#104): enable 100%%-read hifiasm personal normal Q3/Q4 & chr6p MHC refinement.")
@@ -235,8 +240,10 @@ def build_colo829_workflow_command(
         argv.append("--use-gds")
     if getattr(args, "wgs_format", "bam") == "cram":
         argv.extend(["--wgs-format", "cram"])
-    if getattr(args, "overlap_hiphase", False):
+    if getattr(args, "overlap_hiphase", True):
         argv.append("--overlap-hiphase")
+    else:
+        argv.append("--no-overlap-hiphase")
     if getattr(args, "recover_translocations", False):
         argv.append("--recover-translocations")
     if getattr(args, "rna_antigen_subset", False):

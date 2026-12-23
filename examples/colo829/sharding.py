@@ -144,11 +144,18 @@ def whole_chromosome_shards(
     phasing (HiPhase), germline/somatic calling (DeepVariant/DeepSomatic), and
     intra-chromosomal SV calling (Severus) on each fused shard worker with zero
     cross-shard boundary reconciliation.
+
+    When ``contig_weights`` is omitted, weights default to chromosome base-pair
+    length (in units of 10 Mb), because fused shard runtime (DeepVariant +
+    DeepSomatic || HiPhase + Severus + BAM I/O) scales linearly with total
+    chromosome length/read count rather than the legacy unsharded ``chr4``
+    DeepSomatic outlier. Returned shards are ordered heaviest-first so the
+    scheduler dispatches the largest shard onto the fastest GPU slot first.
     """
     if num_shards < 1:
         raise ValueError("num_shards must be >= 1")
     lengths = contig_lengths or GRCH38_CONTIG_LENGTHS
-    weights = contig_weights or DEEPSOMATIC_CONTIG_WEIGHTS
+    weights = contig_weights if contig_weights is not None else {c: lengths[c] / 1e7 for c in lengths}
     n = min(num_shards, len(lengths))
     items = sorted(
         ((float(weights.get(c, lengths[c] / 1e7)), c, int(lengths[c])) for c in lengths),
@@ -161,14 +168,18 @@ def whole_chromosome_shards(
         bins[idx].append((chrom, 0, length))
         bin_weights[idx] += w
     chrom_order = {c: idx for idx, c in enumerate(lengths)}
+    ranked_bins = sorted(
+        zip(bin_weights, bins, strict=True),
+        key=lambda row: (-row[0], -sum(r[2] - r[1] for r in row[1])),
+    )
     shards = []
-    for i, regs in enumerate(bins):
+    for i, (bw, regs) in enumerate(ranked_bins):
         regs.sort(key=lambda r: chrom_order.get(r[0], 9999))
         shards.append(
             SomaticShard(
                 shard_id=f"shard_{i:02d}",
                 regions=tuple(regs),
-                estimated_weight=round(bin_weights[i], 3),
+                estimated_weight=round(bw, 3),
             )
         )
     return tuple(shards)

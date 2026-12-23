@@ -1439,6 +1439,21 @@ def caller_plan(
     }
 
 
+def should_overlap_hiphase(config: dict, cpus: int) -> bool:
+    """Auto-enable CPU HiPhase || GPU DeepSomatic + deferred tumor fetch on >=24 vCPU workers.
+
+    Callers can explicitly force off with ``config["overlap_hiphase"] = False``
+    (``--no-overlap-hiphase``) or ``MAGNETAR_OVERLAP_HIPHASE=0``.
+    """
+    if int(cpus) < 24:
+        return False
+    raw = config.get("overlap_hiphase")
+    if raw is not None:
+        return bool(raw)
+    env_val = os.environ.get("MAGNETAR_OVERLAP_HIPHASE", "").strip().lower()
+    return env_val not in ("0", "false", "no", "off")
+
+
 def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, int]:
     """Split host vCPUs cleanly between concurrent GPU DeepSomatic and CPU HiPhase."""
     total = max(8, int(cpus))
@@ -1713,10 +1728,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     host_gib = config["host_gib"]
     gpu = config["gpu"]
     use_gds = config.get("use_gds")
-    overlap_hiphase = bool(
-        config.get("overlap_hiphase")
-        or os.environ.get("MAGNETAR_OVERLAP_HIPHASE", "").strip().lower() in ("1", "true", "yes")
-    ) and cpus >= 24
+    overlap_hiphase = should_overlap_hiphase(config, cpus)
 
     def _link_shard_input(prefix: str) -> str:
         for ext, iext in (("cram", "crai"), ("bam", "bai")):
@@ -2608,6 +2620,7 @@ def rank_unified(out, config, bindings):
         "--output-passing-variants-csv", all_five / "passing.csv",
         "--output-ascii-report", all_five / "report.txt",
         "--output-json-file", all_five / "report.json",
+        "--duplicate-candidates", "best",
         "--force-overwrite",
     ]
     run(*all_five_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
@@ -2625,6 +2638,7 @@ def rank_unified(out, config, bindings):
         "--output-patient-id", "COLO829_UNC_LOH",
         "--output-csv", unc_loh / "ranked.csv",
         "--output-tumor-board-dossier", unc_loh / "dossier.json",
+        "--duplicate-candidates", "best",
         "--no-output-epitopes",
         "--force-overwrite",
     ]
@@ -3028,7 +3042,7 @@ def execute(config, bindings):
             defer_tumor_fetch = (
                 role == "call_phase_shard"
                 and not tiny
-                and bool(config.get("overlap_hiphase") or config.get("overlap_tumor_fetch"))
+                and (should_overlap_hiphase(config, cpus) or bool(config.get("overlap_tumor_fetch")))
                 and bool(bindings)
             )
             deferred_tumor_bindings: dict = {}
