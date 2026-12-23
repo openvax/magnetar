@@ -164,6 +164,7 @@ from .gpu_context import (
     PersistentTumorRankingContext,
     PolicyScoringResult,
 )
+from .handoff import combine_handoff_metrics
 from .hmf import (
     HMF_BUNDLE_SCHEMA,
     HMF_BUNDLE_SCHEMA_VERSION,
@@ -354,6 +355,7 @@ from .placement import (
     QuotaBackpressureError,
     StockoutLedger,
     build_prewarm_triggers,
+    open_prewarm_scopes,
 )
 from .planner import (
     VALID_DEEPSOMATIC_MODELS,
@@ -619,7 +621,9 @@ from .rna_subset import (
     classify_rna_read_retention,
     collect_antigen_rna_target_intervals,
     expand_loci_to_gtf_gene_spans,
+    extract_rna_exceptional_reads,
     is_canonical_human_contig,
+    is_coordinate_sorted_alignment,
     load_sv_and_fusion_partner_intervals,
     verify_rna_subset_equivalence,
 )
@@ -1353,6 +1357,7 @@ __all__ = [
     "classify_rna_read_retention",
     "collect_antigen_rna_target_intervals",
     "colo829_reference_scenario",
+    "combine_handoff_metrics",
     "compare_pipeline_runs",
     "compare_replays",
     "compare_serial_vs_concurrent_parity",
@@ -1400,6 +1405,7 @@ __all__ = [
     "extract_het_snps_tsv",
     "extract_indivisible_mhc_reads",
     "extract_personal_mhc_contigs",
+    "extract_rna_exceptional_reads",
     "extract_sample_allele_counts",
     "extract_sbs96_spectrum_from_vcf",
     "extract_somatic_snvs_tsv",
@@ -1426,6 +1432,7 @@ __all__ = [
     "inventory_artifacts",
     "is_canonical_human_contig",
     "is_cloudflare_r2_uri",
+    "is_coordinate_sorted_alignment",
     "is_cross_shard_interchromosomal_bnd",
     "is_enriched_fraction",
     "is_long_read_assay",
@@ -1478,6 +1485,7 @@ __all__ = [
     "normalize_specimen_type",
     "normalize_target_id",
     "normalize_tcrsift_context",
+    "open_prewarm_scopes",
     "open_streamed_fifo",
     "open_streamed_multi_fifo",
     "parse_align_scan_json",

@@ -146,6 +146,7 @@ def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
     if type(workers) is not int or workers < 1:
         raise ValueError("Invalid handoff concurrency")
 
+    started_wall = time.time()
     started = time.monotonic()
 
     def fetch(rel):
@@ -192,9 +193,13 @@ def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
         with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
             results = list(pool.map(fetch, ordered))
     if metrics is not None and results:
+        finished_wall = time.time()
         metrics.update(
-            at=time.time(), elapsed_s=round(time.monotonic() - started, 6),
-            files=len(results), verified_bytes=sum(item["size"] for item in bindings.values()),
+            started_at=started_wall,
+            at=finished_wall,
+            elapsed_s=round(time.monotonic() - started, 6),
+            files=len(results),
+            verified_bytes=sum(item["size"] for item in bindings.values()),
             transfers=min(workers, len(results)),
         )
         # Preserve unknowns, especially local disk reads with no network counters.
@@ -204,3 +209,49 @@ def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
             if len(counts) == len(results) and (name != "peak_concurrency" or max(counts) > 0):
                 metrics[name] = max(counts) if name == "peak_concurrency" else sum(counts)
     return {rel: path for rel, path, _ in results}
+
+
+def combine_handoff_metrics(batches: dict[str, dict]) -> dict:
+    """Aggregate distinct handoff transfer batches without overwriting per-batch telemetry (#165).
+
+    Preserves each batch independently under ``batches`` and computes an overlap-aware
+    total wall duration alongside exact summed file/byte counters. Optional transport
+    counters (``bytes_transferred``, ``retries``, ``peak_concurrency``) are included in
+    the combined summary only when reported by every non-empty batch so missing counters
+    from one batch are never conflated with another.
+    """
+    non_empty = {k: dict(v) for k, v in batches.items() if isinstance(v, dict) and v}
+    if not non_empty:
+        return {"batches": {}, "files": 0, "verified_bytes": 0, "wall_elapsed_s": 0.0, "cumulative_elapsed_s": 0.0}
+    files_total = sum(int(b.get("files", 0)) for b in non_empty.values())
+    verified_total = sum(int(b.get("verified_bytes", 0)) for b in non_empty.values())
+    cum_elapsed = round(sum(float(b.get("elapsed_s", 0.0)) for b in non_empty.values()), 6)
+    starts: list[float] = []
+    ends: list[float] = []
+    for b in non_empty.values():
+        at_val = b.get("at")
+        el_val = b.get("elapsed_s")
+        st_val = b.get("started_at")
+        if isinstance(st_val, (int, float)) and isinstance(at_val, (int, float)):
+            starts.append(float(st_val))
+            ends.append(float(at_val))
+        elif isinstance(at_val, (int, float)) and isinstance(el_val, (int, float)):
+            starts.append(float(at_val) - float(el_val))
+            ends.append(float(at_val))
+    wall_elapsed = round(max(0.0, max(ends) - min(starts)), 6) if (starts and ends) else cum_elapsed
+    summary: dict = {
+        "batches": non_empty,
+        "files": files_total,
+        "verified_bytes": verified_total,
+        "wall_elapsed_s": wall_elapsed,
+        "cumulative_elapsed_s": cum_elapsed,
+        "elapsed_s": wall_elapsed,
+        "at": max(ends) if ends else None,
+        "started_at": min(starts) if starts else None,
+    }
+    for counter in ("bytes_transferred", "retries", "peak_concurrency"):
+        vals = [b.get(counter) for b in non_empty.values()]
+        if all(type(v) is int and v >= 0 for v in vals):
+            int_vals = [int(v) for v in vals if v is not None]
+            summary[counter] = max(int_vals) if counter == "peak_concurrency" else sum(int_vals)
+    return summary

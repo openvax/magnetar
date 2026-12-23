@@ -124,6 +124,7 @@ class RnaSubsetResult:
     sv_targets_included: bool = False
     fusion_targets_included: bool = False
     missing_targets: tuple[str, ...] = ()
+    skipped_resort: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -142,7 +143,125 @@ class RnaSubsetResult:
             "sv_targets_included": self.sv_targets_included,
             "fusion_targets_included": self.fusion_targets_included,
             "missing_targets": list(self.missing_targets),
+            "skipped_resort": self.skipped_resort,
         }
+
+
+def is_coordinate_sorted_alignment(
+    align_path: str | Path,
+    *,
+    reference_fasta: str | Path | None = None,
+) -> bool:
+    """Return True iff the BAM/CRAM ``@HD`` header declares ``SO:coordinate`` (#162)."""
+    cmd = ["samtools", "view", "-H"]
+    if reference_fasta and str(align_path).endswith(".cram"):
+        cmd.extend(["-T", str(reference_fasta)])
+    cmd.append(str(align_path))
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        return False
+    for line in proc.stdout.splitlines():
+        if line.startswith("@HD\t"):
+            return "SO:coordinate" in line.split("\t")
+    return False
+
+
+def extract_rna_exceptional_reads(
+    rna_align: str | Path,
+    out_align: str | Path,
+    *,
+    reference_fasta: str | Path | None = None,
+    threads: int = 4,
+) -> dict[str, Any]:
+    """Producer-side single-pass extraction of variant-independent mandatory RNA read classes (#162).
+
+    Retains all unmapped reads, viral/non-human contig reads, and chimeric ``SA:Z:`` split
+    reads while preserving coordinate sort order (skipping ``samtools sort`` when input
+    declares ``@HD SO:coordinate``) and writing the companion index inline.
+    """
+    in_p = Path(rna_align)
+    if not in_p.is_file():
+        raise FileNotFoundError(f"RNA alignment not found: {in_p}")
+    out_p = Path(out_align)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    is_cram = out_p.suffix == ".cram"
+    if (is_cram or in_p.suffix == ".cram") and not reference_fasta:
+        raise ValueError("CRAM input/output requires reference_fasta")
+    idx_p = Path(f"{out_p}.{'crai' if is_cram else 'bai'}")
+    coord_sorted = is_coordinate_sorted_alignment(in_p, reference_fasta=reference_fasta)
+    t_in = str(max(1, threads // 2))
+    t_out = str(max(1, threads - max(1, threads // 2)))
+
+    view_cmd = ["samtools", "view", "-h", "-@", t_in]
+    if reference_fasta and in_p.suffix == ".cram":
+        view_cmd.extend(["-T", str(reference_fasta)])
+    view_cmd.append(str(in_p))
+
+    retained_by_class = {"unmapped": 0, "viral_or_nonhuman_contig": 0, "sa_split_read": 0}
+    total_input = 0
+    total_retained = 0
+    empty_index: dict[str, tuple[list[int], list[int]]] = {}
+
+    with tempfile.TemporaryDirectory(prefix="magnetar-rna-except-") as tmpdir:
+        if coord_sorted:
+            write_cmd = ["samtools", "view", "-@", t_out, "--write-index"]
+            if is_cram:
+                write_cmd.extend(["-C", "-O", "cram,version=3.1", "-T", str(reference_fasta)])
+            else:
+                write_cmd.extend(["-b", "-1"])
+            write_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
+        else:
+            write_cmd = ["samtools", "sort", "-@", t_out, "--write-index", "-T", str(Path(tmpdir) / "sort")]
+            if is_cram:
+                write_cmd.extend(["-O", "cram,version=3.1", "--reference", str(reference_fasta)])
+            else:
+                write_cmd.extend(["-O", "bam", "-l", "1"])
+            write_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
+
+        with (
+            subprocess.Popen(view_cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as src_proc,
+            subprocess.Popen(write_cmd, stdin=subprocess.PIPE, text=True, bufsize=1 << 20) as dst_proc,
+        ):
+            assert src_proc.stdout is not None
+            assert dst_proc.stdin is not None
+            for line in src_proc.stdout:
+                if line.startswith("@"):
+                    dst_proc.stdin.write(line)
+                    continue
+                total_input += 1
+                parts = line.split("\t", 6)
+                if len(parts) < 6:
+                    continue
+                reason = classify_rna_read_retention(
+                    flag=int(parts[1]),
+                    chrom=parts[2],
+                    pos1=int(parts[3]),
+                    cigar=parts[5],
+                    has_sa_tag=("\tSA:Z:" in line),
+                    target_index=empty_index,
+                )
+                if reason is not None:
+                    dst_proc.stdin.write(line)
+                    retained_by_class[reason] += 1
+                    total_retained += 1
+            dst_proc.stdin.close()
+            dst_rc = dst_proc.wait()
+            src_rc = src_proc.wait()
+            if src_rc != 0 or dst_rc != 0:
+                raise RuntimeError(f"RNA exceptional-read extraction failed (view rc={src_rc}, write rc={dst_rc})")
+
+    if not idx_p.is_file():
+        subprocess.run(["samtools", "index", "-@", str(max(1, threads)), str(out_p)], check=True)
+    subprocess.run(["samtools", "quickcheck", "-v", str(out_p)], check=True)
+    return {
+        "path": str(out_p),
+        "index_path": str(idx_p),
+        "size_bytes": out_p.stat().st_size,
+        "total_input_reads": total_input,
+        "total_retained_reads": total_retained,
+        "retained_by_class": retained_by_class,
+        "skipped_resort": coord_sorted,
+    }
 
 
 def is_canonical_human_contig(contig: str) -> bool:
@@ -484,17 +603,28 @@ def build_antigen_locus_rna_subset(
     total_input = 0
     total_retained = 0
 
+    coord_sorted = is_coordinate_sorted_alignment(in_p, reference_fasta=reference_fasta)
     with tempfile.TemporaryDirectory(prefix="magnetar-rna-subset-") as tmpdir:
-        sort_cmd = ["samtools", "sort", "-@", t_out, "--write-index", "-T", str(Path(tmpdir) / "sort")]
-        if is_cram:
-            sort_cmd.extend(["-O", "cram,version=3.1", "--reference", str(reference_fasta)])
+        if coord_sorted:
+            # Verified SO:coordinate input preserves exact sort order under linear streaming
+            # filtering, skipping redundant samtools sort and temp spill I/O (#162).
+            write_cmd = ["samtools", "view", "-@", t_out, "--write-index"]
+            if is_cram:
+                write_cmd.extend(["-C", "-O", "cram,version=3.1", "-T", str(reference_fasta)])
+            else:
+                write_cmd.extend(["-b", "-1"])
+            write_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
         else:
-            sort_cmd.extend(["-O", "bam", "-l", "1"])
-        sort_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
+            write_cmd = ["samtools", "sort", "-@", t_out, "--write-index", "-T", str(Path(tmpdir) / "sort")]
+            if is_cram:
+                write_cmd.extend(["-O", "cram,version=3.1", "--reference", str(reference_fasta)])
+            else:
+                write_cmd.extend(["-O", "bam", "-l", "1"])
+            write_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
 
         with (
             subprocess.Popen(view_cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as src_proc,
-            subprocess.Popen(sort_cmd, stdin=subprocess.PIPE, text=True, bufsize=1 << 20) as dst_proc,
+            subprocess.Popen(write_cmd, stdin=subprocess.PIPE, text=True, bufsize=1 << 20) as dst_proc,
         ):
             assert src_proc.stdout is not None
             assert dst_proc.stdin is not None
@@ -577,6 +707,7 @@ def build_antigen_locus_rna_subset(
         sv_targets_included=sv_present,
         fusion_targets_included=fus_present,
         missing_targets=tuple(missing_targets),
+        skipped_resort=coord_sorted,
     )
 
 

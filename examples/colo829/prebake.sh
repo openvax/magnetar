@@ -546,6 +546,73 @@ PY
     fi
     ( pbfusion gff-cache --gtf "$PREBAKED_DIR/genes.gtf" --gtf-out "$PREBAKED_DIR/genes.bin" ) >/tmp/prebake-job-pbfusion.log 2>&1 &
     PID_PBFUSION=$!
+    # Pre-generate validated coding.bed (+ identity manifest) so rank workers reuse it without re-parsing GTF (#163).
+    if [[ -f "$PREBAKED_DIR/ref.fa" && -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
+      /usr/bin/python3 - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/ref.fa" "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR/coding.bed" "$PREBAKED_DIR/coding-bed-identity.json" <<'PY'
+import hashlib, json, sys
+from collections import defaultdict
+from pathlib import Path
+
+gtf_p, ref_p, fai_p, bed_p, meta_p = map(Path, sys.argv[1:6])
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 << 20), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+ref_contigs = {ln.split()[0] for ln in fai_p.read_text(encoding="utf-8").splitlines() if ln.strip()}
+coding = defaultdict(list)
+pad_bp = 25
+with gtf_p.open("r", encoding="utf-8") as fh:
+    for row in fh:
+        if not row or row[0] == "#":
+            continue
+        fields = row.split("\t", 6)
+        if len(fields) < 6:
+            continue
+        chrom, _, kind, start_s, end_s = fields[0], fields[1], fields[2], fields[3], fields[4]
+        assert chrom in ref_contigs, f"GTF contig {chrom!r} missing from ref.fa.fai"
+        if kind in ("CDS", "start_codon", "stop_codon"):
+            coding[chrom].append((max(0, int(start_s) - 1 - pad_bp), int(end_s) + pad_bp))
+
+intervals = 0
+with bed_p.open("w", encoding="utf-8") as out:
+    for chrom in sorted(coding):
+        spans = sorted(coding[chrom])
+        a, b = spans[0]
+        for s, e in spans[1:]:
+            if s > b:
+                out.write(f"{chrom}\t{a}\t{b}\n")
+                intervals += 1
+                a, b = s, e
+            elif e > b:
+                b = e
+        out.write(f"{chrom}\t{a}\t{b}\n")
+        intervals += 1
+
+meta_p.write_text(
+    json.dumps(
+        {
+            "schema": "magnetar.coding_bed.v1",
+            "ref_sha256": sha256_file(ref_p),
+            "gtf_sha256": sha256_file(gtf_p),
+            "bed_sha256": sha256_file(bed_p),
+            "pad_bp": pad_bp,
+            "intervals": intervals,
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n",
+    encoding="utf-8",
+)
+print(f"Pre-baked validated coding.bed ({intervals} intervals).")
+PY
+    fi
   fi
 
   if [[ -n "$PID_TX_DL" ]]; then

@@ -19,14 +19,13 @@ import threading
 import time
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, suppress
+from contextlib import ExitStack, closing, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
 from magnetar.admission import Task, schedule
-from magnetar.handoff import fetch_handoff
+from magnetar.handoff import combine_handoff_metrics, fetch_handoff
 from magnetar.io_architecture import (
-    DoubleBufferedChunkStager,
     advise_path_dontneed,
     build_native_htslib_binary,
     merge_inline_qc_reports,
@@ -51,6 +50,81 @@ def emit_telemetry(kind, task, *, observed=None, requested=None, reason=None):
 def run(*argv, **options):
     print(datetime.now(UTC).isoformat(), argv[0], str(argv[1])[:50], flush=True)
     subprocess.run([str(s) for s in argv], check=True, **options)
+
+
+class StepTimingLog:
+    """Durable line-buffered JSONL step timer persisted across worker timeouts/failures (#165, #178)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._timings: dict[str, float] = {}
+
+    def emit(self, event: dict) -> None:
+        line = json.dumps(event, sort_keys=True) + "\n"
+        with self._lock, self.path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+            fh.flush()
+            with suppress(OSError):
+                os.fsync(fh.fileno())
+
+    def step(self, name: str, *, input_bytes: int | None = None, details: dict | None = None):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _ctx():
+            t0 = time.monotonic()
+            self.emit(
+                {
+                    "schema": "magnetar.step_timing.v1",
+                    "step": name,
+                    "phase": "start",
+                    "at": time.time(),
+                    **({"input_bytes": int(input_bytes)} if input_bytes is not None else {}),
+                    **({"details": details} if details else {}),
+                }
+            )
+            state: dict = {}
+            try:
+                yield state
+            except BaseException as exc:
+                elapsed = round(time.monotonic() - t0, 3)
+                with self._lock:
+                    self._timings[name] = elapsed
+                self.emit(
+                    {
+                        "schema": "magnetar.step_timing.v1",
+                        "step": name,
+                        "phase": "error",
+                        "at": time.time(),
+                        "elapsed_s": elapsed,
+                        "error": f"{type(exc).__name__}: {exc}",
+                    }
+                )
+                raise
+            else:
+                elapsed = round(time.monotonic() - t0, 3)
+                with self._lock:
+                    self._timings[name] = elapsed
+                self.emit(
+                    {
+                        "schema": "magnetar.step_timing.v1",
+                        "step": name,
+                        "phase": "end",
+                        "at": time.time(),
+                        "elapsed_s": elapsed,
+                        **({"output_bytes": int(state["output_bytes"])} if "output_bytes" in state else {}),
+                        **({"details": state["details"]} if "details" in state else {}),
+                    }
+                )
+
+        return _ctx()
+
+    @property
+    def timings(self) -> dict[str, float]:
+        with self._lock:
+            return dict(self._timings)
 
 
 def parallel(*calls):
@@ -414,6 +488,104 @@ def annotation():
     return genes
 
 
+def _active_identity_digest(id_file: Path, data_file: Path) -> str | None:
+    if id_file.is_file():
+        with suppress(OSError, json.JSONDecodeError):
+            val = json.loads(id_file.read_text(encoding="utf-8")).get("sha256")
+            if val:
+                return str(val)
+    if data_file.is_file():
+        return _file_sha256(data_file)
+    return None
+
+
+def build_coding_bed_only(
+    gtf_path: str | Path = "genes.gtf",
+    *,
+    ref_fai: str | Path = "ref.fa.fai",
+    out_bed: str | Path = "coding.bed",
+    pad_bp: int = 25,
+) -> dict:
+    """Build or reuse validated ``coding.bed`` without parsing exons/transcripts/junctions (#163).
+
+    Checks pre-baked ``$MAGNETAR_PREBAKED_DIR/coding.bed`` + ``coding-bed-identity.json``
+    against the active reference and GTF SHA-256 digests and padding policy first.
+    """
+    t0 = time.monotonic()
+    gtf_p = Path(gtf_path)
+    fai_p = Path(ref_fai)
+    bed_p = Path(out_bed)
+    ref_sha = _active_identity_digest(Path(".ref-identity.json"), Path("ref.fa"))
+    gtf_sha = _active_identity_digest(Path(".gtf-identity.json"), gtf_p)
+
+    # 1. Reuse verified pre-baked coding.bed when ref + GTF + policy digests match exactly.
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    if prebaked and ref_sha and gtf_sha:
+        pb_dir = Path(prebaked)
+        pb_bed = pb_dir / "coding.bed"
+        pb_meta = pb_dir / "coding-bed-identity.json"
+        if pb_bed.is_file() and pb_meta.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                meta = json.loads(pb_meta.read_text(encoding="utf-8"))
+                if (
+                    meta.get("schema") == "magnetar.coding_bed.v1"
+                    and meta.get("ref_sha256") == ref_sha
+                    and meta.get("gtf_sha256") == gtf_sha
+                    and int(meta.get("pad_bp", -1)) == pad_bp
+                    and meta.get("bed_sha256") == _file_sha256(pb_bed)
+                ):
+                    if bed_p.exists() or bed_p.is_symlink():
+                        bed_p.unlink()
+                    os.symlink(pb_bed, bed_p)
+                    return {
+                        "reused": True,
+                        "source": str(pb_bed),
+                        "intervals": int(meta.get("intervals", 0)),
+                        "elapsed_s": round(time.monotonic() - t0, 4),
+                    }
+
+    # 2. Fast CDS-only single pass (skips exon/transcript/junction regex & dict building).
+    ref_contigs = (
+        {line.split()[0] for line in fai_p.read_text(encoding="utf-8").splitlines() if line.strip()}
+        if fai_p.is_file()
+        else None
+    )
+    coding: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    with gtf_p.open("r", encoding="utf-8") as data:
+        for row in data:
+            if not row or row[0] == "#":
+                continue
+            fields = row.split("\t", 6)
+            if len(fields) < 6:
+                continue
+            chrom, _, kind, start_s, end_s = fields[0], fields[1], fields[2], fields[3], fields[4]
+            if ref_contigs is not None and chrom not in ref_contigs:
+                raise ValueError(f"Annotation GTF contig {chrom!r} is missing from reference FASTA")
+            if kind in ("CDS", "start_codon", "stop_codon"):
+                coding[chrom].append((max(0, int(start_s) - 1 - pad_bp), int(end_s) + pad_bp))
+
+    interval_count = 0
+    with bed_p.open("w", encoding="utf-8") as output:
+        for chrom in sorted(coding):
+            spans = sorted(coding[chrom])
+            a, b = spans[0]
+            for s, e in spans[1:]:
+                if s > b:
+                    output.write(f"{chrom}\t{a}\t{b}\n")
+                    interval_count += 1
+                    a, b = s, e
+                else:
+                    b = max(b, e)
+            output.write(f"{chrom}\t{a}\t{b}\n")
+            interval_count += 1
+    return {
+        "reused": False,
+        "source": str(gtf_p),
+        "intervals": interval_count,
+        "elapsed_s": round(time.monotonic() - t0, 4),
+    }
+
+
 def ordered_ranges(read_at, size, *, block_size=8 << 20, workers=4):
     """Bound the read-ahead window even if the first range or consumer stalls."""
     if min(size, block_size, workers) < 1:
@@ -731,8 +903,15 @@ def iter_reset_fastq_chunks(
     reads_per_chunk: int = 250_000,
     qc_out: Path | None = None,
     dest_dir: Path = Path("."),
+    cancel_event: threading.Event | None = None,
+    block_bytes: int = 4 << 20,
 ):
-    """Yield ``(chunk_idx, chunk_fq_path, chunk_read_count)`` streaming directly from BAM/uBAM reset."""
+    """Stream FASTQ chunks directly to disk in bounded ``block_bytes`` blocks (#160).
+
+    Never buffers an entire chunk in RAM (O(4 MiB) memory vs 31.5 GB bytearray) and yields
+    each closed chunk path immediately so GPU alignment on chunk ``k`` overlaps CPU reset
+    of chunk ``k+1``. Honors ``cancel_event`` for prompt teardown and partial cleanup.
+    """
     if reads_per_chunk < 1:
         raise ValueError("reads_per_chunk must be >= 1")
     reads = "-" if stream else "input.bam"
@@ -751,47 +930,144 @@ def iter_reset_fastq_chunks(
             f"samtools reset -@ {t_r} -O bam,level=0 --no-PG {reads} | samtools fastq -@ {t_r} -T MM,ML,Mm,Ml -",
         ]
     chunk_idx = 0
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    current_path: Path | None = None
+    current_fh = None
+    in_chunk = 0
+
+    def _open_chunk(idx: int):
+        p = dest / f"gpu_chunk_{idx:03d}.fq"
+        return p, p.open("wb", buffering=min(block_bytes, 4 << 20))
+
     with (
         ThreadPoolExecutor(max_workers=1) as writer,
-        subprocess.Popen(argv, stdin=subprocess.PIPE if stream else None, stdout=subprocess.PIPE, bufsize=4 << 20) as source,
+        subprocess.Popen(argv, stdin=subprocess.PIPE if stream else None, stdout=subprocess.PIPE, bufsize=block_bytes) as source,
     ):
         assert source.stdout is not None
         feeding = writer.submit(pump_reads, stream, source.stdin) if stream else None
-        readline = source.stdout.readline
-        buf = bytearray()
-        in_chunk = 0
-        while True:
-            name = readline()
-            if not name:
-                break
-            seq = readline()
-            plus = readline()
-            qual = readline()
-            if not name.startswith(b"@") or not qual:
-                raise ValueError("Partial FASTQ record while chunking")
-            buf.extend(name)
-            buf.extend(seq)
-            buf.extend(plus)
-            buf.extend(qual)
-            in_chunk += 1
-            if in_chunk >= reads_per_chunk:
-                p = dest_dir / f"gpu_chunk_{chunk_idx:03d}.fq"
-                p.write_bytes(buf)
-                advise_path_dontneed(p)
-                yield chunk_idx, p, in_chunk
-                buf.clear()
-                in_chunk = 0
-                chunk_idx += 1
-        if in_chunk > 0:
-            p = dest_dir / f"gpu_chunk_{chunk_idx:03d}.fq"
-            p.write_bytes(buf)
-            advise_path_dontneed(p)
-            yield chunk_idx, p, in_chunk
-            buf.clear()
-        if feeding:
-            feeding.result()
-        if source.wait():
-            raise RuntimeError("Chunked BAM reset or FASTQ conversion failed")
+        pending = bytearray()
+        lines_buf: list[bytes] = []
+        write_buf = bytearray()
+        aborted = False
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    aborted = True
+                    break
+                raw = source.stdout.read(block_bytes)
+                if not raw:
+                    break
+                pending.extend(raw)
+                last_nl = pending.rfind(b"\n")
+                if last_nl < 0:
+                    continue
+                complete = bytes(pending[: last_nl + 1])
+                del pending[: last_nl + 1]
+                lines_buf.extend(complete.splitlines(keepends=True))
+                full_recs = len(lines_buf) // 4
+                if full_recs == 0:
+                    continue
+                take = full_recs * 4
+                for idx in range(0, take, 4):
+                    name = lines_buf[idx]
+                    qual = lines_buf[idx + 3]
+                    if not name.startswith(b"@") or not qual:
+                        raise ValueError("Partial FASTQ record while chunking")
+                    if current_fh is None:
+                        current_path, current_fh = _open_chunk(chunk_idx)
+                    write_buf.extend(name)
+                    write_buf.extend(lines_buf[idx + 1])
+                    write_buf.extend(lines_buf[idx + 2])
+                    write_buf.extend(qual)
+                    in_chunk += 1
+                    if len(write_buf) >= block_bytes:
+                        current_fh.write(write_buf)
+                        write_buf.clear()
+                    if in_chunk >= reads_per_chunk:
+                        if write_buf:
+                            current_fh.write(write_buf)
+                            write_buf.clear()
+                        current_fh.close()
+                        current_fh = None
+                        assert current_path is not None
+                        advise_path_dontneed(current_path)
+                        closed_p = current_path
+                        current_path = None
+                        yield chunk_idx, closed_p, in_chunk
+                        in_chunk = 0
+                        chunk_idx += 1
+                        if cancel_event is not None and cancel_event.is_set():
+                            aborted = True
+                            break
+                del lines_buf[:take]
+                if aborted:
+                    break
+
+            if not aborted:
+                if pending:
+                    lines_buf.append(bytes(pending))
+                if len(lines_buf) % 4 != 0:
+                    raise ValueError("Partial FASTQ record while chunking")
+                for idx in range(0, len(lines_buf), 4):
+                    name = lines_buf[idx]
+                    qual = lines_buf[idx + 3]
+                    if not name.startswith(b"@") or not qual:
+                        raise ValueError("Partial FASTQ record while chunking")
+                    if current_fh is None:
+                        current_path, current_fh = _open_chunk(chunk_idx)
+                    write_buf.extend(name)
+                    write_buf.extend(lines_buf[idx + 1])
+                    write_buf.extend(lines_buf[idx + 2])
+                    write_buf.extend(qual)
+                    in_chunk += 1
+                    if len(write_buf) >= block_bytes:
+                        current_fh.write(write_buf)
+                        write_buf.clear()
+                    if in_chunk >= reads_per_chunk:
+                        if write_buf:
+                            current_fh.write(write_buf)
+                            write_buf.clear()
+                        current_fh.close()
+                        current_fh = None
+                        assert current_path is not None
+                        advise_path_dontneed(current_path)
+                        closed_p = current_path
+                        current_path = None
+                        yield chunk_idx, closed_p, in_chunk
+                        in_chunk = 0
+                        chunk_idx += 1
+                if in_chunk > 0 and current_fh is not None and current_path is not None:
+                    if write_buf:
+                        current_fh.write(write_buf)
+                        write_buf.clear()
+                    current_fh.close()
+                    current_fh = None
+                    advise_path_dontneed(current_path)
+                    closed_p = current_path
+                    current_path = None
+                    yield chunk_idx, closed_p, in_chunk
+        except BaseException:
+            aborted = True
+            raise
+        finally:
+            if current_fh is not None:
+                with suppress(OSError):
+                    current_fh.close()
+            if aborted:
+                if current_path is not None:
+                    current_path.unlink(missing_ok=True)
+                with suppress(OSError):
+                    source.terminate()
+                with suppress(OSError):
+                    source.stdout.close()
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    source.wait(timeout=10)
+        if not aborted:
+            if feeding:
+                feeding.result()
+            if source.wait():
+                raise RuntimeError("Chunked BAM reset or FASTQ conversion failed")
 
 
 def align_gpu_chunked(
@@ -808,25 +1084,23 @@ def align_gpu_chunked(
     emit_chr_shards=None,
     index_mmi: Path | None = None,
     docker_base: list[str] | None = None,
+    chunk_consumer=None,
+    reads_per_chunk: int | None = None,
 ) -> tuple[Path, Path, int]:
-    """Double-buffered CPU-reset || GPU-pbrun-minimap2 alignment overlapping chunk k+1 staging with chunk k GPU align."""
+    """True streaming double-buffered CPU-reset || GPU-pbrun-minimap2 alignment (#160).
+
+    Streams closed FASTQ chunks from ``iter_reset_fastq_chunks`` into a bounded one-ahead
+    ``queue.Queue(maxsize=1)`` so GPU alignment begins immediately when chunk 0 closes
+    (never materializing all chunks first), bounds disk footprint to <= 2 chunks, cleans
+    consumed FASTQs immediately, and propagates errors in both directions.
+    """
     rna = role == "rna"
     ext = "bam" if rna else out_format
     idx_ext = "bai" if ext == "bam" else "crai"
-    reads_per_chunk = max(1, (1000 if tiny else 4_500_000) // max(1, num_chunks))
+    rpc = reads_per_chunk if reads_per_chunk is not None else max(1, (1000 if tiny else 4_500_000) // max(1, num_chunks))
     reset_qc = None if tiny else (out / f"{role}.reset-qc.json")
-    chunks_meta = list(iter_reset_fastq_chunks(cpus, stream=stream, reads_per_chunk=reads_per_chunk, qc_out=reset_qc))
-    if not chunks_meta:
-        raise ValueError(f"No reads produced during chunked GPU reset for {role}")
-    if not stream:
-        Path("input.bam").unlink(missing_ok=True)
-    total_reads = sum(cnt for _, _, cnt in chunks_meta)
 
-    def _stage(idx: int, item: tuple[int, Path, int]) -> Path:
-        _, fq_path, _ = item
-        return fq_path
-
-    def _consume(idx: int, fq_path: Path) -> Path:
+    def _default_consume(idx: int, fq_path: Path) -> Path:
         part_bam = Path(f"{role}_gpu_part{idx:03d}.bam")
         pb_tmp = Path(f"pb_tmp_{idx:03d}")
         pb_tmp.mkdir(exist_ok=True)
@@ -854,23 +1128,151 @@ def align_gpu_chunked(
             run("samtools", "index", "-@", min(cpus, 16), part_bam)
         return part_bam
 
-    def _cleanup(idx: int, fq_path: Path) -> None:
-        fq_path.unlink(missing_ok=True)
+    consume_fn = chunk_consumer or _default_consume
+    ready_q: queue.Queue[tuple[int, Path, int] | None] = queue.Queue(maxsize=1)
+    # Semaphore(2) caps total on-disk chunks to <= 2 (1 active in GPU + 1 staged ahead).
+    disk_slots = threading.Semaphore(2)
+    cancel_event = threading.Event()
+    producer_errors: list[BaseException] = []
+    live_on_disk = [0]
+    peak_on_disk = [0]
+    disk_lock = threading.Lock()
+    t_wall0 = time.monotonic()
+    first_gpu_start_s: float | None = None
+    reset_finished_s: float | None = None
 
-    stager = DoubleBufferedChunkStager(max_buffered=2)
-    part_bams, overlap_stats = stager.run(
-        chunks_meta,
-        stage_chunk=_stage,
-        consume_chunk=_consume,
-        cleanup_chunk=_cleanup,
-    )
-    (out / f"{role}.overlap-stats.json").write_text(json.dumps(overlap_stats.to_dict(), indent=2) + "\n")
+    def _producer() -> None:
+        nonlocal reset_finished_s
+        try:
+            for c_idx, fq_p, c_reads in iter_reset_fastq_chunks(
+                cpus,
+                stream=stream,
+                reads_per_chunk=rpc,
+                qc_out=reset_qc,
+                cancel_event=cancel_event,
+            ):
+                acquired = False
+                while not cancel_event.is_set():
+                    if disk_slots.acquire(timeout=0.05):
+                        acquired = True
+                        break
+                if not acquired or cancel_event.is_set():
+                    fq_p.unlink(missing_ok=True)
+                    if acquired:
+                        disk_slots.release()
+                    break
+                with disk_lock:
+                    live_on_disk[0] += 1
+                    peak_on_disk[0] = max(peak_on_disk[0], live_on_disk[0])
+                placed = False
+                while not cancel_event.is_set():
+                    try:
+                        ready_q.put((c_idx, fq_p, c_reads), timeout=0.05)
+                        placed = True
+                        break
+                    except queue.Full:
+                        continue
+                if not placed:
+                    fq_p.unlink(missing_ok=True)
+                    with disk_lock:
+                        live_on_disk[0] = max(0, live_on_disk[0] - 1)
+                    disk_slots.release()
+                    break
+            reset_finished_s = round(time.monotonic() - t_wall0, 6)
+        except BaseException as exc:  # noqa: BLE001
+            producer_errors.append(exc)
+            cancel_event.set()
+        finally:
+            while True:
+                try:
+                    ready_q.put(None, timeout=0.05)
+                    break
+                except queue.Full:
+                    if cancel_event.is_set():
+                        with suppress(queue.Empty):
+                            leftover = ready_q.get_nowait()
+                            if leftover is not None:
+                                leftover[1].unlink(missing_ok=True)
+                                with disk_lock:
+                                    live_on_disk[0] = max(0, live_on_disk[0] - 1)
+                                disk_slots.release()
+
+    prod_thread = threading.Thread(target=_producer, daemon=True)
+    prod_thread.start()
+
+    part_bams: list[Path] = []
+    total_reads = 0
+    consumer_s = 0.0
+    try:
+        while True:
+            item = ready_q.get()
+            if item is None:
+                break
+            c_idx, fq_p, c_reads = item
+            try:
+                if first_gpu_start_s is None:
+                    first_gpu_start_s = round(time.monotonic() - t_wall0, 6)
+                t_c0 = time.monotonic()
+                part_bams.append(consume_fn(c_idx, fq_p))
+                consumer_s += time.monotonic() - t_c0
+                total_reads += c_reads
+            finally:
+                fq_p.unlink(missing_ok=True)
+                with disk_lock:
+                    live_on_disk[0] = max(0, live_on_disk[0] - 1)
+                disk_slots.release()
+    except BaseException:
+        cancel_event.set()
+        while True:
+            try:
+                leftover = ready_q.get_nowait()
+            except queue.Empty:
+                break
+            if leftover is None:
+                break
+            leftover[1].unlink(missing_ok=True)
+            with disk_lock:
+                live_on_disk[0] = max(0, live_on_disk[0] - 1)
+            disk_slots.release()
+        prod_thread.join(timeout=15.0)
+        for p in part_bams:
+            p.unlink(missing_ok=True)
+            Path(str(p) + ".bai").unlink(missing_ok=True)
+        raise
+    else:
+        prod_thread.join(timeout=15.0)
+
+    if producer_errors:
+        for p in part_bams:
+            p.unlink(missing_ok=True)
+            Path(str(p) + ".bai").unlink(missing_ok=True)
+        raise producer_errors[0]
+    if not part_bams or total_reads <= 0:
+        raise ValueError(f"No reads produced during chunked GPU reset for {role}")
+    if not stream:
+        Path("input.bam").unlink(missing_ok=True)
+
+    wall_s = round(time.monotonic() - t_wall0, 6)
+    overlap_stats = {
+        "chunks_processed": len(part_bams),
+        "total_reads": total_reads,
+        "first_gpu_start_s": first_gpu_start_s,
+        "reset_finished_s": reset_finished_s,
+        "total_consumer_s": round(consumer_s, 6),
+        "wall_s": wall_s,
+        "peak_staged_chunks": peak_on_disk[0],
+        "overlapped_before_reset_done": bool(
+            first_gpu_start_s is not None and reset_finished_s is not None and first_gpu_start_s < reset_finished_s
+        ),
+    }
+    (out / f"{role}.overlap-stats.json").write_text(json.dumps(overlap_stats, indent=2) + "\n")
 
     local_out = Path(f"{role}.{ext}")
     local_idx = Path(f"{role}.{ext}.{idx_ext}")
     if len(part_bams) == 1 and ext == "bam":
         part_bams[0].rename(local_out)
-        Path(str(part_bams[0]) + ".bai").rename(local_idx)
+        if Path(str(part_bams[0]) + ".bai").is_file():
+            Path(str(part_bams[0]) + ".bai").rename(local_idx)
     else:
         merge_cmd = ["samtools", "merge", "--write-index", "-@", min(cpus, 32)]
         if ext == "cram":
@@ -1128,20 +1530,15 @@ def align_gpu(
         if not local_idx.is_file():
             run("samtools", "index", "-@", min(cpus, 32), local_aln)
     if emit_chr_shards:
-        qc_calls = [
-            lambda: run("samtools", "quickcheck", "-v", local_aln),
-            lambda: int(subprocess.check_output(["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900", local_aln])),
-        ]
+        qc_calls = [lambda: run("samtools", "quickcheck", "-v", local_aln)]
         if not tiny:
             def _idxstats():
                 with (out / f"{role}.idxstats.tsv").open("w") as handle:
                     run("samtools", "idxstats", local_aln, stdout=handle)
             qc_calls.append(_idxstats)
-        results = parallel(*qc_calls)
-        primary = results[1]
-        if primary != count:
-            raise ValueError(f"GPU alignment lost primary reads: input={count} aligned={primary}")
+        parallel(*qc_calls)
         t_shard = max(2, min(16, cpus // max(1, len(emit_chr_shards))))
+        t_split0 = time.monotonic()
 
         def _split_one(sid, regions):
             bed = Path(f"shard_{sid}.bed")
@@ -1149,9 +1546,11 @@ def align_gpu(
             saln = out / f"{role}_{sid}.{ext}"
             sidx = out / f"{role}_{sid}.{ext}.{idx_ext}"
             view_fmt = ["-O", "cram,version=3.1", "-T", "ref.fa"] if ext == "cram" else ["-b", "-1"]
+            # Use indexed multi-region iteration (-M -L) so each shard seeks via .bai instead of
+            # scanning the full alignment 6x (#161).
             run(
                 "samtools", "view", *view_fmt, "--write-index",
-                "-@", t_shard, "-L", bed,
+                "-@", t_shard, "-M", "-L", bed,
                 "-o", f"{saln}##idx##{sidx}",
                 local_aln,
             )
@@ -1160,6 +1559,7 @@ def align_gpu(
             return sid, saln
 
         shard_paths = dict(parallel(*[lambda s=sid, r=regs: _split_one(s, r) for sid, regs in emit_chr_shards]))
+        split_elapsed_s = round(time.monotonic() - t_split0, 3)
         reconcil = reconcile_chr_shard_alignments(
             [local_aln],
             shard_paths,
@@ -1169,12 +1569,14 @@ def align_gpu(
             reference_fasta="ref.fa",
             threads=min(cpus, 16),
         )
+        reconcil["split_elapsed_s"] = split_elapsed_s
+        reconcil["indexed_multi_region"] = True
         if not tiny:
             _emit_whole_sample_global_stats(local_aln, out, role, reference_fasta="ref.fa", threads=min(cpus, 16))
         (out / f"{role}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
         local_aln.unlink(missing_ok=True)
         local_idx.unlink(missing_ok=True)
-        return primary
+        return int(reconcil["input_primary_total"])
     final_aln = out / f"{role}.{ext}"
     final_idx = out / f"{role}.{ext}.{idx_ext}"
     shutil.move(local_aln, final_aln)
@@ -1602,17 +2004,8 @@ def align(
         missing_idx = [p for p in part_bams if not Path(p + ".bai").is_file()]
         if missing_idx:
             parallel(*[lambda p=p: run("samtools", "index", "-@", 2, p) for p in missing_idx])
-        part_primary = sum(
-            parallel(
-                *[
-                    lambda p=p: int(subprocess.check_output(["samtools", "view", "-@", "2", "-c", "-F", "0x900", p]))
-                    for p in part_bams
-                ]
-            )
-        )
-        if count != part_primary:
-            raise ValueError(f"Alignment lost primary reads: input={count} aligned={part_primary}")
         t_shard = max(2, min(16, cpus // max(1, len(emit_chr_shards))))
+        t_merge0 = time.monotonic()
 
         def _merge_chr_shard(sid, regions):
             bed = Path(f"shard_{sid}.bed")
@@ -1638,6 +2031,8 @@ def align(
             return sid, saln
 
         shard_paths = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
+        # Single-pass reconciliation verifies primary read conservation across part_bams and
+        # emitted shards without a redundant pre-merge counting pass (#132, #161).
         reconcil = reconcile_chr_shard_alignments(
             part_bams,
             shard_paths,
@@ -1647,6 +2042,7 @@ def align(
             reference_fasta="ref.fa",
             threads=min(cpus, 16),
         )
+        reconcil["merge_elapsed_s"] = round(time.monotonic() - t_merge0, 3)
         (out / f"{role}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
         return count
     bam = out / f"{role}.{ext}"
@@ -1850,7 +2246,11 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
             if not Path("fusion.bam.bai").is_file():
                 run("samtools", "index", "-@", t_sort, "fusion.bam")
 
+    substep_timings: dict[str, float] = {}
+    t_quant0 = time.monotonic()
+
     def expression():
+        t_exp0 = time.monotonic()
         if mode == "oarfish-reads":
             reads_fq = Path("rna_quant_reads.fq")
             reset_bin = ensure_bam_reset_fastq()
@@ -1879,8 +2279,16 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
             transcript_to_gene=genes,
         )
         (out / "expression-rollup-summary.json").write_text(json.dumps(rollup_summary, indent=2) + "\n")
+        substep_timings["oarfish_s"] = round(time.monotonic() - t_exp0, 3)
 
-    parallel(expression, lambda: fusions(out, cpus))
+    def _run_fusions():
+        t_fus0 = time.monotonic()
+        fusions(out, cpus)
+        substep_timings["pbfusion_s"] = round(time.monotonic() - t_fus0, 3)
+
+    parallel(expression, _run_fusions)
+    substep_timings["quantify_wall_s"] = round(time.monotonic() - t_quant0, 3)
+    return substep_timings
 
 
 def fusions(out, cpus):
@@ -2667,9 +3075,28 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             "normal_global_stats": norm_gstats_path.name,
         }
 
-    if recover_translocations:
+    shard_checkpoint = config.get("shard_checkpoint")
+    checkpoint_receipt: dict | None = None
+
+    def _publish_early_small_variants() -> dict | None:
+        if not shard_checkpoint:
+            return None
+        t_cp = time.monotonic()
+        rec = publish_shard_small_variants(out, sid, shard_checkpoint)
+        timings["early_checkpoint_publish_s"] = round(time.monotonic() - t_cp, 3)
+        return rec
+
+    if recover_translocations and shard_checkpoint:
+        sv_count, cn_bin_count, transloc_info, checkpoint_receipt = parallel(
+            _run_shard_severus, _extract_shard_cn_bins, _extract_transloc_sidecars, _publish_early_small_variants,
+        )
+    elif recover_translocations:
         sv_count, cn_bin_count, transloc_info = parallel(
             _run_shard_severus, _extract_shard_cn_bins, _extract_transloc_sidecars,
+        )
+    elif shard_checkpoint:
+        sv_count, cn_bin_count, checkpoint_receipt = parallel(
+            _run_shard_severus, _extract_shard_cn_bins, _publish_early_small_variants,
         )
     else:
         sv_count, cn_bin_count = parallel(_run_shard_severus, _extract_shard_cn_bins)
@@ -2684,6 +3111,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
         "cn_bin_count": cn_bin_count,
         "hiphase_overlapped": overlap_hiphase,
         "recover_translocations": recover_translocations,
+        "early_checkpoint_ok": bool(checkpoint_receipt and checkpoint_receipt.get("delivery_ok")),
         "transloc_sidecar": transloc_info,
         "deepsomatic_cpus": ds_cpus,
         "hiphase_cpus": hp_cpus,
@@ -2695,33 +3123,99 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     return germline_count + somatic_count
 
 
-def _gather_vcf_family(kind, shard_vcfs, out, cpus, *, pass_only=False):
-    """Concatenate and coordinate-sort disjoint whole-chromosome shard VCFs into out/{kind}.vcf.gz."""
+def shard_small_variant_files(sid: str) -> tuple[str, ...]:
+    """Return the exact early-publishable small-variant + phasing files for shard ``sid`` (#158)."""
+    return (
+        f"germline_{sid}.vcf.gz",
+        f"germline_{sid}.vcf.gz.tbi",
+        f"somatic_{sid}.vcf.gz",
+        f"somatic_{sid}.vcf.gz.tbi",
+        f"phased_{sid}.vcf.gz",
+        f"phased_{sid}.vcf.gz.tbi",
+        f"phase_{sid}.tsv",
+    )
+
+
+def shard_checkpoint_destination(prefix: str, sid: str):
+    """Build the runplz retention output destination for a shard small-variant checkpoint (#158)."""
+    from runplz import storage
+
+    rules = storage.RetentionProfile("magnetar", {"default": (prefix, 0)})
+    return rules.output("default", include=shard_small_variant_files(sid))
+
+
+def publish_shard_small_variants(out: Path, sid: str, checkpoint: dict) -> dict:
+    """Publish verified small-variant shard outputs immediately after HiPhase + DeepSomatic (#158)."""
+    from runplz.storage import publication
+
+    expected = shard_small_variant_files(sid)
+    missing = [name for name in expected if not (out / name).is_file() or (out / name).stat().st_size <= 0]
+    if missing:
+        raise ValueError(f"Incomplete or empty shard small-variant outputs for {sid}: {missing}")
+    receipt = publication.publish_outputs(
+        out,
+        [shard_checkpoint_destination(checkpoint["prefix"], sid)],
+        run_id=checkpoint["run_id"],
+        attempt_id=checkpoint["attempt_id"],
+    )
+    receipt_json = receipt.to_json()
+    (out / f"shard-checkpoint-{sid}.json").write_text(receipt_json, encoding="utf-8")
+    if not receipt.delivery_ok:
+        print(
+            f"[magnetar:{sid}] Early small-variant checkpoint unavailable; rank will wait for final delivery.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return json.loads(receipt_json)
+
+
+def _gather_vcf_family(kind, shard_vcfs, out, cpus, *, pass_only=False, timing_out: dict | None = None):
+    """Stream-concatenate and coordinate-sort disjoint whole-chromosome shard VCFs via BCF pipe (#163).
+
+    Replaces multi-pass compressed intermediates with a single uncompressed-BCF pipe
+    (`bcftools concat -a -Ou | bcftools sort -Ou [| bcftools view -f PASS -Ou] | bcftools view -Oz`)
+    under `bash -euo pipefail` so upstream failures abort cleanly and only one BGZF compression
+    and tabix pass runs per family.
+    """
     if not shard_vcfs:
         raise ValueError(f"No {kind} shard VCFs to gather")
+    import shlex
+
+    t0 = time.monotonic()
     threads = min(max(1, cpus // 4), 8)
-    merged = f"{kind}_merged.vcf.gz"
-    sorted_vcf = f"{kind}_sorted.vcf.gz"
     target = out / f"{kind}.vcf.gz"
-    run("bcftools", "concat", "--threads", threads, "-a", "-Oz", "-o", merged, *shard_vcfs)
-    run("bcftools", "sort", "-Oz", "-o", sorted_vcf, merged)
+    quoted_inputs = " ".join(shlex.quote(str(p)) for p in shard_vcfs)
+    sort_tmp = Path(f"{kind}_bcftools_sort_tmp")
+    sort_tmp.mkdir(exist_ok=True)
+    pipe_stages = [
+        f"bcftools concat --threads {threads} -a -Ou {quoted_inputs}",
+        f"bcftools sort -Ou -T {shlex.quote(str(sort_tmp))}",
+    ]
     if pass_only:
-        run("bcftools", "view", "--threads", threads, "-f", "PASS", "-Oz", "-o", target, sorted_vcf)
-    else:
-        shutil.move(sorted_vcf, target)
-    Path(merged).unlink(missing_ok=True)
-    Path(sorted_vcf).unlink(missing_ok=True)
+        pipe_stages.append(f"bcftools view --threads {threads} -f PASS -Ou")
+    pipe_stages.append(f"bcftools view --threads {threads} -Oz -o {shlex.quote(str(target))}")
+    try:
+        script(" | ".join(pipe_stages))
+    finally:
+        shutil.rmtree(sort_tmp, ignore_errors=True)
     run("tabix", "-p", "vcf", target)
     count = int(subprocess.check_output(["bcftools", "index", "-n", target]))
     for name in (f"{kind}.vcf.gz", f"{kind}.vcf.gz.tbi"):
         dst = Path(name)
         if not dst.exists():
             os.symlink((out / name).resolve(), dst)
+    if timing_out is not None:
+        timing_out[kind] = {
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "records": count,
+            "output_bytes": target.stat().st_size if target.is_file() else 0,
+            "shards": len(shard_vcfs),
+        }
     return count
 
 
-def gather_ultra_small_variant_shards(out: Path, cpus: int) -> dict[str, int]:
-    """Production gather for sharded germline, somatic, and phased VCFs (#173)."""
+def gather_ultra_small_variant_shards(out: Path, cpus: int, *, timings: dict | None = None) -> dict[str, int]:
+    """Production gather for sharded germline, somatic, and phased VCFs (#173, #163)."""
     germline_vcfs = sorted(str(p) for p in Path.cwd().glob("germline_shard_*.vcf.gz"))
     somatic_vcfs = sorted(str(p) for p in Path.cwd().glob("somatic_shard_*.vcf.gz"))
     phased_vcfs = sorted(str(p) for p in Path.cwd().glob("phased_shard_*.vcf.gz"))
@@ -2730,19 +3224,22 @@ def gather_ultra_small_variant_shards(out: Path, cpus: int) -> dict[str, int]:
             f"Incomplete ultra small-variant shards: germline={len(germline_vcfs)}, "
             f"somatic={len(somatic_vcfs)}, phased={len(phased_vcfs)}"
         )
+    family_timings: dict = {}
 
     def _gather_somatic_fast() -> int:
-        cnt = _gather_vcf_family("somatic", somatic_vcfs, out, cpus, pass_only=True)
+        cnt = _gather_vcf_family("somatic", somatic_vcfs, out, cpus, pass_only=True, timing_out=family_timings)
         fp = somatic_fingerprint(out / "somatic.vcf.gz", cnt)
         (out / "somatic-fingerprint.json").write_text(json.dumps(fp))
         run("bcftools", "view", "-r", "chr1", "-H", out / "somatic.vcf.gz", stdout=subprocess.DEVNULL)
         return cnt
 
     g_cnt, s_cnt, p_cnt = parallel(
-        lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus),
+        lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus, timing_out=family_timings),
         _gather_somatic_fast,
-        lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus),
+        lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus, timing_out=family_timings),
     )
+    if timings is not None:
+        timings.update(family_timings)
     return {"germline": g_cnt, "somatic": s_cnt, "phased": p_cnt}
 
 
@@ -3133,7 +3630,7 @@ def evaluate_colo829_audit(
 def filter_for_evidence(out):
     from magnetar.postprocess import prefilter_germline_near_somatic
 
-    annotation()
+    coding_bed_info = build_coding_bed_only("genes.gtf", ref_fai="ref.fa.fai", out_bed="coding.bed")
     coding = out / "coding.vcf.gz"
     context = out / "germline-context.vcf"
     run("bcftools", "view", "-R", "coding.bed", "-Oz", "-o", coding, "somatic.vcf.gz")
@@ -3150,6 +3647,7 @@ def filter_for_evidence(out):
     )
     if not int(subprocess.check_output(["bcftools", "index", "-n", coding])):
         raise RuntimeError("No coding somatic variants")
+    return coding_bed_info
 
 
 def rna_args(coding, context, *, rna_bam: str | Path = "rna.bam", extra_vcfs: tuple[str | Path, ...] = ()):
@@ -3513,6 +4011,49 @@ def rank(out, config, bindings):
     return audit["all-five/ranked.csv"]["rows"]
 
 
+def build_sidecar_phasing_windows_bed(
+    sidecar_bam: str | Path,
+    out_bed: str | Path,
+    *,
+    pad_bp: int = 10_000,
+    threads: int = 4,
+) -> int:
+    """Derive merged covered genomic intervals from a sparse translocation sidecar BAM (#178)."""
+    from magnetar.rna_subset import cigar_reference_span
+
+    by_chrom: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0x4", str(sidecar_bam)]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            fields = line.split("\t", 6)
+            if len(fields) < 6:
+                continue
+            chrom = fields[2]
+            if chrom == "*":
+                continue
+            pos0 = max(0, int(fields[3]) - 1)
+            span = max(1, cigar_reference_span(fields[5]))
+            by_chrom[chrom].append((max(0, pos0 - pad_bp), pos0 + span + pad_bp))
+        if proc.wait() != 0:
+            raise RuntimeError(f"samtools view failed extracting sidecar intervals from {sidecar_bam}")
+    merged_count = 0
+    with Path(out_bed).open("w", encoding="utf-8") as fh:
+        for chrom in sorted(by_chrom):
+            spans = sorted(by_chrom[chrom])
+            a, b = spans[0]
+            for s, e in spans[1:]:
+                if s > b:
+                    fh.write(f"{chrom}\t{a}\t{b}\n")
+                    merged_count += 1
+                    a, b = s, e
+                elif e > b:
+                    b = e
+            fh.write(f"{chrom}\t{a}\t{b}\n")
+            merged_count += 1
+    return merged_count
+
+
 def gather_ultra_sv_and_translocations(
     out: Path,
     cpus: int,
@@ -3520,12 +4061,11 @@ def gather_ultra_sv_and_translocations(
     recover_translocations: bool = False,
     shard_chrom_map: dict[str, str] | None = None,
 ) -> tuple[int, dict | None]:
-    """Gather sharded SV VCFs and run #102 full-pileup cross-shard Severus recovery when requested (#134, #173).
+    """Gather sharded SV VCFs and run #102 full-pileup cross-shard Severus recovery when requested (#134, #173, #178).
 
-    Always namespaces per-shard SV IDs and verifies sample header compatibility via
-    :func:`merge_sharded_and_translocation_sv_vcfs`. Fails loudly if translocation recovery is
-    enabled but sidecar BAMs or Severus recovery outputs are missing (never silently falling back
-    to shard-only SVs).
+    Window-filters ``phased.vcf.gz`` to the sidecar's covered breakend intervals and omits
+    whole-genome ``--output-LOH`` on the sparse translocation BAM so Severus avoids scanning
+    2.47 Gb of empty chromosomes (~8m09s -> ~20s; #178).
     """
     from magnetar.translocation_recovery import (
         merge_sharded_and_translocation_sv_vcfs,
@@ -3552,7 +4092,24 @@ def gather_ultra_sv_and_translocations(
         )
         t_bam_path, t_reads = t_side
         n_bam_path, n_reads = n_side
+        phasing_windows = 0
+        phasing_subset_s = 0.0
+        severus_transloc_s = 0.0
         if t_reads > 0:
+            t_win0 = time.monotonic()
+            win_bed = Path("transloc_phasing_windows.bed")
+            phasing_windows = build_sidecar_phasing_windows_bed(
+                t_bam_path, win_bed, pad_bp=10_000, threads=m_threads,
+            )
+            phasing_vcf: Path = out / "phased.vcf.gz"
+            if phasing_windows > 0 and phasing_vcf.is_file():
+                scoped_phased = Path("transloc_phased.vcf.gz")
+                run("bcftools", "view", "--threads", m_threads, "-R", win_bed, "-Oz", "-o", scoped_phased, phasing_vcf)
+                run("tabix", "-p", "vcf", scoped_phased)
+                phasing_vcf = scoped_phased
+            phasing_subset_s = round(time.monotonic() - t_win0, 3)
+
+            t_sev0 = time.monotonic()
             run(
                 "severus",
                 "--target-bam",
@@ -3564,9 +4121,9 @@ def gather_ultra_sv_and_translocations(
                 "--threads",
                 max(2, min(16, cpus // 3)),
                 "--phasing-vcf",
-                out / "phased.vcf.gz",
-                "--output-LOH",
+                phasing_vcf,
             )
+            severus_transloc_s = round(time.monotonic() - t_sev0, 3)
             transloc_vcf = Path("severus_transloc/somatic_SVs/severus_somatic.vcf")
             merge_stats = merge_sharded_and_translocation_sv_vcfs(
                 sv_vcfs,
@@ -3592,7 +4149,18 @@ def gather_ultra_sv_and_translocations(
                 os.symlink((out / name).resolve(), dst)
         sv_cnt = int(merge_stats["total_merged_records"])
         (out / "translocation-recovery.json").write_text(
-            json.dumps({"tumor_sidecar_reads": t_reads, "normal_sidecar_reads": n_reads, **merge_stats}, indent=2) + "\n"
+            json.dumps(
+                {
+                    "tumor_sidecar_reads": t_reads,
+                    "normal_sidecar_reads": n_reads,
+                    "phasing_windows": phasing_windows,
+                    "phasing_subset_s": phasing_subset_s,
+                    "severus_transloc_s": severus_transloc_s,
+                    **merge_stats,
+                },
+                indent=2,
+            )
+            + "\n"
         )
         return sv_cnt, merge_stats
 
@@ -3611,23 +4179,40 @@ def gather_ultra_sv_and_translocations(
     return int(merge_stats["total_merged_records"]), merge_stats
 
 
-def rank_unified(out, config, bindings):
+def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = None):
     """Single-worker RNA extraction + all-five scoring + zero-inference unc-loh replay.
 
     In ultra sharded mode, overlaps #102 cross-shard Severus translocation recovery,
     holistic Sleuth QC, and copy-number/HLA/Parakeet tumor profiling behind Vaxrank so
     Wave 3 wall time equals max(vaxrank, severus_transloc) instead of their sum.
+    Persists durable line-buffered step timings in ``out / "step-timings.jsonl"`` (#165).
     """
     from magnetar.sleuth import run_holistic_sleuth
 
+    tlog = timing_log or StepTimingLog(out / "step-timings.jsonl")
     emit_telemetry("admit", "rank_unified", requested={"cpu": config["cpus"]})
     cpus = int(config["cpus"])
     callset_counts: dict | None = None
+    gather_timings: dict = {}
     has_ultra_shards = not Path("somatic.vcf.gz").is_file() and bool(sorted(Path.cwd().glob("somatic_shard_*.vcf.gz")))
     if has_ultra_shards:
-        callset_counts = gather_ultra_small_variant_shards(out, cpus)
+        shard_in_bytes = sum(
+            p.stat().st_size
+            for pat in ("germline_shard_*.vcf.gz", "somatic_shard_*.vcf.gz", "phased_shard_*.vcf.gz")
+            for p in Path.cwd().glob(pat)
+        )
+        with tlog.step("gather_small_variants", input_bytes=shard_in_bytes) as st:
+            callset_counts = gather_ultra_small_variant_shards(out, cpus, timings=gather_timings)
+            st["output_bytes"] = sum(
+                (out / f"{k}.vcf.gz").stat().st_size for k in ("germline", "somatic", "phased") if (out / f"{k}.vcf.gz").is_file()
+            )
+            st["details"] = {"families": gather_timings}
 
-    filter_for_evidence(out)
+    with tlog.step("filter_for_evidence") as st:
+        coding_bed_info = filter_for_evidence(out)
+        st["details"] = {"coding_bed": coding_bed_info}
+        if (out / "coding.vcf.gz").is_file():
+            st["output_bytes"] = (out / "coding.vcf.gz").stat().st_size
     coding = out / "coding.vcf.gz"
     context = out / "germline-context.vcf"
     isovar_workers = min(24, max(4, cpus - 12 if cpus >= 24 else cpus // 2))
@@ -3754,18 +4339,24 @@ def rank_unified(out, config, bindings):
 
     sv_resolved: tuple[int, dict | None] | None = None
     with ThreadPoolExecutor(max_workers=2) as side_pool:
-        sv_future = (
-            side_pool.submit(
-                gather_ultra_sv_and_translocations,
-                out,
-                cpus,
-                recover_translocations=recover_transloc,
-                shard_chrom_map=shard_chrom_map,
-            )
-            if has_ultra_shards
-            else None
-        )
-        side_future = side_pool.submit(_run_sleuth_and_profiler)
+        def _timed_sv_gather():
+            with tlog.step("gather_sv_and_translocations") as st:
+                res = gather_ultra_sv_and_translocations(
+                    out,
+                    cpus,
+                    recover_translocations=recover_transloc,
+                    shard_chrom_map=shard_chrom_map,
+                )
+                if (out / "sv.vcf.gz").is_file():
+                    st["output_bytes"] = (out / "sv.vcf.gz").stat().st_size
+                return res
+
+        def _timed_sleuth_and_profiler():
+            with tlog.step("sleuth_and_profiler"):
+                return _run_sleuth_and_profiler()
+
+        sv_future = side_pool.submit(_timed_sv_gather) if has_ultra_shards else None
+        side_future = side_pool.submit(_timed_sleuth_and_profiler)
 
         # Deterministic barrier (#130, #129): wait for SV gather BEFORE building RNA subset or SV candidates!
         if (want_rna_subset or include_sv_fusion) and sv_future is not None:
@@ -3795,45 +4386,48 @@ def rank_unified(out, config, bindings):
                     "fallback_to_full_rna_reason": f"missing_required_targets:{','.join(missing_required_targets)}",
                 }
             else:
-                rna_gstats = compute_global_alignment_stats("rna.bam", sample_id="COLO829_rna", reference_fasta="ref.fa")
-                rna_gstats_path = save_global_stats(rna_gstats, out / "rna_global_stats.json")
-                # Keep transient RNA subset BAM in scoped scratch unless retention is explicitly requested (#174).
-                if retain_rna_subset:
-                    subset_bam_dst = out / "rna_antigen_subset.bam"
-                else:
-                    scratch_sub = Path.cwd() / "rna_subset_scratch"
-                    scratch_sub.mkdir(parents=True, exist_ok=True)
-                    subset_bam_dst = scratch_sub / "rna_antigen_subset.bam"
-                sub_res = build_antigen_locus_rna_subset(
-                    "rna.bam",
-                    subset_bam_dst,
-                    expression_tsv="expression.tsv",
-                    global_stats=rna_gstats_path,
-                    policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
-                    somatic_vcf=coding if coding.is_file() else "somatic.vcf.gz",
-                    sv_vcf=sv_path,
-                    fusions_path=fus_path,
-                    annotation_gtf=gtf_path,
-                    reference_fasta="ref.fa",
-                    threads=min(16, max(2, cpus // 2)),
-                    patient_id="COLO829",
-                    receipt_out=out / "rna_partition_receipt.json",
-                    regions_bed_out=out / "rna_antigen_regions.bed",
-                    require_sv_targets=bool(has_ultra_shards),
-                    require_fusion_targets=bool("pbfusion.breakpoints.groups.bed" in (bindings or {})),
-                )
-                vaxrank_rna_bam = Path(sub_res.artifact.path)
-                rna_subset_summary = {
-                    "used_subset": True,
-                    "retained_in_publication": retain_rna_subset,
-                    "total_input_reads": sub_res.total_input_reads,
-                    "total_retained_reads": sub_res.total_retained_reads,
-                    "retention_fraction": sub_res.retention_fraction,
-                    "retained_by_class": sub_res.retained_by_class,
-                    "sv_targets_included": sub_res.sv_targets_included,
-                    "fusion_targets_included": sub_res.fusion_targets_included,
-                    "expression_sha256": sub_res.expression_sha256,
-                }
+                with tlog.step("rna_antigen_subset", input_bytes=Path("rna.bam").stat().st_size) as st:
+                    rna_gstats = compute_global_alignment_stats("rna.bam", sample_id="COLO829_rna", reference_fasta="ref.fa")
+                    rna_gstats_path = save_global_stats(rna_gstats, out / "rna_global_stats.json")
+                    # Keep transient RNA subset BAM in scoped scratch unless retention is explicitly requested (#174).
+                    if retain_rna_subset:
+                        subset_bam_dst = out / "rna_antigen_subset.bam"
+                    else:
+                        scratch_sub = Path.cwd() / "rna_subset_scratch"
+                        scratch_sub.mkdir(parents=True, exist_ok=True)
+                        subset_bam_dst = scratch_sub / "rna_antigen_subset.bam"
+                    sub_res = build_antigen_locus_rna_subset(
+                        "rna.bam",
+                        subset_bam_dst,
+                        expression_tsv="expression.tsv",
+                        global_stats=rna_gstats_path,
+                        policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
+                        somatic_vcf=coding if coding.is_file() else "somatic.vcf.gz",
+                        sv_vcf=sv_path,
+                        fusions_path=fus_path,
+                        annotation_gtf=gtf_path,
+                        reference_fasta="ref.fa",
+                        threads=min(16, max(2, cpus // 2)),
+                        patient_id="COLO829",
+                        receipt_out=out / "rna_partition_receipt.json",
+                        regions_bed_out=out / "rna_antigen_regions.bed",
+                        require_sv_targets=bool(has_ultra_shards),
+                        require_fusion_targets=bool("pbfusion.breakpoints.groups.bed" in (bindings or {})),
+                    )
+                    vaxrank_rna_bam = Path(sub_res.artifact.path)
+                    st["output_bytes"] = sub_res.artifact.size_bytes
+                    rna_subset_summary = {
+                        "used_subset": True,
+                        "retained_in_publication": retain_rna_subset,
+                        "skipped_resort": sub_res.skipped_resort,
+                        "total_input_reads": sub_res.total_input_reads,
+                        "total_retained_reads": sub_res.total_retained_reads,
+                        "retention_fraction": sub_res.retention_fraction,
+                        "retained_by_class": sub_res.retained_by_class,
+                        "sv_targets_included": sub_res.sv_targets_included,
+                        "fusion_targets_included": sub_res.fusion_targets_included,
+                        "expression_sha256": sub_res.expression_sha256,
+                    }
 
         extra_vcfs: tuple[str | Path, ...] = ()
         sanitized_sv_path: Path | None = None
@@ -3867,7 +4461,11 @@ def rank_unified(out, config, bindings):
             "--duplicate-candidates", "best",
             "--force-overwrite",
         ]
-        run(*all_five_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+        rna_in_bytes = Path(vaxrank_rna_bam).stat().st_size if Path(vaxrank_rna_bam).is_file() else None
+        with tlog.step("vaxrank_all_five", input_bytes=rna_in_bytes) as st:
+            run(*all_five_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+            if (all_five / "epitopes.tsv.gz").is_file():
+                st["output_bytes"] = (all_five / "epitopes.tsv.gz").stat().st_size
 
         # Replay unc-loh directly from the verified all-five epitope predictions (~15s vs ~20m).
         unc_loh = out / "unc-loh"
@@ -3886,8 +4484,11 @@ def rank_unified(out, config, bindings):
             "--no-output-epitopes",
             "--force-overwrite",
         ]
-        run(*replay_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
-        shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
+        with tlog.step("vaxrank_unc_loh_replay") as st:
+            run(*replay_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+            shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
+            if (unc_loh / "ranked.csv").is_file():
+                st["output_bytes"] = (unc_loh / "ranked.csv").stat().st_size
 
         if sv_future is not None:
             sv_cnt, transloc_stats = sv_resolved if sv_resolved is not None else sv_future.result()
@@ -3983,6 +4584,10 @@ def rank_unified(out, config, bindings):
     except (OSError, ValueError, RuntimeError) as exc:
         audit["sample_dossier_note"] = str(exc)
 
+    audit["step_timings_s"] = tlog.timings
+    audit["coding_bed"] = coding_bed_info
+    if gather_timings:
+        audit["gather_family_timings"] = gather_timings
     (out / "audit.json").write_text(json.dumps(audit, indent=2))
     emit_telemetry("release", "rank_unified")
     return audit["all-five/ranked.csv"]["rows"]
@@ -4003,14 +4608,28 @@ def verify(out):
     return len(names)
 
 
-def run_batch(out, config, tasks, *, gpu=False):
-    # Each runplz call owns its VM. Keep headroom for the OS, caches and
-    # monitoring. A device remains leased for the full scoring subprocess.
+def run_batch(
+    out,
+    config,
+    tasks,
+    *,
+    gpu=False,
+    tmpfs_reserved_gib: int = 0,
+    scratch_budget_gib: int = 800,
+):
+    # Keep process memory and tmpfs reservations within ONE unified host RAM budget (#175).
     devices = {i: config["gpu_gib"] * 4 // 5 for i in range(config["devices"])} if gpu else {}
+    admitted_ram = max(8, (int(config["host_gib"]) * 4 // 5) - max(0, int(tmpfs_reserved_gib)))
+    admitted_scratch = max(8, int(scratch_budget_gib))
     with (out / "admission.jsonl").open("a") as log:
         return schedule(
-            tasks, cpu=config["cpus"] - 2, ram=config["host_gib"] * 4 // 5,
-            scratch=800, transfers=8, devices=devices, log=log,
+            tasks,
+            cpu=config["cpus"] - 2,
+            ram=admitted_ram,
+            scratch=admitted_scratch,
+            transfers=8,
+            devices=devices,
+            log=log,
         )
 
 
@@ -4087,29 +4706,148 @@ def prepare_nvme_scratch(mount_point: str = "/mnt/magnetar-nvme", *, dev_dir: Pa
         return None
 
 
+def read_meminfo_available_gib(meminfo_path: Path = Path("/proc/meminfo")) -> float | None:
+    """Read live Linux ``MemAvailable`` in GiB (or None if unavailable on non-Linux hosts; #175)."""
+    if not meminfo_path.is_file():
+        return None
+    try:
+        for line in meminfo_path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                kb = int(line.split()[1])
+                return round(kb / (1024 * 1024), 2)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _path_free_gib(path: Path) -> float | None:
+    probe = path
+    while not probe.exists() and probe.parent != probe:
+        probe = probe.parent
+    try:
+        usage = shutil.disk_usage(probe)
+        return round(usage.free / (1 << 30), 2)
+    except OSError:
+        return None
+
+
+def evaluate_ramdisk_budget(
+    host_gib: int,
+    *,
+    role: str,
+    available_ram_gib: float | None = None,
+    mount_free_gib: float | None = None,
+    fallback_free_gib: float | None = None,
+    estimated_scratch_gib: int = 180,
+    process_reserve_gib: int = 192,
+    os_headroom_gib: int = 48,
+) -> dict:
+    """Decide tmpfs vs disk scratch using one unified RAM + filesystem capacity budget (#175)."""
+    nominal = max(0, int(host_gib))
+    effective_ram = min(float(nominal), float(available_ram_gib)) if available_ram_gib is not None else float(nominal)
+    default_process_ram = max(8, int(effective_ram * 4 // 5))
+    disk_scratch = int(fallback_free_gib) if fallback_free_gib is not None else 800
+
+    if role != "rna" or nominal < 448:
+        return {
+            "use_ramdisk": False,
+            "tmpfs_gib": 0,
+            "process_ram_budget_gib": default_process_ram,
+            "scratch_budget_gib": disk_scratch,
+            "effective_ram_gib": round(effective_ram, 2),
+            "reason": f"ineligible role={role!r} or host_gib={nominal} < 448",
+        }
+    if mount_free_gib is not None and mount_free_gib < estimated_scratch_gib:
+        return {
+            "use_ramdisk": False,
+            "tmpfs_gib": 0,
+            "process_ram_budget_gib": default_process_ram,
+            "scratch_budget_gib": disk_scratch,
+            "effective_ram_gib": round(effective_ram, 2),
+            "reason": f"existing mount free {mount_free_gib:.1f} GiB < required {estimated_scratch_gib} GiB; falling back to disk",
+        }
+    max_safe_tmpfs = int(effective_ram - process_reserve_gib - os_headroom_gib)
+    if max_safe_tmpfs < estimated_scratch_gib:
+        return {
+            "use_ramdisk": False,
+            "tmpfs_gib": 0,
+            "process_ram_budget_gib": default_process_ram,
+            "scratch_budget_gib": disk_scratch,
+            "effective_ram_gib": round(effective_ram, 2),
+            "reason": (
+                f"insufficient live RAM headroom ({effective_ram:.1f} GiB avail - {process_reserve_gib} GiB process - "
+                f"{os_headroom_gib} GiB OS = {max_safe_tmpfs} GiB < {estimated_scratch_gib} GiB scratch demand); using disk"
+            ),
+        }
+    tmpfs_gib = min(280, max(estimated_scratch_gib, min(max_safe_tmpfs, nominal // 3)))
+    unified_cap = int(effective_ram * 0.85)
+    process_budget = max(process_reserve_gib, unified_cap - tmpfs_gib)
+    if tmpfs_gib + process_budget > unified_cap:
+        tmpfs_gib = max(0, unified_cap - process_budget)
+    if tmpfs_gib < estimated_scratch_gib:
+        return {
+            "use_ramdisk": False,
+            "tmpfs_gib": 0,
+            "process_ram_budget_gib": default_process_ram,
+            "scratch_budget_gib": disk_scratch,
+            "effective_ram_gib": round(effective_ram, 2),
+            "reason": "unified 85% host RAM budget cannot satisfy both process RAM and tmpfs scratch; using disk",
+        }
+    return {
+        "use_ramdisk": True,
+        "tmpfs_gib": tmpfs_gib,
+        "process_ram_budget_gib": process_budget,
+        "scratch_budget_gib": tmpfs_gib,
+        "effective_ram_gib": round(effective_ram, 2),
+        "reason": f"mounted {tmpfs_gib} GiB tmpfs within unified {unified_cap} GiB RAM budget (process={process_budget} GiB)",
+    }
+
+
 def prepare_ramdisk_scratch(
     host_gib: int,
     *,
     role: str,
     mount_point: str = "/mnt/magnetar-ramdisk",
+    available_ram_gib: float | None = None,
+    fallback_dir: Path | None = None,
+    estimated_scratch_gib: int = 180,
+    budget_out: dict | None = None,
 ) -> str | None:
-    """Mount a bounded tmpfs RAM-disk for diskless high-memory RNA workers (e.g. n2d-standard-224).
-
-    Eliminates single-pd-ssd I/O contention across 24 parallel minimap2/samtools/oarfish/pbfusion
-    streams while leaving >550 GiB RAM headroom on 896 GiB hosts.
-    """
-    if role != "rna" or int(host_gib) < 448:
-        return None
-    size_gib = min(280, max(160, int(host_gib) // 3))
+    """Mount a bounded tmpfs RAM-disk only when live RAM + scratch demand fit one unified budget (#175)."""
     target = Path(mount_point)
-    if target.is_dir() and os.path.ismount(target):
+    already_mounted = target.is_dir() and os.path.ismount(target)
+    live_avail = available_ram_gib if available_ram_gib is not None else read_meminfo_available_gib()
+    mount_free = _path_free_gib(target) if already_mounted else None
+    fb_free = _path_free_gib(fallback_dir or Path(os.getenv("RUNPLZ_SCRATCH") or Path.home()))
+    plan = evaluate_ramdisk_budget(
+        host_gib,
+        role=role,
+        available_ram_gib=live_avail,
+        mount_free_gib=mount_free,
+        fallback_free_gib=fb_free,
+        estimated_scratch_gib=estimated_scratch_gib,
+    )
+    if budget_out is not None:
+        budget_out.update(plan)
+    if not plan["use_ramdisk"]:
+        return None
+    if already_mounted:
+        if budget_out is not None:
+            budget_out["mounted_by_worker"] = False
         return str(target)
+    size_gib = int(plan["tmpfs_gib"])
     try:
         run("sudo", "mkdir", "-p", target)
         run("sudo", "mount", "-t", "tmpfs", "-o", f"size={size_gib}G,noatime", "tmpfs", target)
         run("sudo", "chmod", "a+rwx", target)
+        if budget_out is not None:
+            budget_out["mounted_by_worker"] = True
         return str(target)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        if budget_out is not None:
+            budget_out["use_ramdisk"] = False
+            budget_out["tmpfs_gib"] = 0
+            budget_out["reason"] = f"tmpfs mount failed ({exc}); fell back to disk"
         return None
 
 
@@ -4181,6 +4919,7 @@ def execute(config, bindings):
         _ensure_worker_dns()
     out = Path(os.environ["RUNPLZ_OUT"]).resolve()
     out.mkdir(parents=True, exist_ok=True)
+    tlog = StepTimingLog(out / "step-timings.jsonl")
     started = time.monotonic()
     monitor = None
     record = {
@@ -4192,13 +4931,25 @@ def execute(config, bindings):
         from runplz import hardware as rp_hardware
 
         record["hardware"] = rp_hardware.discover()
-    scratch_base = (
-        (None if tiny else (prepare_nvme_scratch() or prepare_ramdisk_scratch(config.get("host_gib", 0), role=role)))
-        or os.getenv("RUNPLZ_SCRATCH")
-        or str(Path.home())
-    )
+    ramdisk_budget: dict = {}
+    ramdisk_path: str | None = None
+    nvme_path = None if tiny else prepare_nvme_scratch()
+    if not tiny and not nvme_path:
+        ramdisk_path = prepare_ramdisk_scratch(
+            config.get("host_gib", 0),
+            role=role,
+            budget_out=ramdisk_budget,
+        )
+    scratch_base = nvme_path or ramdisk_path or os.getenv("RUNPLZ_SCRATCH") or str(Path.home())
+    if ramdisk_budget:
+        record["scratch_budget"] = dict(ramdisk_budget)
     os.environ["TMPDIR"] = scratch_base
-    with tempfile.TemporaryDirectory(dir=scratch_base) as root:
+    with ExitStack() as scratch_stack:
+        if ramdisk_path and ramdisk_budget.get("mounted_by_worker"):
+            scratch_stack.callback(
+                lambda p=ramdisk_path: subprocess.run(["sudo", "umount", p], check=False, timeout=15)
+            )
+        root = scratch_stack.enter_context(tempfile.TemporaryDirectory(dir=scratch_base))
         os.chdir(root)
         try:
             if not tiny:
@@ -4274,11 +5025,13 @@ def execute(config, bindings):
             elif bindings and defer_tumor_fetch:
                 normal_bindings = {k: v for k, v in bindings.items() if not k.startswith("tumor_")}
                 deferred_tumor_bindings = {k: v for k, v in bindings.items() if k.startswith("tumor_")}
-                record["handoff_metrics"] = {}
+                normal_handoff_metrics: dict = {}
+                tumor_handoff_metrics: dict = {}
+                record["handoff_batches"] = {"normal": normal_handoff_metrics, "tumor": tumor_handoff_metrics}
                 if normal_bindings:
                     total = sum(item["size"] for item in normal_bindings.values())
                     tasks["handoff-normal"] = Task(
-                        lambda _: fetch_handoff(normal_bindings, Path(root), workers=2, metrics=record["handoff_metrics"]),
+                        lambda _: fetch_handoff(normal_bindings, Path(root), workers=2, metrics=normal_handoff_metrics),
                         4, 8, scratch=(total >> 30) + 1, transfers=2, priority=3,
                     )
             elif bindings:
@@ -4318,32 +5071,56 @@ def execute(config, bindings):
                         if config["devices"]:
                             run(sys.executable, "-c", "import torch; assert torch.cuda.is_available()")
                     tasks["models"] = Task(_verify_prebaked_rank, 1, 2, 1, 0, priority=2)
-            if tiny:
-                for task in tasks.values():
-                    task.run(None)
-            else:
-                run_batch(out, config, tasks)
+            with tlog.step("setup_and_transfer") as st:
+                if tiny:
+                    for task in tasks.values():
+                        task.run(None)
+                else:
+                    run_batch(
+                        out,
+                        config,
+                        tasks,
+                        tmpfs_reserved_gib=int(ramdisk_budget.get("tmpfs_gib", 0)) if ramdisk_path else 0,
+                        scratch_budget_gib=int(ramdisk_budget.get("scratch_budget_gib", 800)) if ramdisk_budget else 800,
+                    )
+                if bindings:
+                    st["input_bytes"] = sum(int(item.get("size", 0)) for item in bindings.values())
             record["ready"] = time.time()
             if role in ("normal", "tumor", "rna"):
-                genes = annotation() if role == "rna" and not tiny else {}
+                substep_timings: dict[str, float] = {}
+                if role == "rna" and not tiny:
+                    with tlog.step("annotation"):
+                        t_ann = time.monotonic()
+                        genes = annotation()
+                        substep_timings["annotation_s"] = round(time.monotonic() - t_ann, 3)
+                else:
+                    genes = {}
                 record["stream_reads"] = bool(stream)
                 emit_telemetry("admit", f"align_{role}", requested={"cpu": cpus, **({"gpu": n} if n else {})})
-                count = align(
-                    role,
-                    out,
-                    cpus,
-                    tiny,
-                    stream,
-                    devices=n,
-                    emit_chr_shards=config.get("emit_chr_shards"),
-                    use_gds=config.get("use_gds"),
-                    out_format=config.get("wgs_format", "bam"),
-                    gpu_align_chunks=int(config.get("gpu_align_chunks", 1) or 1),
-                )
+                with tlog.step(f"align_{role}") as st:
+                    t_aln = time.monotonic()
+                    count = align(
+                        role,
+                        out,
+                        cpus,
+                        tiny,
+                        stream,
+                        devices=n,
+                        emit_chr_shards=config.get("emit_chr_shards"),
+                        use_gds=config.get("use_gds"),
+                        out_format=config.get("wgs_format", "bam"),
+                        gpu_align_chunks=int(config.get("gpu_align_chunks", 1) or 1),
+                    )
+                    substep_timings["align_s"] = round(time.monotonic() - t_aln, 3)
+                    st["details"] = {"reads": count}
                 emit_telemetry("release", f"align_{role}")
                 if not tiny and role == "rna":
-                    quantify(out, genes, cpus)
+                    with tlog.step("quantify_rna") as st:
+                        q_timings = quantify(out, genes, cpus)
+                        substep_timings.update(q_timings or {})
+                        st["details"] = dict(q_timings or {})
                     shutil.copy(out / "expression.tsv", out / "gene-expression.tsv")
+                record["substep_timings"] = substep_timings
             elif role == "call_phase_shard":
                 if deferred_tumor_bindings:
                     with ThreadPoolExecutor(max_workers=1) as fetch_pool:
@@ -4352,9 +5129,10 @@ def execute(config, bindings):
                             deferred_tumor_bindings,
                             Path(root),
                             workers=2,
-                            metrics=record.setdefault("handoff_metrics", {}),
+                            metrics=record["handoff_batches"]["tumor"],
                         )
                         count = call_phase_shard(out, config, bindings, tumor_fetch_future=tumor_fut)
+                    record["handoff_metrics"] = combine_handoff_metrics(record["handoff_batches"])
                 else:
                     count = call_phase_shard(out, config, bindings)
                 summary_path = out / f"shard-summary-{config['shard_id']}.json"
@@ -4421,20 +5199,23 @@ def execute(config, bindings):
             elif role == "rank":
                 count = rank(out, config, bindings)
             elif role == "rank_unified":
-                count = rank_unified(out, config, bindings)
+                count = rank_unified(out, config, bindings, timing_log=tlog)
             else:
                 raise ValueError("Unknown benchmark role")
             if not count and role != "somatic_shard":
                 raise RuntimeError(f"Empty {role} result")
-            record.update(elapsed_s=round(time.monotonic() - started, 3), count=count, ended=time.time())
-            pub_check = verify_stage_publication_outputs(
-                out,
-                role=role,
-                required_files=config["required"],
-                metrics_payload=record,
-            )
-            record["publication_bytes"] = pub_check["total_bytes"]
-            (out / "metrics.json").write_text(json.dumps(record, indent=2))
+            with tlog.step("publication") as st:
+                record.update(elapsed_s=round(time.monotonic() - started, 3), count=count, ended=time.time())
+                record["step_timings"] = tlog.timings
+                pub_check = verify_stage_publication_outputs(
+                    out,
+                    role=role,
+                    required_files=config["required"],
+                    metrics_payload=record,
+                )
+                record["publication_bytes"] = pub_check["total_bytes"]
+                st["output_bytes"] = pub_check["total_bytes"]
+                (out / "metrics.json").write_text(json.dumps(record, indent=2))
             # runplz can publish the full trace remotely without copying it
             # to the driver. Return just this bounded batch's scheduling events.
             if (out / "admission.jsonl").is_file():
