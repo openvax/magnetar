@@ -291,12 +291,16 @@ def reconcile_somatic_vcfs(
     *,
     sample: str = "TUMOR",
     pass_only: bool = True,
+    allow_unfiltered_dot: bool = True,
     min_assays: int = 1,
+    reference_contigs: Mapping[str, int] | list[str] | tuple[str, ...] | None = None,
 ) -> ConsensusSomaticSummary:
     """Reconcile multi-modality somatic SNV/indel VCFs into one annotated consensus VCF.
 
-    Variants are normalized to minimal representation, matched across assays,
-    and annotated with ``ASSAY_SUPPORT``, ``N_ASSAYS``, ``N_PLATFORMS``,
+    Variants are normalized to minimal representation with consistent chromosome
+    alias reconciliation (``1`` <-> ``chr1``, ``X`` <-> ``chrX``, ``MT`` <-> ``chrM``,
+    while preserving alternate contigs verbatim), matched across assays, and
+    annotated with ``ASSAY_SUPPORT``, ``N_ASSAYS``, ``N_PLATFORMS``,
     ``SR_SUPPORTED``, ``LR_SUPPORTED``, ``CONSENSUS_TIER``, ``ASSAY_VAFS``,
     ``ASSAY_DPS``, ``MAX_VAF``, ``MEDIAN_VAF``, and ``MAX_DP``.
     """
@@ -305,9 +309,25 @@ def reconcile_somatic_vcfs(
     if min_assays < 1:
         raise ValueError("min_assays must be >= 1")
 
+    ref_alias_map: dict[str, str] | None = None
+    ref_contig_lengths: dict[str, int] = {}
+    if reference_contigs is not None:
+        raw_names = list(reference_contigs.keys()) if isinstance(reference_contigs, Mapping) else list(reference_contigs)
+        if isinstance(reference_contigs, Mapping):
+            ref_contig_lengths = {str(k): int(v) for k, v in reference_contigs.items()}
+        ref_alias_map = {}
+        for cname in raw_names:
+            ck = canonical_chrom(cname)
+            if ck in ref_alias_map and ref_alias_map[ck] != cname:
+                raise ValueError(f"Ambiguous reference contig alias mapping for {ck!r}: {ref_alias_map[ck]!r} vs {cname!r}")
+            ref_alias_map[ck] = cname
+
     grouped: dict[tuple[str, int, str, str], dict[str, AssayVariantCall]] = defaultdict(dict)
+    output_chrom_by_canon: dict[str, str] = {}
     contigs_seen: list[str] = []
     per_assay_counts: dict[str, int] = {}
+    allowed_filters = ("PASS", ".") if allow_unfiltered_dot else ("PASS",)
+    contig_lengths_seen: dict[str, int] = {}
 
     for assay_label, raw_path in assay_vcfs.items():
         clean_label = re.sub(r"[^A-Za-z0-9._-]+", "_", str(assay_label).strip())
@@ -323,7 +343,28 @@ def reconcile_somatic_vcfs(
 
         with _open_vcf_text(vpath) as fh:
             for line in fh:
-                if not line or line.startswith("##"):
+                if not line:
+                    continue
+                if line.startswith("##contig=<"):
+                    m_id = re.search(r"ID=([^,>]+)", line)
+                    m_len = re.search(r"length=(\d+)", line)
+                    if m_id and m_len:
+                        ck = canonical_chrom(m_id.group(1))
+                        clen = int(m_len.group(1))
+                        if ck in contig_lengths_seen and contig_lengths_seen[ck] != clen:
+                            raise ValueError(
+                                f"Incompatible genome builds across inputs for {ck!r}: "
+                                f"length {contig_lengths_seen[ck]} vs {clen} in {vpath.name}"
+                            )
+                        contig_lengths_seen[ck] = clen
+                        if ref_alias_map is not None and ck in ref_alias_map:
+                            rname = ref_alias_map[ck]
+                            if rname in ref_contig_lengths and ref_contig_lengths[rname] != clen:
+                                raise ValueError(
+                                    f"Incompatible contig length for {m_id.group(1)!r} ({clen}) vs reference {rname!r} ({ref_contig_lengths[rname]})"
+                                )
+                    continue
+                if line.startswith("##"):
                     continue
                 if line.startswith("#CHROM"):
                     cols = line.rstrip("\r\n").split("\t")
@@ -333,7 +374,22 @@ def reconcile_somatic_vcfs(
                 cols = line.rstrip("\r\n").split("\t")
                 if len(cols) < 8:
                     continue
-                chrom = cols[0]
+                raw_chrom = cols[0]
+                canon_c = canonical_chrom(raw_chrom)
+                if ref_alias_map is not None:
+                    if raw_chrom in ref_alias_map.values():
+                        out_chrom = raw_chrom
+                    elif canon_c in ref_alias_map:
+                        out_chrom = ref_alias_map[canon_c]
+                    else:
+                        raise ValueError(f"Contig {raw_chrom!r} in {vpath.name} is absent from verified reference dictionary")
+                else:
+                    if canon_c not in output_chrom_by_canon:
+                        output_chrom_by_canon[canon_c] = raw_chrom
+                    elif raw_chrom.startswith("chr") and not output_chrom_by_canon[canon_c].startswith("chr"):
+                        # Prefer canonical chr-prefixed spelling when inputs mix 1 and chr1.
+                        output_chrom_by_canon[canon_c] = raw_chrom
+                    out_chrom = output_chrom_by_canon[canon_c]
                 try:
                     pos = int(cols[1])
                 except ValueError:
@@ -342,7 +398,7 @@ def reconcile_somatic_vcfs(
                 alts = [a for a in cols[4].split(",") if a and a != "."]
                 qual = _safe_float(cols[5])
                 filt = cols[6] or "."
-                if pass_only and filt not in ("PASS", "."):
+                if pass_only and filt not in allowed_filters:
                     continue
                 info_map = _parse_info_field(cols[7])
                 fmt_keys = cols[8].split(":") if len(cols) > 8 else []
@@ -351,15 +407,13 @@ def reconcile_somatic_vcfs(
                     if (tumor_idx is not None and len(cols) > 9 + tumor_idx)
                     else []
                 )
-                if chrom not in contigs_seen:
-                    contigs_seen.append(chrom)
                 for alt_idx, alt in enumerate(alts):
-                    n_chrom, n_pos, n_ref, n_alt = normalize_allele(chrom, pos, ref, alt)
+                    _, n_pos, n_ref, n_alt = normalize_allele(canon_c, pos, ref, alt)
                     vaf, dp = _extract_vaf_and_dp(info_map, fmt_keys, sample_vals, alt_idx, n_alt)
                     call = AssayVariantCall(
                         assay=clean_label,
                         platform=platform,
-                        chrom=n_chrom,
+                        chrom=out_chrom,
                         pos=n_pos,
                         ref=n_ref,
                         alt=n_alt,
@@ -368,12 +422,17 @@ def reconcile_somatic_vcfs(
                         dp=dp,
                         qual=qual,
                     )
-                    key = (n_chrom, n_pos, n_ref, n_alt)
+                    key = (canon_c, n_pos, n_ref, n_alt)
                     prev = grouped[key].get(clean_label)
                     if prev is None or (call.dp or 0) > (prev.dp or 0):
                         grouped[key][clean_label] = call
                         if prev is None:
                             per_assay_counts[clean_label] += 1
+
+    for canon_c, _, _, _ in grouped:
+        resolved_c = ref_alias_map[canon_c] if (ref_alias_map is not None and canon_c in ref_alias_map) else output_chrom_by_canon.get(canon_c, canon_c)
+        if resolved_c not in contigs_seen:
+            contigs_seen.append(resolved_c)
 
     header = [
         "##fileformat=VCFv4.2",
@@ -403,10 +462,15 @@ def reconcile_somatic_vcfs(
     single_lr = 0
     single_sr = 0
 
-    for (chrom, pos, ref, alt), assay_map in sorted(
+    for (canon_c, pos, ref, alt), assay_map in sorted(
         grouped.items(),
         key=lambda kv: (_chrom_sort_key(kv[0][0]), kv[0][1], kv[0][2], kv[0][3]),
     ):
+        chrom = (
+            ref_alias_map[canon_c]
+            if (ref_alias_map is not None and canon_c in ref_alias_map)
+            else output_chrom_by_canon.get(canon_c, canon_c)
+        )
         calls = [assay_map[k] for k in sorted(assay_map)]
         if len(calls) < min_assays:
             continue
@@ -450,11 +514,13 @@ def reconcile_somatic_vcfs(
         if max_dp is not None:
             info_parts.append(f"MAX_DP={max_dp}")
 
+        # Preserve FILTER=. when every supporting input record was unfiltered ('.') rather than PASS.
+        out_filt = "PASS" if any(c.filt == "PASS" for c in calls) else (calls[0].filt or ".")
         qual_s = f"{max(quals):.1f}" if quals else "."
         af_s = f"{med_vaf:.4f}" if med_vaf is not None else "."
         dp_s = str(max_dp) if max_dp is not None else "."
         records.append(
-            f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t{qual_s}\tPASS\t{';'.join(info_parts)}\tGT:AF:DP\t0/1:{af_s}:{dp_s}"
+            f"{chrom}\t{pos}\t.\t{ref}\t{alt}\t{qual_s}\t{out_filt}\t{';'.join(info_parts)}\tGT:AF:DP\t0/1:{af_s}:{dp_s}"
         )
 
     out_path = _write_vcf_text(Path(out_vcf).expanduser().resolve(), header + records)
