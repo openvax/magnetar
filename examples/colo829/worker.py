@@ -1725,10 +1725,12 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             dst_aln = Path(f"{prefix}.{ext}")
             dst_idx = Path(f"{prefix}.{ext}.{iext}")
             if src_aln.is_file():
-                if not dst_aln.exists():
-                    os.symlink(src_aln.resolve(), dst_aln)
-                if src_idx.is_file() and not dst_idx.exists():
-                    os.symlink(src_idx.resolve(), dst_idx)
+                # Use relative symlinks inside the working directory so Docker mounts (-v $cwd:/work)
+                # resolve /work/normal.bam -> normal_shard_XX.bam instead of a dangling host path.
+                if not dst_aln.exists() and not dst_aln.is_symlink():
+                    os.symlink(src_aln.name, dst_aln)
+                if src_idx.is_file() and not dst_idx.exists() and not dst_idx.is_symlink():
+                    os.symlink(src_idx.name, dst_idx)
                 return dst_aln.name
         return f"{prefix}.bam"
 
