@@ -916,7 +916,7 @@ def align(
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
     pieces = 2 if tiny else min(24 if rna else 16, max(1, cpus // 10))
     threads = max(1, cpus // pieces - (2 if rna else 1))
-    sort_mem = "4G" if (not tiny and cpus >= 128) else "2G"
+    sort_mem = "1G" if (rna and not tiny) else ("4G" if (not tiny and cpus >= 128) else "2G")
     preset = "splice:hq" if rna else "map-hifi"
     minimap2_bin = os.environ.get("MAGNETAR_MINIMAP2_BIN", "minimap2")
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
@@ -997,14 +997,14 @@ def align(
                         f"mkfifo fus_fifo_{i}\n"
                         f"PID_FUS=; PID_COL=\n"
                         f"trap 'rc=$?; if [ $rc -ne 0 ]; then kill ${{PID_FUS:-}} ${{PID_COL:-}} 2>/dev/null || true; fi; rm -f fus_fifo_{i} col_fifo_{i}' EXIT\n"
-                        f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
+                        f"samtools sort -l 1 -@ 2 -m {sort_mem} -o fusion_part{i}.bam fus_fifo_{i} &\n"
                         f"PID_FUS=$!\n"
                         f"{col_setup}"
                         f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
                         f'-ax {preset} -R "$1" ref.mmi - '
                         f"| {sa_fix_bin} --fusion-out fus_fifo_{i} {col_flag}"
                         f"--metrics-out fusion_metrics_{i}.json --qc-out align_qc_{i}.json "
-                        f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
+                        f"| samtools sort -l 1 -@ 2 -m {sort_mem} -o part{i}.bam -\n"
                         f"wait {col_wait}"
                     )
             else:
@@ -1163,6 +1163,9 @@ def align(
             parallel(_merge_main, _merge_fusion)
         else:
             parallel(_merge_main, _merge_fusion, _cat_collated)
+        for i in range(pieces):
+            for tmp_part in (f"part{i}.bam", f"fusion_part{i}.bam", f"collated_part{i}.bam"):
+                Path(tmp_part).unlink(missing_ok=True)
         # Aggregate per-partition streaming fusion metrics into fusion-input.json.
         agg_metrics: dict[str, int] = defaultdict(int)
         for i in range(pieces):
@@ -1215,7 +1218,7 @@ def build_rna_quant_command(
     ref_fa: Path = Path("ref.fa"),
 ) -> list[str]:
     """Build RNA expression quantification argv (``oarfish`` aligned or ``oarfish-reads`` direct)."""
-    threads = str(min(64, max(4, cpus // 2)))
+    threads = str(min(128, max(8, cpus - 32)) if cpus >= 128 else min(64, max(4, cpus // 2)))
     if quant_mode == "oarfish-reads":
         if reads_fq is None:
             raise ValueError("oarfish-reads mode requires reads_fq")
@@ -1494,6 +1497,21 @@ def caller_plan(
     }
 
 
+def should_overlap_hiphase(config: dict, cpus: int) -> bool:
+    """Auto-enable CPU HiPhase || GPU DeepSomatic + deferred tumor fetch on >=24 vCPU workers.
+
+    Callers can explicitly force off with ``config["overlap_hiphase"] = False``
+    (``--no-overlap-hiphase``) or ``MAGNETAR_OVERLAP_HIPHASE=0``.
+    """
+    if int(cpus) < 24:
+        return False
+    raw = config.get("overlap_hiphase")
+    if raw is not None:
+        return bool(raw)
+    env_val = os.environ.get("MAGNETAR_OVERLAP_HIPHASE", "").strip().lower()
+    return env_val not in ("0", "false", "no", "off")
+
+
 def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, int]:
     """Split host vCPUs cleanly between concurrent GPU DeepSomatic and CPU HiPhase."""
     total = max(8, int(cpus))
@@ -1768,10 +1786,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     host_gib = config["host_gib"]
     gpu = config["gpu"]
     use_gds = config.get("use_gds")
-    overlap_hiphase = bool(
-        config.get("overlap_hiphase")
-        or os.environ.get("MAGNETAR_OVERLAP_HIPHASE", "").strip().lower() in ("1", "true", "yes")
-    ) and cpus >= 24
+    overlap_hiphase = should_overlap_hiphase(config, cpus)
 
     def _link_shard_input(prefix: str, *, decode_threads: int = 16) -> str:
         cram_aln = Path(f"{prefix}_{sid}.cram")
@@ -3136,6 +3151,32 @@ def prepare_nvme_scratch(mount_point: str = "/mnt/magnetar-nvme", *, dev_dir: Pa
         return None
 
 
+def prepare_ramdisk_scratch(
+    host_gib: int,
+    *,
+    role: str,
+    mount_point: str = "/mnt/magnetar-ramdisk",
+) -> str | None:
+    """Mount a bounded tmpfs RAM-disk for diskless high-memory RNA workers (e.g. n2d-standard-224).
+
+    Eliminates single-pd-ssd I/O contention across 24 parallel minimap2/samtools/oarfish/pbfusion
+    streams while leaving >550 GiB RAM headroom on 896 GiB hosts.
+    """
+    if role != "rna" or int(host_gib) < 448:
+        return None
+    size_gib = min(280, max(160, int(host_gib) // 3))
+    target = Path(mount_point)
+    if target.is_dir() and os.path.ismount(target):
+        return str(target)
+    try:
+        run("sudo", "mkdir", "-p", target)
+        run("sudo", "mount", "-t", "tmpfs", "-o", f"size={size_gib}G,noatime", "tmpfs", target)
+        run("sudo", "chmod", "a+rwx", target)
+        return str(target)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _activate_prebaked_environment(
     *,
     tools_dir: Path = Path("/opt/magnetar-tools"),
@@ -3158,6 +3199,9 @@ def _activate_prebaked_environment(
         if mhcflurry_cache.is_dir():
             os.environ.setdefault("MHCFLURRY_DATA_DIR", str(mhcflurry_cache))
         if vaxrank_cache.is_dir():
+            if not os.access(vaxrank_cache, os.W_OK):
+                with suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(["sudo", "chmod", "-R", "a+rwX", str(vaxrank_cache)], check=False, timeout=10)
             os.environ.setdefault("VAXRANK_REF_PEPTIDES_DIR", str(vaxrank_cache))
 
 
@@ -3212,7 +3256,11 @@ def execute(config, bindings):
         from runplz import hardware as rp_hardware
 
         record["hardware"] = rp_hardware.discover()
-    scratch_base = (None if tiny else prepare_nvme_scratch()) or os.getenv("RUNPLZ_SCRATCH") or str(Path.home())
+    scratch_base = (
+        (None if tiny else (prepare_nvme_scratch() or prepare_ramdisk_scratch(config.get("host_gib", 0), role=role)))
+        or os.getenv("RUNPLZ_SCRATCH")
+        or str(Path.home())
+    )
     os.environ["TMPDIR"] = scratch_base
     with tempfile.TemporaryDirectory(dir=scratch_base) as root:
         os.chdir(root)
@@ -3260,7 +3308,7 @@ def execute(config, bindings):
             defer_tumor_fetch = (
                 role == "call_phase_shard"
                 and not tiny
-                and bool(config.get("overlap_hiphase") or config.get("overlap_tumor_fetch"))
+                and (should_overlap_hiphase(config, cpus) or bool(config.get("overlap_tumor_fetch")))
                 and bool(bindings)
             )
             deferred_tumor_bindings: dict = {}

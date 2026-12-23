@@ -222,7 +222,7 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
         "evidence": ("n2-standard-64", 100),
         # The two concurrent HLA conditions each use exactly one CUDA device.
         "rank": ("n1-highmem-32" if accelerator not in ("L4", "G4") else "g2-standard-24", 155),
-        "rank_unified": ("n1-highmem-32" if t4 else "g2-standard-24", 45),
+        "rank_unified": ("n1-highmem-32" if t4 else "g2-standard-24", 75),
         "probe": (gpu, 25),
         "verify": ("n2-standard-64", 15),
     }
@@ -394,7 +394,7 @@ def fast_stage_profile(
             preferred_gpu=None if rank_pin else rank_pref,
             bottleneck="balanced",
             min_disk_gb=1000,
-            timeout_seconds=50 * 60 if is_ultra else 45 * 60,
+            timeout_seconds=75 * 60,
             workload_key=wl_key,
         )
     raise ValueError(f"Unknown fast stage role: {role!r}")
@@ -435,7 +435,8 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     if colocate_dna and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_somatic_shard(role) or is_call_phase_shard(role)):
         # Colocated DNA stages prefer us-central1 to eliminate cross-region BAM transfer.
         return [replace(remote_site, is_home=True)]
-    if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe", "rank_unified"):
+    is_ultra = getattr(args, "pipeline_profile", "legacy") == "ultra"
+    if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe") or (is_ultra and pkey == "rank_unified"):
         if getattr(args, "accelerator", "auto") == "H100" and pkey != "rank_unified":
             return [remote_site]
         return [home_site, remote_site]
@@ -469,7 +470,13 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_
             )
             sites = (
                 [home_site, remote_site]
-                if (allow_remote and pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe", "rank_unified"))
+                if (
+                    allow_remote
+                    and (
+                        pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe")
+                        or (pipeline_profile == "ultra" and pkey == "rank_unified")
+                    )
+                )
                 else [home_site]
             )
             if pinned == "H100" and pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
@@ -1207,7 +1214,7 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
             if plan["candidates"][0]["region"] == "us-central1":
                 if "regional_transfer" not in plan:
                     raise ValueError("Missing remote data contract")
-                if pkey in ("somatic", "somatic_shard", "call_phase_shard"):
+                if pkey in ("somatic", "somatic_shard", "call_phase_shard", "rank_unified"):
                     record_transfer(
                         folder.parent, bindings, data["ref"],
                         stage_name=role, expected_files=set(stage.inputs),
@@ -1417,7 +1424,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
         "use_gds": bool(getattr(args, "use_gds", False)),
         "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
-        "overlap_hiphase": bool(getattr(args, "overlap_hiphase", False)),
+        "overlap_hiphase": bool(getattr(args, "overlap_hiphase", True)),
         "recover_translocations": bool(getattr(args, "recover_translocations", False)),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
         "personal_normal_refine": bool(getattr(args, "personal_normal_refine", False)),
@@ -1494,23 +1501,40 @@ def execute(bindings):
         bound = plan["worker"]["lifetime"]
         if remote and not colocated_remote:
             if gpu == "H100":
+                expected_machine = stage.params["shape"]
+                expected_gpus = stage.resources.min_gpus
                 for c in plan["candidates"]:
                     if (
-                        c["machine"] != "a3-highgpu-2g" or c["gpu"] != "H100" or c["gpu_count"] != 2
+                        c["machine"] != expected_machine or c["gpu"] != "H100" or c["gpu_count"] != expected_gpus
                         or c["provisioning"] != provision
                     ):
                         raise ValueError("Unexpected remote GPU placement")
+            wgs_fmt = "cram" if getattr(args, "wgs_format", "bam") == "cram" else "bam"
+            wgs_idx = "crai" if wgs_fmt == "cram" else "bai"
             if pkey == "call_phase_shard":
                 sid = stage.params["shard_id"]
-                expected = sorted([f"normal_{sid}.bam", f"normal_{sid}.bam.bai", f"tumor_{sid}.bam", f"tumor_{sid}.bam.bai"])
+                expected = sorted([
+                    f"normal_{sid}.{wgs_fmt}",
+                    f"normal_{sid}.{wgs_fmt}.{wgs_idx}",
+                    f"tumor_{sid}.{wgs_fmt}",
+                    f"tumor_{sid}.{wgs_fmt}.{wgs_idx}",
+                ])
             elif pkey in ("somatic", "somatic_shard"):
-                expected = sorted(READS["normal"] + READS["tumor"])
+                expected = sorted([
+                    f"normal.{wgs_fmt}",
+                    f"normal.{wgs_fmt}.{wgs_idx}",
+                    f"tumor.{wgs_fmt}",
+                    f"tumor.{wgs_fmt}.{wgs_idx}",
+                ])
+            elif pkey == "rank_unified":
+                expected = sorted(stage.inputs)
             else:
                 expected = []
-            if sorted(stage.inputs) != expected or set(inputs) != {"ref"}:
+            allowed_external = {"ref", "gtf"} if pkey == "rank_unified" else {"ref"}
+            if sorted(stage.inputs) != expected or not set(inputs).issubset(allowed_external) or "ref" not in inputs:
                 raise ValueError("Unexpected remote inputs")
             plan["regional_transfer"] = {
-                "source": "us-east1", "destination": remote, "files": [*expected, "ref"],
+                "source": "us-east1", "destination": remote, "files": [*expected, *sorted(inputs)],
                 "reference_bytes": inputs["ref"]["size"], "max_bytes": REMOTE_LIMIT,
             }
         elif remote and colocated_remote:
@@ -1829,8 +1853,9 @@ def main():
     )
     parser.add_argument(
         "--overlap-hiphase",
-        action="store_true",
-        help="Overlap CPU HiPhase with GPU DeepSomatic (and tumor shard fetch under DeepVariant) inside call_phase_shard.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-overlap CPU HiPhase with GPU DeepSomatic (and tumor shard fetch under DeepVariant) on >=24 vCPU call_phase_shard workers (default: enabled; pass --no-overlap-hiphase to serialize).",
     )
     parser.add_argument(
         "--recover-translocations",

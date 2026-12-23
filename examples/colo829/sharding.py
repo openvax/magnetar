@@ -59,16 +59,11 @@ DEEPSOMATIC_CONTIG_WEIGHTS: dict[str, float] = {
 }
 
 # Balanced contig weights for fused whole-chromosome call_phase_shard workers (DeepVariant +
-# overlapped DeepSomatic/HiPhase + Severus + CN bins). Fused shard runtime scales primarily
-# with chromosome length (HiPhase + Severus + BAM I/O) with modest repeat-pileup boosts on
-# chr4 (+25%), chr10 (+15%), and chrY (+15%) — verified against live COLO829 r13 G4 timings
-# where DEEPSOMATIC_CONTIG_WEIGHTS caused a 3.5x Mb skew (322 Mb vs 1,142 Mb).
+# overlapped DeepSomatic/HiPhase + Severus + CN bins). Fused shard runtime scales linearly
+# with chromosome length/read count (verified against live COLO829 r13 G4 timings where
+# DEEPSOMATIC_CONTIG_WEIGHTS caused a 3.5x Mb skew: 322 Mb vs 1,142 Mb).
 FUSED_CALL_PHASE_CONTIG_WEIGHTS: dict[str, float] = {
-    chrom: round(
-        (length / 1e7)
-        * (1.25 if chrom == "chr4" else (1.15 if chrom in ("chr10", "chrY") else 1.0)),
-        2,
-    )
+    chrom: round(length / 1e7, 2)
     for chrom, length in GRCH38_CONTIG_LENGTHS.items()
 }
 
@@ -157,12 +152,13 @@ def whole_chromosome_shards(
     Never splits a chromosome across shards, guaranteeing 100% bit-exact haplotype
     phasing (HiPhase), germline/somatic calling (DeepVariant/DeepSomatic), and
     intra-chromosomal SV calling (Severus) on each fused shard worker with zero
-    cross-shard boundary reconciliation.
+    cross-shard boundary reconciliation. Returned shards are ordered heaviest-first
+    so the scheduler dispatches ``shard_00`` onto the fastest GPU slot first.
     """
     if num_shards < 1:
         raise ValueError("num_shards must be >= 1")
     lengths = contig_lengths or GRCH38_CONTIG_LENGTHS
-    weights = contig_weights or FUSED_CALL_PHASE_CONTIG_WEIGHTS
+    weights = contig_weights if contig_weights is not None else FUSED_CALL_PHASE_CONTIG_WEIGHTS
     n = min(num_shards, len(lengths))
     items = sorted(
         ((float(weights.get(c, lengths[c] / 1e7)), c, int(lengths[c])) for c in lengths),
@@ -175,14 +171,18 @@ def whole_chromosome_shards(
         bins[idx].append((chrom, 0, length))
         bin_weights[idx] += w
     chrom_order = {c: idx for idx, c in enumerate(lengths)}
+    ranked_bins = sorted(
+        zip(bin_weights, bins, strict=True),
+        key=lambda row: (-row[0], -sum(r[2] - r[1] for r in row[1])),
+    )
     shards = []
-    for i, regs in enumerate(bins):
+    for i, (bw, regs) in enumerate(ranked_bins):
         regs.sort(key=lambda r: chrom_order.get(r[0], 9999))
         shards.append(
             SomaticShard(
                 shard_id=f"shard_{i:02d}",
                 regions=tuple(regs),
-                estimated_weight=round(bin_weights[i], 3),
+                estimated_weight=round(bw, 3),
             )
         )
     return tuple(shards)
@@ -199,6 +199,7 @@ def write_shard_bed(shard: SomaticShard, path: str | Path) -> Path:
 __all__ = [
     "BGZF_EOF_BLOCK",
     "DEEPSOMATIC_CONTIG_WEIGHTS",
+    "FUSED_CALL_PHASE_CONTIG_WEIGHTS",
     "GRCH38_CONTIG_LENGTHS",
     "_BGZF_MAX_BLOCK",
     "_STRAGGLER_SUBINTERVALS",

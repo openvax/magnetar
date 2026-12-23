@@ -243,17 +243,34 @@ def test_shared_reservations_prevent_gpu_family_oversubscription(tmp_path: Path,
 
 
 def test_whole_chromosome_shards_complete_disjoint_and_unsplit():
-    shards = sharding.whole_chromosome_shards(6)
-    assert len(shards) == 6
-    seen_chroms: list[str] = []
-    for s in shards:
-        assert s.regions
-        for chrom, start, end in s.regions:
-            assert start == 0
-            assert end == sharding.GRCH38_CONTIG_LENGTHS[chrom]
-            seen_chroms.append(chrom)
-    assert len(seen_chroms) == len(sharding.GRCH38_CONTIG_LENGTHS) == 24
-    assert set(seen_chroms) == set(sharding.GRCH38_CONTIG_LENGTHS)
+    for num_shards in (4, 6):
+        shards = sharding.whole_chromosome_shards(num_shards)
+        assert len(shards) == num_shards
+        seen_chroms: list[str] = []
+        bp_totals: list[int] = []
+        for s in shards:
+            assert s.regions
+            bp = 0
+            for chrom, start, end in s.regions:
+                assert start == 0
+                assert end == sharding.GRCH38_CONTIG_LENGTHS[chrom]
+                seen_chroms.append(chrom)
+                bp += end - start
+            bp_totals.append(bp)
+        assert len(seen_chroms) == len(sharding.GRCH38_CONTIG_LENGTHS) == 24
+        assert set(seen_chroms) == set(sharding.GRCH38_CONTIG_LENGTHS)
+        # Base-pair balanced shards avoid the legacy 3.3x chr4 outlier skew.
+        assert max(bp_totals) / min(bp_totals) < 1.10
+        # Heaviest shard is dispatched first (shard_00).
+        weights = [s.estimated_weight for s in shards]
+        assert weights == sorted(weights, reverse=True)
+
+
+def test_rank_unified_timeout_and_auto_overlap_defaults():
+    prof = benchmark.fast_stage_profile("rank_unified", pipeline_profile="ultra")
+    assert prof.timeout_seconds == 75 * 60
+    assert benchmark.allocations("T4", pipeline_profile="ultra")["rank_unified"] == ("n1-highmem-32", 75)
+    assert benchmark.allocations("L4", pipeline_profile="ultra")["rank_unified"] == ("g2-standard-24", 75)
 
 
 def test_sharded_deepvariant_and_deepsomatic_pbrun_and_caller_plan():
@@ -608,8 +625,19 @@ def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
         pipeline_profile="ultra", accelerator="auto", internal_ssh=True,
     )
     assert len(benchmark.gcp_sites_for_stage("rank_unified", args)) == 2
+    fast_args = SimpleNamespace(
+        project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
+        pipeline_profile="fast", accelerator="auto", internal_ssh=True,
+    )
+    assert len(benchmark.gcp_sites_for_stage("rank_unified", fast_args)) == 1
 
-    # 3. Block-buffered FASTQ demux preserves exact records across arbitrary tiny chunk boundaries.
+    # 3. Oarfish scales up to 128 threads on 224-vCPU hosts; ramdisk only activates for high-RAM RNA.
+    qcmd = worker.build_rna_quant_command(Path("."), 224)
+    assert qcmd[qcmd.index("--threads") + 1] == "128"
+    assert worker.prepare_ramdisk_scratch(256, role="rna") is None
+    assert worker.prepare_ramdisk_scratch(896, role="normal") is None
+
+    # 4. Block-buffered FASTQ demux preserves exact records across arbitrary tiny chunk boundaries.
     recs = [f"@r{i}\nACGTACGT\n+\nIIIIIIII\n".encode() for i in range(11)]
     qs = [queue.Queue() for _ in range(3)]
     n = worker.demux_fastq_stream(io.BytesIO(b"".join(recs)), qs, batch_records=2, chunk_bytes=17)
@@ -619,4 +647,54 @@ def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
         while not q.empty():
             collected.append(q.get())
     assert sorted(b"".join(collected).splitlines()) == sorted(b"".join(recs).splitlines())
+
+
+def test_ultra_cram_and_remote_rank_unified_bind_stage_end_to_end(tmp_path: Path):
+    """Verify ultra + --wgs-format cram + --recover-translocations binds cleanly across us-east1 & us-central1."""
+    args = SimpleNamespace(
+        mode="plan",
+        pipeline_profile="ultra",
+        accelerator="auto",
+        preferred_gpu="G4",
+        project="demo-proj",
+        zone="us-east1-b",
+        subnet="priv-sub",
+        storage="gs://demo-bucket/prefix",
+        h100_subnet="central-sub",
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+        colocate_dna_region=False,
+        gpu_align=False,
+        wgs_format="cram",
+        recover_translocations=True,
+        overlap_hiphase=True,
+        internal_ssh=True,
+        image="ubuntu:24.04",
+    )
+    roles = benchmark.ultra_roles(6)
+    spec = benchmark.build(tmp_path, roles, args, {"run_id": "ultra-cram-bind"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    links = benchmark.handoffs(stages, spec, args)
+    data = {
+        "ref": {"uri": "gs://demo-bucket/ref.fa", "version": "1", "size": 3 << 30, "crc32c": "AAAA"},
+        "gtf": {"uri": "gs://demo-bucket/genes.gtf", "version": "1", "size": 2 << 30, "crc32c": "BBBB"},
+        "normal": {"uri": "gs://demo-bucket/n.bam", "version": "1", "size": 58 << 30, "crc32c": "CCCC"},
+        "tumor": {"uri": "gs://demo-bucket/t.bam", "version": "1", "size": 55 << 30, "crc32c": "DDDD"},
+        "rna": {"uri": "gs://demo-bucket/r.bam", "version": "1", "size": 11 << 30, "crc32c": "EEEE"},
+    }
+    code_dir = tmp_path / "code"
+    benchmark.prepare_code(code_dir)
+    for s in spec.stages:
+        if s.stage_id in ("call_phase_shard_00", "rank_unified"):
+            benchmark.bind_stage(code_dir, spec, s, args, data, links, stages)
+    # Verify both call_phase_shard_00 (CRAM inputs) and rank_unified have valid us-central1 remote plans.
+    remote_shard_plans = list(tmp_path.glob("call_phase_shard_00_us-central1_*.plan.json"))
+    assert remote_shard_plans
+    shard_plan = json.loads(remote_shard_plans[0].read_text())
+    assert "normal_shard_00.cram" in shard_plan["regional_transfer"]["files"]
+    remote_rank_plans = list(tmp_path.glob("rank_unified_us-central1_*.plan.json"))
+    assert remote_rank_plans
+    rank_plan = json.loads(remote_rank_plans[0].read_text())
+    assert "rna.bam" in rank_plan["regional_transfer"]["files"]
+    assert "gtf" in rank_plan["regional_transfer"]["files"]
 
