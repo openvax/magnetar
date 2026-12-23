@@ -696,6 +696,15 @@ class BackendRuntimeConfig:
     slurm_runtime: str = "apptainer"
     gcp_project: str | None = None
     gcp_zone: str | None = None
+    gcp_network: str | None = None
+    gcp_subnet: str | None = None
+    gcp_no_address: bool = False
+    gcp_iap_tunnel: bool | None = None
+    gcp_service_account: str | None = None
+    gcp_scopes: str | None = None
+    gcp_spot: bool = False
+    gcp_fallback_zones: tuple[str, ...] = ()
+    gcp_spot_fallback_to_on_demand: bool = False
     modal_volume: str | None = None
     shared_fs_root: str | None = None
     s3_endpoint_url: str | None = None
@@ -745,6 +754,27 @@ class BackendRuntimeConfig:
             not isinstance(self.gcp_boot_disk_type, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", self.gcp_boot_disk_type)
         ):
             raise ValueError("Invalid gcp_boot_disk_type")
+        for flag_name in ("gcp_no_address", "gcp_spot", "gcp_spot_fallback_to_on_demand"):
+            if type(getattr(self, flag_name)) is not bool:
+                raise ValueError(f"{flag_name} must be true or false")
+        if self.gcp_iap_tunnel is not None and type(self.gcp_iap_tunnel) is not bool:
+            raise ValueError("gcp_iap_tunnel must be true, false, or null")
+        for str_name in ("gcp_network", "gcp_subnet", "gcp_service_account", "gcp_scopes"):
+            raw_val = getattr(self, str_name)
+            if raw_val is not None:
+                if not isinstance(raw_val, str):
+                    raise ValueError(f"{str_name} must be a string")
+                cleaned = raw_val.strip()
+                object.__setattr__(self, str_name, cleaned or None)
+        fb_zones = self.gcp_fallback_zones
+        if isinstance(fb_zones, str) or not isinstance(fb_zones, (list, tuple)):
+            raise TypeError("gcp_fallback_zones must be a list or tuple of GCP zone names")
+        cleaned_zones: list[str] = []
+        for z in fb_zones:
+            if not isinstance(z, str) or not z.strip():
+                raise ValueError("gcp_fallback_zones entries must be non-empty strings")
+            cleaned_zones.append(z.strip())
+        object.__setattr__(self, "gcp_fallback_zones", tuple(cleaned_zones))
         if type(self.use_gpu) is not bool:
             raise ValueError("use_gpu must be true or false")
         if self.max_cpus is not None and (type(self.max_cpus) is not int or self.max_cpus < 1):
@@ -799,9 +829,30 @@ class BackendRuntimeConfig:
         ep = str(self.s3_endpoint_url).strip() if self.s3_endpoint_url else None
         object.__setattr__(self, "s3_endpoint_url", ep or None)
 
-    def gcp_options(self) -> dict[str, str]:
-        fields = {"project": self.gcp_project, "zone": self.gcp_zone, "boot_disk_type": self.gcp_boot_disk_type}
-        return {name: value for name, value in fields.items() if value}
+    def gcp_options(self) -> dict[str, Any]:
+        opts: dict[str, Any] = {}
+        for name, value in (
+            ("project", self.gcp_project),
+            ("zone", self.gcp_zone),
+            ("boot_disk_type", self.gcp_boot_disk_type),
+            ("network", self.gcp_network),
+            ("subnet", self.gcp_subnet),
+            ("service_account", self.gcp_service_account),
+            ("scopes", self.gcp_scopes),
+        ):
+            if value:
+                opts[name] = value
+        if self.gcp_no_address:
+            opts["no_address"] = True
+        if self.gcp_iap_tunnel is not None:
+            opts["iap_tunnel"] = self.gcp_iap_tunnel
+        if self.gcp_spot:
+            opts["spot"] = True
+        if self.gcp_fallback_zones:
+            opts["fallback_zones"] = self.gcp_fallback_zones
+        if self.gcp_spot_fallback_to_on_demand:
+            opts["spot_fallback_to_on_demand"] = True
+        return opts
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1197,6 +1248,15 @@ class PipelineTemplate:
     slurm_runtime: str = "apptainer"
     gcp_project: str | None = None
     gcp_zone: str | None = None
+    gcp_network: str | None = None
+    gcp_subnet: str | None = None
+    gcp_no_address: bool = False
+    gcp_iap_tunnel: bool | None = None
+    gcp_service_account: str | None = None
+    gcp_scopes: str | None = None
+    gcp_spot: bool = False
+    gcp_fallback_zones: tuple[str, ...] = ()
+    gcp_spot_fallback_to_on_demand: bool = False
     modal_volume: str | None = None
     shared_fs_root: str | None = None
 
@@ -1210,6 +1270,15 @@ class PipelineTemplate:
             slurm_runtime=self.slurm_runtime,
             gcp_project=self.gcp_project,
             gcp_zone=self.gcp_zone,
+            gcp_network=self.gcp_network,
+            gcp_subnet=self.gcp_subnet,
+            gcp_no_address=self.gcp_no_address,
+            gcp_iap_tunnel=self.gcp_iap_tunnel,
+            gcp_service_account=self.gcp_service_account,
+            gcp_scopes=self.gcp_scopes,
+            gcp_spot=self.gcp_spot,
+            gcp_fallback_zones=self.gcp_fallback_zones,
+            gcp_spot_fallback_to_on_demand=self.gcp_spot_fallback_to_on_demand,
             modal_volume=self.modal_volume,
             shared_fs_root=self.shared_fs_root,
             use_gpu=self.use_gpu,

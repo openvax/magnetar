@@ -385,6 +385,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--slurm-runtime", default="apptainer", choices=("apptainer", "singularity", "docker"))
     p_wf_build.add_argument("--gcp-project", default=None, help="GCP project ID when --backend gcp.")
     p_wf_build.add_argument("--gcp-zone", default=None, help="GCP zone when --backend gcp.")
+    p_wf_build.add_argument("--gcp-network", default=None, help="GCP VPC network when --backend gcp.")
+    p_wf_build.add_argument("--gcp-subnet", default=None, help="GCP VPC subnet when --backend gcp.")
+    p_wf_build.add_argument("--gcp-no-address", action="store_true", help="Disable external IP addresses on GCE workers.")
+    p_wf_build.add_argument(
+        "--gcp-iap-tunnel",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Tunnel worker SSH through Identity-Aware Proxy (IAP).",
+    )
+    p_wf_build.add_argument("--gcp-service-account", default=None, help="GCE worker service account email.")
+    p_wf_build.add_argument("--gcp-scopes", default=None, help="OAuth scopes for GCE workers.")
+    p_wf_build.add_argument("--gcp-spot", action="store_true", help="Use Spot GCE workers when --backend gcp.")
+    p_wf_build.add_argument(
+        "--gcp-fallback-zones",
+        action="append",
+        default=None,
+        help="Fallback GCE zones (comma-separated or repeatable).",
+    )
+    p_wf_build.add_argument(
+        "--gcp-spot-fallback-to-on-demand",
+        action="store_true",
+        help="Fall back from Spot to on-demand GCE workers on preemption/stockout (runplz >= 5.25).",
+    )
     p_wf_build.add_argument("--modal-volume", default=None, help="Modal Volume name mounted at /out when --backend modal.")
     p_wf_build.add_argument("--shared-fs-root", default=None, help="Cluster shared filesystem path (e.g. GPFS/Lustre root).")
     p_wf_build.add_argument("--json", dest="output_json", action="store_true")
@@ -890,6 +913,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     raise ValueError("Workflow plans require a local output directory")
                 manifest = load_patient_manifest(args.manifest)
                 base_rt = load_runtime_profile(args.profile) if args.profile else BackendRuntimeConfig()
+                cli_fallback_zones = tuple(
+                    z.strip()
+                    for entry in (args.gcp_fallback_zones or ())
+                    for z in str(entry).split(",")
+                    if z.strip()
+                )
                 rt = replace(
                     base_rt,
                     backend=args.backend or base_rt.backend,
@@ -902,6 +931,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     slurm_runtime=args.slurm_runtime if args.slurm_runtime != "apptainer" else base_rt.slurm_runtime,
                     gcp_project=args.gcp_project or base_rt.gcp_project,
                     gcp_zone=args.gcp_zone or base_rt.gcp_zone,
+                    gcp_network=args.gcp_network or base_rt.gcp_network,
+                    gcp_subnet=args.gcp_subnet or base_rt.gcp_subnet,
+                    gcp_no_address=bool(args.gcp_no_address) or base_rt.gcp_no_address,
+                    gcp_iap_tunnel=args.gcp_iap_tunnel if args.gcp_iap_tunnel is not None else base_rt.gcp_iap_tunnel,
+                    gcp_service_account=args.gcp_service_account or base_rt.gcp_service_account,
+                    gcp_scopes=args.gcp_scopes or base_rt.gcp_scopes,
+                    gcp_spot=bool(args.gcp_spot) or base_rt.gcp_spot,
+                    gcp_fallback_zones=cli_fallback_zones or base_rt.gcp_fallback_zones,
+                    gcp_spot_fallback_to_on_demand=bool(args.gcp_spot_fallback_to_on_demand) or base_rt.gcp_spot_fallback_to_on_demand,
                     modal_volume=args.modal_volume or base_rt.modal_volume,
                     shared_fs_root=args.shared_fs_root or base_rt.shared_fs_root,
                     use_gpu=bool(args.gpu or args.gpu_model) or base_rt.use_gpu,

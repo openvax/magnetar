@@ -592,3 +592,135 @@ def test_runplz_5_r2_storage_output_nvme_and_scratch(tmp_path):
     assert "from runplz import storage as runplz_storage" in script_gs
     assert "outputs=runplz_storage.output('gs://colo829-out/PT01/assemble_vaxrank')" in script_gs
     assert "_OUTPUT_ENDPOINT_URL" not in script_gs
+
+
+def test_backend_runtime_gcp_private_vpc_fields_and_cli_192(tmp_path):
+    """Verify private-VPC GCP fields on BackendRuntimeConfig, runplz GcpConfig, and CLI (#192)."""
+    from magnetar.cli import main as cli_main
+    from magnetar.workflow import PipelineTemplate, load_runtime_profile
+
+    profile_yaml = tmp_path / "gcp_private_vpc.yaml"
+    profile_yaml.write_text(
+        "backend: gcp\n"
+        "gcp_project: lccc-rubinsteyn-vincent-labs\n"
+        "gcp_zone: us-east1-b\n"
+        "gcp_network: default\n"
+        "gcp_subnet: lccc-rubinsteyn-vincent-labs\n"
+        "gcp_no_address: true\n"
+        "gcp_iap_tunnel: true\n"
+        "gcp_service_account: worker@lccc-rubinsteyn-vincent-labs.iam.gserviceaccount.com\n"
+        "gcp_scopes: cloud-platform\n"
+        "gcp_spot: true\n"
+        "gcp_fallback_zones:\n"
+        "  - us-east1-c\n"
+        "  - us-east1-d\n"
+        "gcp_spot_fallback_to_on_demand: true\n",
+        encoding="utf-8",
+    )
+    rt = load_runtime_profile(profile_yaml)
+    assert rt.gcp_network == "default"
+    assert rt.gcp_subnet == "lccc-rubinsteyn-vincent-labs"
+    assert rt.gcp_no_address is True
+    assert rt.gcp_iap_tunnel is True
+    assert rt.gcp_service_account == "worker@lccc-rubinsteyn-vincent-labs.iam.gserviceaccount.com"
+    assert rt.gcp_scopes == "cloud-platform"
+    assert rt.gcp_spot is True
+    assert rt.gcp_fallback_zones == ("us-east1-c", "us-east1-d")
+    assert rt.gcp_spot_fallback_to_on_demand is True
+
+    opts = rt.gcp_options()
+    assert opts == {
+        "project": "lccc-rubinsteyn-vincent-labs",
+        "zone": "us-east1-b",
+        "network": "default",
+        "subnet": "lccc-rubinsteyn-vincent-labs",
+        "service_account": "worker@lccc-rubinsteyn-vincent-labs.iam.gserviceaccount.com",
+        "scopes": "cloud-platform",
+        "no_address": True,
+        "iap_tunnel": True,
+        "spot": True,
+        "fallback_zones": ("us-east1-c", "us-east1-d"),
+        "spot_fallback_to_on_demand": True,
+    }
+
+    # Verify exact compatibility with installed runplz.GcpConfig (if present).
+    try:
+        import runplz
+    except ImportError:
+        runplz = None
+    if runplz is not None and "spot_fallback_to_on_demand" in runplz.GcpConfig.__dataclass_fields__:
+        gcfg = runplz.GcpConfig(**opts)
+        assert gcfg.subnet == "lccc-rubinsteyn-vincent-labs"
+        assert gcfg.no_address is True
+        assert gcfg.iap_tunnel is True
+        assert gcfg.fallback_zones == ("us-east1-c", "us-east1-d")
+        assert gcfg.spot_fallback_to_on_demand is True
+
+    # Default False/None/() values remain omitted so existing GcpConfig rendering stays concise.
+    minimal = BackendRuntimeConfig(backend="gcp", gcp_project="p1", gcp_zone="us-east1-b")
+    assert minimal.gcp_options() == {"project": "p1", "zone": "us-east1-b"}
+
+    # Explicit gcp_iap_tunnel=False is preserved (distinct from None).
+    no_iap = BackendRuntimeConfig(backend="gcp", gcp_project="p1", gcp_zone="us-east1-b", gcp_iap_tunnel=False)
+    assert no_iap.gcp_options()["iap_tunnel"] is False
+
+    # Validation catches bad types cleanly.
+    with pytest.raises(ValueError, match="gcp_no_address"):
+        BackendRuntimeConfig(backend="gcp", gcp_no_address="true")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="gcp_fallback_zones"):
+        BackendRuntimeConfig(backend="gcp", gcp_fallback_zones="us-east1-c")  # type: ignore[arg-type]
+
+    # Pipeline convenience fields and rendered runplz script forward all fields cleanly.
+    pipe = PipelineTemplate(
+        backend="gcp",
+        gcp_project="lccc-rubinsteyn-vincent-labs",
+        gcp_zone="us-east1-b",
+        gcp_subnet="lccc-rubinsteyn-vincent-labs",
+        gcp_no_address=True,
+        gcp_iap_tunnel=True,
+        gcp_spot=True,
+        gcp_fallback_zones=("us-east1-c",),
+        gcp_spot_fallback_to_on_demand=True,
+    )
+    wf = pipe.compile(_igi_multimodal_manifest(), output="gs://colo829-out/PT01")
+    script = render_multicontainer_runplz_script(wf)
+    ast.parse(script)
+    assert "subnet='lccc-rubinsteyn-vincent-labs'" in script
+    assert "no_address=True" in script
+    assert "iap_tunnel=True" in script
+    assert "spot=True" in script
+    assert "fallback_zones=('us-east1-c',)" in script
+    assert "spot_fallback_to_on_demand=True" in script
+
+    # CLI workflow build accepts the new private-VPC flags.
+    manifest_json = tmp_path / "manifest.json"
+    manifest_json.write_text(json.dumps(_igi_multimodal_manifest().to_dict()), encoding="utf-8")
+    out_dir = tmp_path / "cli_out"
+    rc = cli_main([
+        "workflow",
+        "build",
+        "--manifest",
+        str(manifest_json),
+        "--output",
+        str(out_dir),
+        "--backend",
+        "gcp",
+        "--gcp-project",
+        "lccc-rubinsteyn-vincent-labs",
+        "--gcp-zone",
+        "us-east1-b",
+        "--gcp-subnet",
+        "lccc-rubinsteyn-vincent-labs",
+        "--gcp-no-address",
+        "--gcp-iap-tunnel",
+        "--gcp-spot",
+        "--gcp-fallback-zones",
+        "us-east1-c,us-east1-d",
+        "--gcp-spot-fallback-to-on-demand",
+    ])
+    assert rc == 0
+    cli_script = (out_dir / "magnetar-igi_7mod.py").read_text(encoding="utf-8")
+    assert "subnet='lccc-rubinsteyn-vincent-labs'" in cli_script
+    assert "no_address=True" in cli_script
+    assert "fallback_zones=('us-east1-c', 'us-east1-d')" in cli_script
+    assert "spot_fallback_to_on_demand=True" in cli_script
