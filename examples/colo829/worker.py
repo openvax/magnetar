@@ -1439,6 +1439,23 @@ def caller_plan(
     }
 
 
+def should_overlap_hiphase(config: dict, cpus: int) -> bool:
+    """Auto-enable CPU HiPhase || GPU DeepSomatic + deferred tumor fetch on >=24 vCPU workers.
+
+    Callers can explicitly force off with ``config["overlap_hiphase"] = False``
+    (``--no-overlap-hiphase``) or ``MAGNETAR_OVERLAP_HIPHASE=0``.
+    """
+    if int(cpus) < 24:
+        return False
+    raw = config.get("overlap_hiphase")
+    if raw is not None:
+        return bool(raw)
+    env_val = os.environ.get("MAGNETAR_OVERLAP_HIPHASE", "").strip().lower()
+    if env_val in ("0", "false", "no", "off"):
+        return False
+    return True
+
+
 def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, int]:
     """Split host vCPUs cleanly between concurrent GPU DeepSomatic and CPU HiPhase."""
     total = max(8, int(cpus))
@@ -1713,10 +1730,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     host_gib = config["host_gib"]
     gpu = config["gpu"]
     use_gds = config.get("use_gds")
-    overlap_hiphase = bool(
-        config.get("overlap_hiphase")
-        or os.environ.get("MAGNETAR_OVERLAP_HIPHASE", "").strip().lower() in ("1", "true", "yes")
-    ) and cpus >= 24
+    overlap_hiphase = should_overlap_hiphase(config, cpus)
 
     def _link_shard_input(prefix: str) -> str:
         for ext, iext in (("cram", "crai"), ("bam", "bai")):
@@ -3028,7 +3042,7 @@ def execute(config, bindings):
             defer_tumor_fetch = (
                 role == "call_phase_shard"
                 and not tiny
-                and bool(config.get("overlap_hiphase") or config.get("overlap_tumor_fetch"))
+                and (should_overlap_hiphase(config, cpus) or bool(config.get("overlap_tumor_fetch")))
                 and bool(bindings)
             )
             deferred_tumor_bindings: dict = {}

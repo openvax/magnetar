@@ -598,6 +598,8 @@ fi
 # =============================================================================
 emit_prebake_progress 6 "finalize_handoff" "Permissions, /etc/profile.d & readiness handoff" "running" 25 "Setting shared permissions and writing /etc/profile.d/magnetar-prebaked.sh"
 sudo chmod -R a+rX "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
+# Allow runtime workers under any UID to persist Vaxrank reference-proteome caches.
+sudo chmod 1777 "$PREBAKED_DIR/cache/vaxrank"
 
 # Expose pre-baked tool paths and caches for login shells (worker.py also sets these directly).
 sudo tee /etc/profile.d/magnetar-prebaked.sh >/dev/null <<EOF

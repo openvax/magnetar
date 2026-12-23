@@ -222,7 +222,7 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
         "evidence": ("n2-standard-64", 100),
         # The two concurrent HLA conditions each use exactly one CUDA device.
         "rank": ("n1-highmem-32" if accelerator not in ("L4", "G4") else "g2-standard-24", 155),
-        "rank_unified": ("n1-highmem-32" if t4 else "g2-standard-24", 45),
+        "rank_unified": ("n1-highmem-32" if t4 else "g2-standard-24", 75),
         "probe": (gpu, 25),
         "verify": ("n2-standard-64", 15),
     }
@@ -384,7 +384,7 @@ def fast_stage_profile(
             preferred_gpu=None if rank_pin else rank_pref,
             bottleneck="balanced",
             min_disk_gb=1000,
-            timeout_seconds=45 * 60,
+            timeout_seconds=75 * 60,
             workload_key=wl_key,
         )
     raise ValueError(f"Unknown fast stage role: {role!r}")
@@ -1403,7 +1403,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
         "use_gds": bool(getattr(args, "use_gds", False)),
         "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
-        "overlap_hiphase": bool(getattr(args, "overlap_hiphase", False)),
+        "overlap_hiphase": bool(getattr(args, "overlap_hiphase", True)),
         "recover_translocations": bool(getattr(args, "recover_translocations", False)),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
         "personal_normal_refine": bool(getattr(args, "personal_normal_refine", False)),
@@ -1815,8 +1815,9 @@ def main():
     )
     parser.add_argument(
         "--overlap-hiphase",
-        action="store_true",
-        help="Overlap CPU HiPhase with GPU DeepSomatic (and tumor shard fetch under DeepVariant) inside call_phase_shard.",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Auto-overlap CPU HiPhase with GPU DeepSomatic (and tumor shard fetch under DeepVariant) on >=24 vCPU call_phase_shard workers (default: enabled; pass --no-overlap-hiphase to serialize).",
     )
     parser.add_argument(
         "--recover-translocations",

@@ -243,17 +243,34 @@ def test_shared_reservations_prevent_gpu_family_oversubscription(tmp_path: Path,
 
 
 def test_whole_chromosome_shards_complete_disjoint_and_unsplit():
-    shards = sharding.whole_chromosome_shards(6)
-    assert len(shards) == 6
-    seen_chroms: list[str] = []
-    for s in shards:
-        assert s.regions
-        for chrom, start, end in s.regions:
-            assert start == 0
-            assert end == sharding.GRCH38_CONTIG_LENGTHS[chrom]
-            seen_chroms.append(chrom)
-    assert len(seen_chroms) == len(sharding.GRCH38_CONTIG_LENGTHS) == 24
-    assert set(seen_chroms) == set(sharding.GRCH38_CONTIG_LENGTHS)
+    for num_shards in (4, 6):
+        shards = sharding.whole_chromosome_shards(num_shards)
+        assert len(shards) == num_shards
+        seen_chroms: list[str] = []
+        bp_totals: list[int] = []
+        for s in shards:
+            assert s.regions
+            bp = 0
+            for chrom, start, end in s.regions:
+                assert start == 0
+                assert end == sharding.GRCH38_CONTIG_LENGTHS[chrom]
+                seen_chroms.append(chrom)
+                bp += end - start
+            bp_totals.append(bp)
+        assert len(seen_chroms) == len(sharding.GRCH38_CONTIG_LENGTHS) == 24
+        assert set(seen_chroms) == set(sharding.GRCH38_CONTIG_LENGTHS)
+        # Base-pair balanced shards avoid the legacy 3.3x chr4 outlier skew.
+        assert max(bp_totals) / min(bp_totals) < 1.10
+        # Heaviest shard is dispatched first (shard_00).
+        weights = [s.estimated_weight for s in shards]
+        assert weights == sorted(weights, reverse=True)
+
+
+def test_rank_unified_timeout_and_auto_overlap_defaults():
+    prof = benchmark.fast_stage_profile("rank_unified", pipeline_profile="ultra")
+    assert prof.timeout_seconds == 75 * 60
+    assert benchmark.allocations("T4", pipeline_profile="ultra")["rank_unified"] == ("n1-highmem-32", 75)
+    assert benchmark.allocations("L4", pipeline_profile="ultra")["rank_unified"] == ("g2-standard-24", 75)
 
 
 def test_sharded_deepvariant_and_deepsomatic_pbrun_and_caller_plan():
