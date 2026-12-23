@@ -121,6 +121,9 @@ class RnaSubsetResult:
     retained_by_class: dict[str, int]
     target_interval_count: int
     target_total_bp: int
+    sv_targets_included: bool = False
+    fusion_targets_included: bool = False
+    missing_targets: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -136,6 +139,9 @@ class RnaSubsetResult:
             "retained_by_class": dict(self.retained_by_class),
             "target_interval_count": self.target_interval_count,
             "target_total_bp": self.target_total_bp,
+            "sv_targets_included": self.sv_targets_included,
+            "fusion_targets_included": self.fusion_targets_included,
+            "missing_targets": list(self.missing_targets),
         }
 
 
@@ -392,6 +398,8 @@ def build_antigen_locus_rna_subset(
     patient_id: str = "patient",
     receipt_out: str | Path | None = None,
     regions_bed_out: str | Path | None = None,
+    require_sv_targets: bool = False,
+    require_fusion_targets: bool = False,
 ) -> RnaSubsetResult:
     """Emit an indexed, semantics-preserving antigen-locus RNA subset BAM or CRAM v3.1 (#106).
 
@@ -428,11 +436,23 @@ def build_antigen_locus_rna_subset(
     gstats_obj = load_global_stats(global_stats) if isinstance(global_stats, (str, Path)) else global_stats
     gstats_path = str(global_stats) if isinstance(global_stats, (str, Path)) else None
 
+    missing_targets: list[str] = []
+    sv_present = sv_vcf is not None and Path(sv_vcf).is_file()
+    fus_present = fusions_path is not None and Path(fusions_path).is_file()
+    if sv_vcf is not None and not sv_present:
+        missing_targets.append(f"sv_vcf:{sv_vcf}")
+    if fusions_path is not None and not fus_present:
+        missing_targets.append(f"fusions_path:{fusions_path}")
+    if require_sv_targets and not sv_present:
+        raise FileNotFoundError(f"Required SV targets missing for antigen-locus RNA subset: {sv_vcf!r}")
+    if require_fusion_targets and not fus_present:
+        raise FileNotFoundError(f"Required fusion targets missing for antigen-locus RNA subset: {fusions_path!r}")
+
     intervals_by_cat = collect_antigen_rna_target_intervals(
         policy=pol,
         somatic_vcf=somatic_vcf,
-        sv_vcf=sv_vcf,
-        fusions_path=fusions_path,
+        sv_vcf=sv_vcf if sv_present else None,
+        fusions_path=fusions_path if fus_present else None,
         annotation_gtf=annotation_gtf,
         extra_regions_bed=extra_regions_bed,
         contig_lengths=gstats_obj.contig_lengths or None,
@@ -554,6 +574,9 @@ def build_antigen_locus_rna_subset(
         retained_by_class=retained_by_class,
         target_interval_count=len(merged_intervals),
         target_total_bp=target_total_bp,
+        sv_targets_included=sv_present,
+        fusion_targets_included=fus_present,
+        missing_targets=tuple(missing_targets),
     )
 
 

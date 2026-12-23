@@ -524,64 +524,80 @@ def compute_variant_qc_and_tmb(
     callable_genome_bp: int = 2_800_000_000,
     callable_coding_bp: int = 34_000_000,
     coding_vcf: str | Path | None = None,
+    tumor_sample: str | None = None,
+    normal_sample: str | None = None,
 ) -> VariantQcAndTmb:
-    """Compute Ti/Tv, Indel/SNV, VAF histogram, and callable-territory TMB from a somatic VCF."""
+    """Compute Ti/Tv, Indel/SNV, VAF histogram, and callable-territory TMB from a somatic VCF.
+
+    Resolves the tumor FORMAT column by VCF ``#CHROM`` sample identity rather than assuming
+    ``cols[-1]``, and evaluates all alternate alleles at multiallelic sites (#136).
+    """
+    from .tumor_profiler import extract_sample_allele_counts, resolve_vcf_tumor_sample_index
+
     snv_n = indel_n = ti_n = tv_n = 0
     vafs: list[float] = []
     hist_labels = [f"{i * 10}-{(i + 1) * 10}%" for i in range(10)]
     hist = dict.fromkeys(hist_labels, 0)
 
-    def _iter_pass(path: Path):
+    def _iter_pass_with_header(path: Path):
         opener = gzip.open if path.suffix == ".gz" else open
+        header_samples: list[str] = []
         with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
             for line in fh:
-                if not line or line.startswith("#"):
+                if not line:
+                    continue
+                if line.startswith("#CHROM"):
+                    h_cols = line.rstrip("\r\n").split("\t")
+                    if len(h_cols) >= 10:
+                        header_samples = h_cols[9:]
+                    continue
+                if line.startswith("#"):
                     continue
                 cols = line.rstrip("\r\n").split("\t")
                 if len(cols) < 7 or cols[6] not in ("PASS", "."):
                     continue
-                yield cols
+                yield header_samples, cols
 
-    for cols in _iter_pass(Path(somatic_vcf)):
-        ref = cols[3].upper()
-        alt = cols[4].split(",")[0].upper()
-        if len(ref) == 1 and len(alt) == 1 and ref != alt:
-            snv_n += 1
-            if (ref, alt) in _TRANSITIONS:
-                ti_n += 1
+    tumor_col_offset: int | None = None
+    for hdr_samples, cols in _iter_pass_with_header(Path(somatic_vcf)):
+        if len(cols) >= 10 and tumor_col_offset is None:
+            if hdr_samples:
+                tumor_col_offset, _ = resolve_vcf_tumor_sample_index(
+                    hdr_samples,
+                    tumor_sample=tumor_sample,
+                    normal_sample=normal_sample,
+                )
+            elif len(cols) == 10:
+                tumor_col_offset = 0
             else:
-                tv_n += 1
-        elif len(ref) != len(alt):
-            indel_n += 1
-        # Extract tumor VAF from FORMAT/sample columns if present
-        if len(cols) >= 10:
-            fmt = cols[8].split(":")
-            fmap = dict(zip(fmt, cols[-1].split(":"), strict=False))
-            vaf: float | None = None
-            if "VAF" in fmap:
-                try:
-                    vaf = float(fmap["VAF"].split(",")[0])
-                except ValueError:
-                    vaf = None
-            elif "AF" in fmap:
-                try:
-                    vaf = float(fmap["AF"].split(",")[0])
-                except ValueError:
-                    vaf = None
-            elif "AD" in fmap:
-                parts = fmap["AD"].split(",")
-                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                    r_c, a_c = int(parts[0]), int(parts[1])
-                    if r_c + a_c > 0:
-                        vaf = a_c / (r_c + a_c)
-            if vaf is not None and 0.0 <= vaf <= 1.0:
-                vafs.append(vaf)
-                b_idx = min(9, int(vaf * 10.0))
-                hist[hist_labels[b_idx]] += 1
+                raise ValueError(
+                    f"Multi-sample VCF {somatic_vcf} is missing a #CHROM header row; cannot resolve tumor column."
+                )
+
+        ref = cols[3].upper()
+        alts = [a.upper() for a in cols[4].split(",")]
+        fmt = cols[8].split(":") if len(cols) >= 10 else []
+        sample_vals = cols[9 + (tumor_col_offset or 0)].split(":") if len(cols) >= 10 else []
+
+        for alt_i, alt in enumerate(alts, start=1):
+            if len(ref) == 1 and len(alt) == 1 and ref != alt:
+                snv_n += 1
+                if (ref, alt) in _TRANSITIONS:
+                    ti_n += 1
+                else:
+                    tv_n += 1
+            elif len(ref) != len(alt):
+                indel_n += 1
+            if fmt and sample_vals:
+                _r, _a, _dp, vaf = extract_sample_allele_counts(fmt, sample_vals, alt_index=alt_i)
+                if vaf is not None and 0.0 <= vaf <= 1.0:
+                    vafs.append(vaf)
+                    b_idx = min(9, int(vaf * 10.0))
+                    hist[hist_labels[b_idx]] += 1
 
     coding_n = 0
     if coding_vcf and Path(coding_vcf).is_file():
-        coding_n = sum(1 for _ in _iter_pass(Path(coding_vcf)))
+        coding_n = sum(len(cols[4].split(",")) for _, cols in _iter_pass_with_header(Path(coding_vcf)))
     else:
         coding_n = snv_n + indel_n
 

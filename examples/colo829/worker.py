@@ -1996,11 +1996,28 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
                 chroms=chroms,
                 reference_fasta="ref.fa",
             )
-            bins_path.write_text(json.dumps([asdict(b) for b in bins]) + "\n")
+            payload = {
+                "schema": "magnetar.cn_bins_shard.v1",
+                "status": "ok" if bins else "empty",
+                "shard_id": sid,
+                "expected_chroms": list(chroms),
+                "bin_size_bp": 1_000_000,
+                "bins": [asdict(b) for b in bins],
+            }
+            bins_path.write_text(json.dumps(payload) + "\n")
             return len(bins)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            print(f"[magnetar:{sid}] CN bin extraction skipped: {exc}", file=sys.stderr, flush=True)
-            bins_path.write_text("[]\n")
+            print(f"[magnetar:{sid}] CN bin extraction failed: {exc}", file=sys.stderr, flush=True)
+            payload = {
+                "schema": "magnetar.cn_bins_shard.v1",
+                "status": "error",
+                "shard_id": sid,
+                "expected_chroms": list(chroms),
+                "bin_size_bp": 1_000_000,
+                "error": str(exc),
+                "bins": [],
+            }
+            bins_path.write_text(json.dumps(payload) + "\n")
             return 0
 
     sv_count = 0
@@ -2488,15 +2505,25 @@ def filter_for_evidence(out):
     run("bcftools", "view", "-R", "coding.bed", "-Oz", "-o", coding, "somatic.vcf.gz")
     run("tabix", "-p", "vcf", coding)
     run("bcftools", "view", "-R", "coding.bed", "-f", "PASS", "-Oz", "-o", "coding-normal.vcf.gz", "phased.vcf.gz")
-    prefilter_germline_near_somatic("coding-normal.vcf.gz", coding, context, pad_bp=10000)
+    # Pass annotation GTF so long-intron phased exons in mutated genes retain germline context (#131).
+    gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
+    prefilter_germline_near_somatic(
+        "coding-normal.vcf.gz",
+        coding,
+        context,
+        annotation_gtf=gtf_path,
+        pad_bp=10000,
+    )
     if not int(subprocess.check_output(["bcftools", "index", "-n", coding])):
         raise RuntimeError("No coding somatic variants")
 
 
-def rna_args(coding, context, *, rna_bam: str | Path = "rna.bam"):
+def rna_args(coding, context, *, rna_bam: str | Path = "rna.bam", extra_vcfs: tuple[str | Path, ...] = ()):
+    vcf_args: list[object] = ["--vcf", coding]
+    for extra in extra_vcfs:
+        vcf_args.extend(["--vcf", extra])
     return [
-        "--vcf",
-        coding,
+        *vcf_args,
         "--germline-vcf",
         context,
         "--genome-fasta",
@@ -2516,6 +2543,147 @@ def rna_args(coding, context, *, rna_bam: str | Path = "rna.bam"):
         "--genome",
         "GRCh38",
     ]
+
+
+def load_and_validate_shard_cn_bins(
+    cn_bin_files: list[Path],
+    *,
+    expected_chroms: list[str] | None = None,
+    genome_build: str = "GRCh38",
+) -> tuple[list, dict]:
+    """Load per-shard CN bins and validate completeness, resolution, and chr6p coverage (#137)."""
+    from magnetar.tumor_profiler import DepthBin, validate_cn_depth_bins
+
+    depth_bins: list[DepthBin] = []
+    shard_errors: list[str] = []
+    declared_chroms: list[str] = []
+    for bf in cn_bin_files:
+        raw = json.loads(bf.read_text())
+        if isinstance(raw, dict):
+            st = raw.get("status")
+            sid = raw.get("shard_id", bf.name)
+            if st == "error":
+                shard_errors.append(f"{sid}: {raw.get('error', 'extraction_failed')}")
+                continue
+            if st == "empty":
+                shard_errors.append(f"{sid}: empty_shard_bins")
+            declared_chroms.extend(raw.get("expected_chroms") or ())
+            rows = raw.get("bins") or []
+        elif isinstance(raw, list):
+            if not raw:
+                shard_errors.append(f"{bf.name}: empty_shard_bins")
+            rows = raw
+        else:
+            shard_errors.append(f"{bf.name}: invalid_cn_payload")
+            continue
+        for row in rows:
+            depth_bins.append(DepthBin(**row))
+
+    exp_c = expected_chroms or (sorted(set(declared_chroms)) if declared_chroms else None)
+    val = validate_cn_depth_bins(
+        depth_bins,
+        expected_chroms=exp_c,
+        max_bin_size_bp=2_000_000,
+        require_chr6p_mhc=True,
+        genome_build=genome_build,
+    )
+    all_issues = [*shard_errors, *val["issues"]]
+    val["shard_files"] = len(cn_bin_files)
+    val["shard_errors"] = shard_errors
+    val["issues"] = all_issues
+    val["valid"] = len(all_issues) == 0 and len(depth_bins) > 0
+    return depth_bins, val
+
+
+def build_colo829_ranking_contract(
+    *,
+    coding_vcf: str | Path,
+    germline_context_vcf: str | Path,
+    rna_bam: str | Path,
+    expression_tsv: str | Path,
+    include_sv_fusion_candidates: bool = False,
+    sv_vcf: str | Path | None = None,
+    sanitized_sv_vcf: str | Path | None = None,
+    fusions_bed: str | Path | None = None,
+    cn_measured: bool = False,
+) -> dict:
+    """Emit the explicit versioned ranking candidate & evidence contract for COLO829 (#129)."""
+    candidate_sources: list[dict] = [
+        {"kind": "coding_small_variants", "path": str(coding_vcf), "ranked": True},
+        {"kind": "phased_germline_context", "path": str(germline_context_vcf), "ranked": True},
+        {"kind": "rna_alignment", "path": str(rna_bam), "ranked": True},
+        {"kind": "gene_expression", "path": str(expression_tsv), "ranked": True},
+    ]
+    unranked: list[dict] = []
+    sv_included = bool(include_sv_fusion_candidates and sanitized_sv_vcf and Path(sanitized_sv_vcf).is_file())
+    if sv_included:
+        candidate_sources.append({"kind": "somatic_sv", "path": str(sanitized_sv_vcf), "ranked": True})
+    elif sv_vcf and Path(sv_vcf).is_file():
+        unranked.append({
+            "kind": "somatic_sv",
+            "path": str(sv_vcf),
+            "ranked": False,
+            "reason": "coding_small_variants_baseline_scope" if not include_sv_fusion_candidates else "sv_sanitization_unavailable",
+        })
+    if fusions_bed and Path(fusions_bed).is_file():
+        if include_sv_fusion_candidates:
+            candidate_sources.append({
+                "kind": "rna_fusions",
+                "path": str(fusions_bed),
+                "ranked": False,
+                "reason": "pbfusion_bed_recorded_in_evidence_contract",
+            })
+        else:
+            unranked.append({
+                "kind": "rna_fusions",
+                "path": str(fusions_bed),
+                "ranked": False,
+                "reason": "coding_small_variants_baseline_scope",
+            })
+    return {
+        "schema": "magnetar.colo829_ranking_contract.v1",
+        "scope": "comprehensive_small_variant_sv_fusion" if sv_included else "coding_small_variants_baseline",
+        "candidate_sources": candidate_sources,
+        "unranked_evidence_artifacts": unranked,
+        "hla_evidence_source": {
+            "all_five": "colo829_reference_benchmark_alleles",
+            "unc_loh": "colo829_fixed_unc_loh_scenario(HLA-B*08:01,HLA-C*07:06)",
+            "measured_cn_loh_available": cn_measured,
+        },
+        "purity_evidence_source": {
+            "vaxrank_cli_parameter": 1.0,
+            "vaxrank_cli_basis": "colo829_cell_line_benchmark_assumption",
+            "measured_cn_purity_available": cn_measured,
+        },
+    }
+
+
+def verify_stage_publication_outputs(
+    out: Path,
+    *,
+    role: str,
+    required_files: list[str] | tuple[str, ...],
+    metrics_payload: dict | None = None,
+    budget_bytes: int | None = None,
+) -> dict:
+    """Verify all promised stage deliverables exist and total published size (including metrics) fits budget (#174)."""
+    max_bytes = budget_bytes if budget_bytes is not None else ((180 if role in ("normal", "tumor", "rna") else 10) << 30)
+    missing_or_empty = [
+        name for name in required_files if not (out / name).is_file() or not (out / name).stat().st_size
+    ]
+    if missing_or_empty:
+        raise RuntimeError(f"Missing or empty required publication output(s) for {role}: {', '.join(missing_or_empty)}")
+    existing_bytes = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
+    metrics_bytes = 0
+    if metrics_payload is not None and not (out / "metrics.json").is_file():
+        metrics_bytes = len(json.dumps(metrics_payload, indent=2).encode("utf-8"))
+    total_bytes = existing_bytes + metrics_bytes
+    if total_bytes > max_bytes:
+        raise ValueError(
+            f"Output for {role} exceeds the per-stage publication budget "
+            f"({total_bytes} bytes including metrics > {max_bytes} bytes limit)"
+        )
+    return {"total_bytes": total_bytes, "max_bytes": max_bytes, "verified_files": list(required_files)}
 
 
 def source_id(config, bindings):
@@ -2637,8 +2805,6 @@ def rank(out, config, bindings):
     try:
         from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
         from magnetar.tumor_profiler import (
-            CopyNumberLohResult,
-            DepthBin,
             TumorProfilerConfig,
             build_clonality_matrix_from_somatic_vcf,
             profile_copy_number_and_loh,
@@ -2647,11 +2813,9 @@ def rank(out, config, bindings):
 
         prof_dir = out / "tumor_profile"
         cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
-        depth_bins: list[DepthBin] = []
-        for bf in cn_bin_files:
-            for row in json.loads(bf.read_text()):
-                depth_bins.append(DepthBin(**row))
-        if depth_bins:
+        depth_bins, cn_val = load_and_validate_shard_cn_bins(cn_bin_files, genome_build="GRCh38")
+        cn_result = None
+        if cn_val["valid"]:
             cn_result = profile_copy_number_and_loh(
                 depth_bins,
                 patient_id="COLO829",
@@ -2660,25 +2824,9 @@ def rank(out, config, bindings):
                 config=TumorProfilerConfig(),
                 output_dir=prof_dir,
             )
-            audit["copy_number_loh"] = cn_result.to_dict()
+            audit["copy_number_loh"] = {**cn_result.to_dict(), "validation": cn_val}
         else:
-            cn_result = CopyNumberLohResult(
-                patient_id="COLO829",
-                specimen_id="COLO829",
-                genome_build="GRCh38",
-                purity=1.0,
-                purity_lower=0.95,
-                purity_upper=1.0,
-                ploidy=2.0,
-                ploidy_lower=1.9,
-                ploidy_upper=2.1,
-                fit_score=0.0,
-                backend_used="auto",
-                segments=(),
-                loh_fraction=0.0,
-                wgd_detected=False,
-                wall_seconds=0.0,
-            )
+            audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
         hla_prof = profile_hla_and_apm(
             patient_id="COLO829",
             copy_number=cn_result,
@@ -2692,32 +2840,39 @@ def rank(out, config, bindings):
         audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
         audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
         audit["hla_apm_summary"] = {
+            "cn_evidence_available": hla_prof.cn_evidence_available,
             "chr6p_mhc_loh": hla_prof.chr6p_mhc_loh,
             "b2m_loh": hla_prof.b2m_loh,
             "loh_alleles": list(hla_prof.loh_alleles),
             "retained_alleles": list(hla_prof.retained_alleles),
+            "unassessed_alleles": list(hla_prof.unassessed_alleles),
         }
-        clone_mat = build_clonality_matrix_from_somatic_vcf(
-            "somatic.vcf.gz",
-            patient_id="COLO829",
-            sample_id="COLO829",
-            copy_number=cn_result,
-            genome_build="GRCh38",
-            max_snvs=2500,
-        )
-        if clone_mat is not None:
-            clone_res = run_parakeet_clonality_fit(
-                clone_mat,
-                config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
-                output_dir=prof_dir,
-                export_vaxrank=True,
+        if cn_result is not None:
+            clone_mat = build_clonality_matrix_from_somatic_vcf(
+                "somatic.vcf.gz",
+                patient_id="COLO829",
+                sample_id="COLO829",
+                copy_number=cn_result,
+                genome_build="GRCh38",
+                max_snvs=2500,
             )
-            audit["parakeet_clonality"] = {
-                "backend_used": clone_res.backend_used,
-                "active_clusters": clone_res.active_clusters,
-                "wall_seconds": clone_res.wall_seconds,
-                "elbo": clone_res.elbo,
-            }
+            if clone_mat is not None:
+                clone_res = run_parakeet_clonality_fit(
+                    clone_mat,
+                    config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
+                    output_dir=prof_dir,
+                    export_vaxrank=True,
+                )
+                audit["parakeet_clonality"] = {
+                    "backend_used": clone_res.backend_used,
+                    "active_clusters": clone_res.active_clusters,
+                    "wall_seconds": clone_res.wall_seconds,
+                    "elbo": clone_res.elbo,
+                    "callable_site_summary": clone_mat.callable_site_summary,
+                    "exclusion_counts_by_reason": clone_mat.exclusion_counts_by_reason,
+                }
+        else:
+            audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
     except (OSError, ValueError, RuntimeError) as exc:
         audit["tumor_profile_note"] = str(exc)
     (out / "audit.json").write_text(json.dumps(audit, indent=2))
@@ -2867,8 +3022,6 @@ def rank_unified(out, config, bindings):
         try:
             from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
             from magnetar.tumor_profiler import (
-                CopyNumberLohResult,
-                DepthBin,
                 TumorProfilerConfig,
                 build_clonality_matrix_from_somatic_vcf,
                 profile_copy_number_and_loh,
@@ -2877,11 +3030,13 @@ def rank_unified(out, config, bindings):
 
             prof_dir = out / "tumor_profile"
             cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
-            depth_bins: list[DepthBin] = []
-            for bf in cn_bin_files:
-                for row in json.loads(bf.read_text()):
-                    depth_bins.append(DepthBin(**row))
-            if depth_bins:
+            expected_cn_chroms = list((shard_chrom_map or {}).keys()) or None
+            depth_bins, cn_val = load_and_validate_shard_cn_bins(
+                cn_bin_files,
+                expected_chroms=expected_cn_chroms,
+                genome_build="GRCh38",
+            )
+            if cn_val["valid"]:
                 cn_res = profile_copy_number_and_loh(
                     depth_bins,
                     patient_id="COLO829",
@@ -2890,25 +3045,10 @@ def rank_unified(out, config, bindings):
                     config=TumorProfilerConfig(),
                     output_dir=prof_dir,
                 )
-                side_audit["copy_number_loh"] = cn_res.to_dict()
+                side_audit["copy_number_loh"] = {**cn_res.to_dict(), "validation": cn_val}
             else:
-                cn_res = CopyNumberLohResult(
-                    patient_id="COLO829",
-                    specimen_id="COLO829",
-                    genome_build="GRCh38",
-                    purity=1.0,
-                    purity_lower=0.95,
-                    purity_upper=1.0,
-                    ploidy=2.0,
-                    ploidy_lower=1.9,
-                    ploidy_upper=2.1,
-                    fit_score=0.0,
-                    backend_used="auto",
-                    segments=(),
-                    loh_fraction=0.0,
-                    wgd_detected=False,
-                    wall_seconds=0.0,
-                )
+                cn_res = None
+                side_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
             hla_prof = profile_hla_and_apm(
                 patient_id="COLO829",
                 copy_number=cn_res,
@@ -2922,32 +3062,39 @@ def rank_unified(out, config, bindings):
             side_audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
             side_audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
             side_audit["hla_apm_summary"] = {
+                "cn_evidence_available": hla_prof.cn_evidence_available,
                 "chr6p_mhc_loh": hla_prof.chr6p_mhc_loh,
                 "b2m_loh": hla_prof.b2m_loh,
                 "loh_alleles": list(hla_prof.loh_alleles),
                 "retained_alleles": list(hla_prof.retained_alleles),
+                "unassessed_alleles": list(hla_prof.unassessed_alleles),
             }
-            clone_mat = build_clonality_matrix_from_somatic_vcf(
-                "somatic.vcf.gz",
-                patient_id="COLO829",
-                sample_id="COLO829",
-                copy_number=cn_res,
-                genome_build="GRCh38",
-                max_snvs=2500,
-            )
-            if clone_mat is not None:
-                clone_res = run_parakeet_clonality_fit(
-                    clone_mat,
-                    config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
-                    output_dir=prof_dir,
-                    export_vaxrank=True,
+            if cn_res is not None:
+                clone_mat = build_clonality_matrix_from_somatic_vcf(
+                    "somatic.vcf.gz",
+                    patient_id="COLO829",
+                    sample_id="COLO829",
+                    copy_number=cn_res,
+                    genome_build="GRCh38",
+                    max_snvs=2500,
                 )
-                side_audit["parakeet_clonality"] = {
-                    "backend_used": clone_res.backend_used,
-                    "active_clusters": clone_res.active_clusters,
-                    "wall_seconds": clone_res.wall_seconds,
-                    "elbo": clone_res.elbo,
-                }
+                if clone_mat is not None:
+                    clone_res = run_parakeet_clonality_fit(
+                        clone_mat,
+                        config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
+                        output_dir=prof_dir,
+                        export_vaxrank=True,
+                    )
+                    side_audit["parakeet_clonality"] = {
+                        "backend_used": clone_res.backend_used,
+                        "active_clusters": clone_res.active_clusters,
+                        "wall_seconds": clone_res.wall_seconds,
+                        "elbo": clone_res.elbo,
+                        "callable_site_summary": clone_mat.callable_site_summary,
+                        "exclusion_counts_by_reason": clone_mat.exclusion_counts_by_reason,
+                    }
+            else:
+                side_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
         except (OSError, ValueError, RuntimeError) as exc:
             side_audit["tumor_profile_note"] = str(exc)
         return side_audit, cn_res
@@ -2958,9 +3105,11 @@ def rank_unified(out, config, bindings):
         config.get("rna_antigen_subset")
         or os.environ.get("MAGNETAR_RNA_ANTIGEN_SUBSET", "").strip().lower() in ("1", "true", "yes")
     ) and Path("rna.bam").is_file() and Path("expression.tsv").is_file()
+    include_sv_fusion = bool(config.get("include_sv_fusion_candidates"))
+    retain_rna_subset = bool(config.get("retain_rna_subset"))
+    strict_rna_subset = bool(config.get("strict_rna_subset"))
 
-    # If RNA subsetting needs SV breakpoints, finish SV gather first only when non-transloc;
-    # otherwise start SV/translocation recovery + Sleuth/profiler concurrently with Vaxrank!
+    sv_resolved: tuple[int, dict | None] | None = None
     with ThreadPoolExecutor(max_workers=2) as side_pool:
         sv_future = (
             side_pool.submit(
@@ -2975,47 +3124,91 @@ def rank_unified(out, config, bindings):
         )
         side_future = side_pool.submit(_run_sleuth_and_profiler)
 
+        # Deterministic barrier (#130, #129): wait for SV gather BEFORE building RNA subset or SV candidates!
+        if (want_rna_subset or include_sv_fusion) and sv_future is not None:
+            sv_resolved = sv_future.result()
+
+        sv_path = out / "sv.vcf.gz" if (out / "sv.vcf.gz").is_file() else (Path("sv.vcf.gz") if Path("sv.vcf.gz").is_file() else None)
+        fus_path = Path("pbfusion.breakpoints.groups.bed") if Path("pbfusion.breakpoints.groups.bed").is_file() else None
+        gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
+
         if want_rna_subset:
             from magnetar.read_router import compute_global_alignment_stats, save_global_stats
             from magnetar.rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
 
-            rna_gstats = compute_global_alignment_stats("rna.bam", sample_id="COLO829_rna", reference_fasta="ref.fa")
-            rna_gstats_path = save_global_stats(rna_gstats, out / "rna_global_stats.json")
-            sv_path = out / "sv.vcf.gz" if (out / "sv.vcf.gz").is_file() else (Path("sv.vcf.gz") if Path("sv.vcf.gz").is_file() else None)
-            fus_path = Path("pbfusion.breakpoints.groups.bed") if Path("pbfusion.breakpoints.groups.bed").is_file() else None
-            gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
-            # Use coding.vcf.gz (validated 17.8x smaller & byte-identical isovar/ranked.csv on COLO829 #106).
-            sub_res = build_antigen_locus_rna_subset(
-                "rna.bam",
-                out / "rna_antigen_subset.bam",
-                expression_tsv="expression.tsv",
-                global_stats=rna_gstats_path,
-                policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
-                somatic_vcf=coding if coding.is_file() else "somatic.vcf.gz",
-                sv_vcf=sv_path,
-                fusions_path=fus_path,
-                annotation_gtf=gtf_path,
-                reference_fasta="ref.fa",
-                threads=min(16, max(2, cpus // 2)),
-                patient_id="COLO829",
-                receipt_out=out / "rna_partition_receipt.json",
-                regions_bed_out=out / "rna_antigen_regions.bed",
+            missing_required_targets: list[str] = []
+            if has_ultra_shards and sv_path is None:
+                missing_required_targets.append("sv.vcf.gz")
+            if ("pbfusion.breakpoints.groups.bed" in (bindings or {})) and fus_path is None:
+                missing_required_targets.append("pbfusion.breakpoints.groups.bed")
+
+            if missing_required_targets:
+                if strict_rna_subset:
+                    raise FileNotFoundError(
+                        f"Missing required RNA subset partner target(s): {', '.join(missing_required_targets)}"
+                    )
+                rna_subset_summary = {
+                    "used_subset": False,
+                    "fallback_to_full_rna_reason": f"missing_required_targets:{','.join(missing_required_targets)}",
+                }
+            else:
+                rna_gstats = compute_global_alignment_stats("rna.bam", sample_id="COLO829_rna", reference_fasta="ref.fa")
+                rna_gstats_path = save_global_stats(rna_gstats, out / "rna_global_stats.json")
+                # Keep transient RNA subset BAM in scoped scratch unless retention is explicitly requested (#174).
+                if retain_rna_subset:
+                    subset_bam_dst = out / "rna_antigen_subset.bam"
+                else:
+                    scratch_sub = Path.cwd() / "rna_subset_scratch"
+                    scratch_sub.mkdir(parents=True, exist_ok=True)
+                    subset_bam_dst = scratch_sub / "rna_antigen_subset.bam"
+                sub_res = build_antigen_locus_rna_subset(
+                    "rna.bam",
+                    subset_bam_dst,
+                    expression_tsv="expression.tsv",
+                    global_stats=rna_gstats_path,
+                    policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
+                    somatic_vcf=coding if coding.is_file() else "somatic.vcf.gz",
+                    sv_vcf=sv_path,
+                    fusions_path=fus_path,
+                    annotation_gtf=gtf_path,
+                    reference_fasta="ref.fa",
+                    threads=min(16, max(2, cpus // 2)),
+                    patient_id="COLO829",
+                    receipt_out=out / "rna_partition_receipt.json",
+                    regions_bed_out=out / "rna_antigen_regions.bed",
+                    require_sv_targets=bool(has_ultra_shards),
+                    require_fusion_targets=bool("pbfusion.breakpoints.groups.bed" in (bindings or {})),
+                )
+                vaxrank_rna_bam = Path(sub_res.artifact.path)
+                rna_subset_summary = {
+                    "used_subset": True,
+                    "retained_in_publication": retain_rna_subset,
+                    "total_input_reads": sub_res.total_input_reads,
+                    "total_retained_reads": sub_res.total_retained_reads,
+                    "retention_fraction": sub_res.retention_fraction,
+                    "retained_by_class": sub_res.retained_by_class,
+                    "sv_targets_included": sub_res.sv_targets_included,
+                    "fusion_targets_included": sub_res.fusion_targets_included,
+                    "expression_sha256": sub_res.expression_sha256,
+                }
+
+        extra_vcfs: tuple[str | Path, ...] = ()
+        sanitized_sv_path: Path | None = None
+        if include_sv_fusion and sv_path is not None:
+            from magnetar.postprocess import sanitize_sv_vcf_for_varcode
+
+            sanitized_sv_path, _rw_n, sv_tot = sanitize_sv_vcf_for_varcode(
+                sv_path, Path.cwd() / "sv_sanitized.vcf.gz",
             )
-            vaxrank_rna_bam = Path(sub_res.artifact.path)
-            rna_subset_summary = {
-                "total_input_reads": sub_res.total_input_reads,
-                "total_retained_reads": sub_res.total_retained_reads,
-                "retention_fraction": sub_res.retention_fraction,
-                "retained_by_class": sub_res.retained_by_class,
-                "expression_sha256": sub_res.expression_sha256,
-            }
+            if sv_tot > 0:
+                extra_vcfs = (sanitized_sv_path,)
 
         vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
         all_five = out / "all-five"
         all_five.mkdir()
         all_five_args = [
             *vaxrank_cmd,
-            *rna_args(coding, context, rna_bam=vaxrank_rna_bam),
+            *rna_args(coding, context, rna_bam=vaxrank_rna_bam, extra_vcfs=extra_vcfs),
             "--num-workers", str(isovar_workers),
             "--output-dir", all_five,
             "--output-patient-id", "COLO829",
@@ -3054,7 +3247,7 @@ def rank_unified(out, config, bindings):
         shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
 
         if sv_future is not None:
-            sv_cnt, transloc_stats = sv_future.result()
+            sv_cnt, transloc_stats = sv_resolved if sv_resolved is not None else sv_future.result()
             assert callset_counts is not None
             callset_counts["sv"] = sv_cnt
             if transloc_stats is not None:
@@ -3066,6 +3259,17 @@ def rank_unified(out, config, bindings):
         audit["callset_counts"] = callset_counts
     if rna_subset_summary is not None:
         audit["rna_antigen_subset"] = rna_subset_summary
+    audit["ranking_contract"] = build_colo829_ranking_contract(
+        coding_vcf=coding,
+        germline_context_vcf=context,
+        rna_bam=vaxrank_rna_bam,
+        expression_tsv="expression.tsv",
+        include_sv_fusion_candidates=include_sv_fusion,
+        sv_vcf=sv_path,
+        sanitized_sv_vcf=sanitized_sv_path,
+        fusions_bed=fus_path,
+        cn_measured=cn_result is not None,
+    )
     for name in (
         "all-five/ranked.csv",
         "all-five/isovar.csv",
@@ -3084,9 +3288,13 @@ def rank_unified(out, config, bindings):
     audit["unc-loh/isovar.csv"]["copied_from"] = "all-five/isovar.csv"
     audit["correctness_gates"] = evaluate_colo829_audit(audit, isovar_shared_replay=True)
 
-    # Emit static zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier (#95 §4)
+    # Emit static zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier (#95 §4, #139)
     try:
-        from magnetar.dossier import VaccineCandidateRow, build_sample_dossier, write_sample_dossier
+        from magnetar.dossier import (
+            build_sample_dossier,
+            load_vaxrank_ranked_candidates,
+            write_sample_dossier,
+        )
         from magnetar.genomics_interpretation import (
             compute_hrd_scar_scores,
             compute_variant_qc_and_tmb,
@@ -3101,21 +3309,15 @@ def rank_unified(out, config, bindings):
             sigs = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
         cn_segs = getattr(cn_result, "segments", ()) if cn_result is not None else ()
         hrd_scores = compute_hrd_scar_scores(cn_segs) if cn_segs else None
-        cands: list[VaccineCandidateRow] = []
-        if (all_five / "ranked.csv").is_file():
-            with (all_five / "ranked.csv").open(newline="") as fh:
-                for rank_i, row in enumerate(csv.DictReader(fh), start=1):
-                    if rank_i > 25:
-                        break
-                    cands.append(
-                        VaccineCandidateRow(
-                            rank=rank_i,
-                            peptide=row.get("mutant_amino_acids") or row.get("peptide") or row.get("epitope") or "",
-                            gene=row.get("gene_name") or row.get("gene") or "",
-                            mutation=row.get("variant") or row.get("mutation") or "",
-                            presenting_hla=row.get("allele") or "",
-                        )
-                    )
+        cands = (
+            load_vaxrank_ranked_candidates(
+                all_five / "ranked.csv",
+                epitopes_tsv=all_five / "epitopes.tsv.gz",
+                limit=25,
+            )
+            if (all_five / "ranked.csv").is_file()
+            else []
+        )
         prof_summary = (
             {"copy_number": audit.get("copy_number_loh"), "hla_apm": audit.get("hla_apm_summary")}
             if ("copy_number_loh" in audit or "hla_apm_summary" in audit)
@@ -3552,13 +3754,14 @@ def execute(config, bindings):
                 raise ValueError("Unknown benchmark role")
             if not count:
                 raise RuntimeError(f"Empty {role} result")
-            size = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
-            if size > ((180 if role in ("normal", "tumor", "rna") else 10) << 30):
-                raise ValueError("Output exceeds the per-stage publication budget")
-            for name in config["required"]:
-                if not (out / name).is_file() or not (out / name).stat().st_size:
-                    raise RuntimeError(f"Missing or empty {name}")
             record.update(elapsed_s=round(time.monotonic() - started, 3), count=count, ended=time.time())
+            pub_check = verify_stage_publication_outputs(
+                out,
+                role=role,
+                required_files=config["required"],
+                metrics_payload=record,
+            )
+            record["publication_bytes"] = pub_check["total_bytes"]
             (out / "metrics.json").write_text(json.dumps(record, indent=2))
             # runplz can publish the full trace remotely without copying it
             # to the driver. Return just this bounded batch's scheduling events.
