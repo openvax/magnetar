@@ -401,11 +401,15 @@ class InlineAlignmentQC:
     mean_read_length: float = 0.0
     read_length_n50: int = 0
     mean_base_qual: float = 0.0
+    mod_metadata_reads: int = 0
+    mod_any_reads: int = 0
+    mod_any_rate: float = 0.0
     mod_5mc_reads: int = 0
     mod_5mc_rate: float = 0.0
     chrx_reads: int = 0
     chry_reads: int = 0
     already_unaligned_reads: int = 0
+    unmapped_reverse_reads: int = 0
     reset_forward_reads: int = 0
     reset_reverse_reads: int = 0
     viral_decoy_hits: dict[str, int] = field(default_factory=dict)
@@ -451,12 +455,16 @@ class InlineAlignmentQC:
             "mean_read_length": round(self.mean_read_length, 2),
             "read_length_n50": self.read_length_n50,
             "mean_base_qual": round(self.mean_base_qual, 3),
+            "mod_metadata_reads": self.mod_metadata_reads,
+            "mod_any_reads": self.mod_any_reads,
+            "mod_any_rate": round(self.mod_any_rate, 6),
             "mod_5mc_reads": self.mod_5mc_reads,
             "mod_5mc_rate": round(self.mod_5mc_rate, 6),
             "chrX_reads": self.chrx_reads,
             "chrY_reads": self.chry_reads,
             "inferred_karyotype": self.inferred_karyotype,
             "already_unaligned_reads": self.already_unaligned_reads,
+            "unmapped_reverse_reads": self.unmapped_reverse_reads,
             "reset_forward_reads": self.reset_forward_reads,
             "reset_reverse_reads": self.reset_reverse_reads,
             "viral_decoy_hits": dict(self.viral_decoy_hits),
@@ -511,11 +519,15 @@ def parse_inline_qc_json(source: str | Path | Mapping[str, Any]) -> InlineAlignm
         mean_read_length=float(doc.get("mean_read_length") or 0.0),
         read_length_n50=int(doc.get("read_length_n50") or 0),
         mean_base_qual=float(doc.get("mean_base_qual") or 0.0),
+        mod_metadata_reads=int(doc.get("mod_metadata_reads") or 0),
+        mod_any_reads=int(doc.get("mod_any_reads") or 0),
+        mod_any_rate=float(doc.get("mod_any_rate") or 0.0),
         mod_5mc_reads=int(doc.get("mod_5mc_reads") or 0),
         mod_5mc_rate=float(doc.get("mod_5mc_rate") or 0.0),
         chrx_reads=int(doc.get("chrX_reads") or 0),
         chry_reads=int(doc.get("chrY_reads") or 0),
         already_unaligned_reads=int(doc.get("already_unaligned_reads") or 0),
+        unmapped_reverse_reads=int(doc.get("unmapped_reverse_reads") or 0),
         reset_forward_reads=int(doc.get("reset_forward_reads") or 0),
         reset_reverse_reads=int(doc.get("reset_reverse_reads") or 0),
         viral_decoy_hits={str(k): int(v) for k, v in (doc.get("viral_decoy_hits") or {}).items()},
@@ -538,10 +550,13 @@ def merge_inline_qc_reports(reports: Iterable[InlineAlignmentQC]) -> InlineAlign
     dups = sum(r.duplicate_reads for r in items)
     total_bases = sum(r.total_bases for r in items)
     gc_bases = sum(r.gc_bases for r in items)
+    mod_meta_reads = sum(r.mod_metadata_reads for r in items)
+    mod_any_reads = sum(r.mod_any_reads for r in items)
     mod_reads = sum(r.mod_5mc_reads for r in items)
     chrx = sum(r.chrx_reads for r in items)
     chry = sum(r.chry_reads for r in items)
     already_unaligned = sum(r.already_unaligned_reads for r in items)
+    unmapped_rev = sum(r.unmapped_reverse_reads for r in items)
     reset_fwd = sum(r.reset_forward_reads for r in items)
     reset_rev = sum(r.reset_reverse_reads for r in items)
     # Weighted mean base quality & weighted median-approx N50 across partitions
@@ -569,11 +584,15 @@ def merge_inline_qc_reports(reports: Iterable[InlineAlignmentQC]) -> InlineAlign
         mean_read_length=(total_bases / primary) if primary > 0 else 0.0,
         read_length_n50=approx_n50,
         mean_base_qual=mean_q,
+        mod_metadata_reads=mod_meta_reads,
+        mod_any_reads=mod_any_reads,
+        mod_any_rate=(mod_any_reads / primary) if primary > 0 else 0.0,
         mod_5mc_reads=mod_reads,
         mod_5mc_rate=(mod_reads / primary) if primary > 0 else 0.0,
         chrx_reads=chrx,
         chry_reads=chry,
         already_unaligned_reads=already_unaligned,
+        unmapped_reverse_reads=unmapped_rev,
         reset_forward_reads=reset_fwd,
         reset_reverse_reads=reset_rev,
         viral_decoy_hits=viral,

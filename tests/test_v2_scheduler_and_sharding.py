@@ -357,8 +357,9 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert plan["producer_threads"] >= 128
     assert plan["container_gib"] == 560
     cmd = worker.pbrun("deepsomatic", 4, host_gib=720, gpu="G4", cpus=192, interval_bed="shard_00.bed")
-    assert cmd[cmd.index("-L") + 1] == "/work/shard_00.bed"
-    assert cmd.count("-L") == 1
+    assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
+    assert "-L" not in cmd
+    assert cmd.count("--interval-file") == 1
     assert evidence.LATEST_PINS["vaxrank"] == "3.140.1"
     assert evidence.LATEST_PINS["isovar"] == "2.19.0"
 

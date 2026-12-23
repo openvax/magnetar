@@ -1694,7 +1694,6 @@ def compile_manifest_to_workflow(
                         *(("--in-normal-bam", "{normal_bam}") if norm else ()),
                         "--num-threads",
                         "{cpus}",
-                        *(("--use-gds",) if rt.use_gds else ()),
                         "--out-variants",
                         "{somatic_vcf}",
                     )
@@ -1857,7 +1856,6 @@ def compile_manifest_to_workflow(
                             "{ref}",
                             "--in-bam",
                             "{normal_bam}",
-                            *(("--use-gds",) if rt.use_gds else ()),
                             "--out-variants",
                             "{germline_vcf}",
                         ),
@@ -2039,7 +2037,7 @@ def compile_manifest_to_workflow(
                     "100000",
                     "--gpusort",
                     *(("--gpuwrite", "--gpuwrite-deflate-algo", "1") if gpu_vram_req >= 24 else ()),
-                    *(("--use-gds",) if rt.use_gds else ()),
+                    *(("--use-gds",) if (rt.use_gds and gpu_vram_req >= 24) else ()),
                     "--out-bam",
                     "{tumor_bam}",
                 )
@@ -2185,7 +2183,6 @@ def compile_manifest_to_workflow(
                             "--in-tumor-bam",
                             "{tumor_bam}",
                             *(("--in-normal-bam", "{normal_bam}") if norm else ()),
-                            *(("--use-gds",) if rt.use_gds else ()),
                             "--out-variants",
                             "{somatic_vcf}",
                         ),

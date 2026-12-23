@@ -330,6 +330,9 @@ def fast_stage_profile(
         )
     if pkey == "germline":
         # DeepVariant 2-partition PacBio caller needs >=384 GiB host RAM and >=2 Tensor Core GPUs.
+        # H100 pinning applies to remote H100-eligible somatic/probe stages; keep home germline eligible on home GPUs (#147).
+        germ_pin = None if pinned_gpu == "H100" else pinned_gpu
+        germ_pref = preferred_gpu if pinned_gpu == "H100" else (None if pinned_gpu else preferred_gpu)
         return ResourceProfile(
             min_cpu=48,
             desired_cpu=192,
@@ -345,8 +348,8 @@ def fast_stage_profile(
             min_gpu_tflops=250.0,
             min_vcpu_per_gpu=12.0,
             max_hourly_usd=20.0,
-            gpu=pinned_gpu,
-            preferred_gpu=None if pinned_gpu else preferred_gpu,
+            gpu=germ_pin,
+            preferred_gpu=germ_pref,
             bottleneck="cpu_bound",
             min_disk_gb=1000,
             timeout_seconds=60 * 60,
@@ -633,8 +636,9 @@ def run_integration_preflight_fixture(
                 if cnt != expected_n:
                     raise ValueError(f"{fmt} {role} primary count mismatch: {cnt} != {expected_n}")
                 sc = json.loads((odir / f"{role}.shard-counts.json").read_text())
-                if sum(sc.values()) != expected_n:
-                    raise ValueError(f"{fmt} {role} shard sum mismatch: {sc} vs {expected_n}")
+                shard_counts = sc["shard_primary_counts"] if isinstance(sc.get("shard_primary_counts"), dict) else sc
+                if sum(shard_counts.values()) != expected_n:
+                    raise ValueError(f"{fmt} {role} shard sum mismatch: {shard_counts} vs {expected_n}")
                 for sid, _ in shards:
                     aln_p = odir / f"{role}_{sid}.{fmt}"
                     idx_p = odir / f"{role}_{sid}.{fmt}.{idx_ext}"
@@ -717,17 +721,68 @@ def verify_sources(path, dest):
     return pinned
 
 
+def stage_external_inputs(role: str, data: dict, *, local: bool, remote: bool) -> dict:
+    """Return the exact external (non-handoff) immutable inputs required by ``role`` (#147)."""
+    inputs = data.copy() if role == "probe" and not remote else {}
+    if remote and role == "probe":
+        inputs["ref"] = data["ref"]
+    if role in ALIGN and role in data:
+        inputs["reads"] = data[role]
+    if role not in ("verify", "probe", "somatic_gather") and "ref" in data:
+        inputs["ref"] = data["ref"]
+    if not local and role in ("rna", "evidence", "rank_unified") and "gtf" in data:
+        inputs["gtf"] = data["gtf"]
+    return inputs
+
+
+def validate_colo829_options(args, *, roles: tuple[str, ...] | list[str] | None = None) -> tuple[tuple[str, int, int], ...] | None:
+    """Validate COLO829 CLI/plan options against wired DAG stages and caller capabilities (#144, #146).
+
+    Returns parsed coding intervals when ``coding_first_shard`` is requested and valid.
+    """
+    if getattr(args, "personal_normal_refine", False) or getattr(args, "pangenome_gfa", None):
+        raise ValueError(
+            "--personal-normal-refine and --pangenome-gfa are not wired into the COLO829 benchmark DAG "
+            "(use `magnetar workflow build` / `compile_manifest_to_workflow()` for personal-normal refinement; #104/#146)"
+        )
+    if getattr(args, "use_gds", False) and not getattr(args, "gpu_align", False):
+        raise ValueError(
+            "--use-gds requires --gpu-align: Parabricks 4.8 documents --use-gds only for pbrun minimap2 "
+            "(with --gpuwrite), not deepvariant or deepsomatic (#144)"
+        )
+    if getattr(args, "coding_first_shard", False):
+        profile = getattr(args, "pipeline_profile", "legacy")
+        shard_roles = [r for r in (roles or ()) if is_somatic_shard(r)]
+        if profile != "fast" or (roles is not None and len(shard_roles) < 2):
+            raise ValueError(
+                "--coding-first-shard is only supported with --pipeline-profile fast and --somatic-shards >= 2 "
+                "(whole-chromosome ultra and unsharded legacy do not partition sub-chromosome coding shards; #146)"
+            )
+        explicit_intervals = getattr(args, "coding_intervals", None)
+        coding_bed = getattr(args, "coding_bed", None)
+        if explicit_intervals:
+            return tuple((str(c), int(s), int(e)) for c, s, e in explicit_intervals)
+        if coding_bed:
+            return sharding.load_coding_intervals_from_bed(coding_bed)
+        raise ValueError(
+            "--coding-first-shard requires --coding-bed PATH (or coding_intervals) providing non-empty coding BED intervals (#146)"
+        )
+    return None
+
+
 def build(root, roles, args, metadata):
     local = args.mode == "fixture"
     profile = getattr(args, "pipeline_profile", "legacy")
     fast = profile in ("fast", "ultra") and not local
     ultra = profile == "ultra" and not local
+    coding_intervals = validate_colo829_options(args, roles=roles)
     shard_roles = [r for r in roles if is_somatic_shard(r)]
     call_phase_roles = [r for r in roles if is_call_phase_shard(r)]
     shard_map = {}
     if shard_roles:
         shards = sharding.somatic_shards(
             len(shard_roles),
+            coding_intervals=coding_intervals,
             coding_first=bool(getattr(args, "coding_first_shard", False)),
         )
         shard_map = dict(zip(shard_roles, shards, strict=True))
@@ -844,12 +899,14 @@ def build(root, roles, args, metadata):
                     inputs.extend(READS[parent] if local else outputs_by_role[parent])
         if fast:
             pinned = None if args.accelerator == "auto" else args.accelerator
-            if pinned == "H100" and (pkey not in ("somatic", "somatic_shard", "call_phase_shard", "probe") or not getattr(args, "h100_subnet", None)):
-                raise ValueError("A remote H100 needs an approved private subnet")
             resources = fast_stage_profile(
                 role, preferred_gpu=preferred_gpu, pinned_gpu=pinned,
                 gpu_align=bool(getattr(args, "gpu_align", False)), pipeline_profile=profile,
             )
+            if resources.gpu == "H100" and (
+                pkey not in ("somatic", "somatic_shard", "call_phase_shard", "probe") or not getattr(args, "h100_subnet", None)
+            ):
+                raise ValueError("A remote H100 needs an approved private subnet")
             sites = gcp_sites_for_stage(role, args)
             resolved, _ = resolve_gcp_candidates(resources, sites)
             if not resolved:
@@ -884,6 +941,12 @@ def build(root, roles, args, metadata):
         if role in shard_map:
             params["shard_id"] = shard_map[role].shard_id
             params["shard_regions_json"] = json.dumps(shard_map[role].regions)
+            params["shard_padded_regions_json"] = json.dumps(shard_map[role].padded_regions)
+            params["shard_padding_bp"] = str(shard_map[role].padding_bp)
+        elif role == "somatic_gather" and shard_map:
+            params["shard_specs_json"] = json.dumps(
+                [shard_map[sr].to_genomic_shard_spec().to_dict() for sr in shard_roles]
+            )
         elif role in call_phase_map:
             params["shard_id"] = call_phase_map[role].shard_id
             params["shard_regions_json"] = json.dumps(call_phase_map[role].regions)
@@ -1268,11 +1331,12 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
                 preferred_gpu=None,
             )
 
+        base_params = {k: v for k, v in stage.params.items() if k != "compute_region"}
         if len(resolved) == 1:
             cand = resolved[0]
             variant = replace(
                 stage,
-                params={**stage.params, "shape": cand.offering.name, **({"compute_region": cand.site.region} if cand.site.region != "us-east1" else {})},
+                params={**base_params, "shape": cand.offering.name, **({"compute_region": cand.site.region} if cand.site.region != "us-east1" else {})},
                 resources=concrete_resources(cand),
             )
             return bind(folder, spec, variant, args, data, links, resolved=cand)
@@ -1282,7 +1346,7 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
         primary_cand = resolved[0]
         for cand in resolved:
             suffix = f"_{cand.site.region}_{cand.offering.name}"
-            params = {**stage.params, "shape": cand.offering.name}
+            params = {**base_params, "shape": cand.offering.name}
             if cand.site.region != "us-east1":
                 params["compute_region"] = cand.site.region
                 has_remote = True
@@ -1318,9 +1382,12 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
             (home, remote), (Route(home, remote, 0.02), Route(remote, home, 0.02)),
             REMOTE_LIMIT + output_limit, 5.32,
         )
+        remote_externals = stage_external_inputs(role, data, local=False, remote=True)
+        extra_externals = {k: v for k, v in remote_externals.items() if k != "ref"}
 
         def inventory(bindings):
-            yield Flow(home, data["ref"]["size"])
+            for item in remote_externals.values():
+                yield Flow(home, item["size"])
             for item in bindings.values():
                 yield Flow(home, item["size"])
             yield Flow(home, output_limit, "write")
@@ -1329,12 +1396,22 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
             if plan["candidates"][0]["region"] == "us-central1":
                 if "regional_transfer" not in plan:
                     raise ValueError("Missing remote data contract")
-                if pkey in ("somatic", "somatic_shard", "call_phase_shard", "rank_unified"):
-                    extra_ext = {"gtf": data["gtf"]} if (pkey == "rank_unified" and "gtf" in data) else None
+                colocated_dna = bool(plan["regional_transfer"].get("colocated_dna"))
+                if (
+                    pkey in ("somatic", "somatic_shard", "call_phase_shard", "rank_unified")
+                    or (
+                        colocated_dna
+                        and (
+                            role in ("normal", "tumor", "germline", "phase", "somatic", "somatic_gather")
+                            or is_somatic_shard(role)
+                            or is_call_phase_shard(role)
+                        )
+                    )
+                ):
                     record_transfer(
                         folder.parent, bindings, data["ref"],
                         stage_name=role, expected_files=set(stage.inputs),
-                        extra_externals=extra_ext,
+                        extra_externals=extra_externals or None,
                     )
                 elif bindings or not data["ref"].get("version"):
                     raise ValueError("Unexpected probe inputs")
@@ -1349,10 +1426,11 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
     choices = []
     request = stages[role]["resources"]
     options = profiles(role, bool(getattr(args, "h100_subnet", None)))
+    base_params = {k: v for k, v in stage.params.items() if k != "compute_region"}
     for gpu in options:
         shape, minutes = allocations(gpu, pipeline_profile=profile)[pkey]
         cpu, ram, model, n, _ = SHAPES[shape]
-        params = {**stage.params, "shape": shape}
+        params = {**base_params, "shape": shape}
         if gpu == "H100":
             params["compute_region"] = "us-central1"
         variant = replace(
@@ -1379,9 +1457,12 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
         (home, remote), (Route(home, remote, 0.02), Route(remote, home, 0.02)),
         REMOTE_LIMIT + output_limit, 5.32,
     )
+    remote_externals = stage_external_inputs(role, data, local=False, remote=True)
+    extra_externals = {k: v for k, v in remote_externals.items() if k != "ref"}
 
     def inventory(bindings):
-        yield Flow(home, data["ref"]["size"])
+        for item in remote_externals.values():
+            yield Flow(home, item["size"])
         for item in bindings.values():
             yield Flow(home, item["size"])
         yield Flow(home, output_limit, "write")
@@ -1391,7 +1472,11 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
             if "regional_transfer" not in plan:
                 raise ValueError("Missing remote data contract")
             if pkey in ("somatic", "somatic_shard"):
-                record_transfer(folder.parent, bindings, data["ref"])
+                record_transfer(
+                    folder.parent, bindings, data["ref"],
+                    stage_name=role, expected_files=set(stage.inputs),
+                    extra_externals=extra_externals or None,
+                )
             elif bindings or not data["ref"].get("version"):
                 raise ValueError("Unexpected probe inputs")
 
@@ -1519,15 +1604,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         outputs = [rules.output("default", include=names), rules.output("reports", exclude=names)]
     else:
         outputs = [storage.output(primary)]
-    inputs = data.copy() if role == "probe" and not remote else {}
-    if remote and role == "probe":
-        inputs["ref"] = data["ref"]
-    if role in ALIGN:
-        inputs["reads"] = data[role]
-    if role not in ("verify", "probe", "somatic_gather"):
-        inputs["ref"] = data["ref"]
-    if not local and role in ("rna", "evidence", "rank_unified"):
-        inputs["gtf"] = data["gtf"]
+    inputs = stage_external_inputs(role, data, local=local, remote=bool(remote))
     config = {
         "role": "call_phase_shard" if is_cp_shard else ("somatic_shard" if is_shard else role),
         "tiny": local,
@@ -1541,18 +1618,22 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
         "use_gds": bool(getattr(args, "use_gds", False)),
         "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
-        "overlap_hiphase": bool(getattr(args, "overlap_hiphase", True)),
+        "overlap_hiphase": getattr(args, "overlap_hiphase", None),
         "recover_translocations": bool(getattr(args, "recover_translocations", False)),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
         "retain_rna_subset": bool(getattr(args, "retain_rna_subset", False)),
         "include_sv_fusion_candidates": bool(getattr(args, "include_sv_fusion_candidates", False)),
-        "personal_normal_refine": bool(getattr(args, "personal_normal_refine", False)),
-        "pangenome_gfa": getattr(args, "pangenome_gfa", None),
         "gpu_align_chunks": int(getattr(args, "gpu_align_chunks", 1) or 1),
     }
     if is_shard or is_cp_shard:
         config["shard_id"] = stage.params["shard_id"]
         config["shard_regions"] = json.loads(stage.params["shard_regions_json"])
+        if "shard_padded_regions_json" in stage.params:
+            config["shard_padded_regions"] = json.loads(stage.params["shard_padded_regions_json"])
+        if "shard_padding_bp" in stage.params:
+            config["shard_padding_bp"] = int(stage.params["shard_padding_bp"])
+    if "shard_specs_json" in stage.params:
+        config["shard_specs"] = json.loads(stage.params["shard_specs_json"])
     if "emit_chr_shards_json" in stage.params:
         config["emit_chr_shards"] = json.loads(stage.params["emit_chr_shards_json"])
     if "shard_chrom_map_json" in stage.params:
@@ -1560,6 +1641,13 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     if role in ("rank", "evidence", "rank_unified"):
         use_latest = getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
         config["pins"] = evidence.LATEST_PINS if use_latest else evidence.PINS
+        baked_pkgs = None
+        if baked is not None and isinstance(getattr(baked, "metadata", None), dict):
+            baked_pkgs = baked.metadata.get("ranking_packages")
+        if baked_pkgs is None and isinstance(getattr(args, "baked_bundle_identity", None), dict):
+            baked_pkgs = args.baked_bundle_identity.get("ranking_packages")
+        if isinstance(baked_pkgs, dict) and baked_pkgs:
+            worker.verify_installed_ranking_pins(config["pins"], installed_versions=baked_pkgs)
     if has_native:
         config["native_prebaked"] = True
     worker_env = {}
@@ -1654,12 +1742,15 @@ def execute(bindings):
                 raise ValueError("Unexpected remote inputs")
             plan["regional_transfer"] = {
                 "source": "us-east1", "destination": remote, "files": [*expected, *sorted(inputs)],
-                "reference_bytes": inputs["ref"]["size"], "max_bytes": REMOTE_LIMIT,
+                "reference_bytes": inputs["ref"]["size"],
+                "external_bytes": sum(item["size"] for item in inputs.values()),
+                "max_bytes": REMOTE_LIMIT,
             }
         elif remote and colocated_remote:
             plan["regional_transfer"] = {
                 "source": "us-east1", "destination": remote, "colocated_dna": True,
                 "files": sorted(stage.inputs) + sorted(inputs),
+                "external_bytes": sum(item["size"] for item in inputs.values()),
                 "max_bytes": REMOTE_LIMIT,
             }
         if (
@@ -1907,7 +1998,11 @@ def main():
     )
     parser.add_argument(
         "--coding-first-shard", action="store_true",
-        help="In fast sharded mode, emit coding-region intervals as priority shard_00_coding while covering 100%% of GRCh38.",
+        help="In fast sharded mode, emit coding-region intervals (from --coding-bed) as priority shard_00_coding while covering 100%% of GRCh38.",
+    )
+    parser.add_argument(
+        "--coding-bed", type=Path, default=None,
+        help="Path to 0-based half-open coding intervals BED file required when --coding-first-shard is enabled.",
     )
     parser.add_argument(
         "--colocate-dna-region", action="store_true",
@@ -1963,7 +2058,7 @@ def main():
     parser.add_argument(
         "--use-gds",
         action="store_true",
-        help="Pass --use-gds to NVIDIA Clara Parabricks 4.8 GPU minimap2, DeepVariant, and DeepSomatic.",
+        help="Pass --use-gds to NVIDIA Clara Parabricks 4.8 pbrun minimap2 (with --gpuwrite); requires --gpu-align.",
     )
     parser.add_argument(
         "--wgs-format",
@@ -1974,8 +2069,11 @@ def main():
     parser.add_argument(
         "--overlap-hiphase",
         action=argparse.BooleanOptionalAction,
-        default=True,
-        help="Auto-overlap CPU HiPhase with GPU DeepSomatic (and tumor shard fetch under DeepVariant) on >=24 vCPU call_phase_shard workers (default: enabled; pass --no-overlap-hiphase to serialize).",
+        default=None,
+        help=(
+            "Override HiPhase || DeepSomatic overlap on >=24 vCPU call_phase_shard workers "
+            "(precedence: explicit --overlap-hiphase/--no-overlap-hiphase > MAGNETAR_OVERLAP_HIPHASE env > auto-on)."
+        ),
     )
     parser.add_argument(
         "--recover-translocations",
@@ -2040,6 +2138,10 @@ def main():
         roles = fast_roles(somatic_shards)
     else:
         roles = (*ALIGN, "germline", "somatic", "phase", "evidence", "rank")
+    try:
+        validate_colo829_options(args, roles=roles)
+    except (ValueError, FileNotFoundError) as exc:
+        parser.error(str(exc))
     meta = named_run_metadata("pacbio-" + args.mode, sample="colo829")
     root = args.directory.resolve() / meta["run_id"]
     folder = root / "code"

@@ -483,6 +483,7 @@ PID_MMI_SPLICE=""
 if [[ -n "${REF_GCS_URI:-}" ]]; then
   emit_prebake_progress 4 "reference_indexes" "GRCh38.d1.vd1 reference + parallel minimap2 indexing" "running" 10 "Fetching GRCh38 reference FASTA and building .fai"
   fetch_gcs "$REF_GCS_URI" "$PREBAKED_DIR/source.fa"
+  REF_SOURCE_SIZE="$(stat -c %s "$PREBAKED_DIR/source.fa" 2>/dev/null || wc -c < "$PREBAKED_DIR/source.fa")"
   samtools faidx "$PREBAKED_DIR/source.fa"
   /usr/bin/python3 - "$PREBAKED_DIR/source.fa" "$PREBAKED_DIR/ref.fa" <<'PY'
 import re, shutil, subprocess, sys
@@ -594,9 +595,135 @@ if [[ -n "${REF_GCS_URI:-}" ]]; then
 fi
 
 # =============================================================================
-# Step 6: Permissions, /etc/profile.d/magnetar-prebaked.sh, and readiness handoff
+# Step 6: Bundle identity manifest, permissions, /etc/profile.d, readiness handoff
 # =============================================================================
-emit_prebake_progress 6 "finalize_handoff" "Permissions, /etc/profile.d & readiness handoff" "running" 25 "Setting shared permissions and writing /etc/profile.d/magnetar-prebaked.sh"
+emit_prebake_progress 6 "finalize_handoff" "Permissions, /etc/profile.d & readiness handoff" "running" 15 "Recording verified bundle-identity.json for references, indexes, GTF, and ranking pins"
+"$VENV_DIR/bin/python" - "$PREBAKED_DIR" "$TOOLS_DIR" "$PARABRICKS_REF" "${REF_GCS_URI:-}" "${REF_GCS_VERSION:-}" "${REF_SOURCE_SIZE:-}" "${GTF_GCS_URI:-}" "${GTF_GCS_VERSION:-}" "${TRANSCRIPTS_GCS_URI:-}" "${PREBAKE_IMAGE_NAME:-}" <<'PY'
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from importlib.metadata import PackageNotFoundError, version as pkg_version
+from pathlib import Path
+
+prebaked = Path(sys.argv[1])
+tools_dir = Path(sys.argv[2])
+pb_ref = sys.argv[3]
+ref_uri, ref_ver, ref_src_size, gtf_uri, gtf_ver, tx_uri, img_name = sys.argv[4:11]
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 << 20), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+def gcs_generation(uri: str, explicit: str) -> str | None:
+    if explicit:
+        return explicit
+    if not uri.startswith("gs://"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["gcloud", "storage", "objects", "describe", uri, "--format=value(generation)"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def tool_version(argv: list[str]) -> str | None:
+    try:
+        out = subprocess.check_output(argv, text=True, stderr=subprocess.STDOUT, timeout=10).strip()
+        return out.splitlines()[0] if out else None
+    except Exception:
+        return None
+
+
+env_bin = tools_dir / "tools" / "bin"
+mm2_ver = tool_version([str(env_bin / "minimap2"), "--version"]) or tool_version(["minimap2", "--version"])
+pbf_ver = tool_version([str(env_bin / "pbfusion"), "--version"]) or tool_version(["pbfusion", "--version"])
+
+identity: dict = {
+    "schema": "magnetar.colo829_prebaked_bundle.v1",
+    "image_name": img_name or None,
+    "parabricks_image": pb_ref,
+    "ranking_packages": {},
+}
+for pkg in (
+    "runplz", "google-crc32c", "parakeet", "vaxrank", "isovar",
+    "topiary", "varcode", "pyensembl", "mhcflurry", "mhctools", "orfdata", "pirlygenes",
+):
+    try:
+        identity["ranking_packages"][pkg] = pkg_version(pkg)
+    except PackageNotFoundError:
+        pass
+
+ref_fa = prebaked / "ref.fa"
+ref_fai = prebaked / "ref.fa.fai"
+if ref_fa.is_file() and ref_fai.is_file():
+    contigs = [ln.split()[0] for ln in ref_fai.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ref_sha = sha256_file(ref_fa)
+    fai_sha = sha256_file(ref_fai)
+    transform = "v7_194_subset" if len(contigs) == 194 else "no_alt_intact"
+    identity["ref"] = {
+        "uri": ref_uri or None,
+        "version": gcs_generation(ref_uri, ref_ver),
+        "source_size": int(ref_src_size) if ref_src_size.isdigit() else ref_fa.stat().st_size,
+        "size": ref_fa.stat().st_size,
+        "sha256": ref_sha,
+        "fai_sha256": fai_sha,
+        "contig_transform": transform,
+        "contig_count": len(contigs),
+    }
+    indexes = {}
+    for preset, fname in (("map-hifi", "ref.map-hifi.mmi"), ("splice:hq", "ref.splice-hq.mmi")):
+        mmi = prebaked / fname
+        if mmi.is_file():
+            indexes[preset] = {
+                "file": fname,
+                "size": mmi.stat().st_size,
+                "ref_sha256": ref_sha,
+                "minimap2_version": mm2_ver,
+            }
+    identity["indexes"] = indexes
+
+gtf_p = prebaked / "genes.gtf"
+if gtf_p.is_file():
+    gtf_sha = sha256_file(gtf_p)
+    identity["gtf"] = {
+        "uri": gtf_uri or None,
+        "version": gcs_generation(gtf_uri, gtf_ver),
+        "size": gtf_p.stat().st_size,
+        "sha256": gtf_sha,
+    }
+    genes_bin = prebaked / "genes.bin"
+    if genes_bin.is_file():
+        identity["pbfusion_cache"] = {
+            "file": "genes.bin",
+            "size": genes_bin.stat().st_size,
+            "gtf_sha256": gtf_sha,
+            "pbfusion_version": pbf_ver,
+        }
+
+tx_p = prebaked / "transcripts.fa"
+if tx_p.is_file():
+    identity["transcriptome"] = {
+        "uri": tx_uri or None,
+        "size": tx_p.stat().st_size,
+        "sha256": sha256_file(tx_p),
+    }
+
+(prebaked / "bundle-identity.json").write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+print(f"Wrote verified bundle identity manifest: {prebaked / 'bundle-identity.json'}")
+PY
+emit_prebake_progress 6 "finalize_handoff" "Permissions, /etc/profile.d & readiness handoff" "running" 35 "Setting shared permissions and writing /etc/profile.d/magnetar-prebaked.sh"
 sudo chmod -R a+rX "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 # Allow runtime workers under any UID to persist Vaxrank reference-proteome caches.
 sudo chmod 1777 "$PREBAKED_DIR/cache/vaxrank"

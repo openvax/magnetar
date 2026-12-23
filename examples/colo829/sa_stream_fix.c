@@ -147,6 +147,8 @@ typedef struct {
     uint64_t secondary_reads;
     uint64_t supplementary_reads;
     uint64_t duplicate_reads;
+    uint64_t mod_metadata_reads;
+    uint64_t mod_any_reads;
     uint64_t mod_5mc_reads;
     uint64_t total_bases;
     uint64_t gc_bases;
@@ -159,6 +161,74 @@ typedef struct {
     size_t n_lengths;
     size_t cap_lengths;
 } QcStats;
+
+/* Parse SAMtags §1.7 MM:Z:/Mm:Z: string to distinguish metadata, any mod call, and 5mC calls. */
+static void classify_mm_string_n(const char *mm, size_t mm_len, int *has_metadata, int *has_any_call, int *has_5mc_call) {
+    if (!mm || mm_len == 0) return;
+    const char *p = mm;
+    const char *end = mm + mm_len;
+    while (p < end) {
+        const char *semi = (const char *)memchr(p, ';', (size_t)(end - p));
+        size_t seg_len = semi ? (size_t)(semi - p) : (size_t)(end - p);
+        if (seg_len > 0) {
+            const char *comma = (const char *)memchr(p, ',', seg_len);
+            size_t hdr_len = comma ? (size_t)(comma - p) : seg_len;
+            if (hdr_len >= 3 && (p[1] == '+' || p[1] == '-')) {
+                char base = p[0];
+                char strand = p[1];
+                const char *codes = p + 2;
+                size_t code_len = hdr_len - 2;
+                if (code_len > 0 && (codes[code_len - 1] == '.' || codes[code_len - 1] == '?')) {
+                    code_len--;
+                }
+                if (code_len > 0) {
+                    *has_metadata = 1;
+                    int has_deltas = 0;
+                    if (comma && (size_t)(comma - p) + 1 < seg_len) {
+                        for (const char *d = comma + 1; d < p + seg_len; d++) {
+                            if (*d >= '0' && *d <= '9') {
+                                has_deltas = 1;
+                                break;
+                            }
+                        }
+                    }
+                    if (has_deltas) {
+                        *has_any_call = 1;
+                        int is_c_context = (
+                            ((base == 'C' || base == 'c') && strand == '+') ||
+                            ((base == 'G' || base == 'g') && strand == '-') ||
+                            (base == 'N' || base == 'n')
+                        );
+                        if (is_c_context) {
+                            int is_chebi_5mc = (code_len == 5 && memcmp(codes, "27551", 5) == 0);
+                            int is_letter_5mc = 0;
+                            int all_digits = 1;
+                            for (size_t i = 0; i < code_len; i++) {
+                                if (codes[i] < '0' || codes[i] > '9') {
+                                    all_digits = 0;
+                                    break;
+                                }
+                            }
+                            if (!all_digits) {
+                                for (size_t i = 0; i < code_len; i++) {
+                                    if (codes[i] == 'm') {
+                                        is_letter_5mc = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (is_chebi_5mc || is_letter_5mc) {
+                                *has_5mc_call = 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!semi) break;
+        p = semi + 1;
+    }
+}
 
 static void qc_free(QcStats *q) {
     free(q->lengths);
@@ -250,6 +320,7 @@ static int write_qc_json(const char *path, QcStats *q, const char *mode_label) {
     double mean_len = q->primary_reads ? (double)q->total_bases / (double)q->primary_reads : 0.0;
     double gc_frac = q->total_bases ? (double)q->gc_bases / (double)q->total_bases : 0.0;
     double mean_q = q->qual_bases ? (double)q->qual_sum / (double)q->qual_bases : 0.0;
+    double mod_any_rate = q->primary_reads ? (double)q->mod_any_reads / (double)q->primary_reads : 0.0;
     double mod_rate = q->primary_reads ? (double)q->mod_5mc_reads / (double)q->primary_reads : 0.0;
     double dup_rate = q->primary_reads ? (double)q->duplicate_reads / (double)q->primary_reads : 0.0;
     double split_rate = q->primary_reads ? (double)q->supplementary_reads / (double)q->primary_reads : 0.0;
@@ -275,6 +346,9 @@ static int write_qc_json(const char *path, QcStats *q, const char *mode_label) {
         "  \"mean_read_length\": %.2f,\n"
         "  \"read_length_n50\": %u,\n"
         "  \"mean_base_qual\": %.3f,\n"
+        "  \"mod_metadata_reads\": %llu,\n"
+        "  \"mod_any_reads\": %llu,\n"
+        "  \"mod_any_rate\": %.6f,\n"
         "  \"mod_5mc_reads\": %llu,\n"
         "  \"mod_5mc_rate\": %.6f,\n"
         "  \"chrX_reads\": %llu,\n"
@@ -296,6 +370,9 @@ static int write_qc_json(const char *path, QcStats *q, const char *mode_label) {
         mean_len,
         (unsigned)n50,
         mean_q,
+        (unsigned long long)q->mod_metadata_reads,
+        (unsigned long long)q->mod_any_reads,
+        mod_any_rate,
         (unsigned long long)q->mod_5mc_reads,
         mod_rate,
         (unsigned long long)q->chrx_reads,
@@ -422,9 +499,20 @@ static void qc_observe_bam(QcStats *q, const HtsRec *r) {
         q->mapped_reads++;
         qc_classify_contig(q, r->rname);
     }
-    if (bam_aux_get(r->b, "MM") != NULL || bam_aux_get(r->b, "Mm") != NULL) {
-        q->mod_5mc_reads++;
+    int has_meta = 0, has_any = 0, has_5mc = 0;
+    const uint8_t *mm = bam_aux_get(r->b, "MM");
+    if (mm && (char)mm[0] == 'Z') {
+        const char *ms = bam_aux2Z(mm);
+        if (ms) classify_mm_string_n(ms, strlen(ms), &has_meta, &has_any, &has_5mc);
     }
+    const uint8_t *mm_old = bam_aux_get(r->b, "Mm");
+    if (mm_old && (char)mm_old[0] == 'Z') {
+        const char *ms = bam_aux2Z(mm_old);
+        if (ms) classify_mm_string_n(ms, strlen(ms), &has_meta, &has_any, &has_5mc);
+    }
+    if (has_meta) q->mod_metadata_reads++;
+    if (has_any) q->mod_any_reads++;
+    if (has_5mc) q->mod_5mc_reads++;
     int32_t l_qseq = r->b->core.l_qseq;
     if (l_qseq > 0) {
         q->total_bases += (uint64_t)l_qseq;
@@ -819,7 +907,9 @@ typedef struct {
     int has_nm;
     long nm;
     char *rg;
-    int has_mod;
+    int has_mod_meta;
+    int has_mod_any;
+    int has_mod_5mc;
     size_t seq_offset;
     size_t seq_len;
     size_t qual_offset;
@@ -885,7 +975,7 @@ static int parse_sam_rec(const char *line, size_t len, SamRec *rec) {
                 free(rec->rg);
                 rec->rg = xstrndup(p + 5, tok_len - 5);
             } else if (strncmp(p, "MM:Z:", 5) == 0 || strncmp(p, "Mm:Z:", 5) == 0) {
-                rec->has_mod = 1;
+                classify_mm_string_n(p + 5, tok_len - 5, &rec->has_mod_meta, &rec->has_mod_any, &rec->has_mod_5mc);
             }
         }
         col++;
@@ -913,7 +1003,9 @@ static void qc_observe_sam(QcStats *q, const SamRec *r) {
         q->mapped_reads++;
         qc_classify_contig(q, r->rname);
     }
-    if (r->has_mod) q->mod_5mc_reads++;
+    if (r->has_mod_meta) q->mod_metadata_reads++;
+    if (r->has_mod_any) q->mod_any_reads++;
+    if (r->has_mod_5mc) q->mod_5mc_reads++;
     if (r->seq_len > 0 && !(r->seq_len == 1 && r->line[r->seq_offset] == '*')) {
         q->total_bases += (uint64_t)r->seq_len;
         qc_push_length(q, (uint32_t)r->seq_len);

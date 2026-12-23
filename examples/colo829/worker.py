@@ -77,16 +77,205 @@ def checked_fetch(item, target):
         raise ValueError("Input length mismatch")
 
 
+PREBAKED_BUNDLE_SCHEMA = "magnetar.colo829_prebaked_bundle.v1"
+PARABRICKS_48_GDS_TOOLS = frozenset({"minimap2", "fq2bam", "rna_fq2bam"})
+
+
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 << 20), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+def load_prebaked_bundle_identity(prebaked_dir: Path | str | None) -> dict | None:
+    """Load verified pre-baked bundle identity metadata, or return None if absent/invalid (#142)."""
+    if not prebaked_dir:
+        return None
+    manifest = Path(prebaked_dir) / "bundle-identity.json"
+    if not manifest.is_file():
+        return None
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("schema") != PREBAKED_BUNDLE_SCHEMA:
+        return None
+    return data
+
+
+def verify_prebaked_reference(prebaked_dir: Path | str | None, ref_item: dict) -> dict | None:
+    """Return verified pre-baked reference metadata iff source URI/version/size and digests match (#142)."""
+    bundle = load_prebaked_bundle_identity(prebaked_dir)
+    if bundle is None or not prebaked_dir:
+        return None
+    ref_meta = bundle.get("ref")
+    if not isinstance(ref_meta, dict):
+        return None
+    base = Path(prebaked_dir)
+    baked_fa = base / "ref.fa"
+    baked_fai = base / "ref.fa.fai"
+    if not (baked_fa.is_file() and baked_fai.is_file()):
+        return None
+    expected_uri = ref_item.get("uri")
+    if expected_uri and ref_meta.get("uri") != expected_uri:
+        return None
+    expected_ver = ref_item.get("version")
+    if expected_ver and str(ref_meta.get("version") or "") != str(expected_ver):
+        return None
+    expected_size = ref_item.get("size")
+    recorded_src_size = ref_meta.get("source_size", ref_meta.get("size"))
+    if expected_size is not None and recorded_src_size != expected_size:
+        return None
+    if ref_meta.get("size") is not None and baked_fa.stat().st_size != ref_meta["size"]:
+        return None
+    if not ref_meta.get("sha256") or _file_sha256(baked_fa) != ref_meta["sha256"]:
+        return None
+    if not ref_meta.get("fai_sha256") or _file_sha256(baked_fai) != ref_meta["fai_sha256"]:
+        return None
+    expected_sha = ref_item.get("sha256")
+    if expected_sha:
+        norm_exp = expected_sha if str(expected_sha).startswith("sha256:") else f"sha256:{expected_sha}"
+        if ref_meta.get("contig_transform") == "no_alt_intact" and ref_meta["sha256"] != norm_exp:
+            return None
+    return ref_meta
+
+
+def verify_prebaked_mmi(
+    prebaked_dir: Path | str | None,
+    preset: str,
+    *,
+    active_ref_sha256: str | None = None,
+) -> Path | None:
+    """Return pre-baked minimap2 ``.mmi`` path iff bound to the active verified reference FASTA (#142)."""
+    bundle = load_prebaked_bundle_identity(prebaked_dir)
+    if bundle is None or not prebaked_dir:
+        return None
+    idx_meta = (bundle.get("indexes") or {}).get(preset)
+    if not isinstance(idx_meta, dict):
+        return None
+    fname = idx_meta.get("file") or f"ref.{preset.replace(':', '-')}.mmi"
+    mmi_path = Path(prebaked_dir) / str(fname)
+    if not mmi_path.is_file():
+        return None
+    if idx_meta.get("size") is not None and mmi_path.stat().st_size != idx_meta["size"]:
+        return None
+    ref_sha = active_ref_sha256
+    if ref_sha is None:
+        ref_id_file = Path(".ref-identity.json")
+        if ref_id_file.is_file():
+            ref_sha = json.loads(ref_id_file.read_text(encoding="utf-8")).get("sha256")
+        elif Path("ref.fa").is_file():
+            ref_sha = _file_sha256(Path("ref.fa"))
+    if not ref_sha or idx_meta.get("ref_sha256") != ref_sha:
+        return None
+    return mmi_path
+
+
+def verify_prebaked_gtf(prebaked_dir: Path | str | None, gtf_item: dict) -> dict | None:
+    """Return verified pre-baked GTF metadata iff URI/version/size and SHA-256 match (#142)."""
+    bundle = load_prebaked_bundle_identity(prebaked_dir)
+    if bundle is None or not prebaked_dir:
+        return None
+    gtf_meta = bundle.get("gtf")
+    if not isinstance(gtf_meta, dict):
+        return None
+    baked_gtf = Path(prebaked_dir) / "genes.gtf"
+    if not baked_gtf.is_file():
+        return None
+    expected_uri = gtf_item.get("uri")
+    if expected_uri and gtf_meta.get("uri") != expected_uri:
+        return None
+    expected_ver = gtf_item.get("version")
+    if expected_ver and str(gtf_meta.get("version") or "") != str(expected_ver):
+        return None
+    expected_size = gtf_item.get("size")
+    if expected_size is not None and (gtf_meta.get("size") != expected_size or baked_gtf.stat().st_size != expected_size):
+        return None
+    actual_sha = _file_sha256(baked_gtf)
+    if not gtf_meta.get("sha256") or actual_sha != gtf_meta["sha256"]:
+        return None
+    expected_sha = gtf_item.get("sha256")
+    if expected_sha:
+        norm_exp = expected_sha if str(expected_sha).startswith("sha256:") else f"sha256:{expected_sha}"
+        if actual_sha != norm_exp:
+            return None
+    return gtf_meta
+
+
+def verify_prebaked_pbfusion_cache(
+    prebaked_dir: Path | str | None,
+    *,
+    active_gtf_sha256: str | None = None,
+) -> Path | None:
+    """Return pre-baked ``genes.bin`` iff bound to the active ``genes.gtf`` SHA-256 (#142)."""
+    bundle = load_prebaked_bundle_identity(prebaked_dir)
+    if bundle is None or not prebaked_dir:
+        return None
+    cache_meta = bundle.get("pbfusion_cache")
+    if not isinstance(cache_meta, dict):
+        return None
+    fname = cache_meta.get("file") or "genes.bin"
+    cache_path = Path(prebaked_dir) / str(fname)
+    if not cache_path.is_file():
+        return None
+    if cache_meta.get("size") is not None and cache_path.stat().st_size != cache_meta["size"]:
+        return None
+    gtf_sha = active_gtf_sha256
+    if gtf_sha is None:
+        gtf_id_file = Path(".gtf-identity.json")
+        if gtf_id_file.is_file():
+            gtf_sha = json.loads(gtf_id_file.read_text(encoding="utf-8")).get("sha256")
+        elif Path("genes.gtf").is_file():
+            gtf_sha = _file_sha256(Path("genes.gtf"))
+    if not gtf_sha or cache_meta.get("gtf_sha256") != gtf_sha:
+        return None
+    return cache_path
+
+
+def verify_installed_ranking_pins(
+    expected_pins: dict[str, str],
+    *,
+    installed_versions: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Compare installed ranking package versions against the selected profile contract (#142)."""
+    from importlib.metadata import PackageNotFoundError
+    from importlib.metadata import version as pkg_version
+
+    observed: dict[str, str] = {}
+    mismatches: list[str] = []
+    for pkg, expected in sorted(expected_pins.items()):
+        if installed_versions is not None:
+            actual = installed_versions.get(pkg)
+        else:
+            try:
+                actual = pkg_version(pkg)
+            except PackageNotFoundError:
+                actual = None
+        if actual != expected:
+            mismatches.append(f"{pkg}: expected {expected!r}, found {actual!r}")
+        else:
+            observed[pkg] = actual
+    if mismatches:
+        raise ValueError("Pre-baked ranking package pin mismatch: " + "; ".join(mismatches))
+    return observed
+
+
 def reference(inputs, tiny):
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
     if not tiny and prebaked:
-        baked_fa = Path(prebaked) / "ref.fa"
-        baked_fai = Path(prebaked) / "ref.fa.fai"
-        if baked_fa.is_file() and baked_fai.is_file():
-            os.symlink(baked_fa, "ref.fa")
-            os.symlink(baked_fai, "ref.fa.fai")
+        verified_ref = verify_prebaked_reference(prebaked, inputs["ref"])
+        if verified_ref is not None:
+            os.symlink(Path(prebaked) / "ref.fa", "ref.fa")
+            os.symlink(Path(prebaked) / "ref.fa.fai", "ref.fa.fai")
+            Path(".ref-identity.json").write_text(
+                json.dumps({"source": "prebaked", **verified_ref}, indent=2),
+                encoding="utf-8",
+            )
             return
     checked_fetch(inputs["ref"], "source.fa")
+    transform = "tiny" if tiny else "no_alt_intact"
     if tiny:
         Path("source.fa").rename("ref.fa")
     else:
@@ -98,8 +287,24 @@ def reference(inputs, tiny):
             # are preserved 100% intact across alignment, calling, phasing, RNA quant, and Vaxrank.
             Path("source.fa").rename("ref.fa")
             Path("source.fa.fai").rename("ref.fa.fai")
+            Path(".ref-identity.json").write_text(
+                json.dumps(
+                    {
+                        "source": "fetched",
+                        "uri": inputs["ref"].get("uri"),
+                        "version": inputs["ref"].get("version"),
+                        "size": Path("ref.fa").stat().st_size,
+                        "sha256": _file_sha256(Path("ref.fa")),
+                        "fai_sha256": _file_sha256(Path("ref.fa.fai")),
+                        "contig_transform": transform,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
             return
         # Legacy ALT-bearing FASTA (e.g. Dec 20 assembly38): keep exact v7 194-contig subset.
+        transform = "v7_194_subset"
         selected = [
             c
             for c in contigs
@@ -111,6 +316,43 @@ def reference(inputs, tiny):
         with open("ref.fa", "wb") as handle:
             run("samtools", "faidx", "source.fa", *selected, stdout=handle)
     run("samtools", "faidx", "ref.fa")
+    Path(".ref-identity.json").write_text(
+        json.dumps(
+            {
+                "source": "fetched",
+                "uri": inputs["ref"].get("uri"),
+                "version": inputs["ref"].get("version"),
+                "size": Path("ref.fa").stat().st_size,
+                "sha256": _file_sha256(Path("ref.fa")),
+                "fai_sha256": _file_sha256(Path("ref.fa.fai")),
+                "contig_transform": transform,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+
+def prepare_gtf_input(gtf_item: dict, *, prebaked: bool = False) -> dict:
+    """Materialize ``genes.gtf``, using pre-baked cache only on verified URI/version/digest match (#142)."""
+    baked_dir = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    if prebaked and baked_dir:
+        verified = verify_prebaked_gtf(baked_dir, gtf_item)
+        if verified is not None:
+            os.symlink(Path(baked_dir) / "genes.gtf", "genes.gtf")
+            meta = {"source": "prebaked", **verified}
+            Path(".gtf-identity.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+            return meta
+    checked_fetch(gtf_item, "genes.gtf")
+    meta = {
+        "source": "fetched",
+        "uri": gtf_item.get("uri"),
+        "version": gtf_item.get("version"),
+        "size": Path("genes.gtf").stat().st_size,
+        "sha256": _file_sha256(Path("genes.gtf")),
+    }
+    Path(".gtf-identity.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return meta
 
 
 def annotation():
@@ -814,9 +1056,9 @@ def align_gpu(
     idx_ext = "bai" if ext == "bam" else "crai"
     preset = "splice:hq" if rna else "map-hifi"
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
-    baked_mmi = Path(prebaked) / f"ref.{preset.replace(':', '-')}.mmi" if (prebaked and not tiny) else None
+    baked_mmi = verify_prebaked_mmi(prebaked, preset) if (prebaked and not tiny) else None
     index_mmi: Path | None = None
-    if baked_mmi and baked_mmi.is_file():
+    if baked_mmi is not None:
         mmi_link = Path(f"ref.{preset.replace(':', '-')}.mmi")
         if not mmi_link.exists():
             os.symlink(baked_mmi, mmi_link)
@@ -964,18 +1206,32 @@ def align_gpu(
     return primary
 
 
+def _put_cancelable(q: queue.Queue, item: bytes, cancel_event: threading.Event | None) -> None:
+    """Enqueue a FASTQ batch without deadlocking if any downstream consumer failed (#149)."""
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Alignment partition consumer failed; aborting FASTQ producer")
+        try:
+            q.put(item, timeout=0.1)
+            return
+        except queue.Full:
+            continue
+
+
 def demux_fastq_stream(
     stdout,
     queues: list[queue.Queue],
     *,
     batch_records: int = 500,
     chunk_bytes: int = 4 << 20,
+    cancel_event: threading.Event | None = None,
 ) -> int:
     """Block-buffered round-robin FASTQ demultiplexer feeding parallel minimap2 workers.
 
     Reads ``chunk_bytes`` blocks instead of per-line ``readline()`` calls (eliminating
     tens of millions of Python loop iterations on 70-260 GiB PacBio FASTQ streams) while
     preserving exact 4-line FASTQ record boundaries and balanced round-robin batching.
+    Aborts immediately if ``cancel_event`` is set by a failing consumer (#149).
     """
     pieces = len(queues)
     count = 0
@@ -986,6 +1242,8 @@ def demux_fastq_stream(
     lines_buf: list[bytes] = []
 
     while True:
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError("Alignment partition consumer failed; aborting FASTQ producer")
         chunk = stdout.read(chunk_bytes)
         if not chunk:
             break
@@ -1012,7 +1270,7 @@ def demux_fastq_stream(
             count += 1
             in_batch += 1
             if in_batch >= batch_records:
-                queues[part_idx].put(bytes(buf))
+                _put_cancelable(queues[part_idx], bytes(buf), cancel_event)
                 buf.clear()
                 in_batch = 0
                 part_idx = (part_idx + 1) % pieces
@@ -1034,12 +1292,12 @@ def demux_fastq_stream(
         count += 1
         in_batch += 1
         if in_batch >= batch_records:
-            queues[part_idx].put(bytes(buf))
+            _put_cancelable(queues[part_idx], bytes(buf), cancel_event)
             buf.clear()
             in_batch = 0
             part_idx = (part_idx + 1) % pieces
     if buf:
-        queues[part_idx].put(bytes(buf))
+        _put_cancelable(queues[part_idx], bytes(buf), cancel_event)
         buf.clear()
     return count
 
@@ -1082,8 +1340,8 @@ def align(
     preset = "splice:hq" if rna else "map-hifi"
     minimap2_bin = os.environ.get("MAGNETAR_MINIMAP2_BIN", "minimap2")
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
-    baked_mmi = Path(prebaked) / f"ref.{preset.replace(':', '-')}.mmi" if (prebaked and not tiny) else None
-    if baked_mmi and baked_mmi.is_file():
+    baked_mmi = verify_prebaked_mmi(prebaked, preset) if (prebaked and not tiny) else None
+    if baked_mmi is not None:
         os.symlink(baked_mmi, "ref.mmi")
     else:
         run(minimap2_bin, "-t", min(48, cpus), "-x", preset, "-d", "ref.mmi", "ref.fa")
@@ -1098,27 +1356,57 @@ def align(
         rna
         and os.environ.get("MAGNETAR_SKIP_COLLATED_BAM", "").strip().lower() in ("1", "true", "yes")
     )
-    children = []
+    children: list[subprocess.Popen] = []
+    stderr_paths: list[Path] = []
+    stderr_files: list = []
     queues = [queue.Queue(maxsize=16) for _ in range(pieces)]
+    cancel_event = threading.Event()
+    error_lock = threading.Lock()
     writer_errors: list[BaseException] = []
 
-    def feed_child(index, child):
+    def _drain_queue(q: queue.Queue) -> None:
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+
+    def feed_child(index: int, child: subprocess.Popen) -> None:
         q = queues[index]
         try:
             assert child.stdin is not None
             while True:
-                chunk = q.get()
+                if cancel_event.is_set():
+                    break
+                if child.poll() is not None:
+                    raise BrokenPipeError(f"Alignment partition {index} exited early with rc={child.returncode}")
+                try:
+                    chunk = q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
                 if chunk is None:
                     break
                 child.stdin.write(chunk)
-            child.stdin.close()
+            with suppress(OSError):
+                child.stdin.close()
         except OSError as exc:
-            writer_errors.append(exc)
+            with error_lock:
+                writer_errors.append(exc)
+            cancel_event.set()
+            _drain_queue(q)
             with suppress(OSError):
                 if child.stdin:
                     child.stdin.close()
+        finally:
+            if cancel_event.is_set():
+                _drain_queue(q)
+                with suppress(OSError):
+                    if child.stdin:
+                        child.stdin.close()
 
     feeders: list[threading.Thread] = []
+    producer_error: BaseException | None = None
+    count = 0
     try:
         for i in range(pieces):
             if sa_fix_bin is not None:
@@ -1180,7 +1468,15 @@ def align(
                     f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
                     f'-ax {preset} -R "$1" ref.mmi - | {sort_cmd}'
                 )
-            child = subprocess.Popen(["bash", "-euo", "pipefail", "-c", command, "align", rg], stdin=subprocess.PIPE)
+            err_path = Path(f"align_part_{i}.stderr.log")
+            err_fh = err_path.open("wb")
+            stderr_paths.append(err_path)
+            stderr_files.append(err_fh)
+            child = subprocess.Popen(
+                ["bash", "-euo", "pipefail", "-c", command, "align", rg],
+                stdin=subprocess.PIPE,
+                stderr=err_fh,
+            )
             children.append(child)
             t = threading.Thread(target=feed_child, args=(i, child), daemon=True)
             t.start()
@@ -1201,32 +1497,106 @@ def align(
                 "-c",
                 f"samtools reset -@ 6 -O bam,level=0 --no-PG {reads} | samtools fastq -@ 6 -T MM,ML,Mm,Ml -",
             ]
+        source_err_path = Path("align_reset.stderr.log")
         with (
+            source_err_path.open("wb") as source_err_fh,
             ThreadPoolExecutor(max_workers=1) as writer,
             subprocess.Popen(
                 reset_argv,
                 stdin=subprocess.PIPE if stream else None,
                 stdout=subprocess.PIPE,
+                stderr=source_err_fh,
                 bufsize=1 << 20,
             ) as source,
         ):
             assert source.stdout is not None
             feeding = writer.submit(pump_reads, stream, source.stdin) if stream else None
-            count = demux_fastq_stream(source.stdout, queues, batch_records=batch_records)
+            try:
+                count = demux_fastq_stream(
+                    source.stdout,
+                    queues,
+                    batch_records=batch_records,
+                    cancel_event=cancel_event,
+                )
+            except BaseException as exc:
+                producer_error = exc
+                cancel_event.set()
+                with suppress(OSError):
+                    source.terminate()
+                with suppress(OSError):
+                    source.stdout.close()
+                with suppress(OSError, subprocess.TimeoutExpired):
+                    source.wait(timeout=10)
+                if source.poll() is None:
+                    with suppress(OSError):
+                        source.kill()
+                    with suppress(OSError):
+                        source.wait(timeout=5)
+                raise
             if feeding:
                 feeding.result()
-            if not count or source.wait():
-                raise RuntimeError("Read reset or conversion failed")
+            source_rc = source.wait()
+            if not count or source_rc:
+                src_err = source_err_path.read_text(encoding="utf-8", errors="replace").strip()
+                raise RuntimeError(
+                    f"Read reset or conversion failed (rc={source_rc}, count={count})"
+                    + (f": {src_err[-1000:]}" if src_err else "")
+                )
+    except BaseException as exc:
+        producer_error = producer_error or exc
+        cancel_event.set()
+        raise
     finally:
-        for q in queues:
-            q.put(None)
+        if cancel_event.is_set() or producer_error is not None:
+            for q in queues:
+                _drain_queue(q)
+            for child in children:
+                if child.poll() is None:
+                    with suppress(OSError):
+                        child.terminate()
+        else:
+            for q in queues:
+                while not cancel_event.is_set():
+                    try:
+                        q.put(None, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+            if cancel_event.is_set():
+                for q in queues:
+                    _drain_queue(q)
+                for child in children:
+                    if child.poll() is None:
+                        with suppress(OSError):
+                            child.terminate()
         for t in feeders:
-            t.join()
-        codes = [child.wait() for child in children]
-    if writer_errors:
-        raise writer_errors[0]
-    if any(codes):
-        raise RuntimeError(f"One or more alignment partitions failed {codes}")
+            t.join(timeout=10.0)
+        codes: list[int] = []
+        for child in children:
+            try:
+                codes.append(child.wait(timeout=15))
+            except subprocess.TimeoutExpired:
+                with suppress(OSError):
+                    child.kill()
+                codes.append(child.wait())
+        for err_fh in stderr_files:
+            with suppress(OSError):
+                err_fh.close()
+        stderr_details = []
+        for idx, err_p in enumerate(stderr_paths):
+            if idx < len(codes) and codes[idx] != 0 and err_p.is_file():
+                msg = err_p.read_text(encoding="utf-8", errors="replace").strip()
+                if msg:
+                    stderr_details.append(f"part{idx}(rc={codes[idx]}): {msg[-600:]}")
+        if producer_error is not None and stderr_details:
+            raise RuntimeError(
+                f"Alignment failed ({producer_error}); partition errors: " + " | ".join(stderr_details)
+            ) from producer_error
+    if writer_errors or any(codes):
+        detail = ("; ".join(stderr_details)) if stderr_details else (str(writer_errors[0]) if writer_errors else "")
+        raise RuntimeError(
+            f"One or more alignment partitions failed {codes}" + (f": {detail}" if detail else "")
+        )
     if emit_chr_shards:
         part_bams = [f"part{i}.bam" for i in range(pieces)]
         missing_idx = [p for p in part_bams if not Path(p + ".bai").is_file()]
@@ -1517,7 +1887,7 @@ def fusions(out, cpus):
     # minimap2 may abbreviate the SA tag to M even for --eqx alignments.
     # Never replace the original RNA alignment seen by the other consumers.
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
-    baked_gff = Path(prebaked) / "genes.bin" if prebaked else None
+    baked_gff = verify_prebaked_pbfusion_cache(prebaked) if prebaked else None
 
     def _build_fusion_bam():
         if Path("fusion.bam").is_file() and Path("fusion.bam.bai").is_file():
@@ -1534,7 +1904,7 @@ def fusions(out, cpus):
         )
 
     def _build_gff_cache():
-        if baked_gff and baked_gff.is_file():
+        if baked_gff is not None:
             os.symlink(baked_gff, "genes.bin")
         else:
             run("pbfusion", "gff-cache", "--gtf", "genes.gtf", "--gtf-out", "genes.bin")
@@ -1601,7 +1971,7 @@ def caller_plan(
 ):
     """Use the same memory and GPU allocation at plan time and on the worker."""
     is_a100 = gpu in ("A100", "A100-40GB", "A100-80GB")
-    dual_h100 = (tool == "deepsomatic" or sharded) and gpu == "H100" and n == 2
+    dual_h100 = gpu == "H100" and n == 2
     g4_shape = gpu in ("G4", "RTX PRO 6000") and n in (1, 2, 4)
     allowed_partitions = (1, 2, 4) if sharded else (2, 4)
     if (not dual_h100 and not g4_shape and n not in (4, 8)) or max_partitions not in allowed_partitions:
@@ -1637,6 +2007,13 @@ def caller_plan(
             partitions = min(max_partitions, n)
             streams = 2
             threads = min(12, max(6, (cpus - 8) // (n * streams)))
+        elif dual_h100:
+            if not cpus or cpus < 52 or host_gib < 468:
+                raise ValueError("Two H100s require at least 52 CPUs and 468 GiB RAM")
+            partitions = min(max_partitions, 2)
+            streams = 2
+            threads = 10
+            limit = min(limit, 384)
         else:
             partitions = min(max_partitions, 4 if limit >= DEEPVARIANT_BUDGET_GIB[4] else 2)
     if cpu_threads_cap is not None and cpu_threads_cap > 0:
@@ -1681,6 +2058,49 @@ def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, in
     return ds_cpus, hiphase_cpus
 
 
+def probe_parabricks_tool_flags(
+    tool: str,
+    *,
+    image_ref: str | None = None,
+    runner=None,
+) -> frozenset[str]:
+    """Probe a Parabricks caller binary (or pinned Docker image) for supported ``--flag`` options (#144)."""
+    argv = (
+        ["sudo", "docker", "run", "--rm", image_ref, "pbrun", tool, "--help"]
+        if image_ref
+        else ["pbrun", tool, "--help"]
+    )
+    if runner is not None:
+        help_text = str(runner(argv))
+    else:
+        proc = subprocess.run(argv, capture_output=True, text=True, check=False, timeout=60)
+        help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode != 0 and "--" not in help_text:
+            raise RuntimeError(f"Failed probing Parabricks tool flags for {tool!r}: rc={proc.returncode}")
+    return frozenset(re.findall(r"--[a-z0-9][a-z0-9-]*", help_text))
+
+
+def validate_parabricks_flags(
+    tool: str,
+    cmd: list[str],
+    *,
+    supported_flags: frozenset[str] | None = None,
+) -> None:
+    """Validate optional Parabricks 4.8 flags against documented contracts and optional binary probe (#144)."""
+    if "--use-gds" in cmd:
+        if tool not in PARABRICKS_48_GDS_TOOLS:
+            raise ValueError(
+                f"Parabricks 4.8 pbrun {tool} does not support --use-gds "
+                f"(documented only for {sorted(PARABRICKS_48_GDS_TOOLS)} with --gpuwrite)"
+            )
+        if tool == "minimap2" and "--gpuwrite" not in cmd:
+            raise ValueError("Parabricks 4.8 pbrun minimap2 --use-gds requires --gpuwrite")
+    if supported_flags is not None:
+        for tok in cmd:
+            if tok.startswith("--") and tok not in supported_flags:
+                raise ValueError(f"Parabricks tool {tool!r} does not support flag {tok!r}")
+
+
 def pbrun(
     tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS, gpu=None, cpus=None,
     interval_bed=None, interval_chroms=None, sharded=False,
@@ -1691,17 +2111,17 @@ def pbrun(
 ):
     if host_gib is None and (gpu is not None or (tool == "deepvariant" and not tiny)):
         raise ValueError("Missing COLO829 DeepVariant or DeepSomatic worker shape")
+    if use_gds is True and tool not in PARABRICKS_48_GDS_TOOLS:
+        raise ValueError(
+            f"Parabricks 4.8 pbrun {tool} does not support --use-gds "
+            f"(documented only for {sorted(PARABRICKS_48_GDS_TOOLS)} with --gpuwrite)"
+        )
     plan = (
         caller_plan(
             tool, n, host_gib, max_partitions, gpu=gpu, cpus=cpus, sharded=sharded, cpu_threads_cap=cpu_threads_cap,
         )
         if host_gib is not None
         else None
-    )
-    enable_gds = (
-        bool(use_gds)
-        if use_gds is not None
-        else os.environ.get("MAGNETAR_USE_GDS", "").strip().lower() in ("1", "true", "yes")
     )
     cmd = [
         "pbrun",
@@ -1717,8 +2137,6 @@ def pbrun(
         "--ref",
         "ref.fa",
     ]
-    if enable_gds:
-        cmd.append("--use-gds")
     if tool == "deepvariant":
         cmd += ["--in-bam", in_normal, "--out-variants", "germline.vcf"]
         if not tiny and not sharded:
@@ -1736,16 +2154,18 @@ def pbrun(
             for chrom in interval_chroms:
                 cmd.extend(["-L", str(chrom)])
         elif interval_bed is not None:
-            # pbrun executes its inner deepsomatic binary from a tmp subdir, so -L must be
-            # an absolute in-container path (/work/...) rather than a relative filename.
+            # Parabricks 4.8 DeepSomatic reserves -L for genomic coordinates and requires
+            # --interval-file for BED inputs; use an absolute /work/... path because pbrun
+            # launches its inner binary from a temp working directory (#144).
             bed_str = str(interval_bed)
             bed_arg = bed_str if bed_str.startswith("/") else f"/work/{Path(bed_str).name}"
-            cmd.extend(["-L", bed_arg])
+            cmd.extend(["--interval-file", bed_arg])
         else:
             for chrom in ["1"] if tiny else [*range(1, 23), "X", "Y"]:
                 cmd.extend(["-L", f"chr{chrom}"])
     else:
         raise ValueError(tool)
+    validate_parabricks_flags(tool, cmd)
     return cmd
 
 
@@ -1945,7 +2365,6 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     tiny = config["tiny"]
     host_gib = config["host_gib"]
     gpu = config["gpu"]
-    use_gds = config.get("use_gds")
     overlap_hiphase = should_overlap_hiphase(config, cpus)
 
     def _link_shard_input(prefix: str, *, decode_threads: int = 16) -> str:
@@ -2028,7 +2447,6 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             sharded=True,
             output_vcf_name=f"germline_{sid}.vcf.gz",
             metrics_prefix="deepvariant",
-            use_gds=use_gds,
             in_normal=normal_in,
         )
         timings["deepvariant_s"] = round(time.monotonic() - t0, 3)
@@ -2098,7 +2516,6 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             sharded=True,
             output_vcf_name=f"somatic_{sid}.vcf.gz",
             metrics_prefix="deepsomatic",
-            use_gds=use_gds,
             in_normal=normal_in,
             in_tumor=tumor_in,
             cpu_threads_cap=ds_cap,
@@ -2329,12 +2746,122 @@ def gather_ultra_small_variant_shards(out: Path, cpus: int) -> dict[str, int]:
     return {"germline": g_cnt, "somatic": s_cnt, "phased": p_cnt}
 
 
-def gather_somatic_shards(shard_vcfs, out, cpus):
-    """Concatenate disjoint sub-chromosome DeepSomatic VCFs in canonical coordinate order."""
+def resolve_alignment_for_tool(
+    prefix: str,
+    *,
+    reference_fasta: str = "ref.fa",
+    decode_threads: int = 16,
+    interval_bed: Path | None = None,
+) -> str:
+    """Resolve ``{prefix}.bam`` or reference-bound decoded ``{prefix}.cram`` to an indexed local BAM (#143)."""
+    bam = Path(f"{prefix}.bam")
+    bai = Path(f"{prefix}.bam.bai")
+    cram = Path(f"{prefix}.cram")
+    if bam.is_file() and interval_bed is None:
+        if not bai.is_file():
+            run("samtools", "index", "-@", max(2, decode_threads), bam)
+        return bam.name
+    if cram.is_file():
+        if not Path(reference_fasta).is_file():
+            raise FileNotFoundError(f"Reference FASTA required to decode {cram}: {reference_fasta}")
+        crai = Path(f"{prefix}.cram.crai")
+        if interval_bed is not None and not crai.is_file():
+            run("samtools", "index", "-@", max(2, decode_threads), cram)
+        cmd = [
+            "samtools",
+            "view",
+            "-@",
+            str(max(2, decode_threads)),
+            "-b",
+            "-1",
+            "--write-index",
+            "-T",
+            reference_fasta,
+        ]
+        if interval_bed is not None:
+            cmd.extend(["-M", "-L", str(interval_bed)])
+        cmd.extend(["-o", f"{bam}##idx##{bai}", str(cram)])
+        run(*cmd)
+        if not bai.is_file():
+            run("samtools", "index", "-@", max(2, decode_threads), bam)
+        run("samtools", "quickcheck", "-v", bam)
+        return bam.name
+    raise FileNotFoundError(f"Missing alignment input for {prefix}: expected {bam} or {cram}")
+
+
+def _write_bgzf_vcf(raw_vcf: Path, dst_vcf_gz: Path, *, threads: int = 4) -> None:
+    """Compress a plain VCF into genuine tabix-indexable BGZF."""
+    if shutil.which("bgzip"):
+        with dst_vcf_gz.open("wb") as fh:
+            run("bgzip", "-@", max(1, threads), "-c", raw_vcf, stdout=fh)
+    elif shutil.which("bcftools"):
+        run("bcftools", "view", "--threads", max(1, threads), "-Oz", "-o", dst_vcf_gz, raw_vcf)
+    else:
+        from magnetar.sharding import BGZF_EOF_BLOCK, _bgzf_compress
+
+        dst_vcf_gz.write_bytes(_bgzf_compress(raw_vcf.read_bytes(), level=1) + BGZF_EOF_BLOCK)
+
+
+def gather_somatic_shards(
+    shard_vcfs,
+    out,
+    cpus,
+    *,
+    shard_specs: list[dict] | None = None,
+    contig_order: list[str] | None = None,
+):
+    """Gather sub-chromosome DeepSomatic shard VCFs with normalized-anchor reconciliation (#145)."""
     if not shard_vcfs:
         raise ValueError("No somatic shard VCFs to gather")
     vcf = out / "somatic.vcf.gz"
     threads = min(max(1, cpus), 8)
+    if shard_specs:
+        from magnetar.sharding import GenomicShardSpec, reconcile_shard_vcf_files
+
+        specs = [
+            s if isinstance(s, GenomicShardSpec) else GenomicShardSpec.from_dict(s)
+            for s in shard_specs
+        ]
+        expected_ids = {s.shard_id for s in specs}
+        vcf_by_id: dict[str, Path] = {}
+        for raw_p in shard_vcfs:
+            p = Path(raw_p)
+            sid = p.name.removesuffix(".vcf.gz").removesuffix(".vcf")
+            if sid not in expected_ids:
+                raise ValueError(f"Unexpected somatic shard VCF {p.name!r} (expected {sorted(expected_ids)})")
+            vcf_by_id[sid] = p
+        missing = sorted(expected_ids - set(vcf_by_id))
+        if missing:
+            raise FileNotFoundError(f"Missing somatic shard VCF(s) for gather: {missing}")
+        reconciled_plain = Path("somatic.reconciled.vcf")
+        rec_res = reconcile_shard_vcf_files(
+            specs,
+            vcf_by_id,
+            reconciled_plain,
+            contig_order=contig_order,
+            pass_only=True,
+            strict_ownership=True,
+            require_all_shards=True,
+        )
+        _write_bgzf_vcf(reconciled_plain, vcf, threads=threads)
+        reconciled_plain.unlink(missing_ok=True)
+        if shutil.which("tabix"):
+            run("tabix", "-p", "vcf", vcf)
+        elif shutil.which("bcftools"):
+            run("bcftools", "index", "-t", vcf)
+        count = rec_res.kept_records
+        (out / "somatic-reconciliation.json").write_text(json.dumps(rec_res.to_dict(), indent=2) + "\n")
+        if count > 0:
+            fingerprint = somatic_fingerprint(vcf, count)
+            (out / "somatic-fingerprint.json").write_text(json.dumps(fingerprint))
+            if shutil.which("bcftools"):
+                run("bcftools", "view", "-r", "chr1", "-H", vcf, stdout=subprocess.DEVNULL)
+        else:
+            (out / "somatic-fingerprint.json").write_text(
+                json.dumps({"count": 0, "records_sha256": rec_res.records_sha256, "alleles_sha256": rec_res.canonical_alleles_sha256})
+            )
+        return count
+
     run("bcftools", "concat", "--threads", threads, "-a", "-Oz", "-o", "merged.vcf.gz", *shard_vcfs)
     run("bcftools", "sort", "-Oz", "-o", "sorted.vcf.gz", "merged.vcf.gz")
     run("bcftools", "view", "--threads", threads, "-f", "PASS", "-Oz", "-o", vcf, "sorted.vcf.gz")
@@ -2377,6 +2904,14 @@ def publish_phase(out, checkpoint):
 
 def phase(out, cpus, checkpoint=None):
     phased = out / "phased.vcf.gz"
+    decode_threads = max(4, min(24, cpus // 4))
+    if Path("normal.cram").is_file() or Path("tumor.cram").is_file():
+        normal_bam, tumor_bam = parallel(
+            lambda: resolve_alignment_for_tool("normal", reference_fasta="ref.fa", decode_threads=decode_threads),
+            lambda: resolve_alignment_for_tool("tumor", reference_fasta="ref.fa", decode_threads=decode_threads),
+        )
+    else:
+        normal_bam, tumor_bam = "normal.bam", "tumor.bam"
     io_threads = 32 if cpus >= 64 else 16
     emit_telemetry("admit", "hiphase", requested={"cpu": cpus})
     run(
@@ -2389,9 +2924,9 @@ def phase(out, cpus, checkpoint=None):
         "--reference",
         "ref.fa",
         "--bam",
-        "normal.bam",
+        normal_bam,
         "--bam",
-        "tumor.bam",
+        tumor_bam,
         "--output-bam",
         "normal.ht.bam",
         "--output-bam",
@@ -3705,7 +4240,16 @@ def execute(config, bindings):
 
             record["fetch_started"] = time.time()
             tasks = {}
-            slice_bams = role == "somatic_shard" and bool(config.get("shard_regions")) and not tiny
+            shard_call_regions = config.get("shard_padded_regions") or config.get("shard_regions")
+            slice_bams = (
+                role == "somatic_shard"
+                and bool(shard_call_regions)
+                and not tiny
+                and "normal.bam" in bindings
+                and "normal.bam.bai" in bindings
+                and "tumor.bam" in bindings
+                and "tumor.bam.bai" in bindings
+            )
             defer_tumor_fetch = (
                 role == "call_phase_shard"
                 and not tiny
@@ -3722,7 +4266,7 @@ def execute(config, bindings):
                         lambda _: fetch_handoff(other_bindings, Path(root), workers=2, metrics=record["handoff_metrics"]),
                         2, 4, scratch=4, transfers=2, priority=3,
                     )
-                regions = [tuple(r) for r in config["shard_regions"]]
+                regions = [tuple(r) for r in shard_call_regions]
                 tasks["slice-bams"] = Task(
                     lambda _: record.setdefault("slice_stats", slice_shard_bams(bindings, regions, Path(root), cpus=cpus)),
                     4, 8, scratch=40, transfers=2, priority=3,
@@ -3750,14 +4294,10 @@ def execute(config, bindings):
                     lambda _: checked_fetch(inputs["reads"], "input.bam"), 2, 4, (inputs["reads"].get("size", 0) >> 30) + 1, 1,
                 )
             if "gtf" in inputs and role != "probe":
-                def _prepare_gtf(_):
-                    baked_dir = os.environ.get("MAGNETAR_PREBAKED_DIR")
-                    baked_gtf = Path(baked_dir) / "genes.gtf" if (baked_dir and prebaked) else None
-                    if baked_gtf and baked_gtf.is_file() and baked_gtf.stat().st_size == inputs["gtf"]["size"]:
-                        os.symlink(baked_gtf, "genes.gtf")
-                    else:
-                        checked_fetch(inputs["gtf"], "genes.gtf")
-                tasks["annotation"] = Task(_prepare_gtf, 1, 2, 2, 1)
+                tasks["annotation"] = Task(
+                    lambda _: prepare_gtf_input(inputs["gtf"], prebaked=prebaked),
+                    1, 2, 2, 1,
+                )
             if n:
                 tasks["gpu-setup"] = Task(
                     lambda _: prepare_gpu(out, n, role not in ("rank", "rank_unified") and IMAGE, config["gpu"]),
@@ -3768,6 +4308,11 @@ def execute(config, bindings):
                     tasks["models"] = Task(lambda _: prepare_rank(out, config), 6, 28, 80, 2, priority=2)
                 elif not tiny:
                     def _verify_prebaked_rank(_):
+                        verified_pins = verify_installed_ranking_pins(config.get("pins") or {})
+                        (out / "ranking-pins-verified.json").write_text(
+                            json.dumps(verified_pins, indent=2, sort_keys=True) + "\n",
+                            encoding="utf-8",
+                        )
                         with (out / "ranking-versions.txt").open("w") as versions:
                             run(sys.executable, "-m", "pip", "freeze", stdout=versions)
                         if config["devices"]:
@@ -3831,25 +4376,44 @@ def execute(config, bindings):
                 interval_bed = None
                 out_vcf_name = None
                 if role == "somatic_shard":
-                    regions = config.get("shard_regions") or []
+                    regions = config.get("shard_padded_regions") or config.get("shard_regions") or []
                     if not regions:
                         raise ValueError("somatic_shard requires non-empty shard_regions")
                     interval_bed = Path("shard.bed")
                     interval_bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
                     out_vcf_name = f"{config['shard_id']}.vcf.gz" if config.get("shard_id") else "somatic.vcf.gz"
+                decode_threads = max(4, min(24, cpus // 4))
+                if role == "germline":
+                    in_normal = resolve_alignment_for_tool("normal", reference_fasta="ref.fa", decode_threads=decode_threads)
+                    in_tumor = "tumor.bam"
+                else:
+                    bed_for_cram = interval_bed if (role == "somatic_shard" and Path("normal.cram").is_file()) else None
+                    in_normal, in_tumor = parallel(
+                        lambda: resolve_alignment_for_tool(
+                            "normal", reference_fasta="ref.fa", decode_threads=decode_threads, interval_bed=bed_for_cram,
+                        ),
+                        lambda: resolve_alignment_for_tool(
+                            "tumor", reference_fasta="ref.fa", decode_threads=decode_threads, interval_bed=bed_for_cram,
+                        ),
+                    )
                 count = call(
                     role, n, out, tiny, config["host_gib"], config["max_partitions"],
                     gpu=config["gpu"], cpus=cpus, interval_bed=interval_bed, output_vcf_name=out_vcf_name,
-                    use_gds=config.get("use_gds"),
-                    in_normal="normal.cram" if Path("normal.cram").is_file() else "normal.bam",
-                    in_tumor="tumor.cram" if Path("tumor.cram").is_file() else "tumor.bam",
+                    in_normal=in_normal,
+                    in_tumor=in_tumor,
                 )
                 record["caller_s"] = json.loads((out / "caller-timing.json").read_text())["elapsed_s"]
                 if role == "somatic":
                     record["fingerprint"] = json.loads((out / "somatic-fingerprint.json").read_text())
             elif role == "somatic_gather":
                 shard_vcfs = sorted(str(p) for p in Path.cwd().glob("*.vcf.gz"))
-                count = gather_somatic_shards(shard_vcfs, out, cpus)
+                count = gather_somatic_shards(
+                    shard_vcfs,
+                    out,
+                    cpus,
+                    shard_specs=config.get("shard_specs"),
+                    contig_order=config.get("contig_order"),
+                )
                 record["fingerprint"] = json.loads((out / "somatic-fingerprint.json").read_text())
             elif role == "evidence":
                 record["transport"] = extract(out, config, bindings)
@@ -3860,7 +4424,7 @@ def execute(config, bindings):
                 count = rank_unified(out, config, bindings)
             else:
                 raise ValueError("Unknown benchmark role")
-            if not count:
+            if not count and role != "somatic_shard":
                 raise RuntimeError(f"Empty {role} result")
             record.update(elapsed_s=round(time.monotonic() - started, 3), count=count, ended=time.time())
             pub_check = verify_stage_publication_outputs(

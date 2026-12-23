@@ -15,6 +15,7 @@ from magnetar.sharding import (
     _BGZF_MAX_BLOCK,
     BGZF_EOF_BLOCK,
     GRCH38_CONTIG_LENGTHS,
+    GenomicShardSpec,
     _bgzf_compress,
     _read_bgzf_block,
     _reg2bins,
@@ -27,6 +28,9 @@ from magnetar.sharding import (
     slice_bam_by_bai,
     subtract_intervals,
 )
+
+# Default boundary padding (5 kb) for sub-chromosome DeepSomatic shards (#145).
+DEFAULT_SOMATIC_PADDING_BP = 5_000
 
 # Measured Dec 20 2xH100 DeepSomatic contig runtime weights (minutes).
 # Repeat/centromere-heavy contigs (chr4=17.5m, chr10=8.2m, chrY=4.7m) are split into
@@ -97,12 +101,53 @@ _STRAGGLER_SUBINTERVALS: dict[str, tuple[tuple[int, int, float], ...]] = {
 
 @dataclass(frozen=True)
 class SomaticShard:
-    """One disjoint sub-chromosome BED partition for parallel DeepSomatic calling."""
+    """One disjoint sub-chromosome BED partition with optional padded calling context."""
 
     shard_id: str
     regions: tuple[tuple[str, int, int], ...]
     estimated_weight: float
     is_coding_priority: bool = False
+    padded_regions: tuple[tuple[str, int, int], ...] = ()
+    padding_bp: int = 0
+    shard_index: int = 0
+
+    def __post_init__(self) -> None:
+        if not self.padded_regions:
+            object.__setattr__(self, "padded_regions", self.regions)
+
+    def to_genomic_shard_spec(self, *, tool_kind: str = "deepsomatic") -> GenomicShardSpec:
+        return GenomicShardSpec(
+            shard_id=self.shard_id,
+            shard_index=self.shard_index,
+            core_regions=self.regions,
+            padded_regions=self.padded_regions,
+            padding_bp=self.padding_bp,
+            estimated_weight=self.estimated_weight,
+            is_coding_priority=self.is_coding_priority,
+            tool_kind=tool_kind,
+        )
+
+
+def load_coding_intervals_from_bed(path: str | Path) -> tuple[tuple[str, int, int], ...]:
+    """Load 0-based half-open coding intervals from a BED file for coding-first sharding."""
+    bed_path = Path(path)
+    if not bed_path.is_file():
+        raise FileNotFoundError(f"Coding intervals BED file not found: {bed_path}")
+    intervals: list[tuple[str, int, int]] = []
+    for raw in bed_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "track", "browser")):
+            continue
+        fields = line.split("\t")
+        if len(fields) < 3:
+            raise ValueError(f"Malformed BED interval in {bed_path}: {line!r}")
+        chrom, start, end = fields[0], int(fields[1]), int(fields[2])
+        if start < 0 or end <= start:
+            raise ValueError(f"Invalid BED interval ({chrom}, {start}, {end}) in {bed_path}")
+        intervals.append((chrom, start, end))
+    if not intervals:
+        raise ValueError(f"Coding intervals BED file is empty: {bed_path}")
+    return tuple(intervals)
 
 
 def somatic_shards(
@@ -111,19 +156,22 @@ def somatic_shards(
     contig_lengths: dict[str, int] | None = None,
     coding_intervals: tuple[tuple[str, int, int], ...] | None = None,
     coding_first: bool = False,
+    padding_bp: int = DEFAULT_SOMATIC_PADDING_BP,
 ) -> tuple[SomaticShard, ...]:
     """Partition primary GRCh38 contigs into runtime-balanced disjoint BED shards.
 
     Uses longest-processing-time-first (LPT) bin packing over sub-chromosome
     intervals (splitting repeat-heavy chr4, chr10, chr1, chr2, chrY). The union
-    of all returned shards covers 100% of every base in ``contig_lengths`` with
-    zero gaps and zero overlaps.
+    of all returned shard core ``regions`` covers 100% of every base in
+    ``contig_lengths`` with zero gaps and zero overlaps, while ``padded_regions``
+    retains ``padding_bp`` overlapping context across intra-chromosomal cuts for
+    caller parity prior to normalized-anchor reconciliation (#145).
     """
     lengths = contig_lengths or GRCH38_CONTIG_LENGTHS
     specs = build_padded_shards(
         lengths,
         num_shards=num_shards,
-        padding_bp=0,
+        padding_bp=padding_bp,
         tool_kind="deepsomatic",
         contig_weights=DEEPSOMATIC_CONTIG_WEIGHTS,
         subintervals=_STRAGGLER_SUBINTERVALS if contig_lengths is None else None,
@@ -136,6 +184,9 @@ def somatic_shards(
             regions=s.core_regions,
             estimated_weight=s.estimated_weight,
             is_coding_priority=s.is_coding_priority,
+            padded_regions=s.padded_regions,
+            padding_bp=s.padding_bp,
+            shard_index=s.shard_index,
         )
         for s in specs
     )
@@ -189,15 +240,19 @@ def whole_chromosome_shards(
                 shard_id=f"shard_{i:02d}",
                 regions=tuple(regs),
                 estimated_weight=round(bw, 3),
+                padded_regions=tuple(regs),
+                padding_bp=0,
+                shard_index=i,
             )
         )
     return tuple(shards)
 
 
-def write_shard_bed(shard: SomaticShard, path: str | Path) -> Path:
-    """Write a shard's 0-based half-open intervals to a BED file for Parabricks ``-L``."""
+def write_shard_bed(shard: SomaticShard, path: str | Path, *, padded: bool = False) -> Path:
+    """Write a shard's 0-based half-open intervals to a BED file for Parabricks ``--interval-file``."""
     target = Path(path)
-    lines = [f"{chrom}\t{start}\t{end}\n" for chrom, start, end in shard.regions]
+    intervals = shard.padded_regions if padded else shard.regions
+    lines = [f"{chrom}\t{start}\t{end}\n" for chrom, start, end in intervals]
     target.write_text("".join(lines), encoding="utf-8")
     return target
 
