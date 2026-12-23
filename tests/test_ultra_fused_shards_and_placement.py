@@ -698,3 +698,35 @@ def test_ultra_cram_and_remote_rank_unified_bind_stage_end_to_end(tmp_path: Path
     assert "rna.bam" in rank_plan["regional_transfer"]["files"]
     assert "gtf" in rank_plan["regional_transfer"]["files"]
 
+
+@pytest.mark.skipif(not (shutil.which("samtools") and shutil.which("minimap2")), reason="requires samtools and minimap2")
+@pytest.mark.parametrize("out_format", ("bam", "cram"))
+def test_ultra_chr_shard_align_bam_and_cram_primary_counts(tmp_path: Path, monkeypatch, out_format: str):
+    """Regression test for #155: ultra chr-sharded align works cleanly for both BAM and CRAM v3.1."""
+    fix_dir = tmp_path / "fixture"
+    fix_dir.mkdir()
+    benchmark.fixture(fix_dir)
+    subprocess.run(["samtools", "faidx", str(fix_dir / "ref.fa")], check=True)
+    work = tmp_path / f"work_{out_format}"
+    out = tmp_path / f"out_{out_format}"
+    work.mkdir()
+    out.mkdir()
+    shutil.copy(fix_dir / "ref.fa", work / "ref.fa")
+    shutil.copy(fix_dir / "ref.fa.fai", work / "ref.fa.fai")
+    shutil.copy(fix_dir / "normal.bam", work / "input.bam")
+    monkeypatch.chdir(work)
+    count = worker.align(
+        "normal",
+        out,
+        4,
+        True,
+        emit_chr_shards=[("shard_00", [("chr1", 0, 20000)])],
+        out_format=out_format,
+    )
+    assert count == 8
+    idx_ext = "crai" if out_format == "cram" else "bai"
+    assert (out / f"normal_shard_00.{out_format}").is_file()
+    assert (out / f"normal_shard_00.{out_format}.{idx_ext}").is_file()
+    shard_counts = json.loads((out / "normal.shard-counts.json").read_text())
+    assert shard_counts == {"shard_00": 8}
+

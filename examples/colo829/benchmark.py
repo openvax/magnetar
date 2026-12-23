@@ -1215,9 +1215,11 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
                 if "regional_transfer" not in plan:
                     raise ValueError("Missing remote data contract")
                 if pkey in ("somatic", "somatic_shard", "call_phase_shard", "rank_unified"):
+                    extra_ext = {"gtf": data["gtf"]} if (pkey == "rank_unified" and "gtf" in data) else None
                     record_transfer(
                         folder.parent, bindings, data["ref"],
                         stage_name=role, expected_files=set(stage.inputs),
+                        extra_externals=extra_ext,
                     )
                 elif bindings or not data["ref"].get("version"):
                     raise ValueError("Unexpected probe inputs")
@@ -1602,7 +1604,7 @@ def read_phase_manifest(marker):
 REMOTE_LIMIT = 256 << 30
 
 
-def remote_bytes(selected, reference, *, expected_files=None):
+def remote_bytes(selected, reference, *, expected_files=None, extra_externals=None):
     """Require the exact verified, immutable file set before crossing regions."""
     expected = set(expected_files) if expected_files is not None else set(READS["normal"] + READS["tumor"])
     if set(selected) != expected:
@@ -1610,7 +1612,7 @@ def remote_bytes(selected, reference, *, expected_files=None):
     for item in selected.values():
         if not item.get("verified") or not re.fullmatch("sha256:[0-9a-f]{64}", item.get("sha256", "")):
             raise ValueError("Unverified remote input")
-    items = [*selected.values(), reference]
+    items = [*selected.values(), reference, *(extra_externals.values() if extra_externals else ())]
     for item in items:
         if (
             not item.get("version") or not item["uri"].startswith("gs://")
@@ -1623,12 +1625,13 @@ def remote_bytes(selected, reference, *, expected_files=None):
     return size
 
 
-def record_transfer(root, selected, reference, *, stage_name="somatic", expected_files=None):
-    size = remote_bytes(selected, reference, expected_files=expected_files)
+def record_transfer(root, selected, reference, *, stage_name="somatic", expected_files=None, extra_externals=None):
+    size = remote_bytes(selected, reference, expected_files=expected_files, extra_externals=extra_externals)
+    extra_names = sorted(extra_externals) if extra_externals else []
     filename = "regional-transfer.json" if stage_name == "somatic" else f"regional-transfer-{stage_name}.json"
     (root / filename).write_text(json.dumps({
         "stage": stage_name, "source": "us-east1", "destination": "us-central1",
-        "input_bytes": size, "max_bytes": REMOTE_LIMIT, "files": [*sorted(selected), "ref"],
+        "input_bytes": size, "max_bytes": REMOTE_LIMIT, "files": [*sorted(selected), "ref", *extra_names],
         "estimated_read_transfer_usd": round(size / (1 << 30) * 0.02, 4),
     }, indent=2))
 
