@@ -783,7 +783,8 @@ def build(root, roles, args, metadata):
                     f"tumor_transloc_{sid}.bam.bai",
                     f"normal_transloc_{sid}.bam",
                     f"normal_transloc_{sid}.bam.bai",
-                    f"global_stats_{sid}.json",
+                    f"tumor_global_stats_{sid}.json",
+                    f"normal_global_stats_{sid}.json",
                 ])
             outputs_by_role[role] = shard_outs
         elif ultra and role in ("normal", "tumor"):
@@ -793,7 +794,7 @@ def build(root, roles, args, metadata):
         elif not local and role in ("normal", "tumor") and wgs_fmt == "cram":
             outputs_by_role[role] = [f"{role}.cram", f"{role}.cram.crai"]
         elif ultra and role == "rank_unified":
-            outputs_by_role[role] = [
+            rank_outs = [
                 *FILES["rank_unified"],
                 "germline.vcf.gz",
                 "germline.vcf.gz.tbi",
@@ -804,6 +805,9 @@ def build(root, roles, args, metadata):
                 "sv.vcf.gz",
                 "sv.vcf.gz.tbi",
             ]
+            if recover_transloc:
+                rank_outs.append("translocation-recovery.json")
+            outputs_by_role[role] = rank_outs
         else:
             outputs_by_role[role] = READS[role] if local and role in ALIGN else FILES[role]
     stages = []

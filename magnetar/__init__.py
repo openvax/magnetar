@@ -60,6 +60,7 @@ from .assemble import (
     normalize_ensembl_id,
     rollup_gencode_quant_to_gene_tsv,
     rollup_oarfish_gencode_to_gene_tsv,
+    rollup_oarfish_quant_to_gene_tsv,
     run_vaxrank,
 )
 from .cloud import (
@@ -795,6 +796,7 @@ from .translocation_recovery import (
     discover_cross_shard_breakend_windows,
     extract_full_pileup_window_sidecar,
     format_sv_benchmark_markdown_table,
+    infer_local_breakend_positions,
     is_cross_shard_interchromosomal_bnd,
     merge_sharded_and_translocation_sv_vcfs,
     merge_translocation_sidecar_bams,
@@ -1416,6 +1418,7 @@ __all__ = [
     "has_brace_pattern",
     "has_glob_wildcard",
     "infer_karyotype_from_sex_counts",
+    "infer_local_breakend_positions",
     "infer_minimap2_preset",
     "infer_minimap2_preset_from_uri",
     "infer_sex_from_depth",
@@ -1535,6 +1538,7 @@ __all__ = [
     "resolve_vcf_tumor_sample_index",
     "rollup_gencode_quant_to_gene_tsv",
     "rollup_oarfish_gencode_to_gene_tsv",
+    "rollup_oarfish_quant_to_gene_tsv",
     "run_doctor",
     "run_holistic_sleuth",
     "run_overlapping_pipeline",

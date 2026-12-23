@@ -123,7 +123,8 @@ def test_discover_and_extract_full_pileup_translocation_sidecar_both_shards(tmp_
     assert c0[0].chrom == "chr1"
     assert c0[0].mate_chrom == "chr2"
     assert c0[0].supporting_reads == 4
-    assert w0 == (("chr1", 14999, 35015),)
+    # Breakend is at right clip (24999 + 50 = 25049), not read start 24999 (#133)
+    assert w0 == (("chr1", 15049, 35065),)
 
     assert len(c1) == 1
     assert c1[0].chrom == "chr2"
@@ -252,9 +253,16 @@ def test_merge_sharded_and_translocation_sv_vcfs_keeps_cross_shard_bnds_and_mate
     with gzip.open(out_vcf, "rt", encoding="utf-8") as fh:
         body = [line.strip() for line in fh if not line.startswith("#")]
     ids = [line.split("\t")[2] for line in body]
-    assert ids == ["same_shard_a", "del_chr1", "sv_bnd_1", "ins_chr2", "sv_bnd_2", "same_shard_b"]
-    bnd_line = next(line for line in body if "\tsv_bnd_1\t" in line)
-    assert "MATEID=sv_bnd_2" in bnd_line and "DV=12" in bnd_line and "DR=18" in bnd_line and "VAF=0.40" in bnd_line and "HP=1" in bnd_line
+    assert ids == [
+        "sh00_same_shard_a",
+        "sh00_del_chr1",
+        "tx_sv_bnd_1",
+        "sh01_ins_chr2",
+        "tx_sv_bnd_2",
+        "sh00_same_shard_b",
+    ]
+    bnd_line = next(line for line in body if "\ttx_sv_bnd_1\t" in line)
+    assert "MATEID=tx_sv_bnd_2" in bnd_line and "DV=12" in bnd_line and "DR=18" in bnd_line and "VAF=0.40" in bnd_line and "HP=1" in bnd_line
 
 
 def test_minisv_tier_plans_and_sv_truth_benchmark(tmp_path: Path):
@@ -355,7 +363,8 @@ def test_colo829_recover_translocations_opt_in_wiring(tmp_path: Path):
     rank_opt = next(s for s in spec_opt.stages if s.stage_id == "rank_unified")
     assert "tumor_transloc_shard_00.bam" in cp0_opt.outputs
     assert "normal_transloc_shard_00.bam" in cp0_opt.outputs
-    assert "global_stats_shard_00.json" in cp0_opt.outputs
+    assert "tumor_global_stats_shard_00.json" in cp0_opt.outputs
+    assert "normal_global_stats_shard_00.json" in cp0_opt.outputs
     assert "tumor_transloc_shard_00.bam" in rank_opt.inputs
     cmap = json.loads(rank_opt.params["shard_chrom_map_json"])
     assert "chr1" in cmap and "chr2" in cmap

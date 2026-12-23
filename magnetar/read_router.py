@@ -34,6 +34,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import re
 import statistics
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -445,7 +446,7 @@ def partition_genome_quadrants(
 
 @dataclass(frozen=True)
 class GlobalAlignmentStats:
-    """Whole-file alignment baseline computed from 100% of reads before any subsetting."""
+    """Whole-file alignment baseline computed from 100% of reads before any subsetting (#156)."""
 
     schema: str
     sample_id: str
@@ -457,6 +458,15 @@ class GlobalAlignmentStats:
     per_contig_depth: dict[str, float]
     contig_lengths: dict[str, int]
     source_sha256: str | None = None
+    primary_reads: int | None = None
+    mapped_primary_reads: int | None = None
+    supplementary_segments: int = 0
+    secondary_segments: int = 0
+    mapped_aligned_bases: int | None = None
+    measured_mean_read_length_bp: float | None = None
+    depth_basis: str = "aligned_bases_primary"
+    contigs_evaluated: tuple[str, ...] = ()
+    scope: str = "whole_sample"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -471,31 +481,41 @@ def compute_file_sha256(path: str | Path) -> str:
     return "sha256:" + h.hexdigest()
 
 
+_ALIGN_CIGAR_REF_RE = re.compile(r"(\d+)([MD=X])")
+
+
 def compute_global_alignment_stats(
     align_path: str | Path,
     *,
     sample_id: str,
-    mean_read_length_bp: float = 15_000.0,
+    mean_read_length_bp: float | None = None,
     reference_fasta: str | Path | None = None,
     include_sha256: bool = False,
+    scope: str = "whole_sample",
+    threads: int = 4,
+    measure_exact_bases: bool = True,
 ) -> GlobalAlignmentStats:
-    """Compute whole-file ``GlobalAlignmentStats`` from 100% of reads via ``samtools idxstats``."""
+    """Compute sample-specific ``GlobalAlignmentStats`` distinguishing primary reads from segments (#156).
+
+    Measures primary read counts, supplementary/secondary segment counts, and actual aligned
+    bases (via ``samtools stats`` / direct CIGAR pass when available) so short/spliced RNA reads
+    and split long reads are never miscounted with a hardcoded 15 kb segment multiplier.
+    """
     p = Path(align_path)
     if not p.is_file():
         raise FileNotFoundError(f"Alignment file not found: {p}")
+
     idx_cmd = ["samtools", "idxstats"]
     if reference_fasta and p.suffix == ".cram":
         idx_cmd.extend(["--input-fmt-option", f"reference={reference_fasta}"])
     idx_cmd.append(str(p))
-    raw = subprocess.check_output(idx_cmd, text=True)
+    raw_idx = subprocess.check_output(idx_cmd, text=True)
 
     contig_lengths: dict[str, int] = {}
-    per_contig_depth: dict[str, float] = {}
-    mapped_total = 0
-    unmapped_total = 0
-    primary_depths: list[float] = []
-
-    for line in raw.splitlines():
+    idx_mapped_segments: dict[str, int] = {}
+    idx_mapped_total = 0
+    idx_unmapped_total = 0
+    for line in raw_idx.splitlines():
         parts = line.split("\t")
         if len(parts) < 4:
             continue
@@ -503,27 +523,109 @@ def compute_global_alignment_stats(
         clen = int(clen_s)
         m_n = int(mapped_s)
         u_n = int(unmapped_s)
-        mapped_total += m_n
-        unmapped_total += u_n
+        idx_mapped_total += m_n
+        idx_unmapped_total += u_n
         if cname != "*" and clen > 0:
             contig_lengths[cname] = clen
-            est_depth = round((m_n * mean_read_length_bp) / clen, 4)
+            idx_mapped_segments[cname] = m_n
+
+    primary_mapped_by_contig: dict[str, int] = {}
+    aligned_bases_by_contig: dict[str, int] = {}
+    primary_total = 0
+    primary_mapped_total = 0
+    primary_unmapped_total = 0
+    supp_total = 0
+    sec_total = 0
+    total_aligned_bases = 0
+    measured_ok = False
+
+    if measure_exact_bases:
+        view_cmd = ["samtools", "view", "-@", str(max(1, threads))]
+        if reference_fasta and p.suffix == ".cram":
+            view_cmd.extend(["-T", str(reference_fasta)])
+        view_cmd.append(str(p))
+        with subprocess.Popen(view_cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                parts = line.split("\t", 7)
+                if len(parts) < 6:
+                    continue
+                flag = int(parts[1])
+                if flag & 0x100:
+                    sec_total += 1
+                    continue
+                if flag & 0x800:
+                    supp_total += 1
+                    continue
+                primary_total += 1
+                if flag & 0x4 or parts[2] == "*":
+                    primary_unmapped_total += 1
+                    continue
+                cname = parts[2]
+                cigar = parts[5]
+                aln_bp = sum(int(n) for n, _op in _ALIGN_CIGAR_REF_RE.findall(cigar)) if cigar and cigar != "*" else 0
+                primary_mapped_total += 1
+                primary_mapped_by_contig[cname] = primary_mapped_by_contig.get(cname, 0) + 1
+                aligned_bases_by_contig[cname] = aligned_bases_by_contig.get(cname, 0) + aln_bp
+                total_aligned_bases += aln_bp
+            if proc.wait() == 0:
+                measured_ok = True
+
+    per_contig_depth: dict[str, float] = {}
+    contigs_evaluated: list[str] = []
+    primary_depths: list[float] = []
+
+    if measured_ok:
+        depth_basis = "aligned_bases_primary"
+        measured_mean = round(total_aligned_bases / primary_mapped_total, 2) if primary_mapped_total > 0 else 0.0
+        for cname, clen in contig_lengths.items():
+            bp_c = aligned_bases_by_contig.get(cname, 0)
+            est_depth = round(bp_c / clen, 6) if clen > 0 else 0.0
+            per_contig_depth[cname] = est_depth
+            if primary_mapped_by_contig.get(cname, 0) > 0:
+                contigs_evaluated.append(cname)
+                primary_depths.append(est_depth)
+        total_out = primary_total
+        mapped_out = primary_mapped_total
+        unmapped_out = primary_unmapped_total
+        aligned_bases_out: int | None = total_aligned_bases
+    else:
+        depth_basis = "idxstats_estimated"
+        eff_len = mean_read_length_bp if mean_read_length_bp is not None else 15_000.0
+        measured_mean = None
+        for cname, clen in contig_lengths.items():
+            m_n = idx_mapped_segments.get(cname, 0)
+            est_depth = round((m_n * eff_len) / clen, 6) if clen > 0 else 0.0
             per_contig_depth[cname] = est_depth
             if m_n > 0:
+                contigs_evaluated.append(cname)
                 primary_depths.append(est_depth)
+        total_out = idx_mapped_total + idx_unmapped_total
+        mapped_out = idx_mapped_total
+        unmapped_out = idx_unmapped_total
+        aligned_bases_out = None
 
-    med_depth = round(statistics.median(primary_depths), 4) if primary_depths else 0.0
+    med_depth = round(statistics.median(primary_depths), 6) if primary_depths else 0.0
     return GlobalAlignmentStats(
         schema=GLOBAL_STATS_SCHEMA,
         sample_id=sample_id,
         source_alignment=str(p),
-        total_reads=mapped_total + unmapped_total,
-        mapped_reads=mapped_total,
-        unmapped_count=unmapped_total,
+        total_reads=total_out,
+        mapped_reads=mapped_out,
+        unmapped_count=unmapped_out,
         median_depth=med_depth,
         per_contig_depth=per_contig_depth,
         contig_lengths=contig_lengths,
         source_sha256=compute_file_sha256(p) if include_sha256 else None,
+        primary_reads=primary_total if measured_ok else None,
+        mapped_primary_reads=primary_mapped_total if measured_ok else None,
+        supplementary_segments=supp_total,
+        secondary_segments=sec_total,
+        mapped_aligned_bases=aligned_bases_out,
+        measured_mean_read_length_bp=measured_mean,
+        depth_basis=depth_basis,
+        contigs_evaluated=tuple(contigs_evaluated),
+        scope=scope,
     )
 
 
@@ -549,6 +651,17 @@ def load_global_stats(path: str | Path) -> GlobalAlignmentStats:
         per_contig_depth={str(k): float(v) for k, v in (doc.get("per_contig_depth") or {}).items()},
         contig_lengths={str(k): int(v) for k, v in (doc.get("contig_lengths") or {}).items()},
         source_sha256=doc.get("source_sha256"),
+        primary_reads=int(doc["primary_reads"]) if doc.get("primary_reads") is not None else None,
+        mapped_primary_reads=int(doc["mapped_primary_reads"]) if doc.get("mapped_primary_reads") is not None else None,
+        supplementary_segments=int(doc.get("supplementary_segments", 0)),
+        secondary_segments=int(doc.get("secondary_segments", 0)),
+        mapped_aligned_bases=int(doc["mapped_aligned_bases"]) if doc.get("mapped_aligned_bases") is not None else None,
+        measured_mean_read_length_bp=(
+            float(doc["measured_mean_read_length_bp"]) if doc.get("measured_mean_read_length_bp") is not None else None
+        ),
+        depth_basis=str(doc.get("depth_basis") or "idxstats_estimated"),
+        contigs_evaluated=tuple(str(c) for c in (doc.get("contigs_evaluated") or ())),
+        scope=str(doc.get("scope") or "whole_sample"),
     )
 
 

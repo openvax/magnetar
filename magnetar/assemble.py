@@ -17,13 +17,14 @@ from __future__ import annotations
 import csv
 import importlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -112,51 +113,129 @@ def rollup_oarfish_gencode_to_gene_tsv(
     *,
     id_col: str = "tname",
     reads_col: str = "num_reads",
+    transcript_to_gene: Mapping[str, tuple[str, str]] | None = None,
 ) -> Path:
-    """Pure-Python ``_PAR_Y``-safe GENCODE roll-up converting oarfish long-read
-    transcript counts (``tname``, ``num_reads``) into linear gene TPM."""
+    """Pure-Python ``_PAR_Y``-safe roll-up converting oarfish transcript counts into linear gene TPM (#157)."""
+    summary = rollup_oarfish_quant_to_gene_tsv(
+        quant_path,
+        out_tsv,
+        transcript_to_gene=transcript_to_gene,
+        id_col=id_col,
+        reads_col=reads_col,
+    )
+    return Path(summary["out_tsv"])
+
+
+def rollup_oarfish_quant_to_gene_tsv(
+    quant_path: str | Path,
+    out_tsv: str | Path,
+    *,
+    transcript_to_gene: Mapping[str, tuple[str, str]] | None = None,
+    id_col: str = "tname",
+    reads_col: str = "num_reads",
+) -> dict[str, Any]:
+    """Reference-aware, ``_PAR_Y``-safe Oarfish transcript-to-gene TPM roll-up with strict validation (#157).
+
+    Validates every positive abundance row (rejecting non-finite, negative, zero-total, or
+    unmapped transcript IDs instead of silently publishing unknown transcripts as genes).
+    Distinguishes valid known genes lacking a symbol (``(gene_id, "")``) from unknown transcripts.
+    """
     qpath = Path(quant_path)
+    if not qpath.is_file():
+        raise FileNotFoundError(f"Oarfish quant file not found: {qpath}")
+
+    tx_lookup: dict[str, tuple[str, str]] = {}
+    if transcript_to_gene:
+        for raw_tx, (raw_gid, raw_sym) in transcript_to_gene.items():
+            gid_norm = normalize_ensembl_id(raw_gid)
+            sym_norm = str(raw_sym or "").strip()
+            tx_key = str(raw_tx).strip()
+            if tx_key:
+                tx_lookup[tx_key] = (gid_norm, sym_norm)
+                tx_norm = normalize_ensembl_id(tx_key)
+                tx_lookup.setdefault(tx_norm, (gid_norm, sym_norm))
+
     gene_reads: dict[tuple[str, str], float] = defaultdict(float)
     total_reads = 0.0
-    unmapped = 0
+    mapped_tx = 0
+    symbolless_genes: set[str] = set()
+    unmapped_ids: list[str] = []
     unmapped_reads = 0.0
+    unmapped_zero_count = 0
+
     with open(qpath, encoding="utf-8") as fh:
-        for row in csv.DictReader(fh, delimiter="\t"):
+        reader = csv.DictReader(fh, delimiter="\t")
+        if not reader.fieldnames or id_col not in reader.fieldnames or reads_col not in reader.fieldnames:
+            raise ValueError(
+                f"Oarfish quant table {qpath.name} missing required columns ({id_col!r}, {reads_col!r}); "
+                f"found {reader.fieldnames}"
+            )
+        for row_num, row in enumerate(reader, start=2):
             raw_id = (row.get(id_col) or "").strip()
             raw_v = row.get(reads_col)
-            if not raw_id or raw_v is None:
+            if not raw_id:
                 continue
+            if raw_v is None or str(raw_v).strip() == "":
+                raise ValueError(f"Missing numeric count at {qpath.name}:{row_num} for {raw_id!r}")
             try:
                 reads = float(raw_v)
-            except ValueError:
-                continue
-            if reads < 0:
-                continue
+            except ValueError as exc:
+                raise ValueError(f"Non-numeric count {raw_v!r} at {qpath.name}:{row_num} for {raw_id!r}") from exc
+            if not math.isfinite(reads) or reads < 0.0:
+                raise ValueError(
+                    f"Invalid non-finite or negative count {reads!r} at {qpath.name}:{row_num} for {raw_id!r}"
+                )
+
             parts = raw_id.split("|")
-            if len(parts) >= 2 and _GENCODE_TX_RE.match(parts[0]) and _GENCODE_GENE_RE.match(parts[1]):
+            tx_tok = parts[0].strip()
+            resolved: tuple[str, str] | None = None
+            if tx_lookup:
+                resolved = tx_lookup.get(tx_tok) or tx_lookup.get(normalize_ensembl_id(tx_tok))
+            if resolved is None and len(parts) >= 2 and _GENCODE_TX_RE.match(parts[0]) and _GENCODE_GENE_RE.match(parts[1]):
                 gid = normalize_ensembl_id(parts[1])
                 sym = parts[5].strip().upper() if len(parts) > 5 and parts[5].strip() not in ("", "-") else ""
-                gene_reads[(gid, sym)] += reads
-                total_reads += reads
+                resolved = (gid, sym)
+
+            if resolved is not None:
+                gid, sym = resolved
+                if reads > 0.0:
+                    gene_reads[(gid, sym)] += reads
+                    total_reads += reads
+                    mapped_tx += 1
+                    if not sym:
+                        symbolless_genes.add(gid)
             else:
-                unmapped += 1
-                unmapped_reads += reads
-    if unmapped > 0:
+                if reads > 0.0:
+                    unmapped_ids.append(tx_tok)
+                    unmapped_reads += reads
+                else:
+                    unmapped_zero_count += 1
+
+    if unmapped_ids:
+        sample_bad = ", ".join(unmapped_ids[:8])
         raise ValueError(
-            f"Could not roll up {unmapped} non-GENCODE transcript(s) ({unmapped_reads:.4g} reads) "
-            f"in {qpath.name} without a reference transcriptome FASTA or pyensembl genome."
+            f"Refusing to publish gene expression: {len(unmapped_ids)} unmapped transcript(s) with "
+            f"{unmapped_reads:.4g} positive reads (e.g. {sample_bad}) in {qpath.name} — check GTF/transcriptome match."
         )
-    if not gene_reads:
-        raise ValueError(f"No mapped transcripts found in {qpath}")
-    scale = (1_000_000.0 / total_reads) if total_reads > 0 else 0.0
+    if total_reads <= 0.0 or not gene_reads:
+        raise ValueError(f"No positive mapped transcript counts found in {qpath.name} (total_reads={total_reads}).")
+
+    scale = 1_000_000.0 / total_reads
     out = Path(out_tsv)
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(out, "w", encoding="utf-8", newline="") as oh:
         writer = csv.writer(oh, delimiter="\t")
         writer.writerow(["gene_id", "gene_symbol", "tpm"])
-        for (gid, sym), r_val in sorted(gene_reads.items()):
+        for (gid, sym), r_val in sorted(gene_reads.items(), key=lambda item: (-item[1], item[0])):
             writer.writerow([gid, sym, f"{r_val * scale:.6f}"])
-    return out
+    return {
+        "out_tsv": str(out),
+        "genes_expressed": len(gene_reads),
+        "mapped_transcripts_positive": mapped_tx,
+        "symbolless_genes_expressed": len(symbolless_genes),
+        "total_mapped_reads": round(total_reads, 4),
+        "unmapped_zero_read_transcripts": unmapped_zero_count,
+    }
 
 
 def _detect_quant_columns(quant_path: Path, default_id: str, default_tpm: str) -> tuple[str, str]:
