@@ -9,8 +9,12 @@ and both ranking passes. The goal and baseline are in the
 
 ## Verify the environment
 
-Use Python 3.12, an editable Magnetar checkout and runplz 5.10.0,
-matching the benchmark workers and CI. The driver uses a static cost guard.
+Use Python 3.12, an editable Magnetar checkout, and `runplz==5.21.2`,
+matching the benchmark workers (`examples/colo829/benchmark.py`,
+`examples/colo829/prebake.sh`) and CI (`.github/workflows/checks.yml`).
+See [tool versions and compatibility](compatibility.md) for the full
+version matrix across install floors, worker pins, and historical runs.
+The driver uses a static cost guard.
 GPU placement can wait up to 120 seconds for confirmed capacity shortages
 across eligible zones. Probes return immediately on exhaustion. Jobs that
 have already started are never resubmitted by this policy. Consumers can
@@ -19,7 +23,26 @@ from runplz, hashing locally if the transfer lacks a verification record.
 The optional shared quota database applies to generated drivers.
 Run from the repository root. Supply a private output directory outside
 the checkout. Build a [small local Docker image](local-smoke-tests.md)
-with samtools, minimap2 and runplz 5.10.0 for the paired test.
+with samtools, minimap2, and `runplz==5.21.2` for the paired test.
+
+## Profile selection (`legacy`, `fast`, `ultra`)
+
+- `python -m examples.colo829.benchmark` defaults to `--pipeline-profile legacy`
+  (whole-genome `normal`/`tumor`/`rna` -> `germline` + `somatic` + `phase` ->
+  split CPU `evidence` -> concurrent dual-GPU `rank_all5` / `rank_loh` using
+  `vaxrank==3.134.0`).
+- `python -m examples.colo829.launch_remote` defaults to `--mode full
+  --pipeline-profile fast --somatic-shards 6` (sharded `DeepSomatic` ->
+  `somatic_gather` -> single-GPU `rank_unified` running one primary
+  `vaxrank==3.140.1` pass + native LOH replay).
+- `--pipeline-profile ultra` fuses balanced whole-chromosome sharded alignment
+  -> N `call_phase_shard_*` workers (DeepVariant + DeepSomatic + HiPhase +
+  Severus + CN bins + optional `±10 kb` translocation sidecars, with early
+  small-variant checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==3.140.1`
+  pass + native LOH replay + Sleuth + audit).
+- Active COLO829 workers run Clara Parabricks `4.8.0-1`
+  (`nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b...3c`);
+  historical Dec 18–20 runs used Parabricks `4.6.0-1`.
 
 ```sh
 python -m examples.colo829.benchmark fixture --directory "$directory" --image magnetar-smoke:local
@@ -273,10 +296,15 @@ chr1 through chrY. Joint HiPhase consumes the normal callset and both
 BAMs. Severus consumes both haplotagged BAMs on the same worker and
 can [overlap ranking](#overlap-ranking-with-severus). RNA processing
 uses name collation, oarfish genome projection and pbfusion, in parallel
-with DNA processing. Coding ±25 and nearby phased germline ±10 kb
-filtering precede concurrent Vaxrank passes on separate GPUs. The
-[Parabricks 4.6 DeepSomatic reference](https://docs.nvidia.com/clara/parabricks/4.6.0/documentation/tooldocs/man_deepsomatic.html)
-documents interval selection. Full run inputs are downloaded fresh.
+with DNA processing. Coding ±25 and nearby phased germline ±10 kb filtering precede ranking:
+`legacy` runs split CPU evidence extraction followed by concurrent dual-GPU
+`rank_all5` and `rank_loh` passes (`vaxrank==3.134.0`), whereas `fast` and
+`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==3.140.1`)
+using a single primary `all-five` pass plus native `unc-loh` replay. Active
+workers use Parabricks `4.8.0-1` (`worker.py:IMAGE`; historical Dec 18–20
+runs used Parabricks `4.6.0-1`). See the
+[Parabricks DeepSomatic documentation](https://docs.nvidia.com/clara/parabricks/latest/documentation/tooldocs/man_deepsomatic.html)
+for interval selection. Full run inputs are downloaded fresh.
 Each worker records its versions and GPU workers sample usage.
 
 The driver retains receipts and metrics. The benchmark audit checks
@@ -307,7 +335,7 @@ model and 24 intervals, with ten CPU threads per GPU and one stream per
 GPU. The eight-H100 worker profile uses two streams and eight CPU threads
 per stream on a 208-CPU, 1,872 GiB host. It is tested offline only. The
 regional recipe has no eight-H100 placement or price. See the
-[Parabricks performance options](https://docs.nvidia.com/clara/parabricks/4.6.0/documentation/tooldocs/man_deepsomatic.html).
+[Parabricks DeepSomatic performance options](https://docs.nvidia.com/clara/parabricks/latest/documentation/tooldocs/man_deepsomatic.html).
 
 Bootstrap overlaps verified transfers and GPU setup. Both callers use the
 same image digest as the December 19 run. Compare `caller-timing.json`

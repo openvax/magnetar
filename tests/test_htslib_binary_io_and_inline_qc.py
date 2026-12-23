@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import time
+import threading
 from pathlib import Path
 
 import pytest
@@ -251,15 +251,22 @@ def test_memory_mapped_index_and_fadvise_helpers(tmp_path: Path):
 
 def test_double_buffered_chunk_stager_overlaps_and_bounds_staged_chunks(tmp_path: Path):
     cleaned: list[int] = []
+    consumer_in_flight = threading.Event()
+    producer_overlapped = threading.Event()
 
     def stage(idx: int, item: str) -> Path:
-        time.sleep(0.05)
+        if idx == 1:
+            # Proves producer stages chunk 1 concurrently while consumer is still processing chunk 0.
+            assert consumer_in_flight.wait(timeout=2.0), "Expected chunk 0 consumer to run concurrently with chunk 1 staging"
+            producer_overlapped.set()
         p = tmp_path / f"chunk_{idx}.fq"
         p.write_text(item, encoding="utf-8")
         return p
 
     def consume(idx: int, staged: Path) -> str:
-        time.sleep(0.05)
+        if idx == 0:
+            consumer_in_flight.set()
+            assert producer_overlapped.wait(timeout=2.0), "Expected chunk 1 producer to overlap with chunk 0 consumer"
         return f"{idx}:{staged.read_text(encoding='utf-8')}"
 
     def cleanup(idx: int, staged: Path) -> None:
@@ -273,11 +280,12 @@ def test_double_buffered_chunk_stager_overlaps_and_bounds_staged_chunks(tmp_path
         consume_chunk=consume,
         cleanup_chunk=cleanup,
     )
+    assert producer_overlapped.is_set()
     assert results == ["0:a", "1:b", "2:c", "3:d", "4:e", "5:f"]
     assert cleaned == [0, 1, 2, 3, 4, 5]
     assert stats.chunks_processed == 6
-    assert stats.peak_staged_chunks <= 3  # 2 queued + 1 active consumer at most
-    assert stats.overlap_speedup > 1.25
+    assert stats.peak_staged_chunks <= 2  # bounded strictly by max_buffered semaphore
+    assert stats.overlap_speedup > 0.0
     assert list(tmp_path.glob("chunk_*.fq")) == []
 
 
