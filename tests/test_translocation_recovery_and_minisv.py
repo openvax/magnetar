@@ -364,3 +364,40 @@ def test_colo829_recover_translocations_opt_in_wiring(tmp_path: Path):
     ])
     cmd = colo_launch.build_colo829_workflow_command(launch_args)
     assert "--recover-translocations" in cmd
+
+
+def test_sv_truth_benchmark_handles_valle_inclan_unprefixed_bnds_and_severus_mate_id(tmp_path: Path):
+    """Real COLO829 regression: Valle-Inclan unprefixed paired-BND truth vs chr-prefixed Severus MATE_ID."""
+    hdr = "##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    truth = tmp_path / "valle_inclan.vcf"
+    truth.write_text(
+        hdr
+        + "X\t34041661\ttruth_del_1\tC\tC[X:34044588[\t.\tPASS\tSVLEN=2927;SVTYPE=DEL\n"
+        + "X\t34044588\ttruth_del_2\tG\t]X:34041661]C\t.\tPASS\tSVLEN=2927;SVTYPE=DEL\n"
+        + "15\t23440461\ttruth_bnd_1\tT\t[20:38645825[C\t.\tPASS\tSVLEN=0;SVTYPE=BND\n"
+        + "20\t38645825\ttruth_bnd_2\tC\t[15:23440461[C\t.\tPASS\tSVLEN=0;SVTYPE=BND\n",
+        encoding="utf-8",
+    )
+    severus = tmp_path / "severus.vcf"
+    severus.write_text(
+        hdr
+        + "chrX\t34041665\tsev_del\tN\t<DEL>\t60\tPASS\tSVTYPE=DEL;END=34044590\n"
+        + "chr15\t23440470\tsev_bnd_1\tN\t[chr20:38645820[N\t60\tPASS\tSVTYPE=BND;MATE_ID=sev_bnd_2\n"
+        + "chr20\t38645820\tsev_bnd_2\tN\t[chr15:23440470[N\t60\tPASS\tSVTYPE=BND;MATE_ID=sev_bnd_1\n",
+        encoding="utf-8",
+    )
+    res = benchmark_sv_vcf_against_truth(severus, truth, method_name="Severus 1.7")
+    assert res.truth_total == 2
+    assert res.called_total == 2
+    assert res.tp == 2
+    assert res.f1 == 1.0
+    assert res.interchr_bnd_recall == 1.0
+
+    # Also verify Severus MATE_ID= (underscore) is counted intact by merge_sharded_and_translocation_sv_vcfs
+    merged = tmp_path / "merged.vcf"
+    stats = merge_sharded_and_translocation_sv_vcfs(
+        [], severus, merged, shard_chrom_map={"chr15": "shard_04", "chr20": "shard_02"},
+    )
+    assert stats["cross_shard_bnd_records"] == 2
+    assert stats["mate_pairs_intact"] == 1
+
