@@ -445,8 +445,22 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
         fusions_bed=fus_file,
         cn_measured=True,
     )
-    assert comp_contract["scope"] == "comprehensive_small_variant_sv_fusion"
+    assert comp_contract["scope"] == "small_variants_and_sv"
     assert any(s["kind"] == "somatic_sv" and s["ranked"] for s in comp_contract["candidate_sources"])
+    assert any(s["kind"] == "rna_fusions" and not s["ranked"] for s in comp_contract["unranked_evidence_artifacts"])
+    full_contract = worker.build_colo829_ranking_contract(
+        coding_vcf="coding.vcf.gz",
+        germline_context_vcf="germline-context.vcf",
+        rna_bam="rna.bam",
+        expression_tsv="expression.tsv",
+        include_sv_fusion_candidates=True,
+        sv_vcf=sv_file,
+        sanitized_sv_vcf=sv_file,
+        fusions_bed=fus_file,
+        fusions_ranked=True,
+        cn_measured=True,
+    )
+    assert full_contract["scope"] == "comprehensive_small_variant_sv_fusion"
 
     # #174: Publication output verifier catches missing LOH dossier AND near-limit overflow once metrics.json is counted
     pub_dir = tmp_path / "pub"

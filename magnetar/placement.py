@@ -903,44 +903,55 @@ class PrewarmController:
 def open_prewarm_scopes(
     functions: dict[str, object],
     *,
-    lifetime_seconds: int = 3600,
+    lifetime_seconds: int | None = None,
     idle_seconds: int = 300,
     max_concurrency: int = 1,
 ) -> tuple[ExitStack, dict[str, str]]:
     """Open live ``runplz`` ``App.reuse_workers(...)`` scopes for eligible target stages (#159).
 
     Returns ``(stack, status_by_stage)``. Callers must close ``stack`` (e.g. via ``with stack:``)
-    so unused warmed workers are always expired cleanly when the run ends. Any stage whose backend
-    or config does not support worker reuse is recorded explicitly as ``"unsupported: <reason>"``.
+    so unused warmed workers are always expired cleanly when the run ends. Derives each app's
+    lifetime from at least its bound ``worker_lifetime_seconds`` so long-running stages are never
+    silently truncated by a smaller global prewarm lifetime. Any stage whose backend or config
+    does not support worker reuse is recorded explicitly as ``"unsupported: <reason>"``.
     """
     stack = ExitStack()
     status_by_stage: dict[str, str] = {}
     entered_apps: set[int] = set()
     for stage_id, fn_or_pool in functions.items():
-        target = (
-            fn_or_pool.remaining[0][0]
-            if isinstance(fn_or_pool, PlacementPool) and fn_or_pool.remaining
-            else fn_or_pool
-        )
-        app = getattr(target, "app", None)
-        reuse_fn = getattr(app, "reuse_workers", None) if app is not None else None
-        if app is None or not callable(reuse_fn):
-            status_by_stage[stage_id] = "unsupported: target function has no runplz App.reuse_workers"
-            continue
-        if id(app) in entered_apps:
-            status_by_stage[stage_id] = "active"
-            continue
-        try:
-            ctx = reuse_fn(
-                lifetime_seconds=int(lifetime_seconds),
-                idle_seconds=int(idle_seconds),
-                max_concurrency=int(max_concurrency),
-            )
-            stack.enter_context(ctx)
-            entered_apps.add(id(app))
-            status_by_stage[stage_id] = "active"
-        except (ValueError, RuntimeError, TypeError) as exc:
-            status_by_stage[stage_id] = f"unsupported: {exc}"
+        if isinstance(fn_or_pool, PlacementPool) and fn_or_pool.remaining:
+            targets = [item[0] for item in fn_or_pool.remaining]
+        else:
+            targets = [fn_or_pool]
+        stage_status: str | None = None
+        for target in targets:
+            app = getattr(target, "app", None)
+            reuse_fn = getattr(app, "reuse_workers", None) if app is not None else None
+            if app is None or not callable(reuse_fn):
+                if stage_status is None:
+                    stage_status = "unsupported: target function has no runplz App.reuse_workers"
+                continue
+            if id(app) in entered_apps:
+                stage_status = "active"
+                continue
+            bound_kw = getattr(app, "_backend_kwargs", None)
+            bound_lt = bound_kw.get("worker_lifetime_seconds") if isinstance(bound_kw, dict) else None
+            base_lt = int(lifetime_seconds) if lifetime_seconds is not None else 3600
+            eff_lt = max(base_lt, int(bound_lt)) if isinstance(bound_lt, (int, float)) and bound_lt > 0 else base_lt
+            eff_idle = min(int(idle_seconds), eff_lt)
+            try:
+                ctx = reuse_fn(
+                    lifetime_seconds=eff_lt,
+                    idle_seconds=eff_idle,
+                    max_concurrency=int(max_concurrency),
+                )
+                stack.enter_context(ctx)
+                entered_apps.add(id(app))
+                stage_status = "active"
+            except (ValueError, RuntimeError, TypeError) as exc:
+                if stage_status is None:
+                    stage_status = f"unsupported: {exc}"
+        status_by_stage[stage_id] = stage_status or "unsupported: no callable targets"
     return stack, status_by_stage
 
 

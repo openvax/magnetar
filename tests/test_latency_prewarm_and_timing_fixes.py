@@ -73,6 +73,24 @@ def test_shard_small_variant_checkpoint_publish_verify_and_retry_invalidation(
     assert set(delivery.early_shards[stage_name]) == set(worker.shard_small_variant_files(sid))
     assert (run_root / f"{stage_name}-early.json").is_file()
 
+    # Partial shard checkpoint when rank_unified also requires sv/cn outputs MUST record early_shards
+    # without returning True (preventing premature dispatch_ready release into a KeyError in inputs()!).
+    plans_full = {
+        stage_name: {
+            "prefix": str(tmp_path / "final_stage"),
+            "checkpoint": checkpoint,
+            "files": {
+                "rank_unified": {
+                    "None": [*worker.shard_small_variant_files(sid), f"sv_{sid}.vcf.gz", f"cn_bins_{sid}.json"],
+                }
+            },
+        }
+    }
+    delivery_partial = benchmark.Delivery(run_root, plans_full, stages, local=True)
+    assert delivery_partial.try_early_handoff(stage_name, "rank_unified") is False
+    assert stage_name in delivery_partial.early_shards
+    assert not delivery_partial.early_shard_injected
+
     # Retry invalidation: a stale attempt_id marker MUST NOT satisfy a new attempt!
     plans_retry = {
         stage_name: {
@@ -647,3 +665,97 @@ def test_translocation_severus_window_filters_phased_vcf_and_omits_output_loh(
     assert "transloc_phased.vcf.gz" in severus_cmds[0]
     meta = json.loads((out_dir / "translocation-recovery.json").read_text(encoding="utf-8"))
     assert meta["phasing_windows"] == 2
+
+
+def test_open_prewarm_scopes_preserves_bound_lifetime_dispatch_records_reuse_and_launch_remote_flags(tmp_path: Path):
+    """v0.2.26: Prewarm scopes preserve >3600s bound worker lifetimes, dispatch records reuse, launch_remote forwards flags."""
+    from concurrent.futures import Future
+
+    from magnetar.dispatch import dispatch_ready
+
+    seen_limits: dict[str, dict] = {}
+
+    class _Pool:
+        def warm(self, fn):
+            return "warmed"
+
+    class _App:
+        def __init__(self, label: str, bound_lt: int):
+            self.label = label
+            self._backend_kwargs = {"worker_lifetime_seconds": bound_lt}
+            self.worker_pool = None
+
+        def reuse_workers(self, **limits):
+            app = self
+            seen_limits[app.label] = dict(limits)
+
+            class _Scope:
+                def __enter__(self):
+                    app.worker_pool = _Pool()
+                    return app.worker_pool
+
+                def __exit__(self, *exc):
+                    app.worker_pool = None
+
+            return _Scope()
+
+    app_rna = _App("rna", 4500)
+    app_rank = _App("rank", 5400)
+
+    class _Fn:
+        def __init__(self, name: str, app):
+            self.name = name
+            self.app = app
+
+        def spawn(self, *args):
+            f: Future = Future()
+            f.set_result({"count": 1})
+            return f
+
+    fns = {
+        "rna": _Fn("rna", app_rna),
+        "rank_unified": _Fn("rank_unified", app_rank),
+    }
+    stages = {
+        "rna": {"depends_on": [], "outputs": {}},
+        "rank_unified": {"depends_on": ["rna"], "outputs": {}},
+    }
+
+    stack, statuses = open_prewarm_scopes(fns, idle_seconds=300)
+    with stack:
+        assert statuses == {"rna": "active", "rank_unified": "active"}
+        assert seen_limits["rna"]["lifetime_seconds"] == 4500
+        assert seen_limits["rank"]["lifetime_seconds"] == 5400
+
+        ctrl = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+        assert ctrl is not None
+        ctrl.on_publication("rna")
+        dispatch_ready(
+            stages,
+            fns,
+            cleanup=lambda _k: None,
+            max_workers=2,
+            on_spawn=lambda k, _s=None: ctrl.record_reuse(k),
+        )
+        summary = ctrl.summary()
+        assert summary["attempted_count"] == 1
+        assert summary["reused_count"] == 1
+
+    # launch_remote forwards --coding-bed, --include-sv-fusion-candidates, and --retain-rna-subset cleanly
+    from examples.colo829 import launch_remote as lr
+    bed = tmp_path / "coding.bed"
+    bed.write_text("chr7\t140753300\t140753400\n", encoding="utf-8")
+    args = lr.build_parser().parse_args([
+        "--project", "demo-gcp-project",
+        "--subnet", "demo-subnet",
+        "--storage", "gs://demo-bucket/prefix",
+        "--coding-first-shard",
+        "--coding-bed", str(bed),
+        "--include-sv-fusion-candidates",
+        "--retain-rna-subset",
+    ])
+    spec, uploads = lr.build_controller_spec(args)
+    assert any(dst.endswith("/inputs/coding.bed") for _, dst in uploads)
+    assert "--coding-bed" in spec.workflow_command
+    assert "--include-sv-fusion-candidates" in spec.workflow_command
+    assert "--retain-rna-subset" in spec.workflow_command

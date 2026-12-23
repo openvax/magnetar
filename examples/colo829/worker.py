@@ -3749,6 +3749,7 @@ def build_colo829_ranking_contract(
     sv_vcf: str | Path | None = None,
     sanitized_sv_vcf: str | Path | None = None,
     fusions_bed: str | Path | None = None,
+    fusions_ranked: bool = False,
     cn_measured: bool = False,
 ) -> dict:
     """Emit the explicit versioned ranking candidate & evidence contract for COLO829 (#129)."""
@@ -3770,23 +3771,32 @@ def build_colo829_ranking_contract(
             "reason": "coding_small_variants_baseline_scope" if not include_sv_fusion_candidates else "sv_sanitization_unavailable",
         })
     if fusions_bed and Path(fusions_bed).is_file():
-        if include_sv_fusion_candidates:
+        if include_sv_fusion_candidates and fusions_ranked:
             candidate_sources.append({
                 "kind": "rna_fusions",
                 "path": str(fusions_bed),
-                "ranked": False,
-                "reason": "pbfusion_bed_recorded_in_evidence_contract",
+                "ranked": True,
             })
         else:
             unranked.append({
                 "kind": "rna_fusions",
                 "path": str(fusions_bed),
                 "ranked": False,
-                "reason": "coding_small_variants_baseline_scope",
+                "reason": (
+                    "pbfusion_breakpoint_bed_lacks_translated_sequences"
+                    if include_sv_fusion_candidates
+                    else "coding_small_variants_baseline_scope"
+                ),
             })
+    if sv_included and fusions_ranked:
+        scope = "comprehensive_small_variant_sv_fusion"
+    elif sv_included:
+        scope = "small_variants_and_sv"
+    else:
+        scope = "coding_small_variants_baseline"
     return {
         "schema": "magnetar.colo829_ranking_contract.v1",
-        "scope": "comprehensive_small_variant_sv_fusion" if sv_included else "coding_small_variants_baseline",
+        "scope": scope,
         "candidate_sources": candidate_sources,
         "unranked_evidence_artifacts": unranked,
         "hla_evidence_source": {

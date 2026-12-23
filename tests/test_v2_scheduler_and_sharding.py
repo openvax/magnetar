@@ -360,8 +360,8 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "3.140.1"
-    assert evidence.LATEST_PINS["isovar"] == "2.19.0"
+    assert evidence.LATEST_PINS["vaxrank"] == "3.147.0"
+    assert evidence.LATEST_PINS["isovar"] == "2.28.1"
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
@@ -670,7 +670,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
 
     data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
     benchmark.prepare_code(root / "code")
-    assert "runplz==5.21.2" in (root / "code/pyproject.toml").read_text()
+    assert "runplz==5.24.3" in (root / "code/pyproject.toml").read_text()
     for s in spec.stages:
         benchmark.bind_stage(root / "code", spec, s, args, data, links, stages)
     shard_plan = json.loads((root / "somatic_shard_00.plan.json").read_text())

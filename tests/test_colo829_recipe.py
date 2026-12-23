@@ -70,7 +70,7 @@ def test_realization_without_submission(tmp_path):
         assert "rna.bam.bai" in plans["rna"]["files"]["rank"]["None"]
         data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*b.ALIGN, "ref", "gtf")}
         b.prepare_code(root / "code")
-        assert "runplz==5.21.2" in (root / "code/pyproject.toml").read_text()
+        assert "runplz==5.24.3" in (root / "code/pyproject.toml").read_text()
         for s in spec.stages:
             b.bind(root / "code", spec, s, args, data, plans)
             outputs = runpy.run_path(str(root / "code" / f"job_{s.stage_id}.py"))["outputs"]

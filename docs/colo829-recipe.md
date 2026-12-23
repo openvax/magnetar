@@ -9,7 +9,7 @@ and both ranking passes. The goal and baseline are in the
 
 ## Verify the environment
 
-Use Python 3.12, an editable Magnetar checkout, and `runplz==5.21.2`,
+Use Python 3.12, an editable Magnetar checkout, and `runplz==5.24.3`,
 matching the benchmark workers (`examples/colo829/benchmark.py`,
 `examples/colo829/prebake.sh`) and CI (`.github/workflows/checks.yml`).
 See [tool versions and compatibility](compatibility.md) for the full
@@ -23,7 +23,7 @@ from runplz, hashing locally if the transfer lacks a verification record.
 The optional shared quota database applies to generated drivers.
 Run from the repository root. Supply a private output directory outside
 the checkout. Build a [small local Docker image](local-smoke-tests.md)
-with samtools, minimap2, and `runplz==5.21.2` for the paired test.
+with samtools, minimap2, and `runplz==5.24.3` for the paired test.
 
 ## Profile selection (`legacy`, `fast`, `ultra`)
 
@@ -34,11 +34,11 @@ with samtools, minimap2, and `runplz==5.21.2` for the paired test.
 - `python -m examples.colo829.launch_remote` defaults to `--mode full
   --pipeline-profile fast --somatic-shards 6` (sharded `DeepSomatic` ->
   `somatic_gather` -> single-GPU `rank_unified` running one primary
-  `vaxrank==3.140.1` pass + native LOH replay).
+  `vaxrank==3.147.0` pass + native LOH replay).
 - `--pipeline-profile ultra` fuses balanced whole-chromosome sharded alignment
   -> N `call_phase_shard_*` workers (DeepVariant + DeepSomatic + HiPhase +
   Severus + CN bins + optional `±10 kb` translocation sidecars, with early
-  small-variant checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==3.140.1`
+  small-variant checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==3.147.0`
   pass + native LOH replay + Sleuth + audit).
 - Active COLO829 workers run Clara Parabricks `4.8.0-1`
   (`nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b...3c`);
@@ -299,7 +299,7 @@ uses name collation, oarfish genome projection and pbfusion, in parallel
 with DNA processing. Coding ±25 and nearby phased germline ±10 kb filtering precede ranking:
 `legacy` runs split CPU evidence extraction followed by concurrent dual-GPU
 `rank_all5` and `rank_loh` passes (`vaxrank==3.134.0`), whereas `fast` and
-`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==3.140.1`)
+`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==3.147.0`)
 using a single primary `all-five` pass plus native `unc-loh` replay. Active
 workers use Parabricks `4.8.0-1` (`worker.py:IMAGE`; historical Dec 18–20
 runs used Parabricks `4.6.0-1`). See the

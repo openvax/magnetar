@@ -255,6 +255,7 @@ def dispatch_ready(
     quota=None,
     *,
     on_publication=None,
+    on_spawn=None,
     quota_wait_seconds=300,
 ):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
@@ -420,6 +421,8 @@ def dispatch_ready(
                                 k, "placement" if data.pop("eligible", True) else "excluded", event, machine=machine, **data,
                             )
                         handle = functions[key].spawn(*args)
+                        if on_spawn is not None:
+                            on_spawn(key, shard)
                     except Exception as exc:
                         if quota is not None and token is not None:
                             quota.release(token)
@@ -549,6 +552,7 @@ def observe_run(
     quota_wait=300,
     *,
     on_publication=None,
+    on_spawn=None,
 ):
     """Keep a driver-local, append-only history without arguments or worker logs."""
     import inspect
@@ -621,12 +625,13 @@ def observe_run(
             stream.write("\n")
         emit(None, None, "started", None)
         extra_kw = {}
-        if on_publication is not None:
+        if on_publication is not None or on_spawn is not None:
             sig = inspect.signature(dispatch)
-            if "on_publication" in sig.parameters or any(
-                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-            ):
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            if on_publication is not None and ("on_publication" in sig.parameters or has_var_kw):
                 extra_kw["on_publication"] = on_publication
+            if on_spawn is not None and ("on_spawn" in sig.parameters or has_var_kw):
+                extra_kw["on_spawn"] = on_spawn
         try:
             if quota_db is not None:
                 guard = GcpQuota(functions, stages, quota_db, quota_wait)
