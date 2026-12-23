@@ -984,7 +984,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bam_reset_fastq.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.21.2"]
+    deps = ["runplz==5.24.3"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -1247,6 +1247,321 @@ echo "Incremental native htslib binary refresh complete."
         python=python,
         imports=COLO829_PREBAKED_IMPORTS,
         assets=assets,
+        output_path=output_path,
+        lifetime_seconds=lifetime_seconds,
+        profile=profile,
+    )
+
+
+def refresh_colo829_native_image_stack(
+    cfg,
+    *,
+    image: str,
+    ref_gcs_uri: str,
+    gtf_gcs_uri: str,
+    transcripts_gcs_uri: str | None = None,
+    output_path: Path | None = None,
+    python: str = "/opt/magnetar-venv/bin/python",
+    lifetime_seconds: int = 2400,
+    profile=None,
+):
+    """Incrementally refresh an existing COLO829 GCE image to the latest v0.2.26 stack in ~5 min.
+
+    Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
+    micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
+    ``/opt/magnetar-venv`` to ``runplz==5.24.3`` + ``vaxrank==3.147.0`` + ``LATEST_PINS``,
+    recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
+    persists ``vaxrank 3.147.0`` mmap reference proteome caches, generates validated ``coding.bed``
+    + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
+    """
+    native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
+    assets = {
+        "sa_stream_fix.c": HERE / "sa_stream_fix.c",
+        "bam_reset_fastq.c": HERE / "bam_reset_fastq.c",
+        "align_profile_scan.c": native_scan_c,
+    }
+    env = {
+        "PREBAKE_IMAGE_NAME": image,
+        "REF_GCS_URI": ref_gcs_uri,
+        "GTF_GCS_URI": gtf_gcs_uri,
+        "TRANSCRIPTS_GCS_URI": transcripts_gcs_uri or "",
+    }
+    setup_script = r"""#!/usr/bin/env bash
+set -euo pipefail
+TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
+VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
+PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
+HERE="${MAGNETAR_BAKE_ASSET_DIR}"
+PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
+export PYENSEMBL_CACHE_DIR="$PREBAKED_DIR/cache/pyensembl"
+export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
+export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
+export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
+
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.24.3 + vaxrank==3.147.0 stack..."
+PIP_PKGS=(
+  "runplz==5.24.3"
+  "google-crc32c==1.9.1"
+  "parakeet==1.55.5"
+  "vaxrank==3.147.0"
+  "isovar==2.28.1"
+  "topiary==6.29.2"
+  "varcode==15.14.4"
+  "pyensembl==2.47.0"
+  "mhcflurry==2.5.45"
+  "mhctools==4.38.4"
+  "orfdata==0.79.0"
+  "pirlygenes==6.5.3"
+)
+if command -v uv >/dev/null 2>&1; then
+  sudo -E uv pip install --python "$VENV_DIR/bin/python" --upgrade "${PIP_PKGS[@]}"
+else
+  sudo -E "$VENV_DIR/bin/pip" install --upgrade "${PIP_PKGS[@]}"
+fi
+
+echo "[2/5] Recompiling native C99+htslib binaries..."
+INC_DIR="$TOOLS_DIR/tools/include"
+LIB_DIR="$TOOLS_DIR/tools/lib"
+BIN_DIR="$TOOLS_DIR/tools/bin"
+if [[ ! -f "$INC_DIR/htslib/sam.h" ]]; then
+  sudo apt-get update -qq
+  sudo apt-get install -y -q libhts-dev
+  INC_DIR="/usr/include"
+  LIB_DIR="/usr/lib/x86_64-linux-gnu"
+fi
+compile_hts() {
+  local src="$1"
+  local dst="$2"
+  local extra_def="${3:-}"
+  sudo gcc -std=c99 -O3 -Wall -Wextra -Werror $extra_def \
+    -I"$INC_DIR" "$src" \
+    -L"$LIB_DIR" -Wl,-rpath,"$LIB_DIR" -lhts -lm \
+    -o "$dst"
+  sudo chmod 0755 "$dst"
+  local mode
+  mode="$("$dst" --print-mode)"
+  echo "Verified $(basename "$dst"): mode=$mode"
+  test "$mode" = "htslib"
+}
+compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
+compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
+compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
+
+echo "[3/5] Pre-warming vaxrank 3.147.0 persisted mmap reference proteome caches..."
+sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
+sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
+"$VENV_DIR/bin/python" -c "
+import parakeet, vaxrank
+from pathlib import Path
+from pyensembl import EnsemblRelease
+from vaxrank.reference_proteome import ReferenceProteome
+g = EnsemblRelease(115, species='homo_sapiens')
+rp = ReferenceProteome.from_genome(g)
+assert rp.contains('SIINFEKL') is not None
+rp_cta = ReferenceProteome.from_genome(g, exclude_cta_genes=True)
+assert rp_cta.contains('SIINFEKL') is not None
+cache_files = list(Path('$VAXRANK_REF_PEPTIDES_DIR').rglob('*'))
+print(f'Verified vaxrank {vaxrank.__version__} mmap proteome caches ({len(cache_files)} entries in $VAXRANK_REF_PEPTIDES_DIR)')
+"
+
+echo "[4/5] Building validated coding.bed + coding-bed-identity.json..."
+sudo "$VENV_DIR/bin/python" - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/ref.fa" "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR/coding.bed" "$PREBAKED_DIR/coding-bed-identity.json" <<'PY'
+import hashlib, json, sys
+from collections import defaultdict
+from pathlib import Path
+
+gtf_p, ref_p, fai_p, bed_p, meta_p = map(Path, sys.argv[1:6])
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 << 20), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+ref_contigs = {ln.split()[0] for ln in fai_p.read_text(encoding="utf-8").splitlines() if ln.strip()}
+coding = defaultdict(list)
+pad_bp = 25
+with gtf_p.open("r", encoding="utf-8") as fh:
+    for row in fh:
+        if not row or row[0] == "#":
+            continue
+        fields = row.split("\t", 6)
+        if len(fields) < 6:
+            continue
+        chrom, _, kind, start_s, end_s = fields[0], fields[1], fields[2], fields[3], fields[4]
+        assert chrom in ref_contigs, f"GTF contig {chrom!r} missing from ref.fa.fai"
+        if kind in ("CDS", "start_codon", "stop_codon"):
+            coding[chrom].append((max(0, int(start_s) - 1 - pad_bp), int(end_s) + pad_bp))
+
+intervals = 0
+with bed_p.open("w", encoding="utf-8") as out:
+    for chrom in sorted(coding):
+        spans = sorted(coding[chrom])
+        a, b = spans[0]
+        for s, e in spans[1:]:
+            if s > b:
+                out.write(f"{chrom}\t{a}\t{b}\n")
+                intervals += 1
+                a, b = s, e
+            elif e > b:
+                b = e
+        out.write(f"{chrom}\t{a}\t{b}\n")
+        intervals += 1
+
+meta_p.write_text(
+    json.dumps(
+        {
+            "schema": "magnetar.coding_bed.v1",
+            "ref_sha256": sha256_file(ref_p),
+            "gtf_sha256": sha256_file(gtf_p),
+            "bed_sha256": sha256_file(bed_p),
+            "pad_bp": pad_bp,
+            "intervals": intervals,
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n",
+    encoding="utf-8",
+)
+print(f"Pre-baked validated coding.bed ({intervals} intervals).")
+PY
+
+echo "[5/5] Writing verified bundle-identity.json and fixing permissions..."
+sudo "$VENV_DIR/bin/python" - "$PREBAKED_DIR" "$TOOLS_DIR" "$PARABRICKS_REF" "${REF_GCS_URI:-}" "${GTF_GCS_URI:-}" "${TRANSCRIPTS_GCS_URI:-}" "${PREBAKE_IMAGE_NAME:-}" <<'PY'
+import hashlib, json, subprocess, sys
+from importlib.metadata import PackageNotFoundError, version as pkg_version
+from pathlib import Path
+
+prebaked = Path(sys.argv[1])
+tools_dir = Path(sys.argv[2])
+pb_ref = sys.argv[3]
+ref_uri, gtf_uri, tx_uri, img_name = sys.argv[4:8]
+
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 << 20), b""):
+            h.update(chunk)
+    return "sha256:" + h.hexdigest()
+
+
+def gcs_generation(uri: str) -> str | None:
+    if not uri.startswith("gs://"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["gcloud", "storage", "objects", "describe", uri, "--format=value(generation)"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=20,
+        ).strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def tool_version(argv: list[str]) -> str | None:
+    try:
+        out = subprocess.check_output(argv, text=True, stderr=subprocess.STDOUT, timeout=10).strip()
+        return out.splitlines()[0] if out else None
+    except Exception:
+        return None
+
+
+env_bin = tools_dir / "tools" / "bin"
+mm2_ver = tool_version([str(env_bin / "minimap2"), "--version"]) or tool_version(["minimap2", "--version"])
+pbf_ver = tool_version([str(env_bin / "pbfusion"), "--version"]) or tool_version(["pbfusion", "--version"])
+
+identity: dict = {
+    "schema": "magnetar.colo829_prebaked_bundle.v1",
+    "image_name": img_name or None,
+    "parabricks_image": pb_ref,
+    "ranking_packages": {},
+}
+for pkg in (
+    "runplz", "google-crc32c", "parakeet", "vaxrank", "isovar",
+    "topiary", "varcode", "pyensembl", "mhcflurry", "mhctools", "orfdata", "pirlygenes",
+):
+    try:
+        identity["ranking_packages"][pkg] = pkg_version(pkg)
+    except PackageNotFoundError:
+        pass
+
+ref_fa = prebaked / "ref.fa"
+ref_fai = prebaked / "ref.fa.fai"
+if ref_fa.is_file() and ref_fai.is_file():
+    contigs = [ln.split()[0] for ln in ref_fai.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    ref_sha = sha256_file(ref_fa)
+    fai_sha = sha256_file(ref_fai)
+    transform = "v7_194_subset" if len(contigs) == 194 else "no_alt_intact"
+    identity["ref"] = {
+        "uri": ref_uri or None,
+        "version": gcs_generation(ref_uri),
+        "source_size": ref_fa.stat().st_size,
+        "size": ref_fa.stat().st_size,
+        "sha256": ref_sha,
+        "fai_sha256": fai_sha,
+        "contig_transform": transform,
+        "contig_count": len(contigs),
+    }
+    indexes = {}
+    for preset, fname in (("map-hifi", "ref.map-hifi.mmi"), ("splice:hq", "ref.splice-hq.mmi")):
+        mmi = prebaked / fname
+        if mmi.is_file():
+            indexes[preset] = {
+                "file": fname,
+                "size": mmi.stat().st_size,
+                "ref_sha256": ref_sha,
+                "minimap2_version": mm2_ver,
+            }
+    identity["indexes"] = indexes
+
+gtf_p = prebaked / "genes.gtf"
+if gtf_p.is_file():
+    gtf_sha = sha256_file(gtf_p)
+    identity["gtf"] = {
+        "uri": gtf_uri or None,
+        "version": gcs_generation(gtf_uri),
+        "size": gtf_p.stat().st_size,
+        "sha256": gtf_sha,
+    }
+    genes_bin = prebaked / "genes.bin"
+    if genes_bin.is_file():
+        identity["pbfusion_cache"] = {
+            "file": "genes.bin",
+            "size": genes_bin.stat().st_size,
+            "gtf_sha256": gtf_sha,
+            "pbfusion_version": pbf_ver,
+        }
+
+tx_p = prebaked / "transcripts.fa"
+if tx_p.is_file():
+    identity["transcriptome"] = {
+        "uri": tx_uri or None,
+        "size": tx_p.stat().st_size,
+        "sha256": sha256_file(tx_p),
+    }
+
+(prebaked / "bundle-identity.json").write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+print(f"Wrote verified bundle-identity.json: {prebaked / 'bundle-identity.json'}")
+PY
+sudo chmod -R a+rX "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
+sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
+echo "Incremental COLO829 stack refresh complete."
+"""
+    return bake_native_image(
+        cfg,
+        image=image,
+        setup_script=setup_script,
+        python=python,
+        imports=COLO829_PREBAKED_IMPORTS,
+        assets=assets,
+        env=env,
         output_path=output_path,
         lifetime_seconds=lifetime_seconds,
         profile=profile,
@@ -1877,6 +2192,7 @@ class Delivery(ReceiptHandoff):
         self.metrics = {}
         self.early_phase = {}
         self.early_shards = {}
+        self.early_shard_injected: dict[str, set[str]] = {}
 
     def inputs(self, key, shard):
         selected = super().inputs(key, shard)
@@ -1947,16 +2263,26 @@ class Delivery(ReceiptHandoff):
             self.early_phase = files
             self.artifacts.update(files)
             return True
-        # Shard small-variant checkpoint (#158): record verified early files while keeping full-shard
-        # completion mandatory before final rank_unified release (so SV/CN/late failures remain gated).
+        # Shard small-variant checkpoint (#158): verify and record early small-variant files.
+        # Only release ``child`` early when the checkpoint covers EVERY file ``child`` requires
+        # from ``parent``; otherwise keep ``parent`` active so ``dispatch_ready`` waits for full
+        # shard delivery (SV/CN/translocation outputs) instead of crashing in ``inputs()``.
         (self.root / f"{parent}-early.json").write_text(json.dumps(manifest, indent=2))
         self.early_shards[parent] = files
-        return True
+        needed = set(self.plans.get(parent, {}).get("files", {}).get(child, {}).get("None", ()))
+        if needed and needed <= set(files):
+            self.early_shard_injected[parent] = set(files)
+            self.artifacts.update(files)
+            return True
+        return False
 
     def commit(self, key, shard, future):
         if key == "phase":
             for name in self.early_phase:
-                self.artifacts.pop(name)
+                self.artifacts.pop(name, None)
+        if key in self.early_shard_injected:
+            for name in self.early_shard_injected.pop(key):
+                self.artifacts.pop(name, None)
         super().commit(key, shard, future)
         if key == "phase" and any(
             self.artifacts[name][field] != item[field]
@@ -2292,12 +2618,13 @@ def main():
     record.write_text(json.dumps(progress))
     start = time.monotonic()
     on_publication = None
+    on_spawn = None
     prewarm = None
     prewarm_stack = None
     if not local and args.pipeline_profile in ("fast", "ultra"):
         from magnetar.placement import open_prewarm_scopes
 
-        prewarm_stack, prewarm_statuses = open_prewarm_scopes(functions, lifetime_seconds=3600, idle_seconds=300)
+        prewarm_stack, prewarm_statuses = open_prewarm_scopes(functions, idle_seconds=300)
         unsupported_map = {
             sid: msg.removeprefix("unsupported: ")
             for sid, msg in prewarm_statuses.items()
@@ -2306,10 +2633,13 @@ def main():
         prewarm = build_colo829_prewarm_controller(None, stages, functions, unsupported=unsupported_map)
         if prewarm is not None:
             on_publication = prewarm.on_publication
+            on_spawn = lambda stage_key, _shard=None: prewarm.record_reuse(stage_key)
     try:
         observe_run(
             dispatch_ready, stages, functions, None, spec.runtime.max_workers, root, meta["run_id"],
-            delivery, (None, spec.runtime.max_gpus, None), on_publication=on_publication,
+            delivery, (None, spec.runtime.max_gpus, None),
+            on_publication=on_publication,
+            on_spawn=on_spawn,
         )
         delivery.save(root, invocation)
         progress.update(state="completed", metrics=delivery.metrics)

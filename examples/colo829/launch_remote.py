@@ -63,7 +63,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Soft GPU preference in fast auto mode (default: G4).",
     )
     parser.add_argument("--somatic-shards", type=int, default=6, help="Number of sub-chromosome somatic shards (default: 6).")
-    parser.add_argument("--coding-first-shard", action="store_true", help="Enable coding-first priority shard.")
+    parser.add_argument("--coding-first-shard", action="store_true", help="Enable coding-first priority shard (requires --coding-bed).")
+    parser.add_argument("--coding-bed", default=None, help="Local path or gs:// URI to 0-based coding BED required by --coding-first-shard.")
     parser.add_argument("--h100-subnet", default=None, help="Optional us-central1 subnet for remote H100 fallback/colocation.")
     parser.add_argument(
         "--h100-provisioning",
@@ -95,6 +96,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--recover-translocations", action="store_true", help="Opt-in (#102): recover cross-shard inter-chromosomal BNDs via full-pileup ±10 kb sidecars.")
     parser.add_argument("--rna-antigen-subset", action="store_true", help="Opt-in (#106): emit & use semantics-preserving antigen-locus RNA subset BAM for isovar/Vaxrank.")
+    parser.add_argument("--retain-rna-subset", action="store_true", help="Keep transient antigen-locus RNA subset BAM/BAI in published rank outputs.")
+    parser.add_argument("--include-sv-fusion-candidates", action="store_true", help="Opt-in (#129): feed sanitized somatic SV VCF into Vaxrank alongside coding small variants.")
     parser.add_argument("--personal-normal-refine", action="store_true", help="Opt-in (#104): enable 100%%-read hifiasm personal normal Q3/Q4 & chr6p MHC refinement.")
     parser.add_argument("--pangenome-gfa", default=None, help="Opt-in (#104): HPRC minigraph pangenome GFA path/URI for Q3/Q4 refinement.")
     parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
@@ -154,7 +157,11 @@ def _plan_staged_inputs(
     gcs_input_files: dict[str, str] = {}
     local_uploads: list[tuple[Path, str]] = []
     remote_paths: dict[str, str] = {}
-    for attr, remote_name in (("baked_env", "baked-env.json"), ("fixture_receipt", "fixture-receipt.json")):
+    for attr, remote_name in (
+        ("baked_env", "baked-env.json"),
+        ("fixture_receipt", "fixture-receipt.json"),
+        ("coding_bed", "coding.bed"),
+    ):
         raw = getattr(args, attr, None)
         if not raw:
             continue
@@ -225,6 +232,9 @@ def build_colo829_workflow_command(
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
     if args.coding_first_shard:
         argv.append("--coding-first-shard")
+    coding_bed_arg = staged.get("coding_bed") or getattr(args, "coding_bed", None)
+    if coding_bed_arg:
+        argv.extend(["--coding-bed", coding_bed_arg])
     if args.h100_subnet:
         argv.extend(["--h100-subnet", args.h100_subnet])
     if args.colocate_dna_region:
@@ -257,6 +267,10 @@ def build_colo829_workflow_command(
         argv.append("--recover-translocations")
     if getattr(args, "rna_antigen_subset", False):
         argv.append("--rna-antigen-subset")
+    if getattr(args, "retain_rna_subset", False):
+        argv.append("--retain-rna-subset")
+    if getattr(args, "include_sv_fusion_candidates", False):
+        argv.append("--include-sv-fusion-candidates")
     if getattr(args, "personal_normal_refine", False):
         argv.append("--personal-normal-refine")
     if getattr(args, "pangenome_gfa", None):

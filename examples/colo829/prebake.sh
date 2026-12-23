@@ -18,7 +18,7 @@ TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
 VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
 PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
 PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
-VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.140.1}"
+VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.147.0}"
 PREBAKE_PROGRESS_FILE="${PREBAKE_PROGRESS_FILE:-/tmp/prebake-progress.json}"
 PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
 PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
@@ -33,17 +33,17 @@ ISOBATH_SHA256="1926b571fc5c8521941773bd554049b0a2554b40301460110d35fb8fabf8be23
 PREBAKE_TOTAL_STEPS=6
 
 VENV_PACKAGES=(
-  "runplz==5.21.2"
+  "runplz==5.24.3"
   "google-crc32c==1.9.1"
-  "parakeet==1.55.1"
+  "parakeet==1.55.5"
   "$VAXRANK_PIP_SPEC"
-  "isovar==2.19.0"
-  "topiary==6.27.0"
-  "varcode==15.8.0"
+  "isovar==2.28.1"
+  "topiary==6.29.2"
+  "varcode==15.14.4"
   "pyensembl==2.47.0"
   "mhcflurry==2.5.45"
-  "mhctools==4.36.0"
-  "orfdata==0.72.0"
+  "mhctools==4.38.4"
+  "orfdata==0.79.0"
   "pirlygenes==6.5.3"
 )
 

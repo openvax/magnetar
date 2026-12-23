@@ -18,9 +18,9 @@ pins, and historical benchmark baselines. Authoritative sources live in
 | Scope | Source of truth | Python | `runplz` | `vaxrank` / OpenVax stack | Parabricks / GPU callers | Notes |
 |---|---|---|---|---|---|---|
 | **Install floors** | `pyproject.toml` | `>=3.11` | `>=5.21.0` (`[runplz]`) | `>=3.139.4` (`[vaxrank]`) | Registry defaults (`docs/stages.md`) | Core `magnetar` has zero mandatory third-party deps (stdlib-only) |
-| **GitHub Actions CI** | `.github/workflows/checks.yml` | `3.11`, `3.12`, `3.13`, `3.14` | `==5.21.2` | Optional (stdlib + contract tests) | Mocked/offline in CI | Also pins `google-crc32c==1.9.1`; runs `ruff`, `ty`, and `pytest` |
-| **COLO829 worker & prebaked image (`fast` / `ultra`)** | `examples/colo829/benchmark.py`, `worker.py`, `evidence.py` (`LATEST_PINS`), `prebake.sh` | `3.12` (worker venv) | `==5.21.2` | `vaxrank==3.140.1`, `isovar==2.19.0`, `topiary==6.27.0`, `varcode==15.8.0`, `pyensembl==2.47.0`, `mhcflurry==2.5.45`, `mhctools==4.36.0`, `orfdata==0.72.0` | `nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1` (`sha256:44206e2b...3c`) | Single `rank_unified` primary run + native LOH replay on 1 GPU |
-| **COLO829 `legacy` parity profile** | `examples/colo829/evidence.py` (`PINS`) | `3.12` | `==5.21.2` | `vaxrank==3.134.0`, `isovar==2.8.1`, `topiary==6.18.0`, `varcode==14.11.0`, `pyensembl==2.47.0`, `mhcflurry==2.5.45`, `mhctools==4.31.0`, `orfdata==0.70.0` | `clara-parabricks:4.8.0-1` (workers) | Split CPU `evidence` extraction + dual GPU `rank_all5` / `rank_loh` |
+| **GitHub Actions CI** | `.github/workflows/checks.yml` | `3.11`, `3.12`, `3.13`, `3.14` | `==5.24.3` | Optional (stdlib + contract tests) | Mocked/offline in CI | Also pins `google-crc32c==1.9.1`; runs `ruff`, `ty`, and `pytest` |
+| **COLO829 worker & prebaked image (`fast` / `ultra`)** | `examples/colo829/benchmark.py`, `worker.py`, `evidence.py` (`LATEST_PINS`), `prebake.sh` | `3.12` (worker venv) | `==5.24.3` | `vaxrank==3.147.0`, `isovar==2.28.1`, `topiary==6.29.2`, `varcode==15.14.4`, `pyensembl==2.47.0`, `mhcflurry==2.5.45`, `mhctools==4.38.4`, `orfdata==0.79.0` | `nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1` (`sha256:44206e2b...3c`) | Single `rank_unified` primary run + native LOH replay on 1 GPU |
+| **COLO829 `legacy` parity profile** | `examples/colo829/evidence.py` (`PINS`) | `3.12` | `==5.24.3` | `vaxrank==3.134.0`, `isovar==2.8.1`, `topiary==6.18.0`, `varcode==14.11.0`, `pyensembl==2.47.0`, `mhcflurry==2.5.45`, `mhctools==4.31.0`, `orfdata==0.70.0` | `clara-parabricks:4.8.0-1` (workers) | Split CPU `evidence` extraction + dual GPU `rank_all5` / `rank_loh` |
 | **Historical Dec 18, 2026 `v7` baseline** | `docs/benchmarks.md` | `3.12` | Custom 3-VM scripts | `vaxrank 3.134.0`, `isovar 2.8.1`, `topiary 6.18.0`, `mhcflurry 2.5.44` | `clara-parabricks:4.6.0-1` | Severus `1.7`; GENCODE v44; completed in `6h 19m 29s` |
 | **Historical Dec 19–20, 2026 T4 / two-H100 reruns** | `docs/colo829-rerun.md`, `docs/colo829-h100.md` | `3.12` | `5.7.0` driver / `5.6.0` workers | `vaxrank 3.134.0`, `isovar 2.8.1`, `topiary 6.18.0` | `clara-parabricks:4.6.0-1` | Completed in `4h 37m 58s` (T4) and `4h 07m 57s` (two-H100) |
 | **Historical Dec 23, 2026 `r13` 4-shard `ultra` trace** | `docs/benchmarks.md` (`r13`) | `3.12` | `5.21.2` | `vaxrank 3.140.1` | `clara-parabricks:4.8.0-1` | **Failed at `136m 04s`** (no verified endpoint); predates `#121` shard balancing and `v0.2.17`–`v0.2.25` fixes |
@@ -90,7 +90,7 @@ to a different CLI.
 ## What CI Catches
 
 [CI](../.github/workflows/checks.yml) runs `ruff`, `ty`, and `pytest` on
-Python 3.11–3.14 with `runplz==5.21.2` and `google-crc32c==1.9.1`. It checks
+Python 3.11–3.14 with `runplz==5.24.3` and `google-crc32c==1.9.1`. It checks
 the generated stage reference against the code, compares representative CPU
 and GPU plans against [`tests/workflow_commands.txt`](../tests/workflow_commands.txt),
 executes non-spending README/PacBio planning commands, and validates metadata
