@@ -759,3 +759,90 @@ def test_open_prewarm_scopes_preserves_bound_lifetime_dispatch_records_reuse_and
     assert "--coding-bed" in spec.workflow_command
     assert "--include-sv-fusion-candidates" in spec.workflow_command
     assert "--retain-rna-subset" in spec.workflow_command
+
+
+def test_ultra_dna_align_profiles_support_multi_family_cpu_failover():
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(
+        project="demo-gcp-project",
+        zone="us-east1-b",
+        subnet="demo-subnet",
+        h100_subnet=None,
+        pipeline_profile="ultra",
+        preferred_gpu="G4",
+        accelerator="auto",
+        gpu_align=False,
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+        internal_ssh=True,
+        colocate_dna_region=False,
+    )
+    for role in ("normal", "tumor"):
+        prof = benchmark.fast_stage_profile(role, pipeline_profile="ultra")
+        assert prof.local_nvme_gb is None
+        cands, _ = benchmark.resolve_gcp_candidates(prof, benchmark.gcp_sites_for_stage(role, args))
+        machines = [c.offering.name for c in cands]
+        assert "n2d-standard-224" in machines
+        assert "c3-standard-176-lssd" in machines
+        assert "c3-standard-176" in machines
+        assert "n2-standard-128" in machines
+        assert len(machines) >= 4
+
+
+def test_align_gpu_cram_skips_idxstats_and_keeps_chunked_shard_intermediate_bam(tmp_path: Path, monkeypatch):
+    work = tmp_path / "work"
+    out = tmp_path / "out"
+    work.mkdir()
+    out.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+
+    seen_chunked_formats: list[str] = []
+    seen_runs: list[tuple] = []
+
+    def _fake_chunked(role, out_dir, cpus, devices, tiny, **kw):
+        seen_chunked_formats.append(kw["out_format"])
+        ext = kw["out_format"]
+        idx_ext = "bai" if ext == "bam" else "crai"
+        aln = Path(f"{role}.{ext}")
+        idx = Path(f"{role}.{ext}.{idx_ext}")
+        aln.write_bytes(b"aln")
+        idx.write_bytes(b"idx")
+        return aln, idx, 8
+
+    monkeypatch.setattr(worker, "align_gpu_chunked", _fake_chunked)
+    monkeypatch.setattr(worker, "run", lambda *argv, **kw: seen_runs.append(argv))
+    monkeypatch.setattr(worker, "reconcile_chr_shard_alignments", lambda *a, **kw: {"input_primary_total": 8})
+    monkeypatch.setattr(worker, "_emit_whole_sample_global_stats", lambda *a, **kw: None)
+    monkeypatch.setattr(worker.subprocess, "check_output", lambda *a, **kw: b"8")
+
+    # 1. Chunked GPU align + CRAM + emit_chr_shards keeps intermediate BAM so indexed -M -L split & idxstats work.
+    cnt = worker.align_gpu(
+        "normal",
+        out,
+        16,
+        1,
+        tiny=False,
+        out_format="cram",
+        emit_chr_shards=[("shard_00", [("chr1", 0, 1000)])],
+        gpu_align_chunks=2,
+    )
+    assert cnt == 8
+    assert seen_chunked_formats == ["bam"]
+
+    # 2. Non-sharded GPU align + CRAM skips samtools idxstats (unsupported on CRAM).
+    seen_runs.clear()
+    cnt2 = worker.align_gpu(
+        "normal",
+        out,
+        16,
+        1,
+        tiny=False,
+        out_format="cram",
+        emit_chr_shards=None,
+        gpu_align_chunks=2,
+    )
+    assert cnt2 == 8
+    assert seen_chunked_formats == ["bam", "cram"]
+    assert not any(len(argv) >= 2 and argv[0] == "samtools" and argv[1] == "idxstats" for argv in seen_runs)

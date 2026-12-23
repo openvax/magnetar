@@ -1486,6 +1486,7 @@ def align_gpu(
         if gpu_align_chunks and gpu_align_chunks > 1
         else int(os.environ.get("MAGNETAR_GPU_ALIGN_CHUNKS", "1") or "1"),
     )
+    local_ext = "bam" if emit_chr_shards else ext
     if chunks > 1:
         local_aln, local_idx, count = align_gpu_chunked(
             role,
@@ -1496,7 +1497,7 @@ def align_gpu(
             stream=stream,
             num_chunks=chunks,
             use_gds=use_gds,
-            out_format=ext,
+            out_format=local_ext,
             emit_chr_shards=emit_chr_shards,
             index_mmi=index_mmi,
             docker_base=docker,
@@ -1509,7 +1510,6 @@ def align_gpu(
             Path("input.bam").unlink(missing_ok=True)
         pb_tmp = Path("pb_tmp")
         pb_tmp.mkdir(exist_ok=True)
-        local_ext = "bam" if emit_chr_shards else ext
         cmd = pbrun_minimap2(
             role,
             devices,
@@ -1597,10 +1597,12 @@ def align_gpu(
                     cram_args.extend(["--reference", "ref.fa"])
                 cram_args.append(final_aln)
                 run(*cram_args, stdout=handle)
-        def _idxstats():
-            with (out / f"{role}.idxstats.tsv").open("w") as handle:
-                run("samtools", "idxstats", final_aln, stdout=handle)
-        qc_calls.extend([_cramino, _idxstats])
+        qc_calls.append(_cramino)
+        if ext == "bam":
+            def _idxstats():
+                with (out / f"{role}.idxstats.tsv").open("w") as handle:
+                    run("samtools", "idxstats", final_aln, stdout=handle)
+            qc_calls.append(_idxstats)
     results = parallel(*qc_calls)
     primary = results[1]
     if primary != count:
