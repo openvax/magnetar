@@ -342,7 +342,15 @@ def fast_stage_profile(
     if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
         # DeepSomatic + fused DeepVariant/HiPhase/Severus shards are CPU-feeding sensitive and need >=340 GiB host RAM.
         is_shard = pkey in ("somatic_shard", "call_phase_shard")
-        timeout_min = 25 if pkey == "probe" else (60 if pkey == "call_phase_shard" else (45 if is_shard else 210))
+        is_ultra_shard = pkey == "call_phase_shard" and pipeline_profile == "ultra"
+        timeout_min = (
+            25
+            if pkey == "probe"
+            else (45 if is_ultra_shard else (60 if pkey == "call_phase_shard" else (45 if is_shard else 210)))
+        )
+        # Ultra sub-1hr profile requires Gen3+ Tensor Core GPUs (G4/H100/A100/L4) unless T4 is explicitly pinned,
+        # preventing slow 4xT4 Haswell fallbacks (~51m straggler in r13).
+        min_tc_gen = 3 if (is_ultra_shard and pinned_gpu != "T4") else 2
         return ResourceProfile(
             min_cpu=48,
             desired_cpu=96 if is_shard else 192,
@@ -354,10 +362,10 @@ def fast_stage_profile(
             desired_gpu_memory_gb=80,
             min_total_vram_gb=64,
             min_tensor_cores=640,
-            min_tensor_core_gen=2,
+            min_tensor_core_gen=min_tc_gen,
             min_gpu_tflops=250.0,
             min_vcpu_per_gpu=12.0,
-            max_hourly_usd=16.0 if is_shard else 20.0,
+            max_hourly_usd=18.0 if is_shard else 20.0,
             gpu=pinned_gpu,
             preferred_gpu=None if pinned_gpu else preferred_gpu,
             bottleneck="cpu_bound",
@@ -366,25 +374,27 @@ def fast_stage_profile(
             workload_key=wl_key,
         )
     if pkey == "rank_unified":
-        # MHCflurry batch scoring + 16-worker Isovar extraction needs >=16 vCPU, >=64 GiB RAM, >=1 Tensor Core GPU.
+        # MHCflurry batch scoring + 24-worker Isovar extraction + parallel translocation Severus
+        # requires modern CPUs + Gen3+ GPU (L4/G4/A100) in ultra mode to avoid 45m Haswell/T4 timeouts.
+        is_ultra = pipeline_profile == "ultra"
         rank_pin = ("T4" if pinned_gpu == "T4" else "L4") if pinned_gpu else None
         rank_pref = "L4"
         return ResourceProfile(
-            min_cpu=16,
-            desired_cpu=24,
-            min_memory_gb=64,
-            desired_memory_gb=96,
+            min_cpu=24 if is_ultra else 16,
+            desired_cpu=48 if is_ultra else 24,
+            min_memory_gb=96 if is_ultra else 64,
+            desired_memory_gb=192 if is_ultra else 96,
             min_gpus=1,
             desired_gpus=2,
             min_gpu_memory_gb=16,
             desired_gpu_memory_gb=24,
-            min_tensor_core_gen=2,
-            max_hourly_usd=5.0,
+            min_tensor_core_gen=3 if (is_ultra and pinned_gpu != "T4") else 2,
+            max_hourly_usd=10.0 if is_ultra else 5.0,
             gpu=rank_pin,
             preferred_gpu=None if rank_pin else rank_pref,
             bottleneck="balanced",
             min_disk_gb=1000,
-            timeout_seconds=45 * 60,
+            timeout_seconds=50 * 60 if is_ultra else 45 * 60,
             workload_key=wl_key,
         )
     raise ValueError(f"Unknown fast stage role: {role!r}")
@@ -425,8 +435,8 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     if colocate_dna and (role in ("normal", "tumor", "germline", "phase", "somatic") or is_somatic_shard(role) or is_call_phase_shard(role)):
         # Colocated DNA stages prefer us-central1 to eliminate cross-region BAM transfer.
         return [replace(remote_site, is_home=True)]
-    if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
-        if getattr(args, "accelerator", "auto") == "H100":
+    if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe", "rank_unified"):
+        if getattr(args, "accelerator", "auto") == "H100" and pkey != "rank_unified":
             return [remote_site]
         return [home_site, remote_site]
     return [home_site]
@@ -457,7 +467,11 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_
             prof = fast_stage_profile(
                 role, preferred_gpu=preferred_gpu, pinned_gpu=pinned, gpu_align=gpu_align, pipeline_profile=pipeline_profile,
             )
-            sites = [home_site, remote_site] if (allow_remote and pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe")) else [home_site]
+            sites = (
+                [home_site, remote_site]
+                if (allow_remote and pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe", "rank_unified"))
+                else [home_site]
+            )
             if pinned == "H100" and pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
                 sites = [remote_site]
             cands, _ = resolve_gcp_candidates(prof, sites)

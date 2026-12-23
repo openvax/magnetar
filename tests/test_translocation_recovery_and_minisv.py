@@ -234,6 +234,8 @@ def test_merge_sharded_and_translocation_sv_vcfs_keeps_cross_shard_bnds_and_mate
 
     shard_chrom_map = {"chr1": "shard_00", "chr3": "shard_00", "chr2": "shard_01"}
     assert parse_sv_mate_chrom("chr1", "A[chr2:30000[", "SVTYPE=BND") == ("chr2", 30000)
+    # SMaHT 4-tech consensus encodes inter-chr BNDs as ALT=<BND> with bracket mate in INFO/END=...
+    assert parse_sv_mate_chrom("chr7", "<BND>", "SVTYPE=BND;END=N[chr15:84141972[;CHR2=chr15") == ("chr15", 84141972)
     assert is_cross_shard_interchromosomal_bnd("chr1", "A[chr2:30000[", "SVTYPE=BND", shard_chrom_map) is True
     assert is_cross_shard_interchromosomal_bnd("chr1", "A[chr3:12000[", "SVTYPE=BND", shard_chrom_map) is False
 

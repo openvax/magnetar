@@ -322,6 +322,11 @@ def parse_sv_mate_chrom(chrom: str, alt: str, info: str) -> tuple[str | None, in
             val = tok.split("=", 1)[1].strip()
             if val.isdigit():
                 pos2 = int(val)
+            else:
+                m_end = _BND_MATE_RE.search(val)
+                if m_end:
+                    chr2 = m_end.group(1)
+                    pos2 = int(m_end.group(2))
     if chr2 and chr2 != chrom:
         return chr2, pos2
     return None, None

@@ -585,3 +585,38 @@ def test_placement_pool_retries_on_precreate_zone_validation_but_not_worker_fail
     worker_err = RuntimeError("subprocess CalledProcessError exit 255")
     assert pool.retry_placement(worker_err) is False
 
+
+def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
+    import io
+    import queue
+
+    # 1. Whole-chromosome fused shards must be tightly length-balanced (no 3.6x chr4 skew).
+    shards = sharding.whole_chromosome_shards(6)
+    mb_sizes = [sum(e - s for _, s, e in sh.regions) / 1e6 for sh in shards]
+    assert max(mb_sizes) / min(mb_sizes) < 1.15
+
+    # 2. Ultra profile excludes slow T4 for call_phase_shard & rank_unified and allows remote rank_unified.
+    home = GcpSite(project="p", region="us-east1", zones=("us-east1-b", "us-east1-c"), subnet="s", is_home=True)
+    rem = GcpSite(project="p", region="us-central1", zones=("us-central1-a", "us-central1-b"), subnet="r", is_home=False)
+    for role in ("call_phase_shard_00", "rank_unified"):
+        prof = benchmark.fast_stage_profile(role, pipeline_profile="ultra")
+        assert prof.min_tensor_core_gen == 3
+        cands, _ = resolve_gcp_candidates(prof, [home, rem])
+        assert cands and all(c.offering.gpu != "T4" for c in cands)
+    args = SimpleNamespace(
+        project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
+        pipeline_profile="ultra", accelerator="auto", internal_ssh=True,
+    )
+    assert len(benchmark.gcp_sites_for_stage("rank_unified", args)) == 2
+
+    # 3. Block-buffered FASTQ demux preserves exact records across arbitrary tiny chunk boundaries.
+    recs = [f"@r{i}\nACGTACGT\n+\nIIIIIIII\n".encode() for i in range(11)]
+    qs = [queue.Queue() for _ in range(3)]
+    n = worker.demux_fastq_stream(io.BytesIO(b"".join(recs)), qs, batch_records=2, chunk_bytes=17)
+    assert n == 11
+    collected = []
+    for q in qs:
+        while not q.empty():
+            collected.append(q.get())
+    assert sorted(b"".join(collected).splitlines()) == sorted(b"".join(recs).splitlines())
+
