@@ -277,6 +277,23 @@ def fast_stage_profile(
             workload_key=wl_key,
         )
     if pkey in ("normal", "tumor", "phase"):
+        if pipeline_profile == "ultra" and pkey in ("normal", "tumor"):
+            # Ultra DNA aligners stream from GCS and shard into compact CRAMs using Linux page cache
+            # on 704-896 GiB RAM VMs; avoid locking exclusively to c3-standard-176-lssd (which can
+            # stock out across all us-east1 zones) so n2d-standard-224 (5,000 N2D_CPUS quota),
+            # c3-standard-176-lssd, c3-standard-176, and n2-standard-128 form a 4-family failover pool.
+            return ResourceProfile(
+                min_cpu=128,
+                desired_cpu=224,
+                min_memory_gb=512,
+                desired_memory_gb=896,
+                local_nvme_gb=None,
+                max_hourly_usd=11.0,
+                min_disk_gb=1000,
+                timeout_seconds=45 * 60,
+                bottleneck="cpu_bound",
+                workload_key=wl_key,
+            )
         return ResourceProfile(
             min_cpu=128,
             desired_cpu=176,
