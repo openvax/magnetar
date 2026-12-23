@@ -62,10 +62,28 @@ class PipelineInputs:
     normal_dna_fastq_2: str | None = None
     tumor_dna_bam: str | None = None  # Accepts .bam OR .cram (local, s3://, gs://, https://)
     normal_dna_bam: str | None = None  # Accepts .bam OR .cram (local, s3://, gs://, https://)
+    tumor_dna_ubam: str | None = None  # Unaligned BAM (PacBio HiFi / ONT / Illumina uBAM)
+    normal_dna_ubam: str | None = None  # Unaligned BAM
     rna_fastq_1: str | None = None
     rna_fastq_2: str | None = None
     rna_sra_url: str | None = None
     rna_bam: str | None = None  # Accepts .bam OR .cram
+    rna_ubam: str | None = None  # Unaligned RNA BAM (e.g. PacBio Kinnex FLNC uBAM)
+    tumor_dna_fastq_1_lanes: tuple[str, ...] = field(default_factory=tuple)
+    tumor_dna_fastq_2_lanes: tuple[str, ...] = field(default_factory=tuple)
+    normal_dna_fastq_1_lanes: tuple[str, ...] = field(default_factory=tuple)
+    normal_dna_fastq_2_lanes: tuple[str, ...] = field(default_factory=tuple)
+    rna_fastq_1_lanes: tuple[str, ...] = field(default_factory=tuple)
+    rna_fastq_2_lanes: tuple[str, ...] = field(default_factory=tuple)
+    dna_platform: str | None = None  # "illumina" | "pacbio_hifi" | "ont"
+    rna_platform: str | None = None  # "illumina" | "pacbio_hifi" | "ont"
+    realign_tumor_dna: bool = False
+    realign_normal_dna: bool = False
+    realign_rna: bool = False
+    specimen_id: str | None = None
+    site: str | None = None
+    timepoint: str | None = None
+    projection_notes: tuple[str, ...] = field(default_factory=tuple)
     reference_fasta: str | None = None
     transcriptome_fasta: str | None = None
     annotation_gtf: str | None = None
@@ -162,10 +180,13 @@ class PipelineInputs:
             "normal_dna_fastq_2",
             "tumor_dna_bam",
             "normal_dna_bam",
+            "tumor_dna_ubam",
+            "normal_dna_ubam",
             "rna_fastq_1",
             "rna_fastq_2",
             "rna_sra_url",
             "rna_bam",
+            "rna_ubam",
             "vdj_fastq_1",
             "vdj_fastq_2",
             "vdj_dir",
@@ -298,13 +319,15 @@ def tool_inputs_satisfied(spec: ToolSpec, available_slots: set[str]) -> tuple[st
     return None
 
 
-def _derive_slots(spec: ToolSpec, slots: set[str]) -> set[str]:
+def _derive_slots(spec: ToolSpec, slots: set[str], *, rna_is_long_read: bool = False) -> set[str]:
     if spec.name in _DNA_ALIGNER_TOOLS:
         produced: set[str] = set()
-        if "tumor_dna_fastq_1" in slots:
+        if "tumor_dna_fastq_1" in slots or "tumor_dna_ubam" in slots:
             produced.add("tumor_dna_bam")
-        if "normal_dna_fastq_1" in slots:
+        if "normal_dna_fastq_1" in slots or "normal_dna_ubam" in slots:
             produced.add("normal_dna_bam")
+        if spec.name == "minimap2" and rna_is_long_read and ("rna_fastq_1" in slots or "rna_ubam" in slots):
+            produced.add("rna_bam")
         return produced
     return set(spec.provides_slots)
 
@@ -349,25 +372,53 @@ def build_plan(
     missing_set = set(missing)
     notes: list[str] = []
 
+    rna_is_long = bool(
+        (inputs.rna_platform in ("pacbio_hifi", "ont"))
+        or (inputs.long_reads and inputs.rna_platform is None)
+    )
+    rna_uris_low = " ".join(
+        str(x or "").lower()
+        for x in (inputs.rna_fastq_1, inputs.rna_ubam, inputs.rna_bam, inputs.minimap2_preset)
+    )
+    rna_is_pacbio = bool(
+        inputs.rna_platform == "pacbio_hifi"
+        or (
+            inputs.rna_platform is None
+            and (
+                inputs.dna_platform == "pacbio_hifi"
+                or any(tok in rna_uris_low for tok in ("pacbio", "hifi", "kinnex", "isoseq", "mas-seq"))
+            )
+        )
+    )
+    dna_is_long = bool(
+        (inputs.dna_platform in ("pacbio_hifi", "ont"))
+        or (inputs.long_reads and inputs.dna_platform is None)
+    )
+    if inputs.projection_notes:
+        notes.extend(inputs.projection_notes)
+
     use_preset = tools is None or (isinstance(tools, str) and tools.strip().lower() == "auto")
     if use_preset:
         available = inputs.available_raw_slots()
-        has_dna_fq = bool(available & {"tumor_dna_fastq_1", "normal_dna_fastq_1"})
+        has_dna_fq = bool(available & {"tumor_dna_fastq_1", "normal_dna_fastq_1", "tumor_dna_ubam", "normal_dna_ubam"})
         has_dna_aln = bool(available & {"tumor_dna_bam", "normal_dna_bam"})
-        has_rna = bool(available & {"rna_fastq_1", "rna_sra_url", "rna_bam"})
-        has_rna_reads = bool(available & {"rna_fastq_1", "rna_sra_url"})
+        has_rna = bool(available & {"rna_fastq_1", "rna_sra_url", "rna_bam", "rna_ubam"})
+        has_rna_reads = bool(available & {"rna_fastq_1", "rna_sra_url", "rna_ubam"})
 
         if preset_norm == "auto":
-            if has_dna_fq:
-                if inputs.long_reads:
+            need_dna_calls = "vcf" in missing_set or "sv_vcf" in missing_set
+            if has_dna_fq or (has_dna_aln and not inputs.has_remote_dna_alignment() and need_dna_calls):
+                if dna_is_long:
                     effective_preset = "openvax-longread"
                 elif inputs.use_gpu:
                     effective_preset = "openvax-gpu"
                 else:
                     effective_preset = "openvax"
+            elif has_rna_reads and rna_is_long and not has_dna_aln:
+                effective_preset = "openvax-longread"
             else:
                 effective_preset = "mhc-rna"
-                if has_dna_aln and inputs.has_remote_dna_alignment() and ("vcf" in missing_set or "sv_vcf" in missing_set):
+                if has_dna_aln and inputs.has_remote_dna_alignment() and need_dna_calls:
                     notes.append(
                         "Auto preset selected lightweight remote-sliceable MHC + RNA prep for remote BAM/CRAM URIs; "
                         "pass --preset openvax (or --preset openvax-gpu / --preset openvax-longread) for full SNV/SV/STAR/Arriba calling."
@@ -376,15 +427,25 @@ def build_plan(
             effective_preset = preset_norm
 
         spec_preset = get_preset(effective_preset)
+        preset_tool_list = list(spec_preset.tools)
+        # Support mixed short-read DNA + long-read RNA (e.g. Illumina DNA + PacBio Kinnex RNA; #151).
+        if rna_is_long and has_rna_reads and effective_preset in ("openvax", "openvax-gpu", "openvax-bwa"):
+            preset_tool_list = [t for t in preset_tool_list if t not in ("star", "arriba", "piscem")]
+            lr_rna_tools = ("minimap2", "pbfusion", "oarfish") if rna_is_pacbio else ("minimap2", "oarfish")
+            for lr_rna_tool in lr_rna_tools:
+                if lr_rna_tool not in preset_tool_list:
+                    preset_tool_list.append(lr_rna_tool)
+
         selected_names: list[str] = []
         simulated = set(available)
-        for tool_name in spec_preset.tools:
+        for tool_name in preset_tool_list:
             if tool_name in skip_set:
                 continue
             if (
                 tool_name == "strelka2"
                 and "normal_dna_bam" not in simulated
                 and "normal_dna_fastq_1" not in simulated
+                and "normal_dna_ubam" not in simulated
                 and "deepsomatic" not in skip_set
             ):
                 # Strelka2 requires matched normal; seamlessly fall back to C++/GPU DeepSomatic for tumor-only DNA.
@@ -396,14 +457,20 @@ def build_plan(
                     continue
             spec = get_tool(tool_name)
             if tool_name in _DNA_ALIGNER_TOOLS:
-                need_t = "tumor_dna_fastq_1" in simulated and "tumor_dna_bam" not in simulated
-                need_n = "normal_dna_fastq_1" in simulated and "normal_dna_bam" not in simulated
-                if not (need_t or need_n):
+                need_t = bool(({"tumor_dna_fastq_1", "tumor_dna_ubam"} & simulated) and "tumor_dna_bam" not in simulated)
+                need_n = bool(({"normal_dna_fastq_1", "normal_dna_ubam"} & simulated) and "normal_dna_bam" not in simulated)
+                need_lr_rna = bool(
+                    tool_name == "minimap2"
+                    and rna_is_long
+                    and ({"rna_fastq_1", "rna_ubam"} & simulated)
+                    and "rna_bam" not in simulated
+                )
+                if not (need_t or need_n or need_lr_rna):
                     continue
             elif (
-                (tool_name == "star" and ("rna_bam" in simulated or not has_rna_reads))
+                (tool_name == "star" and ("rna_bam" in simulated or not has_rna_reads or rna_is_long))
                 or (tool_name == "arriba" and (not has_rna or "fusions" not in missing_set))
-                or (tool_name == "pbfusion" and "fusions" not in missing_set)
+                or (tool_name == "pbfusion" and ("fusions" not in missing_set or (effective_preset == "openvax-longread" and not rna_is_pacbio)))
                 or (tool_name in _SNV_CALLER_TOOLS and "vcf" not in missing_set)
                 or (tool_name == "savana" and "sv_vcf" not in missing_set and "clonality_input" not in missing_set)
                 or (tool_name in (_SV_CALLER_TOOLS - {"savana"}) and "sv_vcf" not in missing_set)
@@ -430,7 +497,7 @@ def build_plan(
                 continue
             if tool_name not in selected_names:
                 selected_names.append(tool_name)
-                simulated |= _derive_slots(spec, simulated)
+                simulated |= _derive_slots(spec, simulated, rna_is_long_read=rna_is_long)
 
         if not selected_names:
             raise ValueError(
@@ -484,7 +551,7 @@ def build_plan(
                 inputs_used=used,
             )
         )
-        available_slots |= _derive_slots(spec, available_slots)
+        available_slots |= _derive_slots(spec, available_slots, rna_is_long_read=rna_is_long)
         peak_ram_gb = max(peak_ram_gb, spec.recommended_ram_gb)
 
     stage_set = {s.tool for s in stages}

@@ -375,6 +375,8 @@ out.write_bytes(b"ISOSEQ_" + sys.argv[1].encode())
         "minimap2",
         """
 import sys
+if "-" in sys.argv[1:]:
+    sys.stdin.read()
 sys.stdout.write("@HD\\tVN:1.6\\n")
 """,
     )
@@ -388,6 +390,8 @@ cmd = args[0] if args else ""
 if cmd == "fastq":
     sys.stdout.write("@r1\\nACGTACGT\\n+\\nIIIIIIII\\n")
 elif cmd in ("sort", "view"):
+    if "-" in args:
+        sys.stdin.read()
     out = pathlib.Path(args[args.index("-o") + 1])
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(b"ALIGNED_BAM")

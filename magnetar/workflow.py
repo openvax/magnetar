@@ -2109,6 +2109,7 @@ def compile_manifest_to_workflow(
                     inputs={"tumor_bam": tum_bam_ref},
                     outputs={"qc_txt": f"{mod_slug}/cramino.txt"},
                     command_template=("cramino", "--threads", "{cpus}", "{tumor_bam}"),
+                    shell="cramino --threads {cpus} {tumor_bam} > {qc_txt}",
                     notes="Instant Rust NanoPack2 long-read alignment QC.",
                 )
             )
@@ -2238,6 +2239,12 @@ def compile_manifest_to_workflow(
 
             # Long-read somatic SVs: Severus (~20-36 min, ~23 GB RAM on COLO829)
             sv_id = f"sv_severus_{mod_slug}"
+            sev_shell = (
+                "mkdir -p \"$MAGNETAR_STAGE_TMP/severus\"\n"
+                "severus --target-bam {tumor_bam} --control-bam {normal_bam} -t {cpus} --out-dir \"$MAGNETAR_STAGE_TMP/severus\"\n"
+                "bcftools view -f PASS -Oz -o {sv_vcf} \"$MAGNETAR_STAGE_TMP/severus/somatic_SVs/severus_somatic.vcf\"\n"
+                "tabix -p vcf {sv_vcf}"
+            )
             stages.append(
                 StageSpec(
                     stage_id=sv_id,
@@ -2249,6 +2256,7 @@ def compile_manifest_to_workflow(
                     inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref},
                     outputs={"sv_vcf": f"{mod_slug}/severus.somatic_sv.vcf.gz"},
                     command_template=("severus", "--target-bam", "{tumor_bam}", "--control-bam", "{normal_bam}"),
+                    shell=sev_shell,
                     notes="Severus breakpoint-graph long-read somatic SV calling (ONT & PacBio production standard).",
                 )
             )
@@ -2690,6 +2698,13 @@ def compile_manifest_to_workflow(
                 if rna.is_single_cell
                 else ("oarfish", "--model-coverage")
             )
+            oar_inputs = {"reads": lr_quant_reads, "gtf": gtf, "ref": ref_fa}
+            oar_sc_flag = " --single-cell" if rna.is_single_cell else ""
+            oar_shell = (
+                f"oarfish --genome-alignments {{reads}} --annotation {{gtf}} --genome-fasta {{ref}} "
+                f"--output \"$(dirname {{quant}})/oarfish\" --model-coverage --threads {{cpus}}{oar_sc_flag}\n"
+                "test -s {quant}"
+            )
             stages.append(
                 StageSpec(
                     stage_id=oar_id,
@@ -2698,9 +2713,10 @@ def compile_manifest_to_workflow(
                     container_image=_container_for("oarfish"),
                     resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=7200),
                     depends_on=lr_deps,
-                    inputs={"reads": lr_quant_reads},
+                    inputs=oar_inputs,
                     outputs={"quant": f"{mod_slug}/oarfish.quant"},
                     command_template=oar_cmd,
+                    shell=oar_shell,
                     notes="Rust coverage-aware long-read RNA transcript quantification.",
                 )
             )
@@ -2708,6 +2724,10 @@ def compile_manifest_to_workflow(
 
             if rna.platform == "pacbio_hifi":
                 pbf_id = f"pbfusion_{mod_slug}"
+                pbf_shell = (
+                    "pbfusion discover --threads {cpus} --gtf {gtf} --output-prefix \"$(dirname {fusions})/pbfusion\" {reads}\n"
+                    "test -f {fusions}"
+                )
                 stages.append(
                     StageSpec(
                         stage_id=pbf_id,
@@ -2719,6 +2739,7 @@ def compile_manifest_to_workflow(
                         inputs={"reads": lr_aligned_bam if lr_deps else (rna.bam or rna.fastq_1 or ""), "gtf": gtf},
                         outputs={"fusions": f"{mod_slug}/pbfusion.breakpoints.groups.bed"},
                         command_template=("pbfusion", "discover", "--gtf", "{gtf}", "{reads}"),
+                        shell=pbf_shell,
                         notes="Rust PacBio long-read full-length gene fusion discovery.",
                     )
                 )
@@ -2726,6 +2747,11 @@ def compile_manifest_to_workflow(
 
             lcr_id = f"longcallr_{mod_slug}"
             lcr_preset = "hifi-isoseq" if rna.platform == "pacbio_hifi" else "ont-cdna"
+            lcr_shell = (
+                f"longcallR -b {{aligned_bam}} -f {{ref}} -p {lcr_preset} -t {{cpus}} "
+                "-o \"$(dirname {ase_vcf})/longcallr\"\n"
+                "test -f {ase_vcf} && test -f {ase_tsv}"
+            )
             stages.append(
                 StageSpec(
                     stage_id=lcr_id,
@@ -2737,6 +2763,7 @@ def compile_manifest_to_workflow(
                     inputs={"aligned_bam": lr_aligned_bam if lr_deps else (rna.bam or rna.fastq_1 or ""), "ref": ref_fa},
                     outputs={"ase_vcf": f"{mod_slug}/longcallr.phased.vcf.gz", "ase_tsv": f"{mod_slug}/longcallr.ase.tsv"},
                     command_template=("longcallR", "-b", "{aligned_bam}", "-f", "{ref}", "-p", lcr_preset, "-t", "{cpus}"),
+                    shell=lcr_shell,
                     notes="Rust long-read RNA variant calling, cis-phasing & mutant allele-specific expression (ASE).",
                 )
             )
@@ -3358,14 +3385,37 @@ def execute_stage_command(
             rc = proc.returncode
             if rc != 0:
                 raise RuntimeError(f"Stage {{stage_id}} (shard={{shard}}) exited with code {{rc}}")
-            # Atomically commit any files staged under MAGNETAR_STAGE_TMP into out_dir
+            # Validate the FULL staged output set BEFORE promoting any file into out_dir (#127).
+            staged_pairs: list[tuple[Path, Path]] = []
+            staged_rels: set[str] = set()
             for staged in sorted(stage_tmp.rglob("*")):
-                if not staged.is_file():
+                if not staged.is_file() and not staged.is_symlink():
                     continue
-                rel_p = staged.relative_to(stage_tmp)
                 if staged.is_symlink():
                     raise ValueError("Cannot commit staged symlinks")
+                rel_p = staged.relative_to(stage_tmp)
                 dest_p = _local_file(out_dir, str(rel_p))
+                staged_pairs.append((staged, dest_p))
+                staged_rels.add(rel_p.as_posix())
+            if staged_pairs:
+                for rel in exp:
+                    if "://" in rel:
+                        continue
+                    rel_norm = Path(rel).as_posix()
+                    if rel_norm not in staged_rels and not (out_dir / rel).exists():
+                        raise RuntimeError(f"Stage {{stage_id}} did not stage declared output {{rel}}")
+                # Never replace an alignment or VCF without also staging its companion index when an older index exists at dest.
+                for staged, dest_p in staged_pairs:
+                    for ext, idx_ext in ((".bam", ".bai"), (".cram", ".crai"), (".vcf.gz", ".tbi")):
+                        if staged.name.endswith(ext):
+                            rel_idx = (staged.relative_to(stage_tmp).as_posix() + idx_ext)
+                            old_idx = Path(str(dest_p) + idx_ext)
+                            if old_idx.exists() and rel_idx not in staged_rels:
+                                raise RuntimeError(
+                                    f"Stage {{stage_id}} staged new {{staged.name}} without companion {{idx_ext}} "
+                                    f"while an older index exists at destination"
+                                )
+            for staged, dest_p in staged_pairs:
                 dest_p.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(staged, dest_p)
             for rel in exp:

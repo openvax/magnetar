@@ -433,12 +433,42 @@ def run_postprocess_pipeline(
     eff_truth_sv = truth_sv_vcf or (pm.truth_sv_vcf if pm is not None else None)
     eff_truth_bed = truth_regions_bed or (pm.truth_regions_bed if pm is not None else None)
 
-    existing = PipelineInputs(
-        sample=eff_sample,
-        cancer_type=eff_cancer,
-        tumor_purity=eff_purity,
-        existing_mhc_alleles=eff_alleles,
-    )
+    # Preserve full manifest-declared existing inputs & genome_build instead of dropping them (#141).
+    if pm is not None:
+        base_inputs = pm.to_pipeline_inputs()
+        existing = PipelineInputs(
+            sample=eff_sample,
+            species=base_inputs.species,
+            genome_build=base_inputs.genome_build,
+            cancer_type=eff_cancer,
+            tumor_purity=eff_purity,
+            purity_aliquot_id=base_inputs.purity_aliquot_id,
+            allow_rna_purity_proxy=base_inputs.allow_rna_purity_proxy,
+            reference_fasta=base_inputs.reference_fasta,
+            annotation_gtf=base_inputs.annotation_gtf,
+            rna_bam=base_inputs.rna_bam,
+            existing_vcf=base_inputs.existing_vcf,
+            existing_sv_vcf=base_inputs.existing_sv_vcf,
+            existing_germline_vcf=base_inputs.existing_germline_vcf,
+            existing_rna_bam=base_inputs.existing_rna_bam,
+            existing_fusions=base_inputs.existing_fusions,
+            existing_mhc_alleles=eff_alleles,
+            existing_mhc_status=base_inputs.existing_mhc_status,
+            existing_gene_expression=base_inputs.existing_gene_expression,
+            existing_clonality_input=base_inputs.existing_clonality_input,
+            existing_cn_segments=base_inputs.existing_cn_segments,
+            existing_purity_evidence=base_inputs.existing_purity_evidence,
+            specimen_id=base_inputs.specimen_id,
+            site=base_inputs.site,
+            timepoint=base_inputs.timepoint,
+        )
+    else:
+        existing = PipelineInputs(
+            sample=eff_sample,
+            cancer_type=eff_cancer,
+            tumor_purity=eff_purity,
+            existing_mhc_alleles=eff_alleles,
+        )
 
     # 1. Assemble + auto-reconcile multi-assay somatic SNVs and SVs when >1 VCF present
     assembled: AssembledVaxrankInputs = assemble_vaxrank_inputs(

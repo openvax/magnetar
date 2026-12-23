@@ -972,8 +972,8 @@ with open({str(invocations_log)!r}, "a", encoding="utf-8") as fh:
     script_txt = render_runplz_script(plan_fail)
     ast.parse(script_txt)
     assert "build_amber_command" in script_txt and "build_purple_command" in script_txt
-    res_fail = run_pipeline(plan_fail, execute=True, fail_fast=False)
-    assert res_fail.returncode == 0
+    with pytest.raises(RuntimeError, match="exited with code 1"):
+        run_pipeline(plan_fail, execute=True, fail_fast=False)
     fail_manifest = json.loads((fail_out / "magnetar_manifest.json").read_text(encoding="utf-8"))
     assert fail_manifest["stages"]["purple"]["status"] == "error"
     assert "failed HMF depth/AD validation" in fail_manifest["stages"]["purple"]["error"]

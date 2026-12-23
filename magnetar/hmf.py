@@ -2493,6 +2493,14 @@ def build_hmf_workflow_stages(
     if res.target_regions_bed:
         amber_inputs["target_regions_bed"] = res.target_regions_bed
 
+    amber_shell_cmd = " ".join(
+        '"$(dirname {amber_baf})"' if tok == "{amber_output_dir}" else tok for tok in amber_cmd
+    )
+    amber_shell = (
+        'mkdir -p "$(dirname {amber_baf})"\n'
+        + amber_shell_cmd
+        + "\ntest -s {amber_baf} && test -s {amber_qc}"
+    )
     amber_stage = StageSpec(
         stage_id=amber_id,
         tool="amber",
@@ -2511,6 +2519,7 @@ def build_hmf_workflow_stages(
         },
         params={**base_meta, "amber_output_dir": amber_dir},
         command_template=amber_cmd,
+        shell=amber_shell,
         notes=(
             f"Hartwig AMBER {tv.amber} BAF profiling for specimen {pair.specimen_id} "
             f"(concurrent with COBALT under {budget.total_cpus}c/{budget.total_memory_gb}G budget)."
@@ -2543,6 +2552,14 @@ def build_hmf_workflow_stages(
     if res.target_regions_ratios:
         cobalt_inputs["target_regions_ratios"] = res.target_regions_ratios
 
+    cobalt_shell_cmd = " ".join(
+        '"$(dirname {cobalt_ratio})"' if tok == "{cobalt_output_dir}" else tok for tok in cobalt_cmd
+    )
+    cobalt_shell = (
+        'mkdir -p "$(dirname {cobalt_ratio})"\n'
+        + cobalt_shell_cmd
+        + "\ntest -s {cobalt_ratio}"
+    )
     cobalt_stage = StageSpec(
         stage_id=cobalt_id,
         tool="cobalt",
@@ -2564,6 +2581,7 @@ def build_hmf_workflow_stages(
             **({"pcf_gamma": str(seg.cobalt_pcf_gamma)} if seg.cobalt_pcf_gamma is not None else {}),
         },
         command_template=cobalt_cmd,
+        shell=cobalt_shell,
         notes=(
             f"Hartwig COBALT {tv.cobalt} depth ratio profiling for specimen {pair.specimen_id} "
             f"(concurrent with AMBER under {budget.total_cpus}c/{budget.total_memory_gb}G budget)."
@@ -2616,6 +2634,18 @@ def build_hmf_workflow_stages(
         somatic_mode=somatic_mode,
     )
     purple_outputs = out_manifest.expected_required_files()
+    purple_checks = " && ".join(f"test -s {{{k}}}" for k in purple_outputs)
+    _p_sub = {
+        "{amber_dir}": '"$(dirname {amber_baf})"',
+        "{cobalt_dir}": '"$(dirname {cobalt_ratio})"',
+        "{purple_output_dir}": '"$(dirname {purity_tsv})"',
+    }
+    purple_shell_cmd = " ".join(_p_sub.get(tok, tok) for tok in purple_cmd)
+    purple_shell = (
+        'mkdir -p "$(dirname {purity_tsv})"\n'
+        + purple_shell_cmd
+        + (f"\n{purple_checks}" if purple_checks else "")
+    )
     purple_stage = StageSpec(
         stage_id=purple_id,
         tool="purple",
@@ -2637,6 +2667,7 @@ def build_hmf_workflow_stages(
             "purple_output_dir": purple_dir,
         },
         command_template=purple_cmd,
+        shell=purple_shell,
         notes=(
             f"Hartwig PURPLE {tv.purple} purity/ploidy/CN for specimen {pair.specimen_id} "
             f"(somatic_mode={somatic_mode}; feeds LILAC and scoped purity_evidence.v1)."

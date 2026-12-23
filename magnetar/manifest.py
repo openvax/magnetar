@@ -754,54 +754,93 @@ class PatientManifest:
         *,
         dna_modality: str | None = None,
         rna_modality: str | None = None,
+        resolve_patterns: bool = True,
+        specimen_id: str | None = None,
     ) -> PipelineInputs:
         """Project one DNA modality + one RNA modality into single-assay :class:`PipelineInputs`.
 
-        Defaults to preferring Illumina WGS -> Illumina WES -> PacBio HiFi WGS -> ONT WGS
-        for DNA, and Illumina bulk RNA -> long-read bulk RNA -> scRNA for RNA.
+        Expands brace/lane patterns before projection (#150), propagates uBAM inputs and
+        selected tumor purity (#123), keeps V(D)J/RNA matched to the selected tumor specimen/site,
+        and records consumed vs excluded assays in ``projection_notes``.
         """
+        if resolve_patterns:
+            from .preflight import resolve_manifest_patterns
+
+            src = resolve_manifest_patterns(self).manifest
+        else:
+            src = self
         dna_priority = ("illumina_wgs", "illumina_wes", "pacbio_hifi_wgs", "ont_wgs", "pacbio_hifi_wes", "ont_wes")
         rna_priority = ("illumina_bulk_rna", "pacbio_hifi_bulk_rna", "ont_bulk_rna", "illumina_scrna", "pacbio_hifi_scrna", "ont_scrna")
+        notes: list[str] = []
 
         chosen_tum_dna: AssayInput | None = None
         chosen_norm_dna: AssayInput | None = None
-        pairs = self.dna_pairs()
+        pairs = src.dna_pairs()
+        if specimen_id is not None:
+            filtered_pairs = [p for p in pairs if p[1].specimen_id == specimen_id or p[1].assay_id == specimen_id]
+            if not filtered_pairs:
+                raise ValueError(f"Specimen {specimen_id!r} not found in manifest for {src.patient_id!r}")
+            pairs = filtered_pairs
         if dna_modality is not None:
             for mod_key, tum, norm in pairs:
                 if mod_key == dna_modality:
                     chosen_tum_dna, chosen_norm_dna = tum, norm
                     break
             if chosen_tum_dna is None:
-                raise ValueError(f"DNA modality {dna_modality!r} not found in manifest for {self.patient_id!r}")
+                raise ValueError(f"DNA modality {dna_modality!r} not found in manifest for {src.patient_id!r}")
         elif pairs:
             ranked = sorted(
                 pairs,
                 key=lambda item: dna_priority.index(item[0]) if item[0] in dna_priority else len(dna_priority),
             )
             _, chosen_tum_dna, chosen_norm_dna = ranked[0]
+            if len(ranked) > 1:
+                excluded_dna = [p[1].assay_id for p in ranked[1:]]
+                notes.append(
+                    f"Single-assay projection selected DNA pair {chosen_tum_dna.assay_id}"
+                    + (f"+{chosen_norm_dna.assay_id}" if chosen_norm_dna else "")
+                    + f"; excluded additional DNA assay(s): {', '.join(excluded_dna)} (use `magnetar workflow build` for multi-modality/multisite runs)."
+                )
         else:
-            # Normal-only DNA assay fallback
-            norm_only = self.assays_by(role="normal")
+            norm_only = src.assays_by(role="normal")
             dna_norms = [a for a in norm_only if a.is_dna]
             if dna_norms:
                 chosen_norm_dna = dna_norms[0]
 
+        chosen_site = chosen_tum_dna.site if chosen_tum_dna else None
+        chosen_timepoint = chosen_tum_dna.timepoint if chosen_tum_dna else None
+        chosen_spec = chosen_tum_dna.specimen_id if chosen_tum_dna else specimen_id
+
         chosen_rna: AssayInput | None = None
-        rnas = self.rna_assays()
+        rnas = src.rna_assays()
         if rna_modality is not None:
             for r in rnas:
                 if r.modality_key == rna_modality:
                     chosen_rna = r
                     break
             if chosen_rna is None:
-                raise ValueError(f"RNA modality {rna_modality!r} not found in manifest for {self.patient_id!r}")
+                raise ValueError(f"RNA modality {rna_modality!r} not found in manifest for {src.patient_id!r}")
         elif rnas:
-            ranked_rna = sorted(
-                rnas,
-                key=lambda a: rna_priority.index(a.modality_key) if a.modality_key in rna_priority else len(rna_priority),
-            )
-            chosen_rna = ranked_rna[0]
+            def _rna_rank(a: AssayInput) -> tuple[int, int, int]:
+                site_mismatch = 0 if (not chosen_site or not a.site or a.site == chosen_site) else 1
+                tp_mismatch = 0 if (not chosen_timepoint or not a.timepoint or a.timepoint == chosen_timepoint) else 1
+                p_idx = rna_priority.index(a.modality_key) if a.modality_key in rna_priority else len(rna_priority)
+                return (site_mismatch, tp_mismatch, p_idx)
 
+            ranked_rna = sorted(rnas, key=_rna_rank)
+            chosen_rna = ranked_rna[0]
+            if len(ranked_rna) > 1:
+                notes.append(
+                    f"Single-assay projection selected RNA assay {chosen_rna.assay_id}; "
+                    f"excluded: {', '.join(r.assay_id for r in ranked_rna[1:])}."
+                )
+
+        dna_platform = (
+            chosen_tum_dna.platform
+            if chosen_tum_dna
+            else (chosen_norm_dna.platform if chosen_norm_dna else None)
+        )
+        rna_platform = chosen_rna.platform if chosen_rna else None
         long_reads = bool(
             (chosen_tum_dna and chosen_tum_dna.is_long_read)
             or (chosen_norm_dna and chosen_norm_dna.is_long_read)
@@ -812,46 +851,82 @@ class PatientManifest:
             mm_preset = chosen_tum_dna.minimap2_preset
         elif chosen_norm_dna and chosen_norm_dna.is_long_read:
             mm_preset = chosen_norm_dna.minimap2_preset
+        elif chosen_rna and chosen_rna.is_long_read:
+            mm_preset = chosen_rna.minimap2_preset
 
-        til_pairs = self.til_vdj_gex_pairs()
-        chosen_vdj: AssayInput | None = til_pairs[0][0] if til_pairs else None
-        chosen_til_gex: AssayInput | None = til_pairs[0][1] if til_pairs else None
+        # Only attach TIL V(D)J/GEX pairs matching the selected tumor site/specimen (never silently join a distant metastasis; #150).
+        til_pairs = src.til_vdj_gex_pairs()
+        compatible_til = [
+            pair for pair in til_pairs
+            if not chosen_site or not pair[0].site or pair[0].site == chosen_site
+        ]
+        if til_pairs and not compatible_til:
+            notes.append(
+                f"Excluded V(D)J assay(s) from different site(s) ({', '.join(p[0].assay_id for p in til_pairs)}) "
+                f"to avoid cross-lesion sample join with site={chosen_site!r}."
+            )
+        chosen_vdj: AssayInput | None = compatible_til[0][0] if compatible_til else None
+        chosen_til_gex: AssayInput | None = compatible_til[0][1] if compatible_til else None
+
+        eff_purity = (
+            src.tumor_purity
+            if src.tumor_purity is not None
+            else (chosen_tum_dna.tumor_purity if (chosen_tum_dna and chosen_tum_dna.tumor_purity is not None) else None)
+        )
 
         return PipelineInputs(
-            sample=self.patient_id,
-            species=self.species,
-            genome_build=self.genome_build,
-            tumor_dna_fastq_1=chosen_tum_dna.fastq_1 if chosen_tum_dna else None,
-            tumor_dna_fastq_2=chosen_tum_dna.fastq_2 if chosen_tum_dna else None,
-            normal_dna_fastq_1=chosen_norm_dna.fastq_1 if chosen_norm_dna else None,
-            normal_dna_fastq_2=chosen_norm_dna.fastq_2 if chosen_norm_dna else None,
+            sample=src.patient_id,
+            species=src.species,
+            genome_build=src.genome_build,
+            tumor_dna_fastq_1=chosen_tum_dna.all_fastq_1[0] if (chosen_tum_dna and chosen_tum_dna.all_fastq_1) else None,
+            tumor_dna_fastq_2=chosen_tum_dna.all_fastq_2[0] if (chosen_tum_dna and chosen_tum_dna.all_fastq_2) else None,
+            normal_dna_fastq_1=chosen_norm_dna.all_fastq_1[0] if (chosen_norm_dna and chosen_norm_dna.all_fastq_1) else None,
+            normal_dna_fastq_2=chosen_norm_dna.all_fastq_2[0] if (chosen_norm_dna and chosen_norm_dna.all_fastq_2) else None,
+            tumor_dna_fastq_1_lanes=chosen_tum_dna.all_fastq_1 if chosen_tum_dna else (),
+            tumor_dna_fastq_2_lanes=chosen_tum_dna.all_fastq_2 if chosen_tum_dna else (),
+            normal_dna_fastq_1_lanes=chosen_norm_dna.all_fastq_1 if chosen_norm_dna else (),
+            normal_dna_fastq_2_lanes=chosen_norm_dna.all_fastq_2 if chosen_norm_dna else (),
             tumor_dna_bam=chosen_tum_dna.bam if chosen_tum_dna else None,
             normal_dna_bam=chosen_norm_dna.bam if chosen_norm_dna else None,
-            rna_fastq_1=chosen_rna.fastq_1 if chosen_rna else None,
-            rna_fastq_2=chosen_rna.fastq_2 if chosen_rna else None,
+            tumor_dna_ubam=chosen_tum_dna.all_ubams[0] if (chosen_tum_dna and chosen_tum_dna.all_ubams) else (chosen_tum_dna.ubam if chosen_tum_dna else None),
+            normal_dna_ubam=chosen_norm_dna.all_ubams[0] if (chosen_norm_dna and chosen_norm_dna.all_ubams) else (chosen_norm_dna.ubam if chosen_norm_dna else None),
+            rna_fastq_1=chosen_rna.all_fastq_1[0] if (chosen_rna and chosen_rna.all_fastq_1) else None,
+            rna_fastq_2=chosen_rna.all_fastq_2[0] if (chosen_rna and chosen_rna.all_fastq_2) else None,
+            rna_fastq_1_lanes=chosen_rna.all_fastq_1 if chosen_rna else (),
+            rna_fastq_2_lanes=chosen_rna.all_fastq_2 if chosen_rna else (),
             rna_sra_url=chosen_rna.sra_url if chosen_rna else None,
             rna_bam=chosen_rna.bam if chosen_rna else None,
-            reference_fasta=self.reference_fasta,
-            transcriptome_fasta=self.transcriptome_fasta,
-            annotation_gtf=self.annotation_gtf,
-            star_index=self.star_index,
-            snp_panel_vcf=self.snp_panel_vcf,
+            rna_ubam=chosen_rna.all_ubams[0] if (chosen_rna and chosen_rna.all_ubams) else (chosen_rna.ubam if chosen_rna else None),
+            dna_platform=dna_platform,
+            rna_platform=rna_platform,
+            realign_tumor_dna=bool(chosen_tum_dna.realign) if chosen_tum_dna else False,
+            realign_normal_dna=bool(chosen_norm_dna.realign) if chosen_norm_dna else False,
+            realign_rna=bool(chosen_rna.realign) if chosen_rna else False,
+            specimen_id=chosen_spec,
+            site=chosen_site,
+            timepoint=chosen_timepoint,
+            projection_notes=tuple(notes),
+            reference_fasta=src.reference_fasta,
+            transcriptome_fasta=src.transcriptome_fasta,
+            annotation_gtf=src.annotation_gtf,
+            star_index=src.star_index,
+            snp_panel_vcf=src.snp_panel_vcf,
             long_reads=long_reads,
             minimap2_preset=mm_preset,
-            existing_vcf=self.existing_vcf,
-            existing_sv_vcf=self.existing_sv_vcf,
-            existing_germline_vcf=self.existing_germline_vcf,
-            existing_fusions=self.existing_fusions,
-            existing_mhc_alleles=self.existing_mhc_alleles,
-            existing_mhc_status=self.existing_mhc_status,
-            existing_gene_expression=self.existing_gene_expression,
-            existing_clonality_input=self.existing_clonality_input,
-            existing_cn_segments=self.existing_cn_segments,
-            existing_purity_evidence=self.existing_purity_evidence,
-            tumor_purity=self.tumor_purity,
+            existing_vcf=src.existing_vcf,
+            existing_sv_vcf=src.existing_sv_vcf,
+            existing_germline_vcf=src.existing_germline_vcf,
+            existing_fusions=src.existing_fusions,
+            existing_mhc_alleles=src.existing_mhc_alleles,
+            existing_mhc_status=src.existing_mhc_status,
+            existing_gene_expression=src.existing_gene_expression,
+            existing_clonality_input=src.existing_clonality_input,
+            existing_cn_segments=src.existing_cn_segments,
+            existing_purity_evidence=src.existing_purity_evidence,
+            tumor_purity=eff_purity,
             purity_aliquot_id=chosen_tum_dna.aliquot_id if chosen_tum_dna else None,
-            allow_rna_purity_proxy=self.allow_rna_purity_proxy,
-            cancer_type=self.cancer_type,
+            allow_rna_purity_proxy=src.allow_rna_purity_proxy,
+            cancer_type=src.cancer_type,
             scrna_chemistry=chosen_rna.chemistry if chosen_rna else None,
             barcode_whitelist=chosen_rna.barcode_whitelist if chosen_rna else None,
             vdj_fastq_1=chosen_vdj.fastq_1 if (chosen_vdj and chosen_vdj.is_vdj) else None,

@@ -322,10 +322,38 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         "tcrsift": [],
         "qc": [],
     }
+    # Scope discovery to committed outputs when a pipeline manifest records successful stages (#127, #141).
+    committed_files: set[Path] | None = None
+    manifest_file = root / "magnetar_manifest.json"
+    if manifest_file.is_file():
+        try:
+            m_data = json.loads(manifest_file.read_text(encoding="utf-8"))
+            if isinstance(m_data, dict) and isinstance(m_data.get("stages"), dict):
+                c_set: set[Path] = set()
+                for st_info in m_data["stages"].values():
+                    if isinstance(st_info, dict) and st_info.get("status") == "ok":
+                        for rel in st_info.get("outputs") or ():
+                            cand = (root / rel).resolve()
+                            if cand.is_file():
+                                c_set.add(cand)
+                if c_set:
+                    committed_files = c_set
+        except (OSError, json.JSONDecodeError):
+            committed_files = None
+
+    _EXCLUDED_DIRS = frozenset({"_work", "_staging", "_tmp", ".tmp"})
     for path in sorted(root.rglob("*")):
         if not path.is_file():
             continue
-        if "_work" in path.relative_to(root).parts:
+        rel_parts = path.relative_to(root).parts
+        if any(p in _EXCLUDED_DIRS or p.startswith(("_staging", "failed_")) for p in rel_parts):
+            continue
+        if (
+            committed_files is not None
+            and path.resolve() not in committed_files
+            and not (len(rel_parts) == 1 or rel_parts[0] == "consensus")
+        ):
+            # Allow top-level consensus/benchmark/canonical summaries written alongside committed stage outputs.
             continue
         name_l = path.name.lower()
         rel_l = str(path.relative_to(root)).lower()
@@ -336,7 +364,7 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
             found["lohhla"].append(path)
         elif name_l.endswith(".quant.tsv") and "arcas" in rel_l:
             found["arcashla"].append(path)
-        elif name_l in ("gene_expression.tsv", "gene_expression.csv"):
+        elif name_l in ("gene_expression.tsv", "gene_expression.csv", "expression.tsv", "gene-expression.tsv"):
             found["gene_expression"].append(path)
         elif name_l.endswith(("_genotype.tsv", "_expression.tsv")):
             found["t1k_dna" if "dna" in rel_l else "t1k_rna"].append(path)
@@ -357,19 +385,19 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
                 found["cellsnp_lite"].append(path)
             elif "longcallr" in rel_l:
                 found["longcallr"].append(path)
-            elif any(tok in rel_l for tok in ("somaticsv", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles", "somatic_sv")):
+            elif name_l in ("sv.vcf", "sv.vcf.gz") or any(tok in rel_l for tok in ("somaticsv", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles", "somatic_sv")):
                 if "candidate" not in name_l and "diploid" not in name_l and ".raw." not in name_l:
                     found["sv_vcf"].append(path)
-            elif "germline" in rel_l:
+            elif name_l in ("phased.vcf", "phased.vcf.gz", "germline.vcf", "germline.vcf.gz") or "germline" in rel_l or "hiphase" in rel_l or "longphase" in rel_l:
                 found["germline_vcf"].append(path)
             elif "purple" in rel_l and "somatic" in name_l:
                 found["clonality"].append(path)
-            elif any(tok in rel_l for tok in ("mutect2", "strelka2", "deepsomatic", "clairs", "somatic_snv", "somatic.snvs", "somatic.indels", "consensus")):
+            elif name_l in ("somatic.vcf", "somatic.vcf.gz", "coding.vcf", "coding.vcf.gz") or any(tok in rel_l for tok in ("mutect2", "strelka2", "deepsomatic", "clairs", "somatic_snv", "somatic.snvs", "somatic.indels", "consensus")):
                 found["somatic_vcf"].append(path)
         elif name_l.endswith((".bam", ".cram")):
             if (
                 "star" in rel_l or "isoseq" in rel_l or "aligned.sortedbycoord.out.bam" in name_l
-                or "tumor_rna" in name_l or name_l in ("rna.splice.bam", "rna.from_cram.bam")
+                or "tumor_rna" in name_l or name_l in ("rna.bam", "rna.cram", "rna.splice.bam", "rna.from_cram.bam")
             ):
                 found["rna_bam"].append(path)
         elif (
@@ -645,7 +673,12 @@ def assemble_vaxrank_inputs(
     sv_vcf_paths = tuple(sv_vcf_list)
     sv_vcf_path = sv_vcf_paths[0] if sv_vcf_paths else None
 
-    germline_vcf_path = str(discovered["germline_vcf"][0]) if discovered["germline_vcf"] else (
+    # Prefer phased germline VCF over unphased germline VCF when both exist (#141).
+    germline_cands = sorted(
+        discovered["germline_vcf"],
+        key=lambda p: (0 if ("phased" in p.name.lower() or "hiphase" in str(p).lower() or "longphase" in str(p).lower()) else 1, str(p)),
+    )
+    germline_vcf_path = str(germline_cands[0]) if germline_cands else (
         existing_inputs.existing_germline_vcf if existing_inputs is not None else None
     )
     rna_bam_path = str(discovered["rna_bam"][0]) if discovered["rna_bam"] else (
