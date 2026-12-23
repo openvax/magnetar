@@ -58,6 +58,15 @@ DEEPSOMATIC_CONTIG_WEIGHTS: dict[str, float] = {
     "chrY": 4.7,
 }
 
+# Balanced contig weights for fused whole-chromosome call_phase_shard workers (DeepVariant +
+# overlapped DeepSomatic/HiPhase + Severus + CN bins). Fused shard runtime scales linearly
+# with chromosome length/read count (verified against live COLO829 r13 G4 timings where
+# DEEPSOMATIC_CONTIG_WEIGHTS caused a 3.5x Mb skew: 322 Mb vs 1,142 Mb).
+FUSED_CALL_PHASE_CONTIG_WEIGHTS: dict[str, float] = {
+    chrom: round(length / 1e7, 2)
+    for chrom, length in GRCH38_CONTIG_LENGTHS.items()
+}
+
 # Explicit sub-chromosome cut points (0-based half-open) targeting repeat/centromere pileups.
 _STRAGGLER_SUBINTERVALS: dict[str, tuple[tuple[int, int, float], ...]] = {
     "chr4": (
@@ -150,7 +159,7 @@ def whole_chromosome_shards(
     DeepSomatic || HiPhase + Severus + BAM I/O) scales linearly with total
     chromosome length/read count rather than the legacy unsharded ``chr4``
     DeepSomatic outlier. Returned shards are ordered heaviest-first so the
-    scheduler dispatches the largest shard onto the fastest GPU slot first.
+    scheduler dispatches ``shard_00`` onto the fastest GPU slot first.
     """
     if num_shards < 1:
         raise ValueError("num_shards must be >= 1")
@@ -196,6 +205,7 @@ def write_shard_bed(shard: SomaticShard, path: str | Path) -> Path:
 __all__ = [
     "BGZF_EOF_BLOCK",
     "DEEPSOMATIC_CONTIG_WEIGHTS",
+    "FUSED_CALL_PHASE_CONTIG_WEIGHTS",
     "GRCH38_CONTIG_LENGTHS",
     "_BGZF_MAX_BLOCK",
     "_STRAGGLER_SUBINTERVALS",

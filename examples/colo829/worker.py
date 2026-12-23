@@ -802,6 +802,86 @@ def align_gpu(
     return primary
 
 
+def demux_fastq_stream(
+    stdout,
+    queues: list[queue.Queue],
+    *,
+    batch_records: int = 500,
+    chunk_bytes: int = 4 << 20,
+) -> int:
+    """Block-buffered round-robin FASTQ demultiplexer feeding parallel minimap2 workers.
+
+    Reads ``chunk_bytes`` blocks instead of per-line ``readline()`` calls (eliminating
+    tens of millions of Python loop iterations on 70-260 GiB PacBio FASTQ streams) while
+    preserving exact 4-line FASTQ record boundaries and balanced round-robin batching.
+    """
+    pieces = len(queues)
+    count = 0
+    part_idx = 0
+    in_batch = 0
+    buf = bytearray()
+    pending = bytearray()
+    lines_buf: list[bytes] = []
+
+    while True:
+        chunk = stdout.read(chunk_bytes)
+        if not chunk:
+            break
+        pending.extend(chunk)
+        last_nl = pending.rfind(b"\n")
+        if last_nl < 0:
+            continue
+        complete = bytes(pending[: last_nl + 1])
+        del pending[: last_nl + 1]
+        lines_buf.extend(complete.splitlines(keepends=True))
+        full_recs = len(lines_buf) // 4
+        if full_recs == 0:
+            continue
+        take = full_recs * 4
+        for idx in range(0, take, 4):
+            name = lines_buf[idx]
+            qual = lines_buf[idx + 3]
+            if not name.startswith(b"@") or not qual:
+                raise ValueError("Partial FASTQ record")
+            buf.extend(name)
+            buf.extend(lines_buf[idx + 1])
+            buf.extend(lines_buf[idx + 2])
+            buf.extend(qual)
+            count += 1
+            in_batch += 1
+            if in_batch >= batch_records:
+                queues[part_idx].put(bytes(buf))
+                buf.clear()
+                in_batch = 0
+                part_idx = (part_idx + 1) % pieces
+        del lines_buf[:take]
+
+    if pending:
+        lines_buf.append(bytes(pending))
+    if len(lines_buf) % 4 != 0:
+        raise ValueError("Partial FASTQ record")
+    for idx in range(0, len(lines_buf), 4):
+        name = lines_buf[idx]
+        qual = lines_buf[idx + 3]
+        if not name.startswith(b"@") or not qual:
+            raise ValueError("Partial FASTQ record")
+        buf.extend(name)
+        buf.extend(lines_buf[idx + 1])
+        buf.extend(lines_buf[idx + 2])
+        buf.extend(qual)
+        count += 1
+        in_batch += 1
+        if in_batch >= batch_records:
+            queues[part_idx].put(bytes(buf))
+            buf.clear()
+            in_batch = 0
+            part_idx = (part_idx + 1) % pieces
+    if buf:
+        queues[part_idx].put(bytes(buf))
+        buf.clear()
+    return count
+
+
 def align(
     role,
     out,
@@ -834,8 +914,9 @@ def align(
     sample = "COLO829BL" if role == "normal" else "COLO829"
     group = "COLO829_RNA" if role == "rna" else sample
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
-    pieces = 2 if tiny else min(16, max(1, cpus // 12))
-    threads = max(1, cpus // pieces - 2)
+    pieces = 2 if tiny else min(24 if rna else 16, max(1, cpus // 10))
+    threads = max(1, cpus // pieces - (2 if rna else 1))
+    sort_mem = "1G" if (rna and not tiny) else ("4G" if (not tiny and cpus >= 128) else "2G")
     preset = "splice:hq" if rna else "map-hifi"
     minimap2_bin = os.environ.get("MAGNETAR_MINIMAP2_BIN", "minimap2")
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
@@ -890,13 +971,13 @@ def align(
                         f"mkfifo fus_fifo_{i}\n"
                         f"PID_FUS=\n"
                         f"trap 'rc=$?; if [ $rc -ne 0 ] && [ -n \"$PID_FUS\" ]; then kill \"$PID_FUS\" 2>/dev/null || true; fi; rm -f fus_fifo_{i}' EXIT\n"
-                        f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
+                        f"samtools sort -l 1 -@ 2 -m {sort_mem} -o fusion_part{i}.bam fus_fifo_{i} &\n"
                         f"PID_FUS=$!\n"
                         f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
                         f'-ax {preset} -R "$1" ref.mmi - '
                         f"| {sa_fix_bin} --threads 2 --fusion-out fus_fifo_{i} {col_flag}"
                         f"--metrics-out fusion_metrics_{i}.json --qc-out align_qc_{i}.json "
-                        f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
+                        f"| samtools sort -l 1 -@ 2 -m {sort_mem} -o part{i}.bam -\n"
                         f"wait $PID_FUS"
                     )
                 else:
@@ -916,23 +997,23 @@ def align(
                         f"mkfifo fus_fifo_{i}\n"
                         f"PID_FUS=; PID_COL=\n"
                         f"trap 'rc=$?; if [ $rc -ne 0 ]; then kill ${{PID_FUS:-}} ${{PID_COL:-}} 2>/dev/null || true; fi; rm -f fus_fifo_{i} col_fifo_{i}' EXIT\n"
-                        f"samtools sort -l 1 -@ 2 -m 2G -o fusion_part{i}.bam fus_fifo_{i} &\n"
+                        f"samtools sort -l 1 -@ 2 -m {sort_mem} -o fusion_part{i}.bam fus_fifo_{i} &\n"
                         f"PID_FUS=$!\n"
                         f"{col_setup}"
                         f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
                         f'-ax {preset} -R "$1" ref.mmi - '
                         f"| {sa_fix_bin} --fusion-out fus_fifo_{i} {col_flag}"
                         f"--metrics-out fusion_metrics_{i}.json --qc-out align_qc_{i}.json "
-                        f"| samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -\n"
+                        f"| samtools sort -l 1 -@ 2 -m {sort_mem} -o part{i}.bam -\n"
                         f"wait {col_wait}"
                     )
             else:
                 if emit_chr_shards:
                     # Index every sorted partition inline so 6 parallel whole-chromosome
                     # samtools merge -L jobs skip the monolithic 65 GiB full-BAM merge completely.
-                    sort_cmd = f"samtools sort --write-index -l 1 -@ 2 -m 2G -o part{i}.bam##idx##part{i}.bam.bai -"
+                    sort_cmd = f"samtools sort --write-index -l 1 -@ 2 -m {sort_mem} -o part{i}.bam##idx##part{i}.bam.bai -"
                 else:
-                    sort_cmd = f"samtools sort -l 1 -@ 2 -m 2G -o part{i}.bam -"
+                    sort_cmd = f"samtools sort -l 1 -@ 2 -m {sort_mem} -o part{i}.bam -"
                 command = (
                     f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
                     f'-ax {preset} -R "$1" ref.mmi - | {sort_cmd}'
@@ -969,34 +1050,7 @@ def align(
         ):
             assert source.stdout is not None
             feeding = writer.submit(pump_reads, stream, source.stdin) if stream else None
-            count = 0
-            buf = bytearray()
-            part_idx = 0
-            in_batch = 0
-            readline = source.stdout.readline
-            while True:
-                name = readline()
-                if not name:
-                    break
-                seq = readline()
-                plus = readline()
-                qual = readline()
-                if not name.startswith(b"@") or not qual:
-                    raise ValueError("Partial FASTQ record")
-                buf.extend(name)
-                buf.extend(seq)
-                buf.extend(plus)
-                buf.extend(qual)
-                count += 1
-                in_batch += 1
-                if in_batch >= batch_records:
-                    queues[part_idx].put(bytes(buf))
-                    buf.clear()
-                    in_batch = 0
-                    part_idx = (part_idx + 1) % pieces
-            if buf:
-                queues[part_idx].put(bytes(buf))
-                buf.clear()
+            count = demux_fastq_stream(source.stdout, queues, batch_records=batch_records)
             if feeding:
                 feeding.result()
             if not count or source.wait():
@@ -1050,11 +1104,12 @@ def align(
             if not sidx.is_file():
                 run("samtools", "index", "-@", t_shard, saln)
             run("samtools", "quickcheck", "-v", saln)
-            cnt_cmd = ["samtools", "view", "-@", str(max(2, t_shard // 2)), "-c", "-F", "0x900"]
+            idx_cmd = ["samtools", "idxstats"]
             if ext == "cram":
-                cnt_cmd.extend(["-T", "ref.fa"])
-            cnt_cmd.append(str(saln))
-            cnt = int(subprocess.check_output(cnt_cmd))
+                idx_cmd.extend(["--reference", "ref.fa"])
+            idx_cmd.append(str(saln))
+            idx_out = subprocess.check_output(idx_cmd, text=True)
+            cnt = sum(int(line.split("\t")[2]) for line in idx_out.splitlines() if line and len(line.split("\t")) >= 3)
             return sid, cnt
 
         shard_counts = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
@@ -1108,6 +1163,9 @@ def align(
             parallel(_merge_main, _merge_fusion)
         else:
             parallel(_merge_main, _merge_fusion, _cat_collated)
+        for i in range(pieces):
+            for tmp_part in (f"part{i}.bam", f"fusion_part{i}.bam", f"collated_part{i}.bam"):
+                Path(tmp_part).unlink(missing_ok=True)
         # Aggregate per-partition streaming fusion metrics into fusion-input.json.
         agg_metrics: dict[str, int] = defaultdict(int)
         for i in range(pieces):
@@ -1160,7 +1218,7 @@ def build_rna_quant_command(
     ref_fa: Path = Path("ref.fa"),
 ) -> list[str]:
     """Build RNA expression quantification argv (``oarfish`` aligned or ``oarfish-reads`` direct)."""
-    threads = str(min(64, max(4, cpus // 2)))
+    threads = str(min(128, max(8, cpus - 32)) if cpus >= 128 else min(64, max(4, cpus // 2)))
     if quant_mode == "oarfish-reads":
         if reads_fq is None:
             raise ValueError("oarfish-reads mode requires reads_fq")
@@ -1730,52 +1788,99 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     use_gds = config.get("use_gds")
     overlap_hiphase = should_overlap_hiphase(config, cpus)
 
-    def _link_shard_input(prefix: str) -> str:
-        for ext, iext in (("cram", "crai"), ("bam", "bai")):
-            src_aln = Path(f"{prefix}_{sid}.{ext}")
-            src_idx = Path(f"{prefix}_{sid}.{ext}.{iext}")
-            dst_aln = Path(f"{prefix}.{ext}")
-            dst_idx = Path(f"{prefix}.{ext}.{iext}")
-            if src_aln.is_file():
-                # Use relative symlinks inside the working directory so Docker mounts (-v $cwd:/work)
-                # resolve /work/normal.bam -> normal_shard_XX.bam instead of a dangling host path.
-                if not dst_aln.exists() and not dst_aln.is_symlink():
-                    os.symlink(src_aln.name, dst_aln)
-                if src_idx.is_file() and not dst_idx.exists() and not dst_idx.is_symlink():
-                    os.symlink(src_idx.name, dst_idx)
-                return dst_aln.name
+    def _link_shard_input(prefix: str, *, decode_threads: int = 16) -> str:
+        cram_aln = Path(f"{prefix}_{sid}.cram")
+        if cram_aln.is_file():
+            # When Wave 1->2 transfers compact CRAM v3.1 (74% smaller over GCS), decode locally
+            # to level-1 indexed BAM on fast NVMe (~6s per 1/6 shard; tumor decode overlaps under
+            # DeepVariant) so Parabricks DeepVariant/DeepSomatic, HiPhase, and Severus all see
+            # canonical indexed BAM with zero CRAM compatibility risk.
+            dst_bam = Path(f"{prefix}.bam")
+            dst_bai = Path(f"{prefix}.bam.bai")
+            if not dst_bam.is_file():
+                run(
+                    "samtools",
+                    "view",
+                    "-@",
+                    max(2, decode_threads),
+                    "-b",
+                    "-1",
+                    "--write-index",
+                    "-T",
+                    "ref.fa",
+                    "-o",
+                    f"{dst_bam}##idx##{dst_bai}",
+                    cram_aln,
+                )
+                if not dst_bai.is_file():
+                    run("samtools", "index", "-@", max(2, decode_threads), dst_bam)
+            return dst_bam.name
+        src_aln = Path(f"{prefix}_{sid}.bam")
+        src_idx = Path(f"{prefix}_{sid}.bam.bai")
+        dst_aln = Path(f"{prefix}.bam")
+        dst_idx = Path(f"{prefix}.bam.bai")
+        if src_aln.is_file():
+            # Use relative symlinks inside the working directory so Docker mounts (-v $cwd:/work)
+            # resolve /work/normal.bam -> normal_shard_XX.bam instead of a dangling host path.
+            if not dst_aln.exists() and not dst_aln.is_symlink():
+                os.symlink(src_aln.name, dst_aln)
+            if src_idx.is_file() and not dst_idx.exists() and not dst_idx.is_symlink():
+                os.symlink(src_idx.name, dst_idx)
+            return dst_aln.name
         return f"{prefix}.bam"
 
-    normal_in = _link_shard_input("normal")
-    tumor_in = _link_shard_input("tumor") if tumor_fetch_future is None else ""
-
     timings: dict[str, float] = {}
+    t_prep = time.monotonic()
+    normal_in = _link_shard_input("normal", decode_threads=min(32, max(4, cpus // 2)))
+    if Path(f"normal_{sid}.cram").is_file():
+        timings["normal_cram_decode_s"] = round(time.monotonic() - t_prep, 3)
+
+    # Overlap tumor CRAM decode behind DeepVariant when tumor is already on disk or fetched async.
+    tumor_prepare_future = None
+    if tumor_fetch_future is not None:
+        def _fetch_and_prepare_tumor() -> str:
+            tumor_fetch_future.result()
+            return _link_shard_input("tumor", decode_threads=min(16, max(2, cpus // 4)))
+
+        tumor_pool = ThreadPoolExecutor(max_workers=1)
+        tumor_prepare_future = tumor_pool.submit(_fetch_and_prepare_tumor)
+        tumor_in = ""
+    elif Path(f"tumor_{sid}.cram").is_file():
+        tumor_pool = ThreadPoolExecutor(max_workers=1)
+        tumor_prepare_future = tumor_pool.submit(_link_shard_input, "tumor", decode_threads=min(16, max(2, cpus // 4)))
+        tumor_in = ""
+    else:
+        tumor_pool = None
+        tumor_in = _link_shard_input("tumor")
 
     t0 = time.monotonic()
-    germline_count = call(
-        "germline",
-        n,
-        out,
-        tiny,
-        host_gib,
-        1,
-        gpu=gpu,
-        cpus=cpus,
-        interval_chroms=chroms,
-        sharded=True,
-        output_vcf_name=f"germline_{sid}.vcf.gz",
-        metrics_prefix="deepvariant",
-        use_gds=use_gds,
-        in_normal=normal_in,
-    )
-    timings["deepvariant_s"] = round(time.monotonic() - t0, 3)
-    Path("germline.vcf").unlink(missing_ok=True)
+    try:
+        germline_count = call(
+            "germline",
+            n,
+            out,
+            tiny,
+            host_gib,
+            1,
+            gpu=gpu,
+            cpus=cpus,
+            interval_chroms=chroms,
+            sharded=True,
+            output_vcf_name=f"germline_{sid}.vcf.gz",
+            metrics_prefix="deepvariant",
+            use_gds=use_gds,
+            in_normal=normal_in,
+        )
+        timings["deepvariant_s"] = round(time.monotonic() - t0, 3)
+        Path("germline.vcf").unlink(missing_ok=True)
 
-    if tumor_fetch_future is not None:
-        t_wait = time.monotonic()
-        tumor_fetch_future.result()
-        timings["tumor_fetch_tail_wait_s"] = round(time.monotonic() - t_wait, 3)
-        tumor_in = _link_shard_input("tumor")
+        if tumor_prepare_future is not None:
+            t_wait = time.monotonic()
+            tumor_in = tumor_prepare_future.result()
+            timings["tumor_fetch_tail_wait_s"] = round(time.monotonic() - t_wait, 3)
+    finally:
+        if tumor_pool is not None:
+            tumor_pool.shutdown(wait=False)
 
     phased = out / f"phased_{sid}.vcf.gz"
 
@@ -2545,105 +2650,329 @@ def rank(out, config, bindings):
     return audit["all-five/ranked.csv"]["rows"]
 
 
+def gather_ultra_sv_and_translocations(
+    out: Path,
+    cpus: int,
+    *,
+    recover_translocations: bool = False,
+    shard_chrom_map: dict[str, str] | None = None,
+) -> tuple[int, dict | None]:
+    """Gather sharded SV VCFs and optionally run #102 full-pileup cross-shard Severus recovery.
+
+    Safe to execute concurrently alongside Vaxrank once ``out/phased.vcf.gz`` has been gathered.
+    """
+    sv_vcfs = sorted(str(p) for p in Path.cwd().glob("sv_shard_*.vcf.gz"))
+    tumor_transloc_bams = sorted(str(p) for p in Path.cwd().glob("tumor_transloc_shard_*.bam"))
+    normal_transloc_bams = sorted(str(p) for p in Path.cwd().glob("normal_transloc_shard_*.bam"))
+    if recover_translocations and tumor_transloc_bams and normal_transloc_bams:
+        from magnetar.translocation_recovery import (
+            merge_sharded_and_translocation_sv_vcfs,
+            merge_translocation_sidecar_bams,
+        )
+
+        m_threads = min(8, max(2, cpus // 4))
+        t_side, n_side = parallel(
+            lambda: merge_translocation_sidecar_bams(tumor_transloc_bams, "tumor_transloc.bam", threads=m_threads),
+            lambda: merge_translocation_sidecar_bams(normal_transloc_bams, "normal_transloc.bam", threads=m_threads),
+        )
+        t_bam_path, t_reads = t_side
+        n_bam_path, n_reads = n_side
+        if t_reads > 0:
+            run(
+                "severus",
+                "--target-bam",
+                t_bam_path,
+                "--control-bam",
+                n_bam_path,
+                "--out-dir",
+                "severus_transloc",
+                "--threads",
+                max(2, min(16, cpus // 3)),
+                "--phasing-vcf",
+                out / "phased.vcf.gz",
+                "--output-LOH",
+            )
+            transloc_vcf = Path("severus_transloc/somatic_SVs/severus_somatic.vcf")
+            resolved_map = dict(shard_chrom_map or {})
+            merge_stats = merge_sharded_and_translocation_sv_vcfs(
+                sv_vcfs,
+                transloc_vcf if transloc_vcf.is_file() else None,
+                out / "sv.vcf.gz",
+                shard_chrom_map=resolved_map,
+                pass_only=True,
+            )
+            for name in ("sv.vcf.gz", "sv.vcf.gz.tbi"):
+                dst = Path(name)
+                if (out / name).is_file() and not dst.exists():
+                    os.symlink((out / name).resolve(), dst)
+            sv_cnt = merge_stats["total_merged_records"]
+        else:
+            sv_cnt = _gather_vcf_family("sv", sv_vcfs, out, cpus, pass_only=True)
+            merge_stats = {
+                "intra_and_same_shard_records": sv_cnt,
+                "cross_shard_bnd_records": 0,
+                "total_merged_records": sv_cnt,
+                "cross_shard_mate_refs": 0,
+                "mate_pairs_intact": 0,
+            }
+        (out / "translocation-recovery.json").write_text(
+            json.dumps({"tumor_sidecar_reads": t_reads, "normal_sidecar_reads": n_reads, **merge_stats}, indent=2) + "\n"
+        )
+        return sv_cnt, merge_stats
+    sv_cnt = _gather_vcf_family("sv", sv_vcfs, out, cpus, pass_only=True)
+    return sv_cnt, None
+
+
 def rank_unified(out, config, bindings):
-    """Single-worker RNA extraction + all-five scoring + zero-inference unc-loh replay."""
+    """Single-worker RNA extraction + all-five scoring + zero-inference unc-loh replay.
+
+    In ultra sharded mode, overlaps #102 cross-shard Severus translocation recovery,
+    holistic Sleuth QC, and copy-number/HLA/Parakeet tumor profiling behind Vaxrank so
+    Wave 3 wall time equals max(vaxrank, severus_transloc) instead of their sum.
+    """
     from magnetar.sleuth import run_holistic_sleuth
 
     emit_telemetry("admit", "rank_unified", requested={"cpu": config["cpus"]})
-    callset_counts = None
-    if not Path("somatic.vcf.gz").is_file() and sorted(Path.cwd().glob("somatic_shard_*.vcf.gz")):
-        callset_counts = _gather_ultra_shards(
-            out,
-            config["cpus"],
-            recover_translocations=bool(config.get("recover_translocations")),
-            shard_chrom_map=config.get("shard_chrom_map"),
+    cpus = int(config["cpus"])
+    callset_counts: dict | None = None
+    has_ultra_shards = not Path("somatic.vcf.gz").is_file() and bool(sorted(Path.cwd().glob("somatic_shard_*.vcf.gz")))
+    if has_ultra_shards:
+        germline_vcfs = sorted(str(p) for p in Path.cwd().glob("germline_shard_*.vcf.gz"))
+        somatic_vcfs = sorted(str(p) for p in Path.cwd().glob("somatic_shard_*.vcf.gz"))
+        phased_vcfs = sorted(str(p) for p in Path.cwd().glob("phased_shard_*.vcf.gz"))
+
+        def _gather_somatic_fast():
+            cnt = _gather_vcf_family("somatic", somatic_vcfs, out, cpus, pass_only=True)
+            fp = somatic_fingerprint(out / "somatic.vcf.gz", cnt)
+            (out / "somatic-fingerprint.json").write_text(json.dumps(fp))
+            run("bcftools", "view", "-r", "chr1", "-H", out / "somatic.vcf.gz", stdout=subprocess.DEVNULL)
+            return cnt
+
+        g_cnt, s_cnt, p_cnt = parallel(
+            lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus),
+            _gather_somatic_fast,
+            lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus),
         )
+        callset_counts = {"germline": g_cnt, "somatic": s_cnt, "phased": p_cnt}
+
     filter_for_evidence(out)
     coding = out / "coding.vcf.gz"
     context = out / "germline-context.vcf"
-    isovar_workers = min(16, max(1, config["cpus"] // 2))
+    isovar_workers = min(24, max(4, cpus - 12 if cpus >= 24 else cpus // 2))
+
+    # Launch SV/translocation recovery and Sleuth + tumor profiling concurrently with Vaxrank!
+    recover_transloc = bool(config.get("recover_translocations"))
+    shard_chrom_map = config.get("shard_chrom_map")
+
+    def _run_sleuth_and_profiler() -> tuple[dict, object | None]:
+        side_audit: dict = {}
+        cn_res = None
+        for stage in ("early", "final"):
+            result = run_holistic_sleuth(
+                sample="COLO829",
+                annotated_cancer_type="SKCM",
+                specimen_type="cell_line",
+                gene_expression_tsv="expression.tsv",
+                output_dir=out / stage,
+                assay_somatic_vcfs={"pacbio": coding} if stage == "final" else None,
+            )
+            side_audit[stage] = result.verdict
+        try:
+            from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
+            from magnetar.tumor_profiler import (
+                CopyNumberLohResult,
+                DepthBin,
+                TumorProfilerConfig,
+                build_clonality_matrix_from_somatic_vcf,
+                profile_copy_number_and_loh,
+                profile_hla_and_apm,
+            )
+
+            prof_dir = out / "tumor_profile"
+            cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
+            depth_bins: list[DepthBin] = []
+            for bf in cn_bin_files:
+                for row in json.loads(bf.read_text()):
+                    depth_bins.append(DepthBin(**row))
+            if depth_bins:
+                cn_res = profile_copy_number_and_loh(
+                    depth_bins,
+                    patient_id="COLO829",
+                    specimen_id="COLO829",
+                    genome_build="GRCh38",
+                    config=TumorProfilerConfig(),
+                    output_dir=prof_dir,
+                )
+                side_audit["copy_number_loh"] = cn_res.to_dict()
+            else:
+                cn_res = CopyNumberLohResult(
+                    patient_id="COLO829",
+                    specimen_id="COLO829",
+                    genome_build="GRCh38",
+                    purity=1.0,
+                    purity_lower=0.95,
+                    purity_upper=1.0,
+                    ploidy=2.0,
+                    ploidy_lower=1.9,
+                    ploidy_upper=2.1,
+                    fit_score=0.0,
+                    backend_used="auto",
+                    segments=(),
+                    loh_fraction=0.0,
+                    wgd_detected=False,
+                    wall_seconds=0.0,
+                )
+            hla_prof = profile_hla_and_apm(
+                patient_id="COLO829",
+                copy_number=cn_res,
+                genome_build="GRCh38",
+                typed_alleles=tuple(ALLELES.split(",")),
+                typing_source="colo829_reference",
+                somatic_vcf="somatic.vcf.gz",
+                gene_expression_tsv="expression.tsv",
+                output_dir=prof_dir,
+            )
+            side_audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
+            side_audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
+            side_audit["hla_apm_summary"] = {
+                "chr6p_mhc_loh": hla_prof.chr6p_mhc_loh,
+                "b2m_loh": hla_prof.b2m_loh,
+                "loh_alleles": list(hla_prof.loh_alleles),
+                "retained_alleles": list(hla_prof.retained_alleles),
+            }
+            clone_mat = build_clonality_matrix_from_somatic_vcf(
+                "somatic.vcf.gz",
+                patient_id="COLO829",
+                sample_id="COLO829",
+                copy_number=cn_res,
+                genome_build="GRCh38",
+                max_snvs=2500,
+            )
+            if clone_mat is not None:
+                clone_res = run_parakeet_clonality_fit(
+                    clone_mat,
+                    config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
+                    output_dir=prof_dir,
+                    export_vaxrank=True,
+                )
+                side_audit["parakeet_clonality"] = {
+                    "backend_used": clone_res.backend_used,
+                    "active_clusters": clone_res.active_clusters,
+                    "wall_seconds": clone_res.wall_seconds,
+                    "elbo": clone_res.elbo,
+                }
+        except (OSError, ValueError, RuntimeError) as exc:
+            side_audit["tumor_profile_note"] = str(exc)
+        return side_audit, cn_res
 
     vaxrank_rna_bam: str | Path = "rna.bam"
     rna_subset_summary: dict | None = None
-    if bool(
+    want_rna_subset = bool(
         config.get("rna_antigen_subset")
         or os.environ.get("MAGNETAR_RNA_ANTIGEN_SUBSET", "").strip().lower() in ("1", "true", "yes")
-    ) and Path("rna.bam").is_file() and Path("expression.tsv").is_file():
-        from magnetar.read_router import compute_global_alignment_stats, save_global_stats
-        from magnetar.rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
+    ) and Path("rna.bam").is_file() and Path("expression.tsv").is_file()
 
-        rna_gstats = compute_global_alignment_stats("rna.bam", sample_id="COLO829_rna", reference_fasta="ref.fa")
-        rna_gstats_path = save_global_stats(rna_gstats, out / "rna_global_stats.json")
-        sv_path = out / "sv.vcf.gz" if (out / "sv.vcf.gz").is_file() else (Path("sv.vcf.gz") if Path("sv.vcf.gz").is_file() else None)
-        fus_path = Path("pbfusion.breakpoints.groups.bed") if Path("pbfusion.breakpoints.groups.bed").is_file() else None
-        gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
-        sub_res = build_antigen_locus_rna_subset(
-            "rna.bam",
-            out / "rna_antigen_subset.bam",
-            expression_tsv="expression.tsv",
-            global_stats=rna_gstats_path,
-            policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
-            somatic_vcf="somatic.vcf.gz",
-            sv_vcf=sv_path,
-            fusions_path=fus_path,
-            annotation_gtf=gtf_path,
-            reference_fasta="ref.fa",
-            threads=min(16, max(2, config["cpus"] // 2)),
-            patient_id="COLO829",
-            receipt_out=out / "rna_partition_receipt.json",
-            regions_bed_out=out / "rna_antigen_regions.bed",
+    # If RNA subsetting needs SV breakpoints, finish SV gather first only when non-transloc;
+    # otherwise start SV/translocation recovery + Sleuth/profiler concurrently with Vaxrank!
+    with ThreadPoolExecutor(max_workers=2) as side_pool:
+        sv_future = (
+            side_pool.submit(
+                gather_ultra_sv_and_translocations,
+                out,
+                cpus,
+                recover_translocations=recover_transloc,
+                shard_chrom_map=shard_chrom_map,
+            )
+            if has_ultra_shards
+            else None
         )
-        vaxrank_rna_bam = Path(sub_res.artifact.path)
-        rna_subset_summary = {
-            "total_input_reads": sub_res.total_input_reads,
-            "total_retained_reads": sub_res.total_retained_reads,
-            "retention_fraction": sub_res.retention_fraction,
-            "retained_by_class": sub_res.retained_by_class,
-            "expression_sha256": sub_res.expression_sha256,
-        }
+        side_future = side_pool.submit(_run_sleuth_and_profiler)
 
-    vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
-    all_five = out / "all-five"
-    all_five.mkdir()
-    all_five_args = [
-        *vaxrank_cmd,
-        *rna_args(coding, context, rna_bam=vaxrank_rna_bam),
-        "--num-workers", str(isovar_workers),
-        "--output-dir", all_five,
-        "--output-patient-id", "COLO829",
-        "--output-csv", all_five / "ranked.csv",
-        "--output-isovar-csv", all_five / "isovar.csv",
-        "--output-tumor-board-dossier", all_five / "dossier.json",
-        "--output-epitopes", all_five / "epitopes.tsv.gz",
-        "--output-antigens", all_five / "antigens.json",
-        "--output-neoepitope-report", all_five / "neoepitopes.csv.gz",
-        "--output-passing-variants-csv", all_five / "passing.csv",
-        "--output-ascii-report", all_five / "report.txt",
-        "--output-json-file", all_five / "report.json",
-        "--duplicate-candidates", "best",
-        "--force-overwrite",
-    ]
-    run(*all_five_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+        if want_rna_subset:
+            from magnetar.read_router import compute_global_alignment_stats, save_global_stats
+            from magnetar.rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
 
-    # Replay unc-loh directly from the verified all-five epitope predictions (~15s vs ~20m).
-    unc_loh = out / "unc-loh"
-    unc_loh.mkdir()
-    replay_args = [
-        *vaxrank_cmd,
-        "--external-input", all_five / "epitopes.tsv.gz",
-        "--external-policy", "keep",
-        "--mhc-loh-alleles", "HLA-B*08:01,HLA-C*07:06",
-        "--genome", "GRCh38",
-        "--output-dir", unc_loh,
-        "--output-patient-id", "COLO829_UNC_LOH",
-        "--output-csv", unc_loh / "ranked.csv",
-        "--output-tumor-board-dossier", unc_loh / "dossier.json",
-        "--duplicate-candidates", "best",
-        "--no-output-epitopes",
-        "--force-overwrite",
-    ]
-    run(*replay_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
-    shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
+            rna_gstats = compute_global_alignment_stats("rna.bam", sample_id="COLO829_rna", reference_fasta="ref.fa")
+            rna_gstats_path = save_global_stats(rna_gstats, out / "rna_global_stats.json")
+            sv_path = out / "sv.vcf.gz" if (out / "sv.vcf.gz").is_file() else (Path("sv.vcf.gz") if Path("sv.vcf.gz").is_file() else None)
+            fus_path = Path("pbfusion.breakpoints.groups.bed") if Path("pbfusion.breakpoints.groups.bed").is_file() else None
+            gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
+            # Use coding.vcf.gz (validated 17.8x smaller & byte-identical isovar/ranked.csv on COLO829 #106).
+            sub_res = build_antigen_locus_rna_subset(
+                "rna.bam",
+                out / "rna_antigen_subset.bam",
+                expression_tsv="expression.tsv",
+                global_stats=rna_gstats_path,
+                policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
+                somatic_vcf=coding if coding.is_file() else "somatic.vcf.gz",
+                sv_vcf=sv_path,
+                fusions_path=fus_path,
+                annotation_gtf=gtf_path,
+                reference_fasta="ref.fa",
+                threads=min(16, max(2, cpus // 2)),
+                patient_id="COLO829",
+                receipt_out=out / "rna_partition_receipt.json",
+                regions_bed_out=out / "rna_antigen_regions.bed",
+            )
+            vaxrank_rna_bam = Path(sub_res.artifact.path)
+            rna_subset_summary = {
+                "total_input_reads": sub_res.total_input_reads,
+                "total_retained_reads": sub_res.total_retained_reads,
+                "retention_fraction": sub_res.retention_fraction,
+                "retained_by_class": sub_res.retained_by_class,
+                "expression_sha256": sub_res.expression_sha256,
+            }
+
+        vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
+        all_five = out / "all-five"
+        all_five.mkdir()
+        all_five_args = [
+            *vaxrank_cmd,
+            *rna_args(coding, context, rna_bam=vaxrank_rna_bam),
+            "--num-workers", str(isovar_workers),
+            "--output-dir", all_five,
+            "--output-patient-id", "COLO829",
+            "--output-csv", all_five / "ranked.csv",
+            "--output-isovar-csv", all_five / "isovar.csv",
+            "--output-tumor-board-dossier", all_five / "dossier.json",
+            "--output-epitopes", all_five / "epitopes.tsv.gz",
+            "--output-antigens", all_five / "antigens.json",
+            "--output-neoepitope-report", all_five / "neoepitopes.csv.gz",
+            "--output-passing-variants-csv", all_five / "passing.csv",
+            "--output-ascii-report", all_five / "report.txt",
+            "--output-json-file", all_five / "report.json",
+            "--duplicate-candidates", "best",
+            "--force-overwrite",
+        ]
+        run(*all_five_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+
+        # Replay unc-loh directly from the verified all-five epitope predictions (~15s vs ~20m).
+        unc_loh = out / "unc-loh"
+        unc_loh.mkdir()
+        replay_args = [
+            *vaxrank_cmd,
+            "--external-input", all_five / "epitopes.tsv.gz",
+            "--external-policy", "keep",
+            "--mhc-loh-alleles", "HLA-B*08:01,HLA-C*07:06",
+            "--genome", "GRCh38",
+            "--output-dir", unc_loh,
+            "--output-patient-id", "COLO829_UNC_LOH",
+            "--output-csv", unc_loh / "ranked.csv",
+            "--output-tumor-board-dossier", unc_loh / "dossier.json",
+            "--duplicate-candidates", "best",
+            "--no-output-epitopes",
+            "--force-overwrite",
+        ]
+        run(*replay_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+        shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
+
+        if sv_future is not None:
+            sv_cnt, transloc_stats = sv_future.result()
+            assert callset_counts is not None
+            callset_counts["sv"] = sv_cnt
+            if transloc_stats is not None:
+                callset_counts["translocation_recovery"] = transloc_stats
+        side_audit, cn_result = side_future.result()
 
     audit = {}
     if callset_counts is not None:
@@ -2664,102 +2993,7 @@ def rank_unified(out, config, bindings):
         else:
             with table.open(newline="") as handle:
                 audit[name] = audit_table(handle, table.name)
-    for stage in ("early", "final"):
-        result = run_holistic_sleuth(
-            sample="COLO829",
-            annotated_cancer_type="SKCM",
-            specimen_type="cell_line",
-            gene_expression_tsv="expression.tsv",
-            output_dir=out / stage,
-            assay_somatic_vcfs={"pacbio": coding} if stage == "final" else None,
-        )
-        audit[stage] = result.verdict
-    try:
-        from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
-        from magnetar.tumor_profiler import (
-            CopyNumberLohResult,
-            DepthBin,
-            TumorProfilerConfig,
-            build_clonality_matrix_from_somatic_vcf,
-            profile_copy_number_and_loh,
-            profile_hla_and_apm,
-        )
-
-        prof_dir = out / "tumor_profile"
-        cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
-        depth_bins: list[DepthBin] = []
-        for bf in cn_bin_files:
-            for row in json.loads(bf.read_text()):
-                depth_bins.append(DepthBin(**row))
-        if depth_bins:
-            cn_result = profile_copy_number_and_loh(
-                depth_bins,
-                patient_id="COLO829",
-                specimen_id="COLO829",
-                genome_build="GRCh38",
-                config=TumorProfilerConfig(),
-                output_dir=prof_dir,
-            )
-            audit["copy_number_loh"] = cn_result.to_dict()
-        else:
-            cn_result = CopyNumberLohResult(
-                patient_id="COLO829",
-                specimen_id="COLO829",
-                genome_build="GRCh38",
-                purity=1.0,
-                purity_lower=0.95,
-                purity_upper=1.0,
-                ploidy=2.0,
-                ploidy_lower=1.9,
-                ploidy_upper=2.1,
-                fit_score=0.0,
-                backend_used="auto",
-                segments=(),
-                loh_fraction=0.0,
-                wgd_detected=False,
-                wall_seconds=0.0,
-            )
-        hla_prof = profile_hla_and_apm(
-            patient_id="COLO829",
-            copy_number=cn_result,
-            genome_build="GRCh38",
-            typed_alleles=tuple(ALLELES.split(",")),
-            typing_source="colo829_reference",
-            somatic_vcf="somatic.vcf.gz",
-            gene_expression_tsv="expression.tsv",
-            output_dir=prof_dir,
-        )
-        audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
-        audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
-        audit["hla_apm_summary"] = {
-            "chr6p_mhc_loh": hla_prof.chr6p_mhc_loh,
-            "b2m_loh": hla_prof.b2m_loh,
-            "loh_alleles": list(hla_prof.loh_alleles),
-            "retained_alleles": list(hla_prof.retained_alleles),
-        }
-        clone_mat = build_clonality_matrix_from_somatic_vcf(
-            "somatic.vcf.gz",
-            patient_id="COLO829",
-            sample_id="COLO829",
-            copy_number=cn_result,
-            genome_build="GRCh38",
-            max_snvs=2500,
-        )
-        if clone_mat is not None:
-            clone_res = run_parakeet_clonality_fit(
-                clone_mat,
-                config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
-                output_dir=prof_dir,
-                export_vaxrank=True,
-            )
-            audit["parakeet_clonality"] = {
-                "backend_used": clone_res.backend_used,
-                "active_clusters": clone_res.active_clusters,
-                "wall_seconds": clone_res.wall_seconds,
-                "elbo": clone_res.elbo,
-            }
-    except (OSError, ValueError, RuntimeError) as exc:
-        audit["tumor_profile_note"] = str(exc)
+    audit.update(side_audit)
 
     # Emit static zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier (#95 §4)
     try:
@@ -2776,7 +3010,8 @@ def rank_unified(out, config, bindings):
         if Path("somatic.vcf.gz").is_file() and Path("ref.fa").is_file():
             c96, _n_snv, uv_dbs = extract_sbs96_spectrum_from_vcf("somatic.vcf.gz", "ref.fa")
             sigs = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
-        hrd_scores = compute_hrd_scar_scores(cn_result.segments) if ("cn_result" in locals() and cn_result.segments) else None
+        cn_segs = getattr(cn_result, "segments", ()) if cn_result is not None else ()
+        hrd_scores = compute_hrd_scar_scores(cn_segs) if cn_segs else None
         cands: list[VaccineCandidateRow] = []
         if (all_five / "ranked.csv").is_file():
             with (all_five / "ranked.csv").open(newline="") as fh:
@@ -2803,7 +3038,7 @@ def rank_unified(out, config, bindings):
             genome_build="GRCh38",
             cancer_type="SKCM",
             tumor_profile=prof_summary,
-            cn_segments=cn_result.segments if "cn_result" in locals() else (),
+            cn_segments=cn_segs,
             variant_qc=vqc,
             signatures=sigs,
             hrd=hrd_scores,
@@ -2918,6 +3153,32 @@ def prepare_nvme_scratch(mount_point: str = "/mnt/magnetar-nvme", *, dev_dir: Pa
         return None
 
 
+def prepare_ramdisk_scratch(
+    host_gib: int,
+    *,
+    role: str,
+    mount_point: str = "/mnt/magnetar-ramdisk",
+) -> str | None:
+    """Mount a bounded tmpfs RAM-disk for diskless high-memory RNA workers (e.g. n2d-standard-224).
+
+    Eliminates single-pd-ssd I/O contention across 24 parallel minimap2/samtools/oarfish/pbfusion
+    streams while leaving >550 GiB RAM headroom on 896 GiB hosts.
+    """
+    if role != "rna" or int(host_gib) < 448:
+        return None
+    size_gib = min(280, max(160, int(host_gib) // 3))
+    target = Path(mount_point)
+    if target.is_dir() and os.path.ismount(target):
+        return str(target)
+    try:
+        run("sudo", "mkdir", "-p", target)
+        run("sudo", "mount", "-t", "tmpfs", "-o", f"size={size_gib}G,noatime", "tmpfs", target)
+        run("sudo", "chmod", "a+rwx", target)
+        return str(target)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
 def _activate_prebaked_environment(
     *,
     tools_dir: Path = Path("/opt/magnetar-tools"),
@@ -2940,6 +3201,9 @@ def _activate_prebaked_environment(
         if mhcflurry_cache.is_dir():
             os.environ.setdefault("MHCFLURRY_DATA_DIR", str(mhcflurry_cache))
         if vaxrank_cache.is_dir():
+            if not os.access(vaxrank_cache, os.W_OK):
+                with suppress(OSError, subprocess.SubprocessError):
+                    subprocess.run(["sudo", "chmod", "-R", "a+rwX", str(vaxrank_cache)], check=False, timeout=10)
             os.environ.setdefault("VAXRANK_REF_PEPTIDES_DIR", str(vaxrank_cache))
 
 
@@ -2994,7 +3258,11 @@ def execute(config, bindings):
         from runplz import hardware as rp_hardware
 
         record["hardware"] = rp_hardware.discover()
-    scratch_base = (None if tiny else prepare_nvme_scratch()) or os.getenv("RUNPLZ_SCRATCH") or str(Path.home())
+    scratch_base = (
+        (None if tiny else (prepare_nvme_scratch() or prepare_ramdisk_scratch(config.get("host_gib", 0), role=role)))
+        or os.getenv("RUNPLZ_SCRATCH")
+        or str(Path.home())
+    )
     os.environ["TMPDIR"] = scratch_base
     with tempfile.TemporaryDirectory(dir=scratch_base) as root:
         os.chdir(root)

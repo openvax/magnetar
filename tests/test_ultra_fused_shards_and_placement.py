@@ -602,3 +602,99 @@ def test_placement_pool_retries_on_precreate_zone_validation_but_not_worker_fail
     worker_err = RuntimeError("subprocess CalledProcessError exit 255")
     assert pool.retry_placement(worker_err) is False
 
+
+def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
+    import io
+    import queue
+
+    # 1. Whole-chromosome fused shards must be tightly length-balanced (no 3.6x chr4 skew).
+    shards = sharding.whole_chromosome_shards(6)
+    mb_sizes = [sum(e - s for _, s, e in sh.regions) / 1e6 for sh in shards]
+    assert max(mb_sizes) / min(mb_sizes) < 1.15
+
+    # 2. Ultra profile excludes slow T4 for call_phase_shard & rank_unified and allows remote rank_unified.
+    home = GcpSite(project="p", region="us-east1", zones=("us-east1-b", "us-east1-c"), subnet="s", is_home=True)
+    rem = GcpSite(project="p", region="us-central1", zones=("us-central1-a", "us-central1-b"), subnet="r", is_home=False)
+    for role in ("call_phase_shard_00", "rank_unified"):
+        prof = benchmark.fast_stage_profile(role, pipeline_profile="ultra")
+        assert prof.min_tensor_core_gen == 3
+        cands, _ = resolve_gcp_candidates(prof, [home, rem])
+        assert cands and all(c.offering.gpu != "T4" for c in cands)
+    args = SimpleNamespace(
+        project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
+        pipeline_profile="ultra", accelerator="auto", internal_ssh=True,
+    )
+    assert len(benchmark.gcp_sites_for_stage("rank_unified", args)) == 2
+    fast_args = SimpleNamespace(
+        project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
+        pipeline_profile="fast", accelerator="auto", internal_ssh=True,
+    )
+    assert len(benchmark.gcp_sites_for_stage("rank_unified", fast_args)) == 1
+
+    # 3. Oarfish scales up to 128 threads on 224-vCPU hosts; ramdisk only activates for high-RAM RNA.
+    qcmd = worker.build_rna_quant_command(Path("."), 224)
+    assert qcmd[qcmd.index("--threads") + 1] == "128"
+    assert worker.prepare_ramdisk_scratch(256, role="rna") is None
+    assert worker.prepare_ramdisk_scratch(896, role="normal") is None
+
+    # 4. Block-buffered FASTQ demux preserves exact records across arbitrary tiny chunk boundaries.
+    recs = [f"@r{i}\nACGTACGT\n+\nIIIIIIII\n".encode() for i in range(11)]
+    qs = [queue.Queue() for _ in range(3)]
+    n = worker.demux_fastq_stream(io.BytesIO(b"".join(recs)), qs, batch_records=2, chunk_bytes=17)
+    assert n == 11
+    collected = []
+    for q in qs:
+        while not q.empty():
+            collected.append(q.get())
+    assert sorted(b"".join(collected).splitlines()) == sorted(b"".join(recs).splitlines())
+
+
+def test_ultra_cram_and_remote_rank_unified_bind_stage_end_to_end(tmp_path: Path):
+    """Verify ultra + --wgs-format cram + --recover-translocations binds cleanly across us-east1 & us-central1."""
+    args = SimpleNamespace(
+        mode="plan",
+        pipeline_profile="ultra",
+        accelerator="auto",
+        preferred_gpu="G4",
+        project="demo-proj",
+        zone="us-east1-b",
+        subnet="priv-sub",
+        storage="gs://demo-bucket/prefix",
+        h100_subnet="central-sub",
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+        colocate_dna_region=False,
+        gpu_align=False,
+        wgs_format="cram",
+        recover_translocations=True,
+        overlap_hiphase=True,
+        internal_ssh=True,
+        image="ubuntu:24.04",
+    )
+    roles = benchmark.ultra_roles(6)
+    spec = benchmark.build(tmp_path, roles, args, {"run_id": "ultra-cram-bind"})
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    links = benchmark.handoffs(stages, spec, args)
+    data = {
+        "ref": {"uri": "gs://demo-bucket/ref.fa", "version": "1", "size": 3 << 30, "crc32c": "AAAA"},
+        "gtf": {"uri": "gs://demo-bucket/genes.gtf", "version": "1", "size": 2 << 30, "crc32c": "BBBB"},
+        "normal": {"uri": "gs://demo-bucket/n.bam", "version": "1", "size": 58 << 30, "crc32c": "CCCC"},
+        "tumor": {"uri": "gs://demo-bucket/t.bam", "version": "1", "size": 55 << 30, "crc32c": "DDDD"},
+        "rna": {"uri": "gs://demo-bucket/r.bam", "version": "1", "size": 11 << 30, "crc32c": "EEEE"},
+    }
+    code_dir = tmp_path / "code"
+    benchmark.prepare_code(code_dir)
+    for s in spec.stages:
+        if s.stage_id in ("call_phase_shard_00", "rank_unified"):
+            benchmark.bind_stage(code_dir, spec, s, args, data, links, stages)
+    # Verify both call_phase_shard_00 (CRAM inputs) and rank_unified have valid us-central1 remote plans.
+    remote_shard_plans = list(tmp_path.glob("call_phase_shard_00_us-central1_*.plan.json"))
+    assert remote_shard_plans
+    shard_plan = json.loads(remote_shard_plans[0].read_text())
+    assert "normal_shard_00.cram" in shard_plan["regional_transfer"]["files"]
+    remote_rank_plans = list(tmp_path.glob("rank_unified_us-central1_*.plan.json"))
+    assert remote_rank_plans
+    rank_plan = json.loads(remote_rank_plans[0].read_text())
+    assert "rna.bam" in rank_plan["regional_transfer"]["files"]
+    assert "gtf" in rank_plan["regional_transfer"]["files"]
+
