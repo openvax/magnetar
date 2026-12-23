@@ -428,7 +428,7 @@ def merge_sharded_and_translocation_sv_vcfs(
                 seen_keys.add(key)
                 cross_ids.add(vid)
                 for tok in info.split(";"):
-                    if tok.startswith("MATEID="):
+                    if tok.startswith(("MATEID=", "MATE_ID=")):
                         cross_mate_ids.append(tok.split("=", 1)[1].strip())
                 cross_records.append((chrom, pos, line if line.endswith("\n") else line + "\n"))
 
@@ -573,9 +573,21 @@ class _ParsedSvEvent:
     is_interchromosomal: bool
 
 
+def _norm_sv_chrom(chrom: str) -> str:
+    """Normalize GRCh38/GRCh37 chromosome names (``1`` <-> ``chr1``, ``X`` <-> ``chrX``, ``MT`` <-> ``chrM``)."""
+    c = chrom.strip()
+    if c in ("MT", "chrMT"):
+        return "chrM"
+    if c.startswith("chr"):
+        return c
+    if c in ("X", "Y", "M") or c.isdigit():
+        return f"chr{c}"
+    return c
+
+
 def _load_sv_events(vcf_path: str | Path, *, pass_only: bool = True) -> list[_ParsedSvEvent]:
     events: list[_ParsedSvEvent] = []
-    seen_bnds: set[tuple[str, int, str, int]] = set()
+    seen_pairs: set[tuple[str, int, str, int]] = set()
     p = Path(vcf_path)
     with _open_vcf_text(p) as fh:
         for line in fh:
@@ -586,12 +598,12 @@ def _load_sv_events(vcf_path: str | Path, *, pass_only: bool = True) -> list[_Pa
                 continue
             if pass_only and cols[6] not in ("PASS", "."):
                 continue
-            chrom = cols[0]
+            chrom = _norm_sv_chrom(cols[0])
             pos = int(cols[1])
             alt = cols[4]
             info = cols[7]
             svtype = "SV"
-            end_pos = pos
+            end_pos: int | None = None
             for tok in info.split(";"):
                 if tok.startswith("SVTYPE="):
                     svtype = tok.split("=", 1)[1].upper()
@@ -599,18 +611,34 @@ def _load_sv_events(vcf_path: str | Path, *, pass_only: bool = True) -> list[_Pa
                     val = tok.split("=", 1)[1]
                     if val.isdigit():
                         end_pos = int(val)
-            mate_c, mate_p = parse_sv_mate_chrom(chrom, alt, info)
+            mate_c_raw, mate_p = parse_sv_mate_chrom(cols[0], alt, info)
+            mate_c = _norm_sv_chrom(mate_c_raw) if mate_c_raw else None
             if mate_c and mate_c != chrom:
                 pair = sorted([(chrom, pos), (mate_c, mate_p or 0)])
                 (c1, p1), (c2, p2) = pair[0], pair[1]
                 # Deduplicate reciprocal mate BND records into one canonical inter-chromosomal event
                 key = (c1, p1 // 50, c2, p2 // 50)
-                if key in seen_bnds:
+                if key in seen_pairs:
                     continue
-                seen_bnds.add(key)
+                seen_pairs.add(key)
                 events.append(_ParsedSvEvent(c1, p1, "BND", c2, p2, True))
             else:
-                events.append(_ParsedSvEvent(chrom, pos, svtype, chrom, end_pos, False))
+                # Handle intra-chromosomal bracket BND records (e.g. Valle-Inclan 2022 DEL/INV/DUP & Severus INV_LIKE)
+                if end_pos is None and mate_c == chrom and mate_p is not None:
+                    p1, p2 = (pos, mate_p) if pos <= mate_p else (mate_p, pos)
+                    key = (chrom, p1 // 50, chrom, p2 // 50)
+                    if key in seen_pairs:
+                        continue
+                    seen_pairs.add(key)
+                    events.append(_ParsedSvEvent(chrom, p1, svtype, chrom, p2, False))
+                else:
+                    p2 = end_pos if end_pos is not None else pos
+                    p1, p2_ord = (pos, p2) if pos <= p2 else (p2, pos)
+                    key = (chrom, p1 // 50, chrom, p2_ord // 50)
+                    if key in seen_pairs:
+                        continue
+                    seen_pairs.add(key)
+                    events.append(_ParsedSvEvent(chrom, p1, svtype, chrom, p2_ord, False))
     return events
 
 
