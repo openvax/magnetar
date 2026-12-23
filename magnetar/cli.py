@@ -1422,6 +1422,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise SystemExit(2) from exc
             merged_kwargs.update(projected.to_dict())
             merged_kwargs["existing_mhc_alleles"] = tuple(merged_kwargs.get("existing_mhc_alleles") or ())
+            for tuple_key in (
+                "tumor_dna_fastq_1_lanes",
+                "tumor_dna_fastq_2_lanes",
+                "normal_dna_fastq_1_lanes",
+                "normal_dna_fastq_2_lanes",
+                "rna_fastq_1_lanes",
+                "rna_fastq_2_lanes",
+                "projection_notes",
+                "mutect2_chromosomes",
+            ):
+                if tuple_key in merged_kwargs and isinstance(merged_kwargs[tuple_key], list):
+                    merged_kwargs[tuple_key] = tuple(merged_kwargs[tuple_key])
         if args.intake:
             intake_report = intake_from_sources(args.intake, sample=args.sample, pdf_password=args.pdf_password)
             merged_kwargs.update(intake_report.slots_dict())
