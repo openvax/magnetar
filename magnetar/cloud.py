@@ -37,6 +37,10 @@ _GCP_FAMILY_ZONES: dict[str, dict[str, tuple[str, ...]]] = {
         "us-central1": ("us-central1-b", "us-central1-c", "us-central1-f"),
         "us-east5": ("us-east5-a", "us-east5-b", "us-east5-c"),
     },
+    "g2-standard": {
+        "us-east1": ("us-east1-b", "us-east1-c", "us-east1-d"),
+        "us-central1": ("us-central1-a", "us-central1-b", "us-central1-c"),
+    },
     "a2-highgpu": {
         "us-east1": ("us-east1-b",),
         "us-central1": ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
@@ -149,10 +153,14 @@ class MachineOfferingSpec:
 
     def supported_zones(self, region: str, requested_zones: Sequence[str]) -> tuple[str, ...]:
         family_prefix = "-".join(self.name.split("-")[:2])
-        if family_prefix not in _GCP_FAMILY_ZONES:
+        family_regions = _GCP_FAMILY_ZONES.get(family_prefix)
+        if not family_regions:
             return tuple(requested_zones)
-        allowed = _GCP_FAMILY_ZONES[family_prefix].get(region, ())
-        allowed_set = set(allowed)
+        if region not in family_regions:
+            if family_prefix in ("g4-standard", "a2-highgpu", "a2-ultragpu", "a3-highgpu"):
+                return ()
+            return tuple(requested_zones)
+        allowed_set = set(family_regions[region])
         return tuple(z for z in requested_zones if z in allowed_set)
 
 
