@@ -484,8 +484,8 @@ def compute_global_alignment_stats(
     if not p.is_file():
         raise FileNotFoundError(f"Alignment file not found: {p}")
     idx_cmd = ["samtools", "idxstats"]
-    if reference_fasta:
-        idx_cmd.extend(["--reference", str(reference_fasta)])
+    if reference_fasta and p.suffix == ".cram":
+        idx_cmd.extend(["--input-fmt-option", f"reference={reference_fasta}"])
     idx_cmd.append(str(p))
     raw = subprocess.check_output(idx_cmd, text=True)
 
