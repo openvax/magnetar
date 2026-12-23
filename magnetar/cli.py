@@ -56,10 +56,12 @@ from .read_router import (
     CONSUMER_SUBSET_CONTRACTS,
     VALID_INPUT_KINDS,
     SubsetContractViolation,
+    compute_global_alignment_stats,
     validate_consumer_subset_input,
 )
 from .registry import PRESETS, TOOL_CONTAINER_IMAGES, VALID_BACKENDS, list_presets, list_tools, tool_target
 from .report import build_run_report, render_run_report_html, render_run_report_markdown, write_run_report
+from .rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
 from .runner import run_pipeline
 from .scheduler import SchedulerPolicy, detect_host_hardware, plan_autonomous_schedule
 from .sleuth import run_holistic_sleuth
@@ -536,6 +538,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--global-stats", default=None, help="Path to global_stats.json computed on 100%% of reads.")
     p_route.add_argument("--global-tpm", default=None, help="Path to whole-transcriptome expression.tsv computed on 100%% of RNA reads.")
     p_route.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON result.")
+
+    p_rnasub = sub.add_parser(
+        "rna-subset",
+        help="Emit an opt-in semantics-preserving antigen-locus RNA subset BAM/CRAM for isovar & Vaxrank (#106).",
+    )
+    p_rnasub.add_argument("--rna-bam", required=True, help="Full aligned RNA BAM or CRAM path.")
+    p_rnasub.add_argument("--expression-tsv", required=True, help="Global whole-transcriptome expression.tsv computed from 100%% of RNA reads.")
+    p_rnasub.add_argument("--output", "-o", required=True, help="Output indexed subset BAM (.bam) or CRAM v3.1 (.cram) path.")
+    p_rnasub.add_argument("--somatic-vcf", default=None, help="Somatic SNV/indel VCF(.gz).")
+    p_rnasub.add_argument("--sv-vcf", default=None, help="Somatic SV/BND VCF(.gz).")
+    p_rnasub.add_argument("--fusions", default=None, help="RNA fusions BEDPE/BED (pbfusion) or TSV (arriba).")
+    p_rnasub.add_argument("--annotation-gtf", default=None, help="Gene annotation GTF(.gz) to expand mutated/fusion genes to full gene spans.")
+    p_rnasub.add_argument("--reference-fasta", default=None, help="Reference FASTA (required for CRAM input or CRAM v3.1 output).")
+    p_rnasub.add_argument("--global-stats", default=None, help="Optional global_stats.json (computed via samtools idxstats if omitted).")
+    p_rnasub.add_argument("--receipt-out", default=None, help="Optional ReadPartitionReceipt JSON output path.")
+    p_rnasub.add_argument("--regions-bed-out", default=None, help="Optional merged target intervals BED output path.")
+    p_rnasub.add_argument("--patient", default="patient", help="Patient/sample identifier (default: patient).")
+    p_rnasub.add_argument("--genome-build", default="GRCh38", help="Reference genome build (default: GRCh38).")
+    p_rnasub.add_argument("--somatic-pad-bp", type=int, default=500, help="Padding around somatic SNVs/indels in bp (default: 500).")
+    p_rnasub.add_argument("--sv-fusion-pad-bp", type=int, default=5000, help="Padding around SV/fusion partner breakends in bp (default: 5000).")
+    p_rnasub.add_argument("--threads", type=int, default=4, help="samtools compression/sorting threads (default: 4).")
+    p_rnasub.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON summary.")
     return parser
 
 
@@ -1230,6 +1254,53 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"ok": True, "contract": contract.to_dict()}, indent=2))
         else:
             print(f"OK: {contract.consumer} accepts {args.input_kind} ({contract.rationale})")
+        return 0
+
+    if args.command == "rna-subset":
+        try:
+            gstats: Any = (
+                args.global_stats
+                if args.global_stats
+                else compute_global_alignment_stats(
+                    args.rna_bam,
+                    sample_id=args.patient,
+                    reference_fasta=args.reference_fasta,
+                )
+            )
+            out_fmt = "cram" if str(args.output).endswith(".cram") else "bam"
+            pol = RnaSubsetPolicy(
+                somatic_pad_bp=args.somatic_pad_bp,
+                sv_fusion_pad_bp=args.sv_fusion_pad_bp,
+                genome_build=args.genome_build,
+                out_format=out_fmt,
+            )
+            res = build_antigen_locus_rna_subset(
+                args.rna_bam,
+                args.output,
+                expression_tsv=args.expression_tsv,
+                global_stats=gstats,
+                policy=pol,
+                somatic_vcf=args.somatic_vcf,
+                sv_vcf=args.sv_vcf,
+                fusions_path=args.fusions,
+                annotation_gtf=args.annotation_gtf,
+                reference_fasta=args.reference_fasta,
+                threads=args.threads,
+                patient_id=args.patient,
+                receipt_out=args.receipt_out,
+                regions_bed_out=args.regions_bed_out,
+            )
+        except (OSError, ValueError, RuntimeError, SubsetContractViolation) as exc:
+            print(f"magnetar rna-subset: error: {exc}", file=sys.stderr)
+            return 2
+        if args.output_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(
+                f"RNA antigen subset written to {res.artifact.path}: "
+                f"{res.total_retained_reads}/{res.total_input_reads} reads ({res.retention_fraction:.2%}), "
+                f"global expression={res.expression_tsv} ({res.expression_sha256[:19]}...)"
+            )
         return 0
 
     if args.command == "dossier":

@@ -89,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--wgs-format", choices=("bam", "cram"), default="bam", help="WGS alignment format across Wave 1->2 edges (default: bam).")
     parser.add_argument("--overlap-hiphase", action="store_true", help="Overlap CPU HiPhase with GPU DeepSomatic inside call_phase_shard.")
     parser.add_argument("--recover-translocations", action="store_true", help="Opt-in (#102): recover cross-shard inter-chromosomal BNDs via full-pileup ±10 kb sidecars.")
+    parser.add_argument("--rna-antigen-subset", action="store_true", help="Opt-in (#106): emit & use semantics-preserving antigen-locus RNA subset BAM for isovar/Vaxrank.")
     parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
     parser.add_argument(
         "--worker-ssh",
@@ -236,6 +237,8 @@ def build_colo829_workflow_command(
         argv.append("--overlap-hiphase")
     if getattr(args, "recover_translocations", False):
         argv.append("--recover-translocations")
+    if getattr(args, "rna_antigen_subset", False):
+        argv.append("--rna-antigen-subset")
     if args.stream_reads:
         argv.append("--stream-reads")
     if getattr(args, "worker_ssh", "internal") == "internal":

@@ -1405,6 +1405,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
         "overlap_hiphase": bool(getattr(args, "overlap_hiphase", False)),
         "recover_translocations": bool(getattr(args, "recover_translocations", False)),
+        "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
         "gpu_align_chunks": int(getattr(args, "gpu_align_chunks", 1) or 1),
     }
     if is_shard or is_cp_shard:
@@ -1819,6 +1820,11 @@ def main():
         "--recover-translocations",
         action="store_true",
         help="Opt-in (#102): emit full-pileup haplotagged ±10 kb breakpoint sidecars per ultra shard and recover cross-shard inter-chromosomal BNDs in rank_unified.",
+    )
+    parser.add_argument(
+        "--rna-antigen-subset",
+        action="store_true",
+        help="Opt-in (#106): feed isovar/Vaxrank a semantics-preserving antigen-locus RNA subset BAM (preserving all 5 mandatory read classes & 100%%-RNA expression.tsv).",
     )
     parser.add_argument(
         "--stream-reads",
