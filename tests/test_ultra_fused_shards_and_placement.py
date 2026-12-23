@@ -530,3 +530,58 @@ def test_call_phase_shard_links_relative_for_docker_bind_mount(tmp_path: Path, m
     }
     assert all(not Path(target).is_absolute() for target in observed_links.values())
 
+
+def test_g2_standard_excludes_unsupported_us_central1_f_zone():
+    from magnetar.cloud import gcp_machine_catalog
+
+    g2 = next(spec for spec in gcp_machine_catalog() if spec.name == "g2-standard-96")
+    zones = g2.supported_zones("us-central1", ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"))
+    assert zones == ("us-central1-a", "us-central1-b", "us-central1-c")
+    assert "us-central1-f" not in zones
+    east = g2.supported_zones("us-east1", ("us-east1-b", "us-east1-c", "us-east1-d"))
+    assert east == ("us-east1-b", "us-east1-c", "us-east1-d")
+
+
+def test_placement_pool_retries_on_precreate_zone_validation_but_not_worker_failure(tmp_path: Path):
+    from magnetar.placement import PlacementPool, StockoutLedger
+
+    def _plan(machine: str, zone: str) -> dict:
+        return {
+            "ok": True,
+            "worker": {
+                "detached": False,
+                "reuse": False,
+                "on_finish": "delete",
+                "lifetime": {"survives_launcher_loss": True, "termination_action": "DELETE"},
+            },
+            "candidates": [
+                {
+                    "provider": "gcp",
+                    "project": "p",
+                    "region": "us-central1",
+                    "zone": zone,
+                    "machine": machine,
+                    "gpu": "L4" if machine.startswith("g2-") else "T4",
+                    "gpu_count": 8 if machine.startswith("g2-") else 4,
+                    "boot_type": "pd-ssd",
+                    "boot_gb": 1000,
+                    "provisioning": "on_demand",
+                }
+            ],
+        }
+
+    ledger = StockoutLedger()
+    c1 = _plan("g2-standard-96", "us-central1-f")
+    c2 = _plan("n1-highmem-64", "us-central1-b")
+    pool = PlacementPool([(object(), c2)], tmp_path / "placements.jsonl", stockout_ledger=ledger)
+    pool.selected = "g2-standard-96"
+    pool._last_candidate = c1["candidates"][0]
+
+    zone_err = RuntimeError("Machine type with name 'g2-standard-96' does not exist in zone 'us-central1-f'.")
+    assert pool.retry_placement(zone_err) is True
+    assert ledger.is_stocked_out(c1["candidates"][0]) is True
+
+    # Real worker failure must never advance the pool.
+    worker_err = RuntimeError("subprocess CalledProcessError exit 255")
+    assert pool.retry_placement(worker_err) is False
+

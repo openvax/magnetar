@@ -692,10 +692,21 @@ class PlacementPool:
     def retry_placement(self, exc):
         from runplz import CapacityExhausted
 
-        if not isinstance(exc, CapacityExhausted) or exc.worker_created is not False:
+        is_capacity = isinstance(exc, CapacityExhausted)
+        worker_created = getattr(exc, "worker_created", None)
+        msg = str(exc).lower()
+        is_precreate_zone_unavailable = worker_created is not True and (
+            "does not exist in zone" in msg
+            or "zone_resource_pool_exhausted" in msg
+            or "resource_availability" in msg
+        )
+        if not ((is_capacity and worker_created is False) or is_precreate_zone_unavailable):
             self.release_reservation()
             return False
-        self.record("stockout")
+        if is_capacity:
+            self.record("stockout")
+        else:
+            self.record("zone_unavailable", detail=str(exc)[:240])
         if self.stockout_ledger is not None and self._last_candidate is not None:
             self.stockout_ledger.mark_stockout(self._last_candidate)
         self.release_reservation()
