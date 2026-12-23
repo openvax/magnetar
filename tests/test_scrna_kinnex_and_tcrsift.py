@@ -470,7 +470,11 @@ pathlib.Path(f"{pref}.ase.tsv").write_text("gene\\thap1\\thap2\\nBRAF\\t25\\t12\
         assert manifest_json["stages"][st]["status"] == "ok"
 
     assembled = assemble_vaxrank_inputs(out_dir, sample="PT_KINNEX")
-    assert any(p.endswith(".breakpoints.groups.bed") for p in assembled.fusions_paths)
+    # pbfusion breakpoint BED is preserved as breakpoint evidence, not forwarded as translated --fusions (#183)
+    assert any(p.endswith(".breakpoints.groups.bed") for p in assembled.fusion_breakpoint_paths)
+    assert assembled.fusions_paths == ()
+    assert "--fusions" not in assembled.recommended_vaxrank_flags
+    assert any("breakpoint BED" in w for w in assembled.warnings)
     assert assembled.gene_expression_table_path is not None
     assert "longcallr" in assembled.scrna_outputs
 

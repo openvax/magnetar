@@ -221,7 +221,7 @@ def test_discovery_and_postprocess_recognize_benchmark_artifacts_and_ignore_stag
 
     # Manifest-only existing inputs survive through run_postprocess_pipeline (#141).
     ext_fus = tmp_path / "ext_fusions.tsv"
-    ext_fus.write_text("#gene1\tgene2\nA\tB\n", encoding="utf-8")
+    ext_fus.write_text("#gene1\tgene2\tsplit_reads1\tpeptide_sequence\nA\tB\t5\tMAAAA|BBBBK\n", encoding="utf-8")
     manifest_yml = tmp_path / "m.yaml"
     manifest_yml.write_text(
         f"patient:\n  id: PT_EXT\n  cancer_type: SKCM\n  existing_fusions: {ext_fus}\nreference:\n  build: GRCh38\nsamples: []\n",

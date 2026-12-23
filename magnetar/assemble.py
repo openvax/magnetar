@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import importlib
 import json
 import math
@@ -49,6 +50,31 @@ if TYPE_CHECKING:
 _ENSEMBL_NUM_VER_RE = re.compile(r"^(ENS[A-Z0-9]*?)\.\d+(?=$|_)", re.IGNORECASE)
 _GENCODE_TX_RE = re.compile(r"^ENS[A-Z]*T\d+(?:\.\d+)?(?:_PAR_Y)?$", re.IGNORECASE)
 _GENCODE_GENE_RE = re.compile(r"^ENS[A-Z]*G\d+(?:\.\d+)?(?:_PAR_Y)?$", re.IGNORECASE)
+_FUSION_SEQUENCE_COLUMNS: tuple[str, ...] = (
+    "peptide_sequence",
+    "protein_sequence",
+    "fusion_protein",
+    "fusion_transl",
+    "fusion_peptide",
+    "sequence",
+)
+_FUSION_NULL_TOKENS: frozenset[str] = frozenset({"", ".", "na", "nan", "none", "null", "-"})
+_STAR_FUSION_IDENTITY_COLUMNS: frozenset[str] = frozenset({
+    "fusion_transl",
+    "leftgene",
+    "rightgene",
+    "junctionreadcount",
+    "spanningfragcount",
+})
+_ARRIBA_IDENTITY_COLUMNS: frozenset[str] = frozenset({
+    "peptide_sequence",
+    "split_reads1",
+    "split_reads2",
+    "discordant_mates",
+    "strand1(gene/fusion)",
+    "fusion_transcript",
+})
+_BREAKPOINT_BED_COLUMNS: frozenset[str] = frozenset({"chrom1", "start1", "end1", "chrom2", "start2", "end2"})
 
 
 def normalize_ensembl_id(identifier: str) -> str:
@@ -318,6 +344,315 @@ def _extract_patient_ids_from_structured_file(path: Path) -> set[str]:
     return ids
 
 
+def _open_maybe_gzip_text(path: Path):
+    with open(path, "rb") as probe:
+        magic = probe.read(2)
+    if path.suffix.lower() == ".gz" or magic == b"\x1f\x8b":
+        return gzip.open(path, "rt", encoding="utf-8", newline="")
+    return open(path, encoding="utf-8", newline="")
+
+
+def inspect_fusion_file_translatability(path: str | Path) -> dict[str, Any]:
+    """Classify a candidate fusion artifact against Vaxrank/Topiary translation contracts (#183, #184).
+
+    Parameters
+    ----------
+    path : str or pathlib.Path
+        Path to a fusion table, Isovar candidate JSON, or breakpoint BED file.
+
+    Returns
+    -------
+    dict[str, Any]
+        Inspection summary with keys ``path``, ``translatable``, ``format``,
+        ``header_translatable``, ``total_row_count``, ``translatable_row_count``,
+        ``columns``, and ``reason``.
+    """
+    fpath = Path(path)
+    name_l = fpath.name.lower()
+
+    if name_l.endswith((".breakpoints.groups.bed", ".breakpoints.groups.bed.gz", ".bed", ".bed.gz")):
+        return {
+            "path": str(fpath),
+            "translatable": False,
+            "format": "pbfusion_breakpoints",
+            "header_translatable": False,
+            "total_row_count": 0,
+            "translatable_row_count": 0,
+            "columns": [],
+            "reason": (
+                f"{fpath.name} is a breakpoint BED file without translated fusion sequences; "
+                "preserve as breakpoint evidence and reconstruct translated sequences before Vaxrank ranking."
+            ),
+        }
+
+    if not fpath.is_file():
+        if "star-fusion" in name_l and "coding_effect" not in name_l:
+            return {
+                "path": str(fpath),
+                "translatable": False,
+                "format": "star_fusion_raw",
+                "header_translatable": False,
+                "total_row_count": 0,
+                "translatable_row_count": 0,
+                "columns": [],
+                "reason": (
+                    f"{fpath.name} is a raw STAR-Fusion predictions filename lacking coding_effect translations."
+                ),
+            }
+        return {
+            "path": str(fpath),
+            "translatable": False,
+            "format": "missing",
+            "header_translatable": False,
+            "total_row_count": 0,
+            "translatable_row_count": 0,
+            "columns": [],
+            "reason": f"Fusion file does not exist locally for header inspection: {fpath}",
+        }
+
+    try:
+        with _open_maybe_gzip_text(fpath) as handle:
+            first = handle.readline()
+            if not first.strip():
+                return {
+                    "path": str(fpath),
+                    "translatable": False,
+                    "format": "empty",
+                    "header_translatable": False,
+                    "total_row_count": 0,
+                    "translatable_row_count": 0,
+                    "columns": [],
+                    "reason": f"{fpath.name} is empty and contains no fusion header.",
+                }
+            stripped_first = first.lstrip()
+            if name_l.endswith((".json", ".json.gz")) or stripped_first.startswith(("{", "[")):
+                rest = handle.read()
+                payload = json.loads(first + rest)
+                is_isovar = False
+                if isinstance(payload, dict):
+                    schema = str(payload.get("schema") or "")
+                    if schema.startswith("isovar.") or "candidates" in payload or "variants" in payload:
+                        is_isovar = True
+                elif isinstance(payload, list):
+                    is_isovar = all(isinstance(item, dict) for item in payload)
+                if is_isovar:
+                    return {
+                        "path": str(fpath),
+                        "translatable": True,
+                        "format": "isovar",
+                        "header_translatable": True,
+                        "total_row_count": len(payload) if isinstance(payload, list) else 0,
+                        "translatable_row_count": len(payload) if isinstance(payload, list) else 0,
+                        "columns": [],
+                        "reason": "Supported Isovar JSON candidate fusion input.",
+                    }
+                return {
+                    "path": str(fpath),
+                    "translatable": False,
+                    "format": "untranslatable_json",
+                    "header_translatable": False,
+                    "total_row_count": 0,
+                    "translatable_row_count": 0,
+                    "columns": [],
+                    "reason": f"{fpath.name} is JSON but not a recognized Isovar fusion candidate payload.",
+                }
+
+            delimiter = "\t" if "\t" in first else ","
+            raw_headers = next(csv.reader([first], delimiter=delimiter))
+            norm_headers = [str(c).strip().lstrip("#").lower() for c in raw_headers]
+            keys = set(norm_headers)
+
+            if (
+                _BREAKPOINT_BED_COLUMNS <= keys
+                or {"chr1", "start1", "end1", "chr2", "start2", "end2"} <= keys
+            ) and keys.isdisjoint(_FUSION_SEQUENCE_COLUMNS):
+                return {
+                    "path": str(fpath),
+                    "translatable": False,
+                    "format": "pbfusion_breakpoints",
+                    "header_translatable": False,
+                    "total_row_count": 0,
+                    "translatable_row_count": 0,
+                    "columns": norm_headers,
+                    "reason": (
+                        f"{fpath.name} contains paired breakpoint coordinates without a translated protein column."
+                    ),
+                }
+
+            seq_cols: tuple[str, ...] = ()
+            detected_fmt = "untranslatable"
+            if "fusionname" in keys and bool(keys & _STAR_FUSION_IDENTITY_COLUMNS):
+                if "fusion_transl" in keys:
+                    detected_fmt = "star_fusion"
+                    seq_cols = ("fusion_transl",)
+                else:
+                    return {
+                        "path": str(fpath),
+                        "translatable": False,
+                        "format": "star_fusion_raw",
+                        "header_translatable": False,
+                        "total_row_count": 0,
+                        "translatable_row_count": 0,
+                        "columns": norm_headers,
+                        "reason": (
+                            f"{fpath.name} is a STAR-Fusion predictions table without FUSION_TRANSL; "
+                            "run STAR-Fusion with --examine_coding_effect and supply *.coding_effect.tsv."
+                        ),
+                    }
+            elif {"gene1", "gene2"} <= keys and bool(keys & _ARRIBA_IDENTITY_COLUMNS):
+                if "peptide_sequence" in keys:
+                    detected_fmt = "arriba"
+                    seq_cols = ("peptide_sequence",)
+                else:
+                    return {
+                        "path": str(fpath),
+                        "translatable": False,
+                        "format": "arriba_raw",
+                        "header_translatable": False,
+                        "total_row_count": 0,
+                        "translatable_row_count": 0,
+                        "columns": norm_headers,
+                        "reason": f"{fpath.name} is an Arriba table lacking required peptide_sequence column.",
+                    }
+            elif keys & set(_FUSION_SEQUENCE_COLUMNS):
+                detected_fmt = "generic"
+                seq_cols = tuple(col for col in _FUSION_SEQUENCE_COLUMNS if col in keys)
+            else:
+                return {
+                    "path": str(fpath),
+                    "translatable": False,
+                    "format": "untranslatable",
+                    "header_translatable": False,
+                    "total_row_count": 0,
+                    "translatable_row_count": 0,
+                    "columns": norm_headers,
+                    "reason": (
+                        f"{fpath.name} lacks a translated protein sequence column "
+                        f"(expected one of {', '.join(_FUSION_SEQUENCE_COLUMNS)})."
+                    ),
+                }
+
+            seq_indices = [idx for idx, col in enumerate(norm_headers) if col in seq_cols]
+            total_rows = 0
+            translatable_rows = 0
+            for row in csv.reader(handle, delimiter=delimiter):
+                if not row or not any(cell.strip() for cell in row):
+                    continue
+                total_rows += 1
+                if any(
+                    idx < len(row) and row[idx].strip().lower() not in _FUSION_NULL_TOKENS
+                    for idx in seq_indices
+                ):
+                    translatable_rows += 1
+
+            reason = (
+                f"Detected translatable {detected_fmt} table ({translatable_rows}/{total_rows} translated row(s))."
+                if (total_rows == 0 or translatable_rows > 0)
+                else (
+                    f"{fpath.name} ({detected_fmt}) has valid translation headers but all {total_rows} row(s) "
+                    "lack translated amino-acid sequences."
+                )
+            )
+            return {
+                "path": str(fpath),
+                "translatable": True,
+                "format": detected_fmt,
+                "header_translatable": True,
+                "total_row_count": total_rows,
+                "translatable_row_count": translatable_rows,
+                "columns": norm_headers,
+                "reason": reason,
+            }
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return {
+            "path": str(fpath),
+            "translatable": False,
+            "format": "unreadable",
+            "header_translatable": False,
+            "total_row_count": 0,
+            "translatable_row_count": 0,
+            "columns": [],
+            "reason": f"Could not inspect fusion file {fpath.name}: {exc}",
+        }
+
+
+def _star_fusion_sibling_priority(path: Path) -> tuple[int, str]:
+    name_l = path.name.lower()
+    if "abridged.coding_effect" in name_l:
+        return (1, name_l)
+    if "coding_effect" in name_l:
+        return (0, name_l)
+    if "abridged" in name_l:
+        return (3, name_l)
+    return (2, name_l)
+
+
+def _is_star_fusion_filename(path: Path) -> bool:
+    name_l = path.name.lower()
+    return (
+        "star-fusion" in name_l
+        or "star_fusion" in name_l
+        or name_l.endswith((".coding_effect.tsv", ".coding_effect.tsv.gz"))
+    )
+
+
+def _select_rankable_fusions(
+    candidates: Sequence[Path],
+) -> tuple[list[Path], list[Path], list[Path], list[str]]:
+    """Separate rankable translated fusion files, breakpoint BEDs, and untranslatable tables (#183, #184).
+
+    Deduplicates sibling STAR-Fusion outputs per directory so translated coding-effect
+    files are preferred over raw predictions and full vs. abridged coding-effect files
+    from the same callset are never double-counted.
+    """
+    rankable: list[Path] = []
+    breakpoints: list[Path] = []
+    untranslatable: list[Path] = []
+    warnings_out: list[str] = []
+
+    star_by_dir: dict[Path, list[tuple[Path, dict[str, Any]]]] = defaultdict(list)
+    other_paths: list[Path] = []
+    for cand in candidates:
+        info = inspect_fusion_file_translatability(cand)
+        if info["format"] == "pbfusion_breakpoints":
+            breakpoints.append(cand)
+            continue
+        if info["format"] in ("star_fusion", "star_fusion_raw") or _is_star_fusion_filename(cand):
+            star_by_dir[cand.parent].append((cand, info))
+        else:
+            other_paths.append(cand)
+
+    for _parent, items in sorted(star_by_dir.items(), key=lambda kv: str(kv[0])):
+        translatable_items = [
+            (p, inf) for p, inf in items if inf["translatable"]
+        ]
+        if translatable_items:
+            translatable_items.sort(key=lambda item: _star_fusion_sibling_priority(item[0]))
+            chosen_path, chosen_info = translatable_items[0]
+            rankable.append(chosen_path)
+            if chosen_info["total_row_count"] > 0 and chosen_info["translatable_row_count"] == 0:
+                warnings_out.append(chosen_info["reason"])
+            # Do not double-count sibling coding-effect or raw predictions in the same callset directory.
+            continue
+        # Only untranslatable STAR-Fusion predictions exist in this directory.
+        items.sort(key=lambda item: _star_fusion_sibling_priority(item[0]))
+        for raw_path, raw_info in items:
+            untranslatable.append(raw_path)
+            warnings_out.append(raw_info["reason"])
+
+    for cand in other_paths:
+        info = inspect_fusion_file_translatability(cand)
+        if info["translatable"]:
+            rankable.append(cand)
+            if info["total_row_count"] > 0 and info["translatable_row_count"] == 0:
+                warnings_out.append(info["reason"])
+        else:
+            untranslatable.append(cand)
+            warnings_out.append(info["reason"])
+
+    return rankable, breakpoints, untranslatable, warnings_out
+
+
 @dataclass(frozen=True)
 class AssembledVaxrankInputs:
     """Canonical Vaxrank-ready inputs assembled from ``magnetar`` outputs."""
@@ -332,6 +667,9 @@ class AssembledVaxrankInputs:
     rna_bam_path: str | None = None
     fusions_path: str | None = None
     fusions_paths: tuple[str, ...] = field(default_factory=tuple)
+    fusion_breakpoint_paths: tuple[str, ...] = field(default_factory=tuple)
+    untranslatable_fusion_paths: tuple[str, ...] = field(default_factory=tuple)
+    vaxrank_input_manifest_path: str | None = None
     clonality_input_path: str | None = None
     clonality_input_paths: tuple[str, ...] = field(default_factory=tuple)
     longitudinal_observations_path: str | None = None
@@ -359,6 +697,8 @@ class AssembledVaxrankInputs:
             "mhc_alleles": list(self.mhc_alleles),
             "vcf_paths": list(self.vcf_paths),
             "fusions_paths": list(self.fusions_paths),
+            "fusion_breakpoint_paths": list(self.fusion_breakpoint_paths),
+            "untranslatable_fusion_paths": list(self.untranslatable_fusion_paths),
             "clonality_input_paths": list(self.clonality_input_paths),
             "longitudinal_observations_paths": list(self.longitudinal_observations_paths),
             "purity_evidence_paths": list(self.purity_evidence_paths),
@@ -379,6 +719,7 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         "germline_vcf": [],
         "rna_bam": [],
         "fusions": [],
+        "fusion_breakpoints": [],
         "clonality": [],
         "longitudinal_observations": [],
         "cn_segments": [],
@@ -479,9 +820,25 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
                 or "tumor_rna" in name_l or name_l in ("rna.bam", "rna.cram", "rna.splice.bam", "rna.from_cram.bam")
             ):
                 found["rna_bam"].append(path)
+        elif name_l.endswith((".breakpoints.groups.bed", ".breakpoints.groups.bed.gz")):
+            found["fusion_breakpoints"].append(path)
         elif (
-            name_l in ("fusions.tsv", "star-fusion.fusion_predictions.tsv", "star-fusion.fusion_predictions.abridged.tsv")
-            or name_l.endswith(".breakpoints.groups.bed")
+            name_l in (
+                "fusions.tsv",
+                "fusions.tsv.gz",
+                "star-fusion.fusion_predictions.tsv",
+                "star-fusion.fusion_predictions.tsv.gz",
+                "star-fusion.fusion_predictions.abridged.tsv",
+                "star-fusion.fusion_predictions.abridged.tsv.gz",
+                "star-fusion.fusion_predictions.coding_effect.tsv",
+                "star-fusion.fusion_predictions.coding_effect.tsv.gz",
+                "star-fusion.fusion_predictions.abridged.coding_effect.tsv",
+                "star-fusion.fusion_predictions.abridged.coding_effect.tsv.gz",
+            )
+            or (
+                name_l.endswith((".coding_effect.tsv", ".coding_effect.tsv.gz"))
+                and "fusion" in rel_l
+            )
         ):
             found["fusions"].append(path)
         elif name_l in ("candidate_clones.csv", "full_sequences.csv") and "tcrsift" in rel_l:
@@ -536,6 +893,7 @@ def assemble_vaxrank_inputs(
     *,
     sample: str = "patient",
     patient_id: str | None = None,
+    genome_build: str | None = None,
     cloud_output_uri: str | None = None,
     tumor_purity: float | None = None,
     purity_aliquot_id: str | None = None,
@@ -549,7 +907,8 @@ def assemble_vaxrank_inputs(
     """Assemble ``magnetar`` tool outputs into canonical Vaxrank-ready inputs & flags.
 
     Emits Vaxrank v3.131+ harmonized CLI flags (repeatable ``--vcf`` for both
-    small variants and structural variants, repeatable ``--fusions``,
+    small variants and structural variants, ``--fusions`` for fusion-only runs or
+    ``--input-manifest`` when combining direct VCF/BAM and translated fusions,
     ``--gene-expression``, ``--reference-fallback``, ``--cn-segments``, and
     ``--purity-evidence`` with optional ``--purity-aliquot-id`` /
     ``--allow-rna-purity-proxy``). Carries forward pre-existing inputs supplied
@@ -563,6 +922,16 @@ def assemble_vaxrank_inputs(
     root = Path(output_dir).expanduser().resolve()
     discovered = discover_outputs(root)
     warnings_list: list[str] = []
+
+    effective_genome_build = (
+        str(genome_build).strip()
+        if genome_build is not None and str(genome_build).strip()
+        else (
+            existing_inputs.genome_build
+            if existing_inputs is not None and existing_inputs.genome_build
+            else (getattr(genome, "reference_name", None) if genome is not None else None) or "GRCh38"
+        )
+    )
 
     effective_purity_arg = (
         tumor_purity
@@ -764,11 +1133,46 @@ def assemble_vaxrank_inputs(
         (existing_inputs.existing_rna_bam or existing_inputs.rna_bam) if existing_inputs is not None else None
     )
 
-    fusions_list = [str(p) for p in discovered["fusions"]]
+    rankable_fusions, extra_bp_beds, untranslatable_fusions, fusion_warnings = _select_rankable_fusions(
+        discovered["fusions"]
+    )
+    warnings_list.extend(fusion_warnings)
+    breakpoint_paths_list = [str(p) for p in discovered["fusion_breakpoints"]]
+    for bp in extra_bp_beds:
+        bp_s = str(bp)
+        if bp_s not in breakpoint_paths_list:
+            breakpoint_paths_list.append(bp_s)
+    untranslatable_fusions_list = [str(p) for p in untranslatable_fusions]
+    fusions_list = [str(p) for p in rankable_fusions]
+
     if not fusions_list and existing_inputs is not None and existing_inputs.existing_fusions:
-        fusions_list.append(existing_inputs.existing_fusions)
+        ext_fus = str(existing_inputs.existing_fusions)
+        ext_info = inspect_fusion_file_translatability(ext_fus)
+        if ext_info["format"] == "pbfusion_breakpoints":
+            if ext_fus not in breakpoint_paths_list:
+                breakpoint_paths_list.append(ext_fus)
+            warnings_list.append(ext_info["reason"])
+        elif ext_info["translatable"]:
+            fusions_list.append(ext_fus)
+            if ext_info["total_row_count"] > 0 and ext_info["translatable_row_count"] == 0:
+                warnings_list.append(ext_info["reason"])
+        elif ext_info["format"] == "missing":
+            # Dry-run or remote URI reference not materialized locally: keep unless filename indicates raw/BED.
+            fusions_list.append(ext_fus)
+        else:
+            untranslatable_fusions_list.append(ext_fus)
+            warnings_list.append(ext_info["reason"])
+
+    if breakpoint_paths_list and not fusions_list:
+        warnings_list.append(
+            f"Preserved {len(breakpoint_paths_list)} fusion breakpoint BED file(s) in fusion_breakpoint_paths "
+            "(omitted from Vaxrank --fusions because breakpoint BEDs lack translated protein sequences)."
+        )
+
     fusions_paths = tuple(fusions_list)
     fusions_path = fusions_paths[0] if fusions_paths else None
+    fusion_breakpoint_paths = tuple(breakpoint_paths_list)
+    untranslatable_fusion_paths = tuple(untranslatable_fusions_list)
 
     clonality_candidates = _prefer_json_over_sibling_table(list(discovered["clonality"]))
     clonality_list: list[str] = []
@@ -950,28 +1354,69 @@ def assemble_vaxrank_inputs(
         if vp not in emitted_vcfs:
             emitted_vcfs.append(vp)
             flags.extend(["--vcf", vp])
-    if germline_vcf_path:
+    has_direct_inputs = bool(emitted_vcfs or rna_bam_path)
+    if germline_vcf_path and has_direct_inputs:
         flags.extend(["--germline-vcf", germline_vcf_path])
     if rna_bam_path:
         flags.extend(["--bam", rna_bam_path])
-    for fp in fusions_paths:
-        flags.extend(["--fusions", fp])
+
+    vaxrank_input_manifest_path: Path | None = None
+    if fusions_paths and has_direct_inputs:
+        # Vaxrank requires --input-manifest when combining direct VCF/BAM inputs with translated fusions (#180).
+        vaxrank_input_manifest_path = root / "vaxrank_input_manifest.json"
+        input_manifest_doc: dict[str, Any] = {
+            "schema": "vaxrank.input_manifest.v1",
+            "patient_id": expected_patient_id or sample,
+            "reference_assembly": effective_genome_build,
+            "inputs": [{"format": "fusions", "path": fp} for fp in fusions_paths],
+            "direct": {},
+        }
+        if alleles_out:
+            input_manifest_doc["mhc_alleles"] = list(alleles_out)
+        else:
+            warnings_list.append(
+                "Combined direct VCF/BAM and fusion inputs written to vaxrank_input_manifest.json "
+                "without declared mhc_alleles; provide patient HLA alleles before pooling sources in Vaxrank."
+            )
+        vaxrank_input_manifest_path.write_text(json.dumps(input_manifest_doc, indent=2) + "\n", encoding="utf-8")
+        flags.extend(["--input-manifest", str(vaxrank_input_manifest_path)])
+    else:
+        for fp in fusions_paths:
+            flags.extend(["--fusions", fp])
+
     if mhc_alleles_path is not None:
         flags.extend(["--mhc-alleles-file", str(mhc_alleles_path)])
     if mhc_status_path is not None:
         flags.extend(["--mhc-allele-status", str(mhc_status_path)])
     if gene_expr_path is not None:
         flags.extend(["--gene-expression", str(gene_expr_path)])
+
     effective_fallback = reference_fallback
-    if effective_fallback is None and gene_expr_path is not None and rna_bam_path is not None and emitted_vcfs:
-        effective_fallback = "always"
-    if effective_fallback is not None:
-        flags.extend(["--reference-fallback", effective_fallback])
-    # Vaxrank >= 3.134 forbids passing both --gene-expression and --cancer-type together
-    # ("Pass --gene-expression or --cancer-type, not both."). Reserve --cancer-type for
-    # proxy-expression runs while still recording assembled.cancer_type for sleuth QC.
+    if has_direct_inputs:
+        if effective_fallback is None and emitted_vcfs and (
+            (gene_expr_path is not None and rna_bam_path is not None)
+            or (rna_bam_path is None and gene_expr_path is None and not effective_cancer_type)
+        ):
+            effective_fallback = "always"
+        if effective_fallback is not None:
+            flags.extend(["--reference-fallback", effective_fallback])
+
+    # Vaxrank forbids --cancer-type alongside --gene-expression, alongside --bam without
+    # --gene-expression, or without direct somatic variant inputs (#180). Preserve
+    # assembled.cancer_type for descriptive metadata and holistic Sleuth QC in all cases.
     if effective_cancer_type and gene_expr_path is None:
-        flags.extend(["--cancer-type", effective_cancer_type])
+        if rna_bam_path is None and emitted_vcfs:
+            flags.extend(["--cancer-type", effective_cancer_type])
+        elif rna_bam_path is not None:
+            warnings_list.append(
+                f"Omitted --cancer-type {effective_cancer_type!r} from Vaxrank flags because Vaxrank forbids "
+                "cohort proxy expression alongside --bam (retained in vaxrank_inputs.json metadata)."
+            )
+        elif not emitted_vcfs:
+            warnings_list.append(
+                f"Omitted --cancer-type {effective_cancer_type!r} from Vaxrank flags because cohort proxy "
+                "expression requires direct somatic variant inputs (retained in vaxrank_inputs.json metadata)."
+            )
     for lp in longitudinal_paths:
         flags.extend(["--longitudinal-observations", lp])
     for cp in clonality_paths:
@@ -1009,6 +1454,9 @@ def assemble_vaxrank_inputs(
         rna_bam_path=rna_bam_path,
         fusions_path=fusions_path,
         fusions_paths=fusions_paths,
+        fusion_breakpoint_paths=fusion_breakpoint_paths,
+        untranslatable_fusion_paths=untranslatable_fusion_paths,
+        vaxrank_input_manifest_path=str(vaxrank_input_manifest_path) if vaxrank_input_manifest_path else None,
         clonality_input_path=clonality_path,
         clonality_input_paths=clonality_paths,
         longitudinal_observations_path=longitudinal_path,
