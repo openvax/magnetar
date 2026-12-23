@@ -2302,7 +2302,7 @@ def filter_for_evidence(out):
         raise RuntimeError("No coding somatic variants")
 
 
-def rna_args(coding, context):
+def rna_args(coding, context, *, rna_bam: str | Path = "rna.bam"):
     return [
         "--vcf",
         coding,
@@ -2311,7 +2311,7 @@ def rna_args(coding, context):
         "--genome-fasta",
         "ref.fa",
         "--bam",
-        "rna.bam",
+        str(rna_bam),
         "--gene-expression",
         "expression.tsv",
         "--reference-fallback",
@@ -2551,12 +2551,51 @@ def rank_unified(out, config, bindings):
     context = out / "germline-context.vcf"
     isovar_workers = min(16, max(1, config["cpus"] // 2))
 
+    vaxrank_rna_bam: str | Path = "rna.bam"
+    rna_subset_summary: dict | None = None
+    if bool(
+        config.get("rna_antigen_subset")
+        or os.environ.get("MAGNETAR_RNA_ANTIGEN_SUBSET", "").strip().lower() in ("1", "true", "yes")
+    ) and Path("rna.bam").is_file() and Path("expression.tsv").is_file():
+        from magnetar.read_router import compute_global_alignment_stats, save_global_stats
+        from magnetar.rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
+
+        rna_gstats = compute_global_alignment_stats("rna.bam", sample_id="COLO829_rna", reference_fasta="ref.fa")
+        rna_gstats_path = save_global_stats(rna_gstats, out / "rna_global_stats.json")
+        sv_path = out / "sv.vcf.gz" if (out / "sv.vcf.gz").is_file() else (Path("sv.vcf.gz") if Path("sv.vcf.gz").is_file() else None)
+        fus_path = Path("pbfusion.breakpoints.groups.bed") if Path("pbfusion.breakpoints.groups.bed").is_file() else None
+        gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
+        sub_res = build_antigen_locus_rna_subset(
+            "rna.bam",
+            out / "rna_antigen_subset.bam",
+            expression_tsv="expression.tsv",
+            global_stats=rna_gstats_path,
+            policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
+            somatic_vcf="somatic.vcf.gz",
+            sv_vcf=sv_path,
+            fusions_path=fus_path,
+            annotation_gtf=gtf_path,
+            reference_fasta="ref.fa",
+            threads=min(16, max(2, config["cpus"] // 2)),
+            patient_id="COLO829",
+            receipt_out=out / "rna_partition_receipt.json",
+            regions_bed_out=out / "rna_antigen_regions.bed",
+        )
+        vaxrank_rna_bam = Path(sub_res.artifact.path)
+        rna_subset_summary = {
+            "total_input_reads": sub_res.total_input_reads,
+            "total_retained_reads": sub_res.total_retained_reads,
+            "retention_fraction": sub_res.retention_fraction,
+            "retained_by_class": sub_res.retained_by_class,
+            "expression_sha256": sub_res.expression_sha256,
+        }
+
     vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
     all_five = out / "all-five"
     all_five.mkdir()
     all_five_args = [
         *vaxrank_cmd,
-        *rna_args(coding, context),
+        *rna_args(coding, context, rna_bam=vaxrank_rna_bam),
         "--num-workers", str(isovar_workers),
         "--output-dir", all_five,
         "--output-patient-id", "COLO829",
@@ -2595,6 +2634,8 @@ def rank_unified(out, config, bindings):
     audit = {}
     if callset_counts is not None:
         audit["callset_counts"] = callset_counts
+    if rna_subset_summary is not None:
+        audit["rna_antigen_subset"] = rna_subset_summary
     for name in (
         "all-five/ranked.csv",
         "all-five/isovar.csv",
