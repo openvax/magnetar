@@ -143,11 +143,11 @@ def annotation():
             else:
                 from magnetar.assemble import normalize_ensembl_id
 
-                gid_norm = normalize_ensembl_id(attrs["gene_id"])
-                gsym = attrs.get("gene_name", "")
-                genes[transcript] = (gid_norm, gsym)
-                tx_norm = normalize_ensembl_id(transcript)
-                genes.setdefault(tx_norm, (gid_norm, gsym))
+                raw_gid = attrs["gene_id"]
+                gid_norm = normalize_ensembl_id(raw_gid)
+                if gid_norm == raw_gid and "." in raw_gid and "_PAR_Y" not in raw_gid:
+                    gid_norm = raw_gid.split(".")[0]
+                genes[transcript] = (gid_norm, attrs.get("gene_name", ""))
     junctions = set()
     for (chrom, strand, _), spans in exons.items():
         spans.sort()
