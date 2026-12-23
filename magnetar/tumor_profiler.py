@@ -42,17 +42,20 @@ germline heterozygous SNPs, somatic VCFs, and gene TPM tables:
 from __future__ import annotations
 
 import gzip
+import hashlib
 import importlib
 import json
 import math
 import statistics
 import subprocess
 import time
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .compare import canonical_chrom
 from .parakeet_clonality import (
     ParakeetClonalityConfig,
     ParakeetClonalityRunResult,
@@ -69,6 +72,8 @@ from .purity import (
     save_purity_evidence_record,
 )
 from .pyclone import (
+    NUCLEAR_CONTIGS,
+    ExcludedLocus,
     PyCloneVIMatrix,
     PyCloneVIMatrixRow,
     compute_matrix_sensitivity,
@@ -231,13 +236,13 @@ class HlaAlleleObservation:
     dna_read_support: int = 0
     dna_allele_fraction: float | None = None
     dna_copy_number: float | None = None
-    loh_lost: bool = False
+    loh_lost: bool | None = False
     rna_read_support: int = 0
     rna_allele_fraction: float | None = None
     gene_tpm: float | None = None
     allele_estimated_tpm: float | None = None
     somatic_mutations: tuple[str, ...] = ()
-    status: str = "intact"  # intact | lost_dna | silenced_rna | mutated | low_expression
+    status: str = "intact"  # intact | lost_dna | silenced_rna | mutated | low_expression | unassessed
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -272,16 +277,18 @@ class HlaApmProfile:
     allele_statuses: tuple[HlaAlleleObservation, ...]
     loh_alleles: tuple[str, ...]
     retained_alleles: tuple[str, ...]
-    chr6p_mhc_loh: bool
+    chr6p_mhc_loh: bool | None
     chr6p_mhc_minor_baf: float | None
     chr6p_mhc_total_cn: float | None
     chr6p_mhc_minor_cn: float | None
-    b2m_loh: bool
+    b2m_loh: bool | None
     b2m_minor_baf: float | None
     somatic_variants: tuple[HlaSomaticVariant, ...]
     apm_gene_tpm: dict[str, float]
     mhc_status_json: Path | None = None
     wall_seconds: float = 0.0
+    unassessed_alleles: tuple[str, ...] = ()
+    cn_evidence_available: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -292,6 +299,8 @@ class HlaApmProfile:
             "allele_statuses": [a.to_dict() for a in self.allele_statuses],
             "loh_alleles": list(self.loh_alleles),
             "retained_alleles": list(self.retained_alleles),
+            "unassessed_alleles": list(self.unassessed_alleles),
+            "cn_evidence_available": self.cn_evidence_available,
             "chr6p_mhc_loh": self.chr6p_mhc_loh,
             "chr6p_mhc_minor_baf": self.chr6p_mhc_minor_baf,
             "chr6p_mhc_total_cn": self.chr6p_mhc_total_cn,
@@ -982,9 +991,149 @@ def _lookup_segment_at(
     return best
 
 
+def resolve_vcf_tumor_sample_index(
+    header_samples: Sequence[str],
+    *,
+    tumor_sample: str | None = None,
+    normal_sample: str | None = None,
+    fallback_sample_id: str | None = None,
+) -> tuple[int, str]:
+    """Resolve the 0-based tumor sample column index from a VCF ``#CHROM`` sample list (#136).
+
+    Handles single-sample VCFs cleanly and fails loudly on missing or ambiguous multi-sample
+    identity rather than blindly indexing ``cols[-1]``.
+    """
+    samples = [str(s).strip() for s in header_samples]
+    if not samples:
+        raise ValueError("VCF contains no sample columns in #CHROM header.")
+
+    if len(samples) == 1:
+        only = samples[0]
+        if normal_sample and only.lower() == normal_sample.strip().lower():
+            raise ValueError(
+                f"Single-sample VCF contains only normal sample {only!r}; no tumor sample column found."
+            )
+        if tumor_sample and only != tumor_sample.strip() and only.lower() != tumor_sample.strip().lower():
+            raise ValueError(
+                f"Requested tumor_sample={tumor_sample!r} does not match single VCF sample {only!r}."
+            )
+        return 0, only
+
+    # Multi-sample VCF: resolve explicitly by sample name first.
+    def _find_exact_or_ci(target: str) -> int | None:
+        t = target.strip()
+        if t in samples:
+            return samples.index(t)
+        ci_matches = [i for i, s in enumerate(samples) if s.lower() == t.lower()]
+        if len(ci_matches) == 1:
+            return ci_matches[0]
+        return None
+
+    if tumor_sample:
+        idx = _find_exact_or_ci(tumor_sample)
+        if idx is None:
+            raise ValueError(
+                f"Requested tumor_sample={tumor_sample!r} not found in multi-sample VCF columns {samples}."
+            )
+        return idx, samples[idx]
+
+    if fallback_sample_id:
+        idx = _find_exact_or_ci(fallback_sample_id)
+        if idx is not None:
+            return idx, samples[idx]
+
+    if normal_sample:
+        n_idx = _find_exact_or_ci(normal_sample)
+        if n_idx is None:
+            raise ValueError(
+                f"Requested normal_sample={normal_sample!r} not found in multi-sample VCF columns {samples}."
+            )
+        others = [i for i in range(len(samples)) if i != n_idx]
+        if len(others) == 1:
+            return others[0], samples[others[0]]
+        raise ValueError(
+            f"Ambiguous multi-sample VCF columns {samples} after excluding normal_sample={normal_sample!r}; "
+            "specify tumor_sample explicitly."
+        )
+
+    # Unambiguous standard tumor/normal naming fallback (only when unique)
+    tum_tokens = ("tumor", "tumour", "_t", "-t")
+    norm_tokens = ("normal", "germline", "blood", "lcl", "_n", "-n")
+
+    def _looks_tumor(name: str) -> bool:
+        low = name.lower()
+        return low in ("tumor", "tumour") or any(low.endswith(tok) for tok in ("_t", "-t", "_tumor", "-tumor", "_tumour", "-tumour"))
+
+    def _looks_normal(name: str) -> bool:
+        low = name.lower()
+        return low in ("normal", "germline", "blood", "lcl") or any(
+            low.endswith(tok) for tok in ("_n", "-n", "_normal", "-normal", "_germline", "-germline", "_lcl", "-lcl")
+        )
+
+    tum_hits = [i for i, s in enumerate(samples) if _looks_tumor(s) and not _looks_normal(s)]
+    norm_hits = [i for i, s in enumerate(samples) if _looks_normal(s) and not _looks_tumor(s)]
+    if len(tum_hits) == 1:
+        return tum_hits[0], samples[tum_hits[0]]
+    if len(samples) == 2 and len(norm_hits) == 1:
+        other = 1 - norm_hits[0]
+        return other, samples[other]
+    _ = (tum_tokens, norm_tokens)
+    raise ValueError(
+        f"Ambiguous multi-sample VCF columns {samples}: pass tumor_sample (or normal_sample) explicitly."
+    )
+
+
+def extract_sample_allele_counts(
+    fmt_keys: Sequence[str],
+    sample_vals: Sequence[str],
+    *,
+    alt_index: int = 1,
+) -> tuple[int | None, int | None, int | None, float | None]:
+    """Extract ``(ref_count, alt_count, depth, vaf)`` for a 1-based ``alt_index`` from one FORMAT sample."""
+    fmap = dict(zip(fmt_keys, sample_vals, strict=False))
+    dp: int | None = int(fmap["DP"]) if "DP" in fmap and fmap["DP"].isdigit() else None
+    ref_c: int | None = None
+    alt_c: int | None = None
+    vaf: float | None = None
+
+    if "AD" in fmap:
+        parts = fmap["AD"].split(",")
+        if len(parts) > alt_index and parts[0].isdigit() and parts[alt_index].isdigit():
+            ref_c = int(parts[0])
+            alt_c = int(parts[alt_index])
+            tot_ad = sum(int(x) for x in parts if x.isdigit())
+            if dp is None and tot_ad > 0:
+                dp = tot_ad
+            denom = tot_ad if tot_ad > 0 else (ref_c + alt_c)
+            if denom > 0:
+                vaf = alt_c / denom
+
+    for tag in ("VAF", "AF"):
+        if tag in fmap:
+            v_parts = fmap[tag].split(",")
+            idx0 = alt_index - 1
+            if 0 <= idx0 < len(v_parts):
+                try:
+                    parsed_vaf = float(v_parts[idx0])
+                except ValueError:
+                    parsed_vaf = None
+                if parsed_vaf is not None and 0.0 <= parsed_vaf <= 1.0:
+                    if vaf is None:
+                        vaf = parsed_vaf
+                    if ref_c is None and alt_c is None and dp is not None and dp > 0:
+                        alt_c = round(dp * parsed_vaf)
+                        ref_c = max(0, dp - alt_c)
+                    break
+
+    return ref_c, alt_c, dp, vaf
+
+
 def _extract_hla_apm_somatic_variants(
     somatic_vcf: str | Path | None,
     regions: Mapping[str, tuple[str, int, int]],
+    *,
+    tumor_sample: str | None = None,
+    normal_sample: str | None = None,
 ) -> tuple[HlaSomaticVariant, ...]:
     """Scan a somatic VCF (plain or .vcf.gz) for PASS variants overlapping HLA & APM genes."""
     if somatic_vcf is None:
@@ -997,10 +1146,22 @@ def _extract_hla_apm_somatic_variants(
         by_chrom.setdefault(c.removeprefix("chr"), []).append((gene, s, e))
 
     hits: list[HlaSomaticVariant] = []
+    tumor_col_offset: int | None = None
     opener = gzip.open if p.suffix == ".gz" else open
     with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            if not line or line.startswith("#"):
+            if not line:
+                continue
+            if line.startswith("#CHROM"):
+                hdr_cols = line.rstrip("\r\n").split("\t")
+                if len(hdr_cols) >= 10:
+                    tumor_col_offset, _ = resolve_vcf_tumor_sample_index(
+                        hdr_cols[9:],
+                        tumor_sample=tumor_sample,
+                        normal_sample=normal_sample,
+                    )
+                continue
+            if line.startswith("#"):
                 continue
             cols = line.rstrip("\r\n").split("\t")
             if len(cols) < 8:
@@ -1011,46 +1172,44 @@ def _extract_hla_apm_somatic_variants(
             if not genes_here:
                 continue
             pos = int(cols[1])
-            ref, alt, filt = cols[3], cols[4], cols[6]
+            ref, alt_field, filt = cols[3], cols[4], cols[6]
             if filt not in ("PASS", "."):
                 continue
             matched_gene = next((g for g, s, e in genes_here if s <= pos <= e), None)
             if matched_gene is None:
                 continue
-            vaf: float | None = None
-            dp: int | None = None
+            fmt = cols[8].split(":") if len(cols) >= 10 else []
+            sample_vals: list[str] = []
             if len(cols) >= 10:
-                fmt = cols[8].split(":")
-                sample_vals = cols[-1].split(":")
-                fmap = dict(zip(fmt, sample_vals, strict=False))
-                if "DP" in fmap and fmap["DP"].isdigit():
-                    dp = int(fmap["DP"])
-                if "VAF" in fmap:
-                    try:
-                        vaf = float(fmap["VAF"].split(",")[0])
-                    except ValueError:
-                        vaf = None
-                elif "AD" in fmap:
-                    parts = fmap["AD"].split(",")
-                    if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                        r_c, a_c = int(parts[0]), int(parts[1])
-                        if r_c + a_c > 0:
-                            vaf = round(a_c / (r_c + a_c), 4)
-                            dp = dp or (r_c + a_c)
-            hint = "indel_frameshift_or_inframe" if len(ref) != len(alt.split(",")[0]) else "snv_substitution"
-            hits.append(
-                HlaSomaticVariant(
-                    gene=matched_gene,
-                    chrom=chrom,
-                    pos=pos,
-                    ref=ref,
-                    alt=alt,
-                    tumor_vaf=vaf,
-                    tumor_depth=dp,
-                    filter_status=filt,
-                    consequence_hint=hint,
+                if tumor_col_offset is None:
+                    if len(cols) == 10:
+                        tumor_col_offset = 0
+                    else:
+                        raise ValueError(
+                            f"Multi-sample VCF {p} is missing a #CHROM header row; cannot resolve tumor column safely."
+                        )
+                sample_vals = cols[9 + tumor_col_offset].split(":")
+            alts = alt_field.split(",")
+            for alt_i, alt in enumerate(alts, start=1):
+                vaf: float | None = None
+                dp: int | None = None
+                if fmt and sample_vals:
+                    _r_c, _a_c, dp, raw_vaf = extract_sample_allele_counts(fmt, sample_vals, alt_index=alt_i)
+                    vaf = round(raw_vaf, 4) if raw_vaf is not None else None
+                hint = "indel_frameshift_or_inframe" if len(ref) != len(alt) else "snv_substitution"
+                hits.append(
+                    HlaSomaticVariant(
+                        gene=matched_gene,
+                        chrom=chrom,
+                        pos=pos,
+                        ref=ref,
+                        alt=alt,
+                        tumor_vaf=vaf,
+                        tumor_depth=dp,
+                        filter_status=filt,
+                        consequence_hint=hint,
+                    )
                 )
-            )
     return tuple(hits)
 
 
@@ -1087,35 +1246,49 @@ def _load_gene_tpm_map(gene_expression_tsv: str | Path | None) -> dict[str, floa
 def profile_hla_and_apm(
     *,
     patient_id: str,
-    copy_number: CopyNumberLohResult,
+    copy_number: CopyNumberLohResult | None,
     genome_build: str = "GRCh38",
     typed_alleles: Sequence[str] = (),
     typing_source: str = "supplied",
     hla_dna_allele_counts: Mapping[str, int] | None = None,
     hla_rna_allele_counts: Mapping[str, int] | None = None,
     somatic_vcf: str | Path | None = None,
+    tumor_sample: str | None = None,
+    normal_sample: str | None = None,
     gene_expression_tsv: str | Path | None = None,
     config: TumorProfilerConfig | None = None,
     output_dir: str | Path | None = None,
 ) -> HlaApmProfile:
-    """Profile HLA typing, somatic HLA/APM variants, allele-specific DNA LOH, and RNA ASE."""
+    """Profile HLA typing, somatic HLA/APM variants, allele-specific DNA LOH, and RNA ASE.
+
+    Propagates missing CN segments or missing allele-specific DNA/RNA counts as ``unassessed``
+    / ``None`` rather than fabricating intact/retained allele calls (#137).
+    """
     t0 = time.perf_counter()
     cfg = config or TumorProfilerConfig()
     regions = GRCH38_MHC_APM_REGIONS if genome_build == "GRCh38" else GRCH37_MHC_APM_REGIONS
     mhc_c, mhc_s, mhc_e = GRCH38_MHC_LOCUS if genome_build == "GRCh38" else GRCH37_MHC_LOCUS
 
-    mhc_seg = _lookup_segment_at(copy_number.segments, mhc_c, mhc_s, mhc_e)
-    chr6p_loh = bool(mhc_seg.is_loh) if mhc_seg else False
+    cn_segments = copy_number.segments if copy_number is not None else ()
+    has_cn_evidence = bool(cn_segments)
+
+    mhc_seg = _lookup_segment_at(cn_segments, mhc_c, mhc_s, mhc_e) if has_cn_evidence else None
+    chr6p_loh: bool | None = bool(mhc_seg.is_loh) if mhc_seg else None
     chr6p_baf = mhc_seg.minor_baf if mhc_seg else None
     chr6p_tot_cn = mhc_seg.total_cn_continuous if mhc_seg else None
     chr6p_min_cn = float(mhc_seg.minor_cn) if mhc_seg else None
 
     b2m_c, b2m_s, b2m_e = regions["B2M"]
-    b2m_seg = _lookup_segment_at(copy_number.segments, b2m_c, b2m_s, b2m_e)
-    b2m_loh = bool(b2m_seg.is_loh) if b2m_seg else False
+    b2m_seg = _lookup_segment_at(cn_segments, b2m_c, b2m_s, b2m_e) if has_cn_evidence else None
+    b2m_loh: bool | None = bool(b2m_seg.is_loh) if b2m_seg else None
     b2m_baf = b2m_seg.minor_baf if b2m_seg else None
 
-    somatic_hits = _extract_hla_apm_somatic_variants(somatic_vcf, regions)
+    somatic_hits = _extract_hla_apm_somatic_variants(
+        somatic_vcf,
+        regions,
+        tumor_sample=tumor_sample,
+        normal_sample=normal_sample,
+    )
     somatic_by_gene: dict[str, list[str]] = {}
     for v in somatic_hits:
         somatic_by_gene.setdefault(v.gene, []).append(f"{v.chrom}:{v.pos}:{v.ref}>{v.alt}")
@@ -1134,12 +1307,13 @@ def profile_hla_and_apm(
     allele_obs: list[HlaAlleleObservation] = []
     loh_alleles: list[str] = []
     retained_alleles: list[str] = []
+    unassessed_alleles: list[str] = []
 
     for gene, alleles in sorted(by_gene.items()):
         g_reg = regions.get(gene)
-        g_seg = _lookup_segment_at(copy_number.segments, *g_reg) if g_reg else mhc_seg
-        g_tot_cn = g_seg.total_cn_continuous if g_seg else (chr6p_tot_cn or 2.0)
-        g_is_loh = bool(g_seg.is_loh) if g_seg else chr6p_loh
+        g_seg = (_lookup_segment_at(cn_segments, *g_reg) if g_reg else mhc_seg) if has_cn_evidence else None
+        g_tot_cn: float | None = g_seg.total_cn_continuous if g_seg else chr6p_tot_cn
+        g_is_loh: bool | None = bool(g_seg.is_loh) if g_seg else chr6p_loh
         g_tpm = apm_tpm.get(gene)
         g_muts = tuple(somatic_by_gene.get(gene, ()))
 
@@ -1153,24 +1327,30 @@ def profile_hla_and_apm(
             d_frac = round(d_cnt / dna_tot, 4) if dna_tot > 0 else None
             r_frac = round(r_cnt / rna_tot, 4) if rna_tot > 0 else None
 
-            # Estimate per-allele DNA copy number from tumor allele fraction and gene total CN.
-            if d_frac is not None:
+            # Estimate per-allele DNA copy number only when allele-specific DNA counts AND CN exist (#137).
+            a_cn: float | None = None
+            a_lost: bool | None = None
+            if d_frac is not None and copy_number is not None and g_tot_cn is not None:
                 p = copy_number.purity
                 # Expected tumor+normal allele copy sum for this allele:
                 # f_obs = ((1-p)*1 + p*c_a) / ((1-p)*2 + p*C_tot)
                 c_a = max(0.0, (d_frac * (2.0 * (1.0 - p) + p * g_tot_cn) - (1.0 - p)) / max(p, 1e-4))
                 a_cn = round(c_a, 3)
-                a_lost = is_het and (c_a < cfg.loh_minor_cn_threshold or (g_is_loh and d_frac < 0.25))
-            else:
-                a_cn = round(g_tot_cn / max(1, len(alleles)), 3) if g_seg else None
-                a_lost = False
+                a_lost = bool(is_het and (c_a < cfg.loh_minor_cn_threshold or (bool(g_is_loh) and d_frac < 0.25)))
+            elif not is_het and g_seg is not None and g_tot_cn is not None:
+                # Homozygous locus: total CN applies unambiguously to the single allele
+                a_cn = round(g_tot_cn, 3)
+                a_lost = bool(g_seg.is_homozygous_deletion)
 
-            a_tpm = (
-                round(g_tpm * r_frac, 3)
-                if (g_tpm is not None and r_frac is not None)
-                else (round(g_tpm / max(1, len(alleles)), 3) if g_tpm is not None else None)
-            )
-            if a_lost:
+            # Never distribute gene-level TPM equally across heterozygous alleles without RNA ASE counts (#137).
+            if g_tpm is not None and r_frac is not None:
+                a_tpm: float | None = round(g_tpm * r_frac, 3)
+            elif g_tpm is not None and not is_het:
+                a_tpm = round(g_tpm, 3)
+            else:
+                a_tpm = None
+
+            if a_lost is True:
                 status = "lost_dna"
                 loh_alleles.append(a)
             elif g_muts:
@@ -1181,6 +1361,13 @@ def profile_hla_and_apm(
             ):
                 status = "silenced_rna" if (a_tpm is not None and a_tpm < 1.0) else "low_expression"
                 retained_alleles.append(a)
+            elif d_frac is None and r_frac is None and (is_het or g_seg is None):
+                status = "unassessed"
+                unassessed_alleles.append(a)
+            elif d_frac is None and g_is_loh is True and is_het:
+                # chr6p LOH detected at locus level, but without DNA allelic counts we cannot tell which allele was lost
+                status = "unassessed"
+                unassessed_alleles.append(a)
             else:
                 status = "intact"
                 retained_alleles.append(a)
@@ -1213,9 +1400,11 @@ def profile_hla_and_apm(
             "patient_id": patient_id,
             "genome_build": genome_build,
             "typing_source": typing_source,
+            "cn_evidence_available": has_cn_evidence,
             "typed_alleles": list(typed_alleles),
             "loh_alleles": loh_alleles,
             "retained_alleles": retained_alleles,
+            "unassessed_alleles": unassessed_alleles,
             "chr6p_mhc_loh": chr6p_loh,
             "chr6p_mhc_minor_baf": chr6p_baf,
             "b2m_loh": b2m_loh,
@@ -1234,6 +1423,8 @@ def profile_hla_and_apm(
         allele_statuses=tuple(allele_obs),
         loh_alleles=tuple(loh_alleles),
         retained_alleles=tuple(retained_alleles),
+        unassessed_alleles=tuple(unassessed_alleles),
+        cn_evidence_available=has_cn_evidence,
         chr6p_mhc_loh=chr6p_loh,
         chr6p_mhc_minor_baf=chr6p_baf,
         chr6p_mhc_total_cn=chr6p_tot_cn,
@@ -1252,6 +1443,49 @@ def profile_hla_and_apm(
 # ---------------------------------------------------------------------------
 
 
+def validate_cn_depth_bins(
+    bins: Sequence[DepthBin],
+    *,
+    expected_chroms: Sequence[str] | None = None,
+    max_bin_size_bp: int = 2_000_000,
+    require_chr6p_mhc: bool = True,
+    genome_build: str = "GRCh38",
+) -> dict[str, Any]:
+    """Validate depth-bin coverage, resolution, and chr6p MHC presence before CN/HLA/clonality (#137)."""
+    issues: list[str] = []
+    if not bins:
+        return {"valid": False, "bin_count": 0, "chroms_present": [], "issues": ["empty_depth_bins"]}
+
+    by_chrom: dict[str, list[DepthBin]] = defaultdict(list)
+    max_span = 0
+    for b in bins:
+        by_chrom[canonical_chrom(b.chrom)].append(b)
+        max_span = max(max_span, b.end - b.start)
+
+    if max_span > max_bin_size_bp:
+        issues.append(f"coarse_bin_resolution(max_bin_bp={max_span} > {max_bin_size_bp})")
+
+    if expected_chroms:
+        exp_norm = {canonical_chrom(c) for c in expected_chroms}
+        missing_c = sorted(exp_norm - set(by_chrom))
+        if missing_c:
+            issues.append(f"missing_chromosomes({','.join(missing_c)})")
+
+    mhc_c, mhc_s, mhc_e = GRCH38_MHC_LOCUS if genome_build == "GRCh38" else GRCH37_MHC_LOCUS
+    mhc_bins = [b for b in by_chrom.get(canonical_chrom(mhc_c), ()) if b.end > mhc_s and b.start < mhc_e]
+    if require_chr6p_mhc and not mhc_bins:
+        issues.append("missing_chr6p_mhc_bins")
+
+    return {
+        "valid": len(issues) == 0,
+        "bin_count": len(bins),
+        "chroms_present": sorted(by_chrom),
+        "max_bin_bp": max_span,
+        "chr6p_mhc_bins": len(mhc_bins),
+        "issues": issues,
+    }
+
+
 def extract_depth_bins_from_idxstats_and_vcf(
     *,
     tumor_bam: str | Path,
@@ -1264,6 +1498,7 @@ def extract_depth_bins_from_idxstats_and_vcf(
     reference_fasta: str | Path | None = None,
     use_native_scanner: bool = True,
     threads: int = 4,
+    allow_chromosome_fallback: bool = False,
 ) -> list[DepthBin]:
     """Build genome-wide depth + minor-BAF bins from BAM or CRAM alignments.
 
@@ -1403,7 +1638,12 @@ def extract_depth_bins_from_idxstats_and_vcf(
             n_bam.close()
         return bins
 
-    # Pure samtools idxstats fallback (chromosome-level bins)
+    # Refuse silent chromosome-resolution fallback in place of binned depth unless explicitly requested (#137).
+    if not allow_chromosome_fallback:
+        raise RuntimeError(
+            "Unable to extract binned CN depth profiles: neither native align_profile_scan nor pysam is available "
+            "(pass allow_chromosome_fallback=True to opt into coarse chromosome-level idxstats bins)."
+        )
     for chrom in valid_chroms:
         clen, t_reads = t_idx[chrom]
         _, n_reads = n_idx[chrom]
@@ -1426,60 +1666,116 @@ def build_clonality_matrix_from_somatic_vcf(
     sample_id: str,
     copy_number: CopyNumberLohResult,
     genome_build: str = "GRCh38",
-    max_snvs: int = 5000,
+    max_snvs: int | None = 5000,
     min_depth: int = 15,
+    tumor_sample: str | None = None,
+    normal_sample: str | None = None,
 ) -> PyCloneVIMatrix | None:
-    """Build a Parakeet/PyClone-VI matrix directly from a somatic VCF + inferred CN & purity."""
+    """Build a Parakeet/PyClone-VI matrix directly from a somatic VCF + inferred CN & purity.
+
+    Resolves the tumor FORMAT column by VCF ``#CHROM`` sample identity (#136), accounts for
+    multiallelic ALT alleles, scans the entire VCF without early genomic-order truncation, and
+    performs deterministic contig-order-invariant genome-wide stratified sampling when
+    ``max_snvs`` is exceeded (#138).
+    """
     p = Path(somatic_vcf)
     if not p.is_file():
         return None
     opener = gzip.open if p.suffix == ".gz" else open
-    rows: list[PyCloneVIMatrixRow] = []
-    retained: list[str] = []
+
+    header_samples: list[str] = []
+    tumor_col_offset: int | None = None
+    resolved_sample_name: str = sample_id
+
+    total_union_loci = 0
+    exclusion_counts: dict[str, int] = defaultdict(int)
+    excluded_loci: list[ExcludedLocus] = []
+    eligible_by_chrom: dict[str, list[tuple[str, str, PyCloneVIMatrixRow]]] = defaultdict(list)
     seen: set[str] = set()
+
+    def _record_excl(mid: str, chrom: str, pos: int, ref: str, alt: str, reason: str, detail: str = "") -> None:
+        exclusion_counts[reason] += 1
+        if len(excluded_loci) < 500:
+            excluded_loci.append(
+                ExcludedLocus(
+                    mutation_id=mid,
+                    contig=chrom,
+                    pos=pos,
+                    ref=ref,
+                    alt=alt,
+                    reason=reason,
+                    detail=detail or reason,
+                    sample_id=sample_id,
+                    affected_samples=(sample_id,),
+                )
+            )
+
     with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
         for line in fh:
-            if not line or line.startswith("#"):
+            if not line:
+                continue
+            if line.startswith("#CHROM"):
+                hdr_cols = line.rstrip("\r\n").split("\t")
+                if len(hdr_cols) >= 10:
+                    header_samples = hdr_cols[9:]
+                    tumor_col_offset, resolved_sample_name = resolve_vcf_tumor_sample_index(
+                        header_samples,
+                        tumor_sample=tumor_sample,
+                        normal_sample=normal_sample,
+                        fallback_sample_id=sample_id,
+                    )
+                continue
+            if line.startswith("#"):
                 continue
             cols = line.rstrip("\r\n").split("\t")
             if len(cols) < 10:
                 continue
-            chrom, pos_s, _, ref, alt, _, filt, _, fmt_s = cols[:9]
-            if filt not in ("PASS", "."):
-                continue
-            alt0 = alt.split(",")[0]
-            if len(ref) != 1 or len(alt0) != 1:
-                continue
-            if chrom.removeprefix("chr").upper() in ("M", "MT"):
-                continue
+            if tumor_col_offset is None:
+                if len(cols) == 10:
+                    tumor_col_offset = 0
+                else:
+                    raise ValueError(
+                        f"Multi-sample VCF {p} is missing a #CHROM header row; cannot resolve tumor column safely."
+                    )
+            chrom, pos_s, _, ref, alt_field, _, filt, _, fmt_s = cols[:9]
             pos = int(pos_s)
-            mid = f"{chrom}:{pos}:{ref}:{alt0}"
-            if mid in seen:
-                continue
             fmt = fmt_s.split(":")
-            fmap = dict(zip(fmt, cols[-1].split(":"), strict=False))
-            ref_c = alt_c = 0
-            if "AD" in fmap:
-                parts = fmap["AD"].split(",")
-                if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-                    ref_c, alt_c = int(parts[0]), int(parts[1])
-            elif "DP" in fmap and "VAF" in fmap and fmap["DP"].isdigit():
-                try:
-                    dp = int(fmap["DP"])
-                    vaf = float(fmap["VAF"].split(",")[0])
-                    alt_c = round(dp * vaf)
-                    ref_c = max(0, dp - alt_c)
-                except ValueError:
+            sample_vals = cols[9 + tumor_col_offset].split(":")
+            c_norm = canonical_chrom(chrom)
+            alts = alt_field.split(",")
+
+            for alt_i, alt_allele in enumerate(alts, start=1):
+                total_union_loci += 1
+                mid = f"{chrom}:{pos}:{ref}:{alt_allele}"
+                if filt not in ("PASS", "."):
+                    _record_excl(mid, chrom, pos, ref, alt_allele, "non_pass_filter", f"FILTER={filt}")
                     continue
-            if ref_c + alt_c < min_depth or alt_c < 2:
-                continue
-            seg = _lookup_segment_at(copy_number.segments, chrom, pos - 1, pos)
-            maj_cn = max(1, seg.major_cn) if seg else 1
-            min_cn = max(0, seg.minor_cn) if seg else 1
-            seen.add(mid)
-            retained.append(mid)
-            rows.append(
-                PyCloneVIMatrixRow(
+                if len(ref) != 1 or len(alt_allele) != 1 or ref.upper() == alt_allele.upper():
+                    _record_excl(mid, chrom, pos, ref, alt_allele, "non_snv", f"{ref}>{alt_allele}")
+                    continue
+                if c_norm.removeprefix("chr").upper() not in NUCLEAR_CONTIGS:
+                    _record_excl(mid, chrom, pos, ref, alt_allele, "non_nuclear_contig", f"contig={chrom}")
+                    continue
+                if mid in seen:
+                    _record_excl(mid, chrom, pos, ref, alt_allele, "duplicate_locus")
+                    continue
+                seen.add(mid)
+
+                ref_c, alt_c, _dp, _vaf = extract_sample_allele_counts(fmt, sample_vals, alt_index=alt_i)
+                if ref_c is None or alt_c is None:
+                    _record_excl(mid, chrom, pos, ref, alt_allele, "missing_coverage_uncalled", "missing AD/VAF")
+                    continue
+                if ref_c + alt_c < min_depth:
+                    _record_excl(mid, chrom, pos, ref, alt_allele, "low_depth", f"depth={ref_c + alt_c} < {min_depth}")
+                    continue
+                if alt_c < 2:
+                    _record_excl(mid, chrom, pos, ref, alt_allele, "low_alt_count", f"alt={alt_c} < 2")
+                    continue
+
+                seg = _lookup_segment_at(copy_number.segments, chrom, pos - 1, pos)
+                maj_cn = max(1, seg.major_cn) if seg else 1
+                min_cn = max(0, seg.minor_cn) if seg else 1
+                row = PyCloneVIMatrixRow(
                     mutation_id=mid,
                     sample_id=sample_id,
                     ref_counts=ref_c,
@@ -1489,23 +1785,97 @@ def build_clonality_matrix_from_somatic_vcf(
                     normal_cn=normal_cn_for_contig(chrom),
                     tumour_content=copy_number.purity,
                 )
-            )
-            if len(rows) >= max_snvs:
-                break
-    if not rows:
+                canon_key = f"{c_norm}:{pos}:{ref.upper()}:{alt_allele.upper()}"
+                sort_hash = hashlib.sha256(canon_key.encode("utf-8")).hexdigest()
+                eligible_by_chrom[c_norm].append((sort_hash, canon_key, row))
+
+    total_eligible = sum(len(v) for v in eligible_by_chrom.values())
+    if total_eligible == 0:
         return None
+
+    # Deterministic, contig-order-invariant genome-wide stratified sampling when > max_snvs (#138).
+    selected_items: list[tuple[str, PyCloneVIMatrixRow]] = []
+    retention_by_chrom: dict[str, dict[str, int]] = {}
+    if max_snvs is not None and total_eligible > max_snvs:
+        sampling_policy = f"stratified_hash_genome_wide(max_snvs={max_snvs})"
+        chroms_sorted = sorted(eligible_by_chrom)
+        n_chroms = len(chroms_sorted)
+        # Allocate proportionally across chromosomes with floor >= 1 when budget permits
+        quotas: dict[str, int] = {}
+        remainders: list[tuple[float, str]] = []
+        for c in chroms_sorted:
+            exact = (len(eligible_by_chrom[c]) / total_eligible) * max_snvs
+            base = math.floor(exact)
+            if base == 0 and max_snvs >= n_chroms:
+                base = 1
+            quotas[c] = min(base, len(eligible_by_chrom[c]))
+            remainders.append((exact - base, c))
+        # Adjust sum of quotas to match max_snvs deterministically
+        assigned = sum(quotas.values())
+        if assigned < max_snvs:
+            for _rem, c in sorted(remainders, key=lambda x: (-x[0], x[1])):
+                if assigned >= max_snvs:
+                    break
+                if quotas[c] < len(eligible_by_chrom[c]):
+                    quotas[c] += 1
+                    assigned += 1
+        elif assigned > max_snvs:
+            for _rem, c in sorted(remainders, key=lambda x: (x[0], x[1])):
+                if assigned <= max_snvs:
+                    break
+                if quotas[c] > 1:
+                    quotas[c] -= 1
+                    assigned -= 1
+
+        for c in chroms_sorted:
+            bucket = sorted(eligible_by_chrom[c], key=lambda item: (item[0], item[1]))
+            k = quotas[c]
+            for _h, ck, r in bucket[:k]:
+                selected_items.append((ck, r))
+            dropped_k = len(bucket) - k
+            if dropped_k > 0:
+                exclusion_counts["subsampled_genome_wide"] += dropped_k
+            retention_by_chrom[c] = {"eligible": len(bucket), "retained": k}
+    else:
+        sampling_policy = "all_eligible"
+        for c in sorted(eligible_by_chrom):
+            bucket = sorted(eligible_by_chrom[c], key=lambda item: (item[1], item[0]))
+            for _h, ck, r in bucket:
+                selected_items.append((ck, r))
+            retention_by_chrom[c] = {"eligible": len(bucket), "retained": len(bucket)}
+
+    # Canonical deterministic row ordering independent of input VCF contig order (#138)
+    selected_items.sort(key=lambda item: item[0])
+    rows = [r for _ck, r in selected_items]
+    retained = [r.mutation_id for r in rows]
+    total_excluded = total_union_loci - len(rows)
+
     return PyCloneVIMatrix(
         patient_id=patient_id,
         genome_build=genome_build,
         sample_ids=(sample_id,),
         retained_mutation_ids=tuple(sorted(retained)),
         rows=tuple(rows),
-        excluded_loci=(),
-        exclusion_counts_by_reason={},
-        callable_site_summary={"total_union_loci": len(rows), "callable_loci": len(rows), "excluded_loci": 0},
+        excluded_loci=tuple(excluded_loci),
+        exclusion_counts_by_reason=dict(sorted(exclusion_counts.items())),
+        callable_site_summary={
+            "total_union_loci": total_union_loci,
+            "eligible_loci": total_eligible,
+            "callable_loci": len(rows),
+            "excluded_loci": total_excluded,
+            "sampling_policy": sampling_policy,
+            "retention_by_chrom": retention_by_chrom,
+        },
         sensitivity=compute_matrix_sensitivity(rows),
         validation_errors=(),
-        input_provenance={"source_vcf": str(p), "purity": copy_number.purity, "ploidy": copy_number.ploidy},
+        input_provenance={
+            "source_vcf": str(p),
+            "purity": copy_number.purity,
+            "ploidy": copy_number.ploidy,
+            "vcf_samples": header_samples,
+            "resolved_tumor_sample": resolved_sample_name,
+            "sampling_policy": sampling_policy,
+        },
     )
 
 

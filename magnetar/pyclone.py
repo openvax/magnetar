@@ -103,9 +103,13 @@ VALID_DNA_BASES: frozenset[str] = frozenset({"A", "C", "G", "T"})
 EXCLUSION_REASONS: frozenset[str] = frozenset({
     "non_nuclear_contig",
     "non_snv",
+    "non_pass_filter",
+    "duplicate_locus",
     "invalid_coordinates",
     "missing_coverage_uncalled",
     "low_depth",
+    "low_alt_count",
+    "subsampled_genome_wide",
     "missing_cn_segment",
     "ambiguous_cn_segment",
     "invalid_cn_segment",

@@ -90,7 +90,7 @@ DEPS = {
 }
 FILES = {
     **READS,
-    "rna": READS["rna"] + ["expression.tsv"],
+    "rna": READS["rna"] + ["expression.tsv", "pbfusion.breakpoints.groups.bed"],
     "germline": ["germline.vcf.gz", "germline.vcf.gz.tbi"],
     "somatic": ["somatic.vcf.gz", "somatic.vcf.gz.tbi"],
     "somatic_gather": ["somatic.vcf.gz", "somatic.vcf.gz.tbi"],
@@ -101,8 +101,14 @@ FILES = {
         "all-five/epitopes.tsv.gz",
         "all-five/isovar.csv",
         "all-five/dossier.json",
+        "all-five/antigens.json",
+        "all-five/neoepitopes.csv",
+        "all-five/passing.csv",
+        "all-five/report.txt",
+        "all-five/report.json",
         "unc-loh/ranked.csv",
         "unc-loh/isovar.csv",
+        "unc-loh/dossier.json",
         "audit.json",
     ],
     "rank_unified": [
@@ -110,8 +116,14 @@ FILES = {
         "all-five/epitopes.tsv.gz",
         "all-five/isovar.csv",
         "all-five/dossier.json",
+        "all-five/antigens.json",
+        "all-five/neoepitopes.csv.gz",
+        "all-five/passing.csv",
+        "all-five/report.txt",
+        "all-five/report.json",
         "unc-loh/ranked.csv",
         "unc-loh/isovar.csv",
+        "unc-loh/dossier.json",
         "audit.json",
     ],
     "verify": ["verified.txt"],
@@ -1528,6 +1540,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "overlap_hiphase": bool(getattr(args, "overlap_hiphase", True)),
         "recover_translocations": bool(getattr(args, "recover_translocations", False)),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
+        "retain_rna_subset": bool(getattr(args, "retain_rna_subset", False)),
+        "include_sv_fusion_candidates": bool(getattr(args, "include_sv_fusion_candidates", False)),
         "personal_normal_refine": bool(getattr(args, "personal_normal_refine", False)),
         "pangenome_gfa": getattr(args, "pangenome_gfa", None),
         "gpu_align_chunks": int(getattr(args, "gpu_align_chunks", 1) or 1),
@@ -1968,6 +1982,16 @@ def main():
         "--rna-antigen-subset",
         action="store_true",
         help="Opt-in (#106): feed isovar/Vaxrank a semantics-preserving antigen-locus RNA subset BAM (preserving all 5 mandatory read classes & 100%%-RNA expression.tsv).",
+    )
+    parser.add_argument(
+        "--retain-rna-subset",
+        action="store_true",
+        help="Keep the transient antigen-locus RNA subset BAM/BAI inside the published rank output directory (default: scoped scratch only; #174).",
+    )
+    parser.add_argument(
+        "--include-sv-fusion-candidates",
+        action="store_true",
+        help="Opt-in (#129): feed sanitized somatic SV VCF and RNA fusion evidence alongside coding small variants into Vaxrank ranking (default: coding small-variant baseline scope).",
     )
     parser.add_argument(
         "--personal-normal-refine",

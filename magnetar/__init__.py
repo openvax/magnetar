@@ -115,6 +115,7 @@ from .dossier import (
     SampleDossier,
     VaccineCandidateRow,
     build_sample_dossier,
+    load_vaxrank_ranked_candidates,
     render_sample_dossier_html,
     write_sample_dossier,
 )
@@ -816,10 +817,13 @@ from .tumor_profiler import (
     UnifiedTumorProfile,
     build_clonality_matrix_from_somatic_vcf,
     extract_depth_bins_from_idxstats_and_vcf,
+    extract_sample_allele_counts,
     profile_copy_number_and_loh,
     profile_hla_and_apm,
+    resolve_vcf_tumor_sample_index,
     run_unified_tumor_profile,
     score_hla_alleles_from_kmers,
+    validate_cn_depth_bins,
 )
 from .version import __version__
 from .workflow import (
@@ -1394,6 +1398,7 @@ __all__ = [
     "extract_het_snps_tsv",
     "extract_indivisible_mhc_reads",
     "extract_personal_mhc_contigs",
+    "extract_sample_allele_counts",
     "extract_sbs96_spectrum_from_vcf",
     "extract_somatic_snvs_tsv",
     "extract_uris_from_pdf",
@@ -1445,6 +1450,7 @@ __all__ = [
     "load_sleuth_gene_panels",
     "load_sv_and_fusion_partner_intervals",
     "load_trufflepig_sleuthing_summary",
+    "load_vaxrank_ranked_candidates",
     "load_vcf_site_intervals",
     "load_workflow_spec",
     "loads_yaml",
@@ -1526,6 +1532,7 @@ __all__ = [
     "resolve_stage_acceleration_policy",
     "resolve_stage_estimated_duration",
     "resolve_staged_fallback_policy",
+    "resolve_vcf_tumor_sample_index",
     "rollup_gencode_quant_to_gene_tsv",
     "rollup_oarfish_gencode_to_gene_tsv",
     "run_doctor",
@@ -1568,6 +1575,7 @@ __all__ = [
     "temp",
     "tool_inputs_satisfied",
     "utc_now_iso",
+    "validate_cn_depth_bins",
     "validate_consumer_subset_input",
     "validate_hmf_mixture_concordance",
     "validate_hmf_setup",

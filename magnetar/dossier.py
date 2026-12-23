@@ -21,6 +21,8 @@ readable JSON summary.
 
 from __future__ import annotations
 
+import csv
+import gzip
 import html
 import json
 from collections.abc import Mapping, Sequence
@@ -70,9 +72,158 @@ class VaccineCandidateRow:
     hla_status: str = "intact"
     presentation_score: float | None = None
     self_proteome_distance: int | None = None
+    source_identifier: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def load_vaxrank_ranked_candidates(
+    ranked_csv: str | Path,
+    *,
+    epitopes_tsv: str | Path | None = None,
+    limit: int = 25,
+) -> list[VaccineCandidateRow]:
+    """Read prioritized candidates from a Vaxrank ``ranked.csv`` table (including v3.140+ schema; #139).
+
+    Supports both the pinned Vaxrank 3.140+ columns (``amino_acids``, ``source_identifier``,
+    ``chr``, ``pos``, ``ref``, ``alt``, ``gene_name``, ``score``, ``num_alt_reads``) and legacy
+    columns (``mutant_amino_acids``, ``peptide``, ``variant``, ``allele``). Raises ``ValueError``
+    if no peptide sequence column is present. Optionally joins presenting HLA alleles from
+    ``epitopes.tsv`` / ``epitopes.tsv.gz`` or marks them ``"unavailable"``.
+    """
+    rk_path = Path(ranked_csv)
+    if not rk_path.is_file():
+        raise FileNotFoundError(f"Vaxrank ranked CSV not found: {rk_path}")
+
+    # Optional presenting-allele lookup from epitopes.tsv(.gz)
+    alleles_by_source: dict[str, list[str]] = {}
+    alleles_by_peptide: list[tuple[str, str]] = []
+    if epitopes_tsv is not None and Path(epitopes_tsv).is_file():
+        ep_p = Path(epitopes_tsv)
+        ep_open = gzip.open if ep_p.suffix == ".gz" else open
+        with ep_open(ep_p, "rt", encoding="utf-8", errors="replace", newline="") as efh:
+            ep_reader = csv.DictReader((ln for ln in efh if not ln.startswith("#")), delimiter="\t")
+            for erow in ep_reader:
+                al = (
+                    erow.get("allele")
+                    or erow.get("mhc_allele")
+                    or erow.get("best_allele")
+                    or erow.get("presenting_hla")
+                    or ""
+                ).strip()
+                if not al:
+                    continue
+                src_id = (erow.get("source_identifier") or erow.get("variant") or "").strip()
+                if src_id:
+                    bucket = alleles_by_source.setdefault(src_id, [])
+                    if al not in bucket:
+                        bucket.append(al)
+                pep = (erow.get("peptide") or "").strip()
+                if pep and len(alleles_by_peptide) < 50_000:
+                    alleles_by_peptide.append((pep, al))
+
+    rk_open = gzip.open if rk_path.suffix == ".gz" else open
+    with rk_open(rk_path, "rt", encoding="utf-8", errors="replace", newline="") as fh:
+        reader = csv.DictReader(ln for ln in fh if not ln.startswith("#"))
+        fieldnames = list(reader.fieldnames or ())
+        seq_col = next(
+            (c for c in ("amino_acids", "mutant_amino_acids", "peptide", "epitope") if c in fieldnames),
+            None,
+        )
+        if seq_col is None:
+            raise ValueError(
+                f"Vaxrank ranked table {rk_path} is missing a required peptide sequence column "
+                f"(expected one of amino_acids, mutant_amino_acids, peptide, epitope; got {fieldnames})."
+            )
+
+        out: list[VaccineCandidateRow] = []
+        for idx, row in enumerate(reader, start=1):
+            if limit > 0 and len(out) >= limit:
+                break
+            peptide = (row.get(seq_col) or "").strip()
+            if not peptide:
+                raise ValueError(
+                    f"Vaxrank ranked table {rk_path} row {idx} has empty peptide sequence in column {seq_col!r}."
+                )
+            src_id = (row.get("source_identifier") or "").strip()
+            gene = (row.get("gene_name") or row.get("gene") or row.get("genes") or "").strip()
+            mutation = (row.get("variant") or row.get("mutation") or "").strip()
+            if not mutation:
+                c_v = (row.get("chr") or row.get("contig") or "").strip()
+                p_v = (row.get("pos") or row.get("position") or "").strip()
+                r_v = (row.get("ref") or "").strip()
+                a_v = (row.get("alt") or "").strip()
+                if c_v and p_v and r_v and a_v:
+                    mutation = f"{c_v}:{p_v} {r_v}>{a_v}"
+                elif src_id:
+                    mutation = src_id
+
+            raw_rank = (row.get("rank") or row.get("vaccine_peptide_rank") or "").strip()
+            try:
+                rank_num = int(raw_rank) if raw_rank else idx
+            except ValueError:
+                rank_num = idx
+
+            raw_reads = (
+                row.get("mutant_rna_reads")
+                or row.get("num_alt_reads")
+                or row.get("supporting_alt_reads")
+                or ""
+            ).strip()
+            mut_reads: int | None = None
+            if raw_reads:
+                try:
+                    mut_reads = int(float(raw_reads))
+                except ValueError:
+                    mut_reads = None
+
+            raw_score = (row.get("score") or row.get("total_score") or row.get("combined_score") or "").strip()
+            score_val: float | None = None
+            if raw_score:
+                try:
+                    score_val = float(raw_score)
+                except ValueError:
+                    score_val = None
+
+            presenting = (
+                row.get("allele")
+                or row.get("best_allele")
+                or row.get("mhc_allele")
+                or row.get("presenting_hla")
+                or ""
+            ).strip()
+            if not presenting and src_id and src_id in alleles_by_source:
+                presenting = ",".join(alleles_by_source[src_id][:4])
+            if not presenting and mutation and mutation in alleles_by_source:
+                presenting = ",".join(alleles_by_source[mutation][:4])
+            if not presenting and alleles_by_peptide:
+                matched_als: list[str] = []
+                for ep_pep, ep_al in alleles_by_peptide:
+                    if ep_pep in peptide and ep_al not in matched_als:
+                        matched_als.append(ep_al)
+                        if len(matched_als) >= 4:
+                            break
+                if matched_als:
+                    presenting = ",".join(matched_als)
+            if not presenting:
+                presenting = "unavailable"
+
+            antigen_cls = (row.get("antigen_class") or row.get("source_type") or "SNV").strip() or "SNV"
+            out.append(
+                VaccineCandidateRow(
+                    rank=rank_num,
+                    peptide=peptide,
+                    gene=gene,
+                    mutation=mutation,
+                    antigen_class=antigen_cls,
+                    mutant_rna_reads=mut_reads,
+                    presenting_hla=presenting,
+                    presentation_score=score_val,
+                    source_identifier=src_id,
+                )
+            )
+    return out
 
 
 @dataclass(frozen=True)

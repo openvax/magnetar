@@ -35,10 +35,11 @@ from __future__ import annotations
 import bisect
 import gzip
 import json
+import re
 import shutil
 import subprocess
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -109,20 +110,138 @@ def extract_coding_exons_bed(
     return dst, merged_count
 
 
+def _normalize_vcf_allele(chrom: str, pos: int, ref: str, alt: str) -> tuple[str, int, str, str]:
+    """Minimal trimmed representation of a single VCF allele for overlap matching."""
+    r = ref.upper()
+    a = alt.upper()
+    p = pos
+    if not a or a.startswith("<") or "[" in a or "]" in a or a == "*":
+        return (chrom, p, r, a)
+    while len(r) > 1 and len(a) > 1 and r[-1] == a[-1]:
+        r = r[:-1]
+        a = a[:-1]
+    while len(r) > 1 and len(a) > 1 and r[0] == a[0]:
+        r = r[1:]
+        a = a[1:]
+        p += 1
+    return (chrom, p, r, a)
+
+
+def _write_vcf_lines(
+    dst: Path,
+    lines: Sequence[str] | Any,
+    *,
+    require_bgzf: bool = False,
+    build_index: bool = False,
+) -> tuple[bool, bool]:
+    """Write VCF lines to ``dst``, using BGZF when ``dst`` ends with ``.gz`` and bgzip/bcftools is available.
+
+    Returns ``(is_bgzf, indexed)``.
+    """
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.suffix != ".gz":
+        with open(dst, "wt", encoding="utf-8") as ofh:
+            ofh.writelines(lines)
+        return False, False
+
+    bgzip = shutil.which("bgzip")
+    bcftools = shutil.which("bcftools")
+    if bgzip:
+        with open(dst, "wb") as out_bin:
+            proc = subprocess.Popen(
+                [bgzip, "-c"],
+                stdin=subprocess.PIPE,
+                stdout=out_bin,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+            )
+            assert proc.stdin is not None
+            try:
+                for line in lines:
+                    proc.stdin.write(line)
+            finally:
+                proc.stdin.close()
+            err = proc.stderr.read() if proc.stderr is not None else ""
+            rc = proc.wait()
+            if rc != 0:
+                dst.unlink(missing_ok=True)
+                raise RuntimeError(f"bgzip failed writing {dst} (rc={rc}): {err.strip()}")
+        is_bgzf = True
+    elif bcftools:
+        proc = subprocess.Popen(
+            [bcftools, "view", "-Oz", "-o", str(dst), "-"],
+            stdin=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        assert proc.stdin is not None
+        try:
+            for line in lines:
+                proc.stdin.write(line)
+        finally:
+            proc.stdin.close()
+        err = proc.stderr.read() if proc.stderr is not None else ""
+        rc = proc.wait()
+        if rc != 0:
+            dst.unlink(missing_ok=True)
+            raise RuntimeError(f"bcftools BGZF write failed for {dst} (rc={rc}): {err.strip()}")
+        is_bgzf = True
+    else:
+        if require_bgzf or build_index:
+            raise RuntimeError(
+                f"BGZF output/indexing requested for {dst}, but neither bgzip nor bcftools is installed."
+            )
+        with gzip.open(dst, "wt", encoding="utf-8") as ofh:
+            for line in lines:
+                ofh.write(line)
+        is_bgzf = False
+
+    indexed = False
+    if is_bgzf:
+        tabix = shutil.which("tabix")
+        if tabix:
+            idx_proc = subprocess.run([tabix, "-f", "-p", "vcf", str(dst)], capture_output=True, text=True, check=False)
+            if idx_proc.returncode == 0 and Path(f"{dst}.tbi").is_file():
+                # Verify the index is readable with a header/contig lookup (#154)
+                chk = subprocess.run([tabix, "-l", str(dst)], capture_output=True, text=True, check=False)
+                indexed = chk.returncode == 0
+            elif build_index:
+                raise RuntimeError(f"tabix indexing failed for {dst}: {idx_proc.stderr.strip()}")
+        elif bcftools:
+            idx_proc = subprocess.run([bcftools, "index", "-f", "-t", str(dst)], capture_output=True, text=True, check=False)
+            if idx_proc.returncode == 0 and Path(f"{dst}.tbi").is_file():
+                chk = subprocess.run([bcftools, "index", "-s", str(dst)], capture_output=True, text=True, check=False)
+                indexed = chk.returncode == 0
+            elif build_index:
+                raise RuntimeError(f"bcftools index failed for {dst}: {idx_proc.stderr.strip()}")
+        elif build_index:
+            raise RuntimeError(f"Index requested for {dst}, but neither tabix nor bcftools is installed.")
+    return is_bgzf, indexed
+
+
 def prefilter_vcf_to_bed(
     vcf_in: str | Path,
     bed_path: str | Path,
     vcf_out: str | Path,
+    *,
+    backend: str = "auto",
+    require_index: bool = False,
 ) -> tuple[Path, int, int]:
-    """Restrict a WGS somatic SNV/indel VCF to intervals in ``bed_path`` (e.g. coding exons ± 25 bp).
+    """Restrict a WGS somatic SNV/indel VCF to half-open BED intervals in ``bed_path``.
 
-    Uses ``bcftools view -R`` when available on indexed BGZF VCFs, otherwise falls back to a
-    fast pure-Python binary-search interval filter. Returns ``(vcf_out, kept_count, total_count)``.
+    Uses exact 0-based half-open interval overlap (``interval_start < var_end0`` and
+    ``interval_end > var_pos0``), matching ``bcftools view -R``. Raises explicitly if
+    ``bcftools`` fails rather than silently switching algorithms or writing non-BGZF gzip (#154).
+    Returns ``(vcf_out, kept_count, total_count)``.
     """
     src = Path(vcf_in).expanduser().resolve()
     bed = Path(bed_path).expanduser().resolve()
     dst = Path(vcf_out).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if backend not in ("auto", "bcftools", "python"):
+        raise ValueError(f"Invalid backend {backend!r}; expected 'auto', 'bcftools', or 'python'")
 
     intervals_by_chrom: dict[str, tuple[list[int], list[int]]] = {}
     raw_by_chrom: dict[str, list[tuple[int, int]]] = defaultdict(list)
@@ -133,8 +252,11 @@ def prefilter_vcf_to_bed(
             parts = line.split("\t")
             if len(parts) < 3:
                 continue
+            s_i, e_i = int(parts[1]), int(parts[2])
+            if e_i <= s_i:
+                continue
             c = canonical_chrom(parts[0])
-            raw_by_chrom[c].append((int(parts[1]), int(parts[2])))
+            raw_by_chrom[c].append((s_i, e_i))
     for c, ivs in raw_by_chrom.items():
         ivs.sort()
         starts: list[int] = []
@@ -151,45 +273,214 @@ def prefilter_vcf_to_bed(
     kept = 0
     bcftools = shutil.which("bcftools")
     indexed = (src.with_suffix(src.suffix + ".tbi").is_file() or src.with_suffix(src.suffix + ".csi").is_file())
-    if bcftools and indexed and dst.suffix == ".gz":
+    use_bcftools = backend == "bcftools" or (backend == "auto" and bool(bcftools) and indexed and dst.suffix == ".gz")
+    if use_bcftools:
+        if not bcftools:
+            raise RuntimeError("bcftools backend requested for prefilter_vcf_to_bed, but bcftools is not on PATH.")
+        out_flag = "-Oz" if dst.suffix == ".gz" else "-Ov"
         proc = subprocess.run(
-            [bcftools, "view", "-R", str(bed), "-Oz", "-o", str(dst), str(src)],
+            [bcftools, "view", "-R", str(bed), out_flag, "-o", str(dst), str(src)],
             capture_output=True,
             text=True,
             check=False,
         )
-        if proc.returncode == 0:
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"bcftools view -R failed for {src} against {bed} (rc={proc.returncode}): {proc.stderr.strip()}"
+            )
+        if dst.suffix == ".gz":
             tabix = shutil.which("tabix")
             if tabix:
-                subprocess.run([tabix, "-f", "-p", "vcf", str(dst)], check=False, capture_output=True)
-            with _open_vcf_text(src) as fh:
-                total = sum(1 for ln in fh if ln and not ln.startswith("#"))
-            with _open_vcf_text(dst) as fh:
-                kept = sum(1 for ln in fh if ln and not ln.startswith("#"))
-            return dst, kept, total
+                idx_p = subprocess.run([tabix, "-f", "-p", "vcf", str(dst)], check=False, capture_output=True, text=True)
+                if idx_p.returncode != 0 and require_index:
+                    raise RuntimeError(f"tabix failed on {dst}: {idx_p.stderr.strip()}")
+            elif require_index:
+                idx_p = subprocess.run([bcftools, "index", "-f", "-t", str(dst)], check=False, capture_output=True, text=True)
+                if idx_p.returncode != 0:
+                    raise RuntimeError(f"bcftools index failed on {dst}: {idx_p.stderr.strip()}")
+            if require_index and not Path(f"{dst}.tbi").is_file():
+                raise RuntimeError(f"Expected tabix index missing for {dst}")
+        with _open_vcf_text(src) as fh:
+            total = sum(1 for ln in fh if ln and not ln.startswith("#"))
+        with _open_vcf_text(dst) as fh:
+            kept = sum(1 for ln in fh if ln and not ln.startswith("#"))
+        return dst, kept, total
 
-    out_open = gzip.open if dst.suffix == ".gz" else open
-    with _open_vcf_text(src) as ifh, out_open(dst, "wt", encoding="utf-8") as ofh:
-        for line in ifh:
-            if not line or line.startswith("#"):
-                ofh.write(line)
-                continue
-            total += 1
-            parts = line.split("\t", 4)
-            if len(parts) < 4:
-                continue
-            chrom = canonical_chrom(parts[0])
-            pair = intervals_by_chrom.get(chrom)
-            if pair is None:
-                continue
-            starts, ends = pair
-            pos0 = int(parts[1]) - 1
-            end0 = pos0 + max(1, len(parts[3]))
-            idx = bisect.bisect_right(starts, end0) - 1
-            if idx >= 0 and ends[idx] > pos0:
-                ofh.write(line)
-                kept += 1
+    def _filtered_lines():
+        nonlocal total, kept
+        with _open_vcf_text(src) as ifh:
+            for line in ifh:
+                if not line or line.startswith("#"):
+                    yield line
+                    continue
+                total += 1
+                parts = line.split("\t", 4)
+                if len(parts) < 4:
+                    continue
+                chrom = canonical_chrom(parts[0])
+                pair = intervals_by_chrom.get(chrom)
+                if pair is None:
+                    continue
+                starts_p, ends_p = pair
+                pos0 = int(parts[1]) - 1
+                end0 = pos0 + max(1, len(parts[3]))
+                # Exact half-open overlap: starts_p[idx] < end0 and ends_p[idx] > pos0 (#154)
+                idx = bisect.bisect_left(starts_p, end0) - 1
+                if idx >= 0 and ends_p[idx] > pos0:
+                    yield line
+                    kept += 1
+
+    _write_vcf_lines(dst, _filtered_lines(), require_bgzf=require_index, build_index=require_index)
     return dst, kept, total
+
+
+def _parse_vcf_header_numbers(header_lines: Sequence[str]) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract Number=A/R/G metadata from ##INFO and ##FORMAT VCF header lines."""
+    info_num: dict[str, str] = {"AC": "A", "AF": "A", "MLEAC": "A", "MLEAF": "A"}
+    fmt_num: dict[str, str] = {"AD": "R", "ADF": "R", "ADR": "R", "AF": "A", "VAF": "A", "PL": "G", "GL": "G", "GP": "G"}
+    id_re = re.compile(r"ID=([^,>]+)")
+    num_re = re.compile(r"Number=([^,>]+)")
+    for ln in header_lines:
+        if ln.startswith("##INFO=<"):
+            m_id = id_re.search(ln)
+            m_num = num_re.search(ln)
+            if m_id and m_num:
+                info_num[m_id.group(1)] = m_num.group(1)
+        elif ln.startswith("##FORMAT=<"):
+            m_id = id_re.search(ln)
+            m_num = num_re.search(ln)
+            if m_id and m_num:
+                fmt_num[m_id.group(1)] = m_num.group(1)
+    return info_num, fmt_num
+
+
+def _remap_multiallelic_germline_record(
+    parts: list[str],
+    kept_alt_indices: Sequence[int],
+    info_numbers: Mapping[str, str],
+    format_numbers: Mapping[str, str],
+    *,
+    strict: bool = False,
+) -> str | None:
+    """Prune somatic-overlapping ALT allele(s) from a multiallelic germline VCF record (#131).
+
+    Preserves independent germline alleles, remaps ``ALT``, ``INFO`` (``Number=A``/``Number=R``),
+    and per-sample ``FORMAT`` (``GT`` preserving phasing ``|`` vs ``/``, ``Number=A``,
+    ``Number=R``, and diploid ``Number=G`` fields such as ``PL``/``GL``). Returns ``None`` if
+    no sample retains a non-reference germline allele after pruning.
+    """
+    alts = parts[4].split(",")
+    old_to_new: dict[int, int] = {0: 0}
+    new_alts: list[str] = []
+    for new_i, old_alt_1based in enumerate(kept_alt_indices, start=1):
+        old_to_new[old_alt_1based] = new_i
+        new_alts.append(alts[old_alt_1based - 1])
+
+    kept_r_indices = [0, *kept_alt_indices]
+    kept_a_indices = [idx - 1 for idx in kept_alt_indices]
+    # Diploid genotype index mapping for Number=G: GL/PL index for (a, b) with a <= b is b*(b+1)//2 + a
+    kept_g_indices: list[int] = []
+    for b_pos, old_b in enumerate(kept_r_indices):
+        for a_pos in range(b_pos + 1):
+            old_a = kept_r_indices[a_pos]
+            lo, hi = (old_a, old_b) if old_a <= old_b else (old_b, old_a)
+            kept_g_indices.append(hi * (hi + 1) // 2 + lo)
+
+    def _subset_csv(raw_val: str, indices: Sequence[int], tag: str) -> str:
+        if raw_val == ".":
+            return "."
+        items = raw_val.split(",")
+        if any(i >= len(items) for i in indices):
+            if strict:
+                raise ValueError(f"Cannot remap VCF tag {tag} with value {raw_val!r} for indices {indices}")
+            return "."
+        return ",".join(items[i] for i in indices)
+
+    # Remap INFO column
+    info_raw = parts[7]
+    if info_raw and info_raw != ".":
+        new_info_toks: list[str] = []
+        for tok in info_raw.split(";"):
+            if "=" not in tok:
+                new_info_toks.append(tok)
+                continue
+            k, v = tok.split("=", 1)
+            num_kind = info_numbers.get(k)
+            if num_kind == "A":
+                new_info_toks.append(f"{k}={_subset_csv(v, kept_a_indices, k)}")
+            elif num_kind == "R":
+                new_info_toks.append(f"{k}={_subset_csv(v, kept_r_indices, k)}")
+            elif num_kind == "G":
+                new_info_toks.append(f"{k}={_subset_csv(v, kept_g_indices, k)}")
+            else:
+                new_info_toks.append(tok)
+        parts[7] = ";".join(new_info_toks)
+
+    # Remap FORMAT + sample columns
+    has_sample_cols = len(parts) >= 10
+    any_sample_has_kept_alt = not has_sample_cols
+    if has_sample_cols:
+        fmt_keys = parts[8].split(":")
+        for s_idx in range(9, len(parts)):
+            vals = parts[s_idx].split(":")
+            new_vals: list[str] = []
+            sample_ploidy = 2
+            for f_i, f_key in enumerate(fmt_keys):
+                if f_i >= len(vals):
+                    break
+                val = vals[f_i]
+                if f_key == "GT":
+                    # Split preserving phasing separators ('|' or '/')
+                    tokens = re.split(r"([|/])", val)
+                    remapped_toks: list[str] = []
+                    alleles_seen = 0
+                    for tok in tokens:
+                        if tok in ("|", "/"):
+                            remapped_toks.append(tok)
+                        elif tok == "." or tok == "":
+                            remapped_toks.append(tok)
+                            if tok == ".":
+                                alleles_seen += 1
+                        elif tok.isdigit():
+                            alleles_seen += 1
+                            old_a = int(tok)
+                            if old_a in old_to_new:
+                                new_a = old_to_new[old_a]
+                                if new_a > 0:
+                                    any_sample_has_kept_alt = True
+                                remapped_toks.append(str(new_a))
+                            else:
+                                # Somatic-overlapping allele pruned from germline genotype -> reference (0)
+                                remapped_toks.append("0")
+                        else:
+                            if strict:
+                                raise ValueError(f"Unparseable GT token {tok!r} in {val!r}")
+                            remapped_toks.append(".")
+                    sample_ploidy = max(1, alleles_seen)
+                    new_vals.append("".join(remapped_toks))
+                else:
+                    num_kind = format_numbers.get(f_key)
+                    if num_kind == "A":
+                        new_vals.append(_subset_csv(val, kept_a_indices, f_key))
+                    elif num_kind == "R":
+                        new_vals.append(_subset_csv(val, kept_r_indices, f_key))
+                    elif num_kind == "G":
+                        if sample_ploidy != 2:
+                            if strict:
+                                raise ValueError(
+                                    f"Cannot remap non-diploid (ploidy={sample_ploidy}) Number=G tag {f_key!r}"
+                                )
+                            new_vals.append(".")
+                        else:
+                            new_vals.append(_subset_csv(val, kept_g_indices, f_key))
+                    else:
+                        new_vals.append(val)
+            parts[s_idx] = ":".join(new_vals)
+
+    if not any_sample_has_kept_alt:
+        return None
+    parts[4] = ",".join(new_alts)
+    return "\t".join(parts) + "\n"
 
 
 @dataclass(frozen=True)
@@ -200,6 +491,11 @@ class GermlinePrefilterResult:
     somatic_loci_count: int
     kept_count: int
     dropped_somatic_overlap_count: int
+    trimmed_multiallelic_overlap_count: int = 0
+    scope_mode: str = "fixed_window"
+    exclusions: dict[str, int] = field(default_factory=dict)
+    is_bgzf: bool = False
+    indexed: bool = False
 
 
 def prefilter_germline_near_somatic(
@@ -208,24 +504,32 @@ def prefilter_germline_near_somatic(
     vcf_out: str | Path,
     *,
     coding_bed: str | Path | None = None,
+    annotation_gtf: str | Path | None = None,
     pad_bp: int = 10_000,
     pass_only: bool = True,
     drop_somatic_overlaps: bool = True,
+    strict_multiallelic: bool = False,
+    require_index: bool = False,
 ) -> GermlinePrefilterResult:
-    """Scope a phased WGS germline VCF to ±``pad_bp`` windows around somatic calls.
+    """Scope a phased germline VCF to windows around somatic calls with allele-specific deduplication.
 
-    Whole-genome germline VCFs (~4–5M variants) can spend 6–20+ minutes and >20 GiB
-    RAM inside ``varcode.GermlineContext`` even when only ~500–2,000 somatic coding
-    variants are under evaluation, and any overlapping repeat indel present in both
-    somatic and germline VCFs causes ``varcode``/``isovar`` to exit with an error.
-    Restricting to ±10 kb around somatic loci (optionally intersected with
-    ``coding_bed``) and deduplicating exact ``(chrom, pos, ref, alt)`` overlaps
-    preserves 100% of cis-phasing context while reducing runtime to <2 s.
+    When ``annotation_gtf`` is supplied, somatic windows are expanded across the full genomic
+    span of every overlapping GTF ``gene`` feature (plus ``±pad_bp``) so adjacent coding exons
+    separated by long (>10 kb) introns preserve phased germline context (#131). Without
+    ``annotation_gtf``, scoping is restricted to ``±pad_bp`` around each somatic locus (which
+    does not cover cis-phased exons separated by introns larger than ``pad_bp``).
+
+    For multiallelic germline sites overlapping a somatic variant, only the matching ALT allele
+    is removed while independent germline alleles, phasing separators (``|``/``/``), and
+    allele-indexed ``INFO``/``FORMAT`` fields are remapped (#131). Exact 0-based half-open
+    coordinates are enforced throughout (#154).
     """
     germ_src = Path(germline_vcf).expanduser().resolve()
     som_src = Path(somatic_vcf).expanduser().resolve()
     dst = Path(vcf_out).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
+    if pad_bp < 0:
+        raise ValueError(f"pad_bp must be >= 0; got {pad_bp!r}")
 
     som_keys: set[tuple[str, int, str, str]] = set()
     raw_windows: dict[str, list[tuple[int, int]]] = defaultdict(list)
@@ -239,9 +543,50 @@ def prefilter_germline_near_somatic(
             chrom = canonical_chrom(parts[0])
             pos = int(parts[1])
             ref = parts[3]
-            raw_windows[chrom].append((max(0, pos - 1 - pad_bp), pos + max(1, len(ref)) + pad_bp))
+            # Exact 0-based half-open coordinates [pos0, end0) (#154)
+            pos0 = pos - 1
+            end0 = pos0 + max(1, len(ref))
+            raw_windows[chrom].append((max(0, pos0 - pad_bp), end0 + pad_bp))
             for alt in parts[4].split(","):
-                som_keys.add((chrom, pos, ref, alt))
+                som_keys.add(_normalize_vcf_allele(chrom, pos, ref, alt))
+
+    # Optionally expand somatic windows to full GTF gene spans so long-intron phased exons are kept (#131).
+    scope_mode = "fixed_window"
+    if annotation_gtf is not None and Path(annotation_gtf).expanduser().is_file():
+        scope_mode = "gene_span_plus_pad"
+        base_merged: dict[str, tuple[list[int], list[int]]] = {}
+        for chrom, ivs in raw_windows.items():
+            ivs_s = sorted(ivs)
+            st_b: list[int] = []
+            en_b: list[int] = []
+            for s, e in ivs_s:
+                if st_b and s <= en_b[-1]:
+                    en_b[-1] = max(en_b[-1], e)
+                else:
+                    st_b.append(s)
+                    en_b.append(e)
+            base_merged[chrom] = (st_b, en_b)
+
+        gtf_p = Path(annotation_gtf).expanduser().resolve()
+        with _open_vcf_text(gtf_p) as gtf_fh:
+            for line in gtf_fh:
+                if not line or line.startswith("#"):
+                    continue
+                cols = line.split("\t", 6)
+                if len(cols) < 5 or cols[2] != "gene":
+                    continue
+                c = canonical_chrom(cols[0])
+                pair = base_merged.get(c)
+                if pair is None:
+                    continue
+                g_s = max(0, int(cols[3]) - 1)
+                g_e = int(cols[4])
+                if g_e <= g_s:
+                    continue
+                st_b, en_b = pair
+                idx = bisect.bisect_left(st_b, g_e) - 1
+                if idx >= 0 and en_b[idx] > g_s:
+                    raw_windows[c].append((max(0, g_s - pad_bp), g_e + pad_bp))
 
     merged_windows: dict[str, tuple[list[int], list[int]]] = {}
     for chrom, ivs in raw_windows.items():
@@ -265,7 +610,9 @@ def prefilter_germline_near_somatic(
                     continue
                 parts = line.split("\t")
                 if len(parts) >= 3:
-                    raw_cod[canonical_chrom(parts[0])].append((int(parts[1]), int(parts[2])))
+                    s_c, e_c = int(parts[1]), int(parts[2])
+                    if e_c > s_c:
+                        raw_cod[canonical_chrom(parts[0])].append((s_c, e_c))
         coding_intervals = {}
         for chrom, ivs in raw_cod.items():
             ivs.sort()
@@ -284,42 +631,96 @@ def prefilter_germline_near_somatic(
         if pair is None:
             return False
         starts_t, ends_t = pair
-        idx = bisect.bisect_right(starts_t, end0) - 1
+        # Exact half-open overlap: starts_t[idx] < end0 and ends_t[idx] > pos0 (#154)
+        idx = bisect.bisect_left(starts_t, end0) - 1
         return idx >= 0 and ends_t[idx] > pos0
 
     kept = 0
     dropped_overlap = 0
-    out_open = gzip.open if dst.suffix == ".gz" else open
-    with _open_vcf_text(germ_src) as gfh, out_open(dst, "wt", encoding="utf-8") as ofh:
-        for line in gfh:
-            if not line or line.startswith("#"):
-                ofh.write(line)
-                continue
-            parts = line.split("\t", 8)
-            if len(parts) < 7:
-                continue
-            if pass_only and parts[6] not in ("PASS", "."):
-                continue
-            chrom = canonical_chrom(parts[0])
-            pos = int(parts[1])
-            ref = parts[3]
-            pos0 = pos - 1
-            end0 = pos0 + max(1, len(ref))
-            if not _in_intervals(merged_windows, chrom, pos0, end0):
-                continue
-            if coding_intervals is not None and not _in_intervals(coding_intervals, chrom, pos0, end0):
-                continue
-            if drop_somatic_overlaps and any((chrom, pos, ref, alt) in som_keys for alt in parts[4].split(",")):
-                dropped_overlap += 1
-                continue
-            ofh.write(line)
-            kept += 1
+    trimmed_multiallelic = 0
+    exclusions: dict[str, int] = {
+        "non_pass_filter": 0,
+        "outside_somatic_window": 0,
+        "outside_coding_bed": 0,
+        "somatic_overlap_dropped": 0,
+        "somatic_overlap_trimmed_multiallelic": 0,
+    }
+    header_lines: list[str] = []
+    info_numbers: dict[str, str] = {}
+    fmt_numbers: dict[str, str] = {}
+    header_parsed = False
+
+    def _germline_lines():
+        nonlocal kept, dropped_overlap, trimmed_multiallelic, info_numbers, fmt_numbers, header_parsed
+        with _open_vcf_text(germ_src) as gfh:
+            for line in gfh:
+                if not line or line.startswith("#"):
+                    header_lines.append(line)
+                    yield line
+                    continue
+                if not header_parsed:
+                    info_numbers, fmt_numbers = _parse_vcf_header_numbers(header_lines)
+                    header_parsed = True
+                parts = line.rstrip("\r\n").split("\t")
+                if len(parts) < 8:
+                    continue
+                if pass_only and parts[6] not in ("PASS", "."):
+                    exclusions["non_pass_filter"] += 1
+                    continue
+                chrom = canonical_chrom(parts[0])
+                pos = int(parts[1])
+                ref = parts[3]
+                pos0 = pos - 1
+                end0 = pos0 + max(1, len(ref))
+                if not _in_intervals(merged_windows, chrom, pos0, end0):
+                    exclusions["outside_somatic_window"] += 1
+                    continue
+                if coding_intervals is not None and not _in_intervals(coding_intervals, chrom, pos0, end0):
+                    exclusions["outside_coding_bed"] += 1
+                    continue
+                if drop_somatic_overlaps:
+                    alts = parts[4].split(",")
+                    kept_alt_indices = [
+                        idx
+                        for idx, alt in enumerate(alts, start=1)
+                        if _normalize_vcf_allele(chrom, pos, ref, alt) not in som_keys
+                    ]
+                    if len(kept_alt_indices) == 0:
+                        dropped_overlap += 1
+                        exclusions["somatic_overlap_dropped"] += 1
+                        continue
+                    if len(kept_alt_indices) < len(alts):
+                        remapped = _remap_multiallelic_germline_record(
+                            list(parts),
+                            kept_alt_indices,
+                            info_numbers,
+                            fmt_numbers,
+                            strict=strict_multiallelic,
+                        )
+                        if remapped is None:
+                            dropped_overlap += 1
+                            exclusions["somatic_overlap_dropped"] += 1
+                            continue
+                        trimmed_multiallelic += 1
+                        exclusions["somatic_overlap_trimmed_multiallelic"] += 1
+                        yield remapped
+                        kept += 1
+                        continue
+                yield line
+                kept += 1
+
+    is_bgzf, indexed = _write_vcf_lines(dst, _germline_lines(), require_bgzf=require_index, build_index=require_index)
 
     return GermlinePrefilterResult(
         vcf_out=dst,
         somatic_loci_count=len(som_keys),
         kept_count=kept,
         dropped_somatic_overlap_count=dropped_overlap,
+        trimmed_multiallelic_overlap_count=trimmed_multiallelic,
+        scope_mode=scope_mode,
+        exclusions=exclusions,
+        is_bgzf=is_bgzf,
+        indexed=indexed,
     )
 
 
