@@ -482,3 +482,51 @@ def test_fetch_handoff_retries_transient_errors(tmp_path: Path, monkeypatch):
     assert attempts["n"] == 3
     assert Path(out["a.bin"]).read_bytes() == payload
 
+
+def test_call_phase_shard_links_relative_for_docker_bind_mount(tmp_path: Path, monkeypatch):
+    """Shard BAM/BAI symlinks must be relative so Docker (-v $cwd:/work) never sees dangling host paths."""
+    import os
+
+    work = tmp_path / "work"
+    out = tmp_path / "out"
+    work.mkdir()
+    out.mkdir()
+    monkeypatch.chdir(work)
+    for name in (
+        "normal_shard_00.bam",
+        "normal_shard_00.bam.bai",
+        "tumor_shard_00.bam",
+        "tumor_shard_00.bam.bai",
+    ):
+        (work / name).write_bytes(b"stub")
+
+    observed_links: dict[str, str] = {}
+
+    def _fake_call(*args, **kwargs):
+        for dst in ("normal.bam", "normal.bam.bai", "tumor.bam", "tumor.bam.bai"):
+            p = work / dst
+            if p.is_symlink():
+                observed_links[dst] = os.readlink(p)
+        raise RuntimeError("stop after link check")
+
+    monkeypatch.setattr(worker, "call", _fake_call)
+    config = {
+        "shard_id": "shard_00",
+        "shard_regions": [("chr4", 0, 190214555)],
+        "devices": 2,
+        "cpus": 32,
+        "tiny": False,
+        "host_gib": 128,
+        "gpu": "G4",
+    }
+    with pytest.raises(RuntimeError, match="stop after link check"):
+        worker.call_phase_shard(out, config, {})
+
+    assert observed_links == {
+        "normal.bam": "normal_shard_00.bam",
+        "normal.bam.bai": "normal_shard_00.bam.bai",
+        "tumor.bam": "tumor_shard_00.bam",
+        "tumor.bam.bai": "tumor_shard_00.bam.bai",
+    }
+    assert all(not Path(target).is_absolute() for target in observed_links.values())
+
