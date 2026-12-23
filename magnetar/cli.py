@@ -373,6 +373,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wf_build.add_argument("--gpu-model", default=None, help="Request a specific GPU model. Otherwise, the profile and backend determine placement.")
     p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
+    p_wf_build.add_argument("--personal-normal-refine", action="store_true", help="Opt-in (#104): run 100%%-read hifiasm diploid normal + Q3/Q4 competitive realignment & personal chr6p MHC extraction.")
+    p_wf_build.add_argument("--pangenome-gfa", default=None, help="Opt-in (#104): HPRC minigraph pangenome GFA path/URI for Q3/Q4 & SV refinement.")
     p_wf_build.add_argument("--allow-realign", action="store_true", help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true`.")
     p_wf_build.add_argument("--preflight", action="store_true", help="Run preflight file/header/reference sanity checks before compiling workflow.")
     p_wf_build.add_argument("--scrna-quantifier", default="simpleaf", choices=("simpleaf", "starsolo"), help="Illumina 10x scRNA quantifier (default: simpleaf; starsolo adds cellsnp-lite).")
@@ -904,6 +906,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     shared_fs_root=args.shared_fs_root or base_rt.shared_fs_root,
                     use_gpu=bool(args.gpu or args.gpu_model) or base_rt.use_gpu,
                     gpu_model=args.gpu_model if args.gpu_model is not None else base_rt.gpu_model,
+                    personal_normal_refine=bool(args.personal_normal_refine) or base_rt.personal_normal_refine,
+                    pangenome_gfa=args.pangenome_gfa if args.pangenome_gfa is not None else base_rt.pangenome_gfa,
                 )
                 if args.preflight or args.submit:
                     pre_manifest = manifest.with_mirror(rt.mirror) if rt.mirror else manifest

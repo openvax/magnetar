@@ -90,6 +90,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--overlap-hiphase", action="store_true", help="Overlap CPU HiPhase with GPU DeepSomatic inside call_phase_shard.")
     parser.add_argument("--recover-translocations", action="store_true", help="Opt-in (#102): recover cross-shard inter-chromosomal BNDs via full-pileup ±10 kb sidecars.")
     parser.add_argument("--rna-antigen-subset", action="store_true", help="Opt-in (#106): emit & use semantics-preserving antigen-locus RNA subset BAM for isovar/Vaxrank.")
+    parser.add_argument("--personal-normal-refine", action="store_true", help="Opt-in (#104): enable 100%%-read hifiasm personal normal Q3/Q4 & chr6p MHC refinement.")
+    parser.add_argument("--pangenome-gfa", default=None, help="Opt-in (#104): HPRC minigraph pangenome GFA path/URI for Q3/Q4 refinement.")
     parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
     parser.add_argument(
         "--worker-ssh",
@@ -239,6 +241,10 @@ def build_colo829_workflow_command(
         argv.append("--recover-translocations")
     if getattr(args, "rna_antigen_subset", False):
         argv.append("--rna-antigen-subset")
+    if getattr(args, "personal_normal_refine", False):
+        argv.append("--personal-normal-refine")
+    if getattr(args, "pangenome_gfa", None):
+        argv.extend(["--pangenome-gfa", str(args.pangenome_gfa)])
     if args.stream_reads:
         argv.append("--stream-reads")
     if getattr(args, "worker_ssh", "internal") == "internal":

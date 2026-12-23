@@ -722,12 +722,19 @@ class BackendRuntimeConfig:
     handoff_concurrency: int = 2
     use_gds: bool = False
     use_parabricks_callers: bool = False
+    personal_normal_refine: bool = False
+    pangenome_gfa: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.use_gds) is not bool:
             raise ValueError("use_gds must be true or false")
         if type(self.use_parabricks_callers) is not bool:
             raise ValueError("use_parabricks_callers must be true or false")
+        if type(self.personal_normal_refine) is not bool:
+            raise ValueError("personal_normal_refine must be true or false")
+        if self.pangenome_gfa is not None:
+            pg = str(self.pangenome_gfa).strip()
+            object.__setattr__(self, "pangenome_gfa", pg or None)
         if type(self.handoff_concurrency) is not int or self.handoff_concurrency < 1:
             raise ValueError("handoff_concurrency must be a positive integer")
         if self.handoff_grace_seconds is not None and (
@@ -2286,8 +2293,11 @@ def compile_manifest_to_workflow(
                 leaf_stage_ids.append(f"purple_{mod_slug}")
 
             # Optional Heng Li personal normal hifiasm + minisv filter (vg-free!)
-            if include_hifiasm_minisv and norm and norm.fastq_1:
+            hifiasm_stage_id: str | None = None
+            norm_raw_reads = (norm.fastq_1 or norm.ubam) if norm else None
+            if (include_hifiasm_minisv or rt.personal_normal_refine) and norm and norm_raw_reads:
                 asm_id = f"hifiasm_normal_{mod_slug}"
+                hifiasm_stage_id = asm_id
                 stages.append(
                     StageSpec(
                         stage_id=asm_id,
@@ -2295,12 +2305,13 @@ def compile_manifest_to_workflow(
                         modality=mod_key,
                         container_image=_container_for("hifiasm"),
                         resources=ResourceProfile(min_cpu=24, min_memory_gb=64, local_nvme_gb=250, timeout_seconds=28800),
-                        inputs={"normal_fq": norm.fastq_1},
+                        inputs={"normal_fq": norm_raw_reads},
                         outputs={"hap1_fa": f"{mod_slug}/normal.hap1.fa", "hap2_fa": f"{mod_slug}/normal.hap2.fa"},
                         command_template=("hifiasm", "-t", "{cpus}", "-o", "normal.asm", "{normal_fq}"),
-                        notes="Heng Li hifiasm diploid personal matched-normal assembly (vg-free).",
+                        notes="Heng Li hifiasm diploid personal matched-normal assembly on 100% of normal reads (vg-free).",
                     )
                 )
+            if include_hifiasm_minisv and hifiasm_stage_id is not None:
                 msv_id = f"minisv_{mod_slug}"
                 stages.append(
                     StageSpec(
@@ -2309,7 +2320,7 @@ def compile_manifest_to_workflow(
                         modality=mod_key,
                         container_image=_container_for("minisv"),
                         resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=7200),
-                        depends_on=(*aln_deps, asm_id),
+                        depends_on=(*aln_deps, hifiasm_stage_id),
                         inputs={"tumor_fq": tum.fastq_1 or "", "normal_hap1": f"{mod_slug}/normal.hap1.fa"},
                         outputs={"sv_vcf": f"{mod_slug}/minisv.somatic_sv.vcf.gz"},
                         command_template=("k8", "minisv.js", "merge"),
@@ -2318,6 +2329,57 @@ def compile_manifest_to_workflow(
                 )
                 sv_stage_ids.append(msv_id)
                 leaf_stage_ids.append(msv_id)
+
+            # Opt-in #104 personal diploid normal + HPRC minigraph pangenome Q3/Q4 locus refinement
+            if rt.personal_normal_refine or rt.pangenome_gfa:
+                refine_deps: list[str] = [snv_id, sv_id]
+                refine_inputs: dict[str, str] = {
+                    "tumor_bam": tum_bam_ref,
+                    "normal_bam": norm_bam_ref,
+                    "somatic_vcf": f"{mod_slug}/{'clairs' if tum.platform == 'ont' else 'deepsomatic'}.somatic.vcf.gz",
+                    "sv_vcf": f"{mod_slug}/severus.somatic_sv.vcf.gz",
+                }
+                if hifiasm_stage_id is not None:
+                    refine_deps.append(hifiasm_stage_id)
+                    refine_inputs["normal_hap1"] = f"{mod_slug}/normal.hap1.fa"
+                    refine_inputs["normal_hap2"] = f"{mod_slug}/normal.hap2.fa"
+                if rt.pangenome_gfa:
+                    mg_id = f"minigraph_pangenome_{mod_slug}"
+                    stages.append(
+                        StageSpec(
+                            stage_id=mg_id,
+                            tool="minimap2",
+                            modality=mod_key,
+                            container_image=_container_for("minisv"),
+                            resources=ResourceProfile(min_cpu=32, min_memory_gb=64, timeout_seconds=7200),
+                            depends_on=aln_deps,
+                            inputs={"pangenome_gfa": rt.pangenome_gfa, "tumor_bam": tum_bam_ref},
+                            outputs={"pangenome_gaf": f"{mod_slug}/tumor.hprc.gaf"},
+                            command_template=("minigraph", "-cx", "lr", "--ds", "-t", "{cpus}", "{pangenome_gfa}", "{tumor_bam}"),
+                            notes="Opt-in (#104) HPRC minigraph pangenome alignment for Q3/Q4 locus & SV refinement.",
+                        )
+                    )
+                    refine_deps.append(mg_id)
+                    refine_inputs["pangenome_gaf"] = f"{mod_slug}/tumor.hprc.gaf"
+                ref_id = f"personal_ref_refine_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=ref_id,
+                        tool="minisv",
+                        modality=mod_key,
+                        container_image=_container_for("minisv"),
+                        resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=7200),
+                        depends_on=tuple(dict.fromkeys(refine_deps)),
+                        inputs=refine_inputs,
+                        outputs={
+                            "refinement_json": f"{mod_slug}/personal_ref_refinement.json",
+                            "personal_mhc_fa": f"{mod_slug}/personal_mhc_diploid.fa",
+                        },
+                        command_template=("magnetar", "route-check", "--consumer", "personal_ref_confirm", "--input-kind", "hard_locus_full_pileup", "--pad-bp", "500"),
+                        notes="Opt-in (#104) Q3/Q4 + ±500 bp high-MAPQ paralog guard competitive realignment & diploid chr6p MHC extraction.",
+                    )
+                )
+                leaf_stage_ids.append(ref_id)
 
     # --- RNA Modalities (Illumina bulk, Illumina 10x scRNA, PacBio Kinnex scRNA / bulk) ---
     for rna in manifest.rna_assays():

@@ -1406,6 +1406,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "overlap_hiphase": bool(getattr(args, "overlap_hiphase", False)),
         "recover_translocations": bool(getattr(args, "recover_translocations", False)),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
+        "personal_normal_refine": bool(getattr(args, "personal_normal_refine", False)),
+        "pangenome_gfa": getattr(args, "pangenome_gfa", None),
         "gpu_align_chunks": int(getattr(args, "gpu_align_chunks", 1) or 1),
     }
     if is_shard or is_cp_shard:
@@ -1825,6 +1827,16 @@ def main():
         "--rna-antigen-subset",
         action="store_true",
         help="Opt-in (#106): feed isovar/Vaxrank a semantics-preserving antigen-locus RNA subset BAM (preserving all 5 mandatory read classes & 100%%-RNA expression.tsv).",
+    )
+    parser.add_argument(
+        "--personal-normal-refine",
+        action="store_true",
+        help="Opt-in (#104): enable 100%%-read hifiasm diploid personal normal Q3/Q4 & chr6p MHC refinement.",
+    )
+    parser.add_argument(
+        "--pangenome-gfa",
+        default=None,
+        help="Opt-in (#104): HPRC minigraph pangenome GFA path or GCS URI for Q3/Q4 & minisv Tier 2/3 refinement.",
     )
     parser.add_argument(
         "--stream-reads",
