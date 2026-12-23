@@ -3226,17 +3226,29 @@ def gather_ultra_small_variant_shards(out: Path, cpus: int, *, timings: dict | N
         )
     family_timings: dict = {}
 
+    def _run_family(kind: str, shard_vcfs: list[str], *, pass_only: bool = False) -> int:
+        t0 = time.monotonic()
+        cnt = _gather_vcf_family(kind, shard_vcfs, out, cpus, pass_only=pass_only)
+        target = out / f"{kind}.vcf.gz"
+        family_timings[kind] = {
+            "elapsed_s": round(time.monotonic() - t0, 3),
+            "records": cnt,
+            "output_bytes": target.stat().st_size if target.is_file() else 0,
+            "shards": len(shard_vcfs),
+        }
+        return cnt
+
     def _gather_somatic_fast() -> int:
-        cnt = _gather_vcf_family("somatic", somatic_vcfs, out, cpus, pass_only=True, timing_out=family_timings)
+        cnt = _run_family("somatic", somatic_vcfs, pass_only=True)
         fp = somatic_fingerprint(out / "somatic.vcf.gz", cnt)
         (out / "somatic-fingerprint.json").write_text(json.dumps(fp))
         run("bcftools", "view", "-r", "chr1", "-H", out / "somatic.vcf.gz", stdout=subprocess.DEVNULL)
         return cnt
 
     g_cnt, s_cnt, p_cnt = parallel(
-        lambda: _gather_vcf_family("germline", germline_vcfs, out, cpus, timing_out=family_timings),
+        lambda: _run_family("germline", germline_vcfs),
         _gather_somatic_fast,
-        lambda: _gather_vcf_family("phased", phased_vcfs, out, cpus, timing_out=family_timings),
+        lambda: _run_family("phased", phased_vcfs),
     )
     if timings is not None:
         timings.update(family_timings)
@@ -4415,11 +4427,13 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                         require_fusion_targets=bool("pbfusion.breakpoints.groups.bed" in (bindings or {})),
                     )
                     vaxrank_rna_bam = Path(sub_res.artifact.path)
-                    st["output_bytes"] = sub_res.artifact.size_bytes
+                    st["output_bytes"] = getattr(sub_res.artifact, "size_bytes", None) or (
+                        vaxrank_rna_bam.stat().st_size if vaxrank_rna_bam.is_file() else 0
+                    )
                     rna_subset_summary = {
                         "used_subset": True,
                         "retained_in_publication": retain_rna_subset,
-                        "skipped_resort": sub_res.skipped_resort,
+                        "skipped_resort": bool(getattr(sub_res, "skipped_resort", False)),
                         "total_input_reads": sub_res.total_input_reads,
                         "total_retained_reads": sub_res.total_retained_reads,
                         "retention_fraction": sub_res.retention_fraction,
