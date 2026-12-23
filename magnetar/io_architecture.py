@@ -197,7 +197,8 @@ class DoubleBufferedChunkStager:
         """Execute ``stage_chunk`` and ``consume_chunk`` in a double-buffered producer/consumer pipeline."""
         if not items:
             return [], ChunkOverlapStats(0, 0.0, 0.0, 0.0, 1.0, 0)
-        q: queue.Queue[tuple[int, Any] | None] = queue.Queue(maxsize=self.max_buffered)
+        q: queue.Queue[tuple[int, Any] | None] = queue.Queue(maxsize=self.max_buffered + 1)
+        slots = threading.Semaphore(self.max_buffered)
         producer_exc: list[Exception] = []
         stop = threading.Event()
         producer_time = [0.0]
@@ -209,11 +210,27 @@ class DoubleBufferedChunkStager:
         def _produce() -> None:
             try:
                 for idx, item in enumerate(items):
-                    if stop.is_set():
+                    acquired = False
+                    while not stop.is_set():
+                        if slots.acquire(timeout=0.05):
+                            acquired = True
+                            break
+                    if not acquired or stop.is_set():
+                        if acquired:
+                            slots.release()
                         break
                     t0 = time.monotonic()
-                    staged = stage_chunk(idx, item)
+                    try:
+                        staged = stage_chunk(idx, item)
+                    except Exception:
+                        slots.release()
+                        raise
                     producer_time[0] += time.monotonic() - t0
+                    if stop.is_set():
+                        if cleanup_chunk is not None:
+                            cleanup_chunk(idx, staged)
+                        slots.release()
+                        break
                     with lock:
                         live_staged[0] += 1
                         peak_staged[0] = max(peak_staged[0], live_staged[0])
@@ -245,6 +262,7 @@ class DoubleBufferedChunkStager:
                         cleanup_chunk(idx, staged)
                     with lock:
                         live_staged[0] = max(0, live_staged[0] - 1)
+                    slots.release()
         except BaseException:
             stop.set()
             while True:
@@ -257,6 +275,9 @@ class DoubleBufferedChunkStager:
                 l_idx, l_staged = leftover
                 if cleanup_chunk is not None:
                     cleanup_chunk(l_idx, l_staged)
+                with lock:
+                    live_staged[0] = max(0, live_staged[0] - 1)
+                slots.release()
             raise
         finally:
             prod_thread.join()
