@@ -1104,12 +1104,11 @@ def align(
             if not sidx.is_file():
                 run("samtools", "index", "-@", t_shard, saln)
             run("samtools", "quickcheck", "-v", saln)
-            idx_cmd = ["samtools", "idxstats"]
+            cnt_cmd = ["samtools", "view", "-@", str(t_shard), "-c", "-F", "0x900"]
             if ext == "cram":
-                idx_cmd.extend(["--reference", "ref.fa"])
-            idx_cmd.append(str(saln))
-            idx_out = subprocess.check_output(idx_cmd, text=True)
-            cnt = sum(int(line.split("\t")[2]) for line in idx_out.splitlines() if line and len(line.split("\t")) >= 3)
+                cnt_cmd.extend(["-T", "ref.fa"])
+            cnt_cmd.append(str(saln))
+            cnt = int(subprocess.check_output(cnt_cmd, text=True).strip())
             return sid, cnt
 
         shard_counts = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
@@ -1198,7 +1197,11 @@ def align(
                 run(*cram_args, stdout=handle)
         def _idxstats():
             with (out / f"{role}.idxstats.tsv").open("w") as handle:
-                run("samtools", "idxstats", bam, stdout=handle)
+                idx_cmd = ["samtools", "idxstats", "-@", str(min(16, max(2, cpus // 8)))]
+                if ext == "cram":
+                    idx_cmd.extend(["--input-fmt-option", "reference=ref.fa"])
+                idx_cmd.append(str(bam))
+                run(*idx_cmd, stdout=handle)
         qc_calls.extend([_cramino, _idxstats])
     results = parallel(*qc_calls)
     primary = results[1]
