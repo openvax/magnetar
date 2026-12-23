@@ -55,7 +55,7 @@ version = { attr = "magnetar.version.__version__" }
 include = ["magnetar*"]
 
 [tool.setuptools.package-data]
-magnetar = ["native/*.c"]
+magnetar = ["native/*.c", "data/*.tsv"]
 
 [tool.ruff]
 target-version = "py311"

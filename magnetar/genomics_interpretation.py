@@ -72,124 +72,71 @@ COSMIC_SIGNATURE_ETIOLOGIES: dict[str, str] = {
     "SBS6": "Defective DNA mismatch repair (MSI / CpG C>T)",
     "SBS7a": "UV light exposure (T[C>T]N dipyrimidine photoproducts)",
     "SBS7b": "UV light exposure (C[C>T]N dipyrimidine photoproducts)",
+    "SBS7c": "UV light exposure (T>A / T>C photoproducts)",
+    "SBS7d": "UV light exposure (T>C photoproducts)",
     "SBS10a": "POLE exonuclease domain hypermutation (T[C>A]T)",
+    "SBS10b": "POLE exonuclease domain hypermutation (T[C>T]G)",
     "SBS11": "Temozolomide alkylating therapy (C>T)",
     "SBS13": "APOBEC cytidine deaminase (TCN C>G / C>A)",
     "SBS15": "Defective DNA mismatch repair (G[C>T]N)",
     "SBS17b": "5-FU / oxidative damage (N[T>G]T)",
     "SBS18": "Reactive oxygen species / MUTYH (C>A)",
+    "SBS26": "Defective DNA mismatch repair (T>C)",
+    "SBS30": "Defective base excision repair (NTHL1 deficiency)",
     "SBS31": "Platinum chemotherapy (C[C>T]C / C[C>T]T)",
+    "SBS35": "Platinum chemotherapy (C>A / C>T)",
+    "SBS36": "Defective base excision repair (MUTYH deficiency)",
+    "SBS38": "Indirect UV light exposure in melanoma (C[C>A]A / C[C>A]T)",
     "SBS44": "Defective DNA mismatch repair (broad C>T)",
 }
 
-
-def _normalize_96(weights: Mapping[str, float], *, baseline: float = 0.0005) -> tuple[float, ...]:
-    vec = [baseline] * 96
-    for ch, val in weights.items():
-        idx = _SBS96_INDEX.get(ch)
-        if idx is not None and val > 0:
-            vec[idx] = float(val)
-    total = sum(vec)
-    return tuple(v / total for v in vec)
+COSMIC_V34_TSV_PATH = Path(__file__).with_name("data") / "cosmic_v34_sbs_grch38.tsv"
 
 
-def _build_cosmic_v34_reference() -> dict[str, tuple[float, ...]]:
-    """Construct normalized 96-channel canonical COSMIC v3.4 signature basis profiles.
+def load_cosmic_v34_sbs96(path: str | Path = COSMIC_V34_TSV_PATH) -> dict[str, tuple[float, ...]]:
+    """Load exact primary Sanger COSMIC v3.4 GRCh38 96-channel SBS reference profiles.
 
-    Channel weights mirror published COSMIC v3.4 dominant trinucleotide peaks so NNLS
-    cleanly separates UV (SBS7a/b), APOBEC (SBS2/13), CpG aging (SBS1), tobacco (SBS4),
-    HRD (SBS3), POLE (SBS10a), MMR (SBS6/15/44), ROS (SBS18), TMZ (SBS11), and platinum (SBS31).
+    Parameters
+    ----------
+    path : str or Path
+        Path to a tab-delimited COSMIC SBS96 matrix whose first column is ``Type``
+        (e.g. ``A[C>A]A``) and remaining columns are signature names.
+
+    Returns
+    -------
+    dict[str, tuple[float, ...]]
+        Mapping from signature name (e.g. ``"SBS7a"``) to a normalized 96-element tuple
+        aligned with :data:`SBS96_CHANNELS`.
     """
-    profiles: dict[str, tuple[float, ...]] = {}
+    raw_lines = [
+        line.strip()
+        for line in Path(path).read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    if len(raw_lines) < 2:
+        raise ValueError(f"COSMIC SBS96 reference file is empty or malformed: {path}")
+    header = raw_lines[0].split("\t")
+    sig_names = header[1:]
+    by_sig: dict[str, dict[str, float]] = {sig: {} for sig in sig_names}
+    for line in raw_lines[1:]:
+        parts = line.split("\t")
+        if len(parts) < len(header):
+            continue
+        channel = parts[0]
+        for sig, raw_val in zip(sig_names, parts[1:], strict=False):
+            by_sig[sig][channel] = float(raw_val)
 
-    # SBS1: sharp N[C>T]G peaks (ACG, CCG, GCG, TCG)
-    profiles["SBS1"] = _normalize_96(
-        {"A[C>T]G": 0.25, "C[C>T]G": 0.22, "G[C>T]G": 0.28, "T[C>T]G": 0.20},
-        baseline=0.0005,
-    )
-    # SBS2: sharp T[C>T]A and T[C>T]T peaks (APOBEC)
-    profiles["SBS2"] = _normalize_96(
-        {"T[C>T]A": 0.42, "T[C>T]T": 0.48, "T[C>T]C": 0.04, "T[C>T]G": 0.03},
-        baseline=0.0003,
-    )
-    # SBS3: broad flat HRD profile enriched across C>A, C>G, C>T, T>A, T>C, T>G
-    sbs3_w: dict[str, float] = {}
-    for ch in SBS96_CHANNELS:
-        if "[C>A]" in ch or "[C>G]" in ch:
-            sbs3_w[ch] = 0.015
-        elif "[C>T]" in ch or "[T>A]" in ch or "[T>C]" in ch:
-            sbs3_w[ch] = 0.010
-        else:
-            sbs3_w[ch] = 0.006
-    profiles["SBS3"] = _normalize_96(sbs3_w, baseline=0.005)
-    # SBS4: strong tobacco C>A across all 16 contexts (especially C[C>A]A, C[C>A]C, C[C>A]T, G[C>A]A)
-    sbs4_w = {f"{f}[C>A]{t}": 0.055 for f in DNA_BASES for t in DNA_BASES}
-    sbs4_w.update({"C[C>A]A": 0.09, "C[C>A]C": 0.085, "C[C>A]T": 0.08, "G[C>A]A": 0.075, "A[C>A]A": 0.06})
-    profiles["SBS4"] = _normalize_96(sbs4_w, baseline=0.002)
-    # SBS5: broad flat clock-like with mild T>C and C>T elevation
-    sbs5_w = {ch: (0.016 if "[T>C]" in ch or "[C>T]" in ch else 0.008) for ch in SBS96_CHANNELS}
-    profiles["SBS5"] = _normalize_96(sbs5_w, baseline=0.006)
-    # SBS6: MMR C>T at N[C>T]G plus C[C>T]T
-    profiles["SBS6"] = _normalize_96(
-        {"A[C>T]G": 0.16, "C[C>T]G": 0.15, "G[C>T]G": 0.24, "T[C>T]G": 0.14, "C[C>T]T": 0.08, "G[C>T]T": 0.06},
-        baseline=0.0015,
-    )
-    # SBS7a: COSMIC v3.4 UV dipyrimidine T[C>T]C (~0.51), T[C>T]T (~0.29), C[C>T]C/T (~0.05 each)
-    profiles["SBS7a"] = _normalize_96(
-        {"T[C>T]C": 0.51, "T[C>T]T": 0.29, "C[C>T]C": 0.05, "C[C>T]T": 0.05, "T[C>T]A": 0.04, "T[C>T]G": 0.03},
-        baseline=0.0003,
-    )
-    # SBS7b: COSMIC v3.4 UV dipyrimidine C[C>T]C (~0.34), T[C>T]C (~0.26), C[C>T]T (~0.20), T[C>T]T (~0.11)
-    profiles["SBS7b"] = _normalize_96(
-        {"C[C>T]C": 0.34, "T[C>T]C": 0.26, "C[C>T]T": 0.20, "T[C>T]T": 0.11, "C[C>T]A": 0.03, "C[C>T]G": 0.03},
-        baseline=0.0003,
-    )
-    # SBS10a: POLE hypermutator T[C>A]T + T[C>T]G
-    profiles["SBS10a"] = _normalize_96(
-        {"T[C>A]T": 0.56, "T[C>T]G": 0.22, "T[C>A]A": 0.05, "T[C>A]C": 0.04, "T[T>G]T": 0.04},
-        baseline=0.0004,
-    )
-    # SBS11: TMZ C>T at C[C>T]C, C[C>T]T, T[C>T]C, A[C>T]C, G[C>T]C
-    profiles["SBS11"] = _normalize_96(
-        {
-            "C[C>T]C": 0.14, "C[C>T]T": 0.16, "T[C>T]C": 0.12, "T[C>T]T": 0.12,
-            "A[C>T]C": 0.09, "A[C>T]T": 0.09, "G[C>T]C": 0.08, "G[C>T]T": 0.08,
-        },
-        baseline=0.0008,
-    )
-    # SBS13: APOBEC T[C>G]A, T[C>G]T, T[C>A]T
-    profiles["SBS13"] = _normalize_96(
-        {"T[C>G]A": 0.34, "T[C>G]T": 0.42, "T[C>G]C": 0.04, "T[C>A]T": 0.09, "T[C>A]A": 0.05},
-        baseline=0.0004,
-    )
-    # SBS15: MMR G[C>T]N
-    profiles["SBS15"] = _normalize_96(
-        {"G[C>T]A": 0.14, "G[C>T]C": 0.18, "G[C>T]G": 0.22, "G[C>T]T": 0.24, "A[C>T]T": 0.05, "C[C>T]T": 0.05},
-        baseline=0.001,
-    )
-    # SBS17b: sharp N[T>G]T
-    profiles["SBS17b"] = _normalize_96(
-        {"C[T>G]T": 0.34, "T[T>G]T": 0.28, "A[T>G]T": 0.16, "G[T>G]T": 0.12},
-        baseline=0.0005,
-    )
-    # SBS18: ROS C[C>A]A, T[C>A]A, G[C>A]A, T[C>A]T
-    profiles["SBS18"] = _normalize_96(
-        {"T[C>A]A": 0.22, "C[C>A]A": 0.20, "T[C>A]T": 0.14, "G[C>A]A": 0.12, "C[C>A]T": 0.10, "A[C>A]A": 0.08},
-        baseline=0.001,
-    )
-    # SBS31: platinum C[C>T]C, C[C>T]T, C[C>A]C
-    profiles["SBS31"] = _normalize_96(
-        {"C[C>T]C": 0.24, "C[C>T]T": 0.22, "C[C>A]C": 0.14, "C[C>A]T": 0.10, "G[C>T]C": 0.08, "T[C>T]T": 0.06},
-        baseline=0.001,
-    )
-    # SBS44: MMR broad C>T and T>C
-    sbs44_w = {f"{f}[C>T]{t}": 0.045 for f in DNA_BASES for t in DNA_BASES}
-    sbs44_w.update({"A[C>T]G": 0.07, "G[C>T]G": 0.08, "C[C>T]T": 0.06, "G[C>T]T": 0.06})
-    profiles["SBS44"] = _normalize_96(sbs44_w, baseline=0.002)
+    profiles: dict[str, tuple[float, ...]] = {}
+    for sig, channel_map in by_sig.items():
+        vec = [float(channel_map.get(ch, 0.0)) for ch in SBS96_CHANNELS]
+        total = sum(vec)
+        if total <= 0.0:
+            raise ValueError(f"COSMIC SBS96 signature {sig!r} has zero total probability in {path}")
+        profiles[sig] = tuple(v / total for v in vec)
     return profiles
 
 
-COSMIC_V34_SBS96: dict[str, tuple[float, ...]] = _build_cosmic_v34_reference()
+COSMIC_V34_SBS96: dict[str, tuple[float, ...]] = load_cosmic_v34_sbs96()
 
 
 def canonicalize_sbs96_channel(trinuc: str, ref: str, alt: str) -> str | None:

@@ -154,6 +154,7 @@ from .genomics_interpretation import (
     cosine_similarity,
     decompose_mutational_signatures,
     extract_sbs96_spectrum_from_vcf,
+    load_cosmic_v34_sbs96,
     solve_nnls,
 )
 from .gpu_context import (
@@ -1433,6 +1434,7 @@ __all__ = [
     "load_cell_annotations_tsv",
     "load_cn_segments_tsv",
     "load_console_status",
+    "load_cosmic_v34_sbs96",
     "load_dna_confirmed_snvs_vcf",
     "load_global_stats",
     "load_partition_receipt",

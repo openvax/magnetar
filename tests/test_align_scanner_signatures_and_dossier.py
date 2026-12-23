@@ -329,23 +329,23 @@ def test_cosmic_v34_uv_melanoma_positive_control_and_apobec_separation(tmp_path:
     assert canonicalize_sbs96_channel("GGA", "G", "A") == "T[C>T]C"
     assert canonicalize_sbs96_channel("AAA", "A", "A") is None
 
-    # Build a realistic UV-driven COLO829-like somatic VCF + reference FASTA
-    # (~35% T[C>T]C, ~25% T[C>T]T, ~25% C[C>T]C, ~15% C[C>T]T + CC>TT DBS1)
-    motif = "AAATCCAAATCTAAACCCAAACCTAAACCCCAAA"  # len 34
+    # Build a realistic UV-driven melanoma somatic VCF + reference FASTA matching COSMIC v3.4
+    # SBS7a/SBS7b dipyrimidine peaks (T[C>T]C, T[C>T]A, T[C>T]T, C[C>T]C, C[C>T]T, C[C>T]A + CC>TT DBS1)
+    motif = "AAATCCAAATCAATCTAAACCCAAACCTAAACCAAAACCCAAA"  # len 43
     chrom_seq = motif * 40
     ref_fa = tmp_path / "uv_ref.fa"
     ref_fa.write_text(f">chr1\n{chrom_seq}\n", encoding="utf-8")
 
     vcf = tmp_path / "uv_melanoma.vcf"
     lines = ["##fileformat=VCFv4.2", "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tTUMOR"]
-    channel_counts = [(5, 35), (11, 25), (17, 25), (23, 15)]
+    channel_counts = [(5, 32), (11, 18), (15, 14), (21, 16), (27, 11), (33, 9)]
     for off, n_rep in channel_counts:
         for rep in range(n_rep):
             pos1 = rep * len(motif) + off
             assert chrom_seq[pos1 - 1] == "C"
             lines.append(f"chr1\t{pos1}\t.\tC\tT\t60\tPASS\t.\tGT:AD:VAF\t0/1:15,15:0.50")
     for rep in range(15):
-        pos_dbs = rep * len(motif) + 29
+        pos_dbs = rep * len(motif) + 39
         assert chrom_seq[pos_dbs - 1 : pos_dbs + 1] == "CC"
         lines.append(f"chr1\t{pos_dbs}\t.\tCC\tTT\t60\tPASS\t.\tGT:AD:VAF\t0/1:15,15:0.50")
     vcf.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -374,6 +374,45 @@ def test_cosmic_v34_uv_melanoma_positive_control_and_apobec_separation(tmp_path:
     assert vqc.snv_count == 100
     assert vqc.median_vaf == pytest.approx(0.50)
     assert vqc.genome_tmb_per_mb == pytest.approx(10.0)
+
+
+def test_cosmic_v34_real_colo829_melanoma_spectrum_recovers_uv_without_false_mmr():
+    """Real-data positive control on COLO829's 41,428 somatic SNVs (PacBio HiFi WGS)."""
+    colo829_counts_96 = {
+        "A[C>A]A": 151, "A[C>A]C": 78, "A[C>A]G": 22, "A[C>A]T": 68,
+        "C[C>A]A": 1967, "C[C>A]C": 272, "C[C>A]G": 306, "C[C>A]T": 818,
+        "G[C>A]A": 89, "G[C>A]C": 40, "G[C>A]G": 13, "G[C>A]T": 64,
+        "T[C>A]A": 198, "T[C>A]C": 162, "T[C>A]G": 25, "T[C>A]T": 257,
+        "A[C>G]A": 75, "A[C>G]C": 47, "A[C>G]G": 20, "A[C>G]T": 57,
+        "C[C>G]A": 56, "C[C>G]C": 44, "C[C>G]G": 32, "C[C>G]T": 51,
+        "G[C>G]A": 18, "G[C>G]C": 35, "G[C>G]G": 10, "G[C>G]T": 27,
+        "T[C>G]A": 96, "T[C>G]C": 64, "T[C>G]G": 17, "T[C>G]T": 186,
+        "A[C>T]A": 171, "A[C>T]C": 839, "A[C>T]G": 126, "A[C>T]T": 369,
+        "C[C>T]A": 2285, "C[C>T]C": 2980, "C[C>T]G": 461, "C[C>T]T": 2326,
+        "G[C>T]A": 98, "G[C>T]C": 521, "G[C>T]G": 125, "G[C>T]T": 457,
+        "T[C>T]A": 4766, "T[C>T]C": 8524, "T[C>T]G": 2186, "T[C>T]T": 3515,
+        "A[T>A]A": 143, "A[T>A]C": 68, "A[T>A]G": 81, "A[T>A]T": 368,
+        "C[T>A]A": 45, "C[T>A]C": 82, "C[T>A]G": 43, "C[T>A]T": 156,
+        "G[T>A]A": 43, "G[T>A]C": 23, "G[T>A]G": 62, "G[T>A]T": 80,
+        "T[T>A]A": 179, "T[T>A]C": 83, "T[T>A]G": 41, "T[T>A]T": 315,
+        "A[T>C]A": 186, "A[T>C]C": 61, "A[T>C]G": 116, "A[T>C]T": 196,
+        "C[T>C]A": 90, "C[T>C]C": 134, "C[T>C]G": 96, "C[T>C]T": 389,
+        "G[T>C]A": 79, "G[T>C]C": 67, "G[T>C]G": 73, "G[T>C]T": 430,
+        "T[T>C]A": 290, "T[T>C]C": 118, "T[T>C]G": 108, "T[T>C]T": 216,
+        "A[T>G]A": 77, "A[T>G]C": 54, "A[T>G]G": 70, "A[T>G]T": 126,
+        "C[T>G]A": 29, "C[T>G]C": 66, "C[T>G]G": 75, "C[T>G]T": 501,
+        "G[T>G]A": 37, "G[T>G]C": 37, "G[T>G]G": 97, "G[T>G]T": 190,
+        "T[T>G]A": 84, "T[T>G]C": 67, "T[T>G]G": 60, "T[T>G]T": 283,
+    }
+    rep = decompose_mutational_signatures(colo829_counts_96, uv_dbs1_count=533)
+    assert rep.cosine_similarity >= 0.99
+    sig_map = {e.signature: e.fraction for e in rep.exposures}
+    assert sig_map.get("SBS7a", 0.0) >= 0.45
+    assert sig_map.get("SBS7b", 0.0) >= 0.25
+    assert sig_map.get("SBS38", 0.0) >= 0.10
+    assert sig_map.get("SBS7a", 0.0) + sig_map.get("SBS7b", 0.0) + sig_map.get("SBS38", 0.0) >= 0.95
+    assert "SBS44" not in sig_map
+    assert "SBS2" not in sig_map
 
 
 def test_hrd_scars_drivers_biallelic_and_persistent_gpu_context(tmp_path: Path):
