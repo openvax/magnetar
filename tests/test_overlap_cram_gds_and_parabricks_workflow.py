@@ -148,12 +148,16 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
 
 def test_should_overlap_hiphase_auto_policy(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("MAGNETAR_OVERLAP_HIPHASE", raising=False)
+    # Enabled automatically on >=24 vCPU workers even when omitted from config.
     assert worker.should_overlap_hiphase({}, 96) is True
     assert worker.should_overlap_hiphase({}, 24) is True
+    # Never enabled on tiny hosts (<24 vCPUs) even if requested.
     assert worker.should_overlap_hiphase({"overlap_hiphase": True}, 16) is False
+    # Explicit config or env opt-out disables overlap cleanly.
     assert worker.should_overlap_hiphase({"overlap_hiphase": False}, 96) is False
     monkeypatch.setenv("MAGNETAR_OVERLAP_HIPHASE", "0")
     assert worker.should_overlap_hiphase({}, 96) is False
+    # Explicit config True overrides env opt-out.
     assert worker.should_overlap_hiphase({"overlap_hiphase": True}, 96) is True
 
 

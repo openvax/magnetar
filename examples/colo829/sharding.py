@@ -152,13 +152,19 @@ def whole_chromosome_shards(
     Never splits a chromosome across shards, guaranteeing 100% bit-exact haplotype
     phasing (HiPhase), germline/somatic calling (DeepVariant/DeepSomatic), and
     intra-chromosomal SV calling (Severus) on each fused shard worker with zero
-    cross-shard boundary reconciliation. Returned shards are ordered heaviest-first
-    so the scheduler dispatches ``shard_00`` onto the fastest GPU slot first.
+    cross-shard boundary reconciliation.
+
+    When ``contig_weights`` is omitted, weights default to chromosome base-pair
+    length (in units of 10 Mb), because fused shard runtime (DeepVariant +
+    DeepSomatic || HiPhase + Severus + BAM I/O) scales linearly with total
+    chromosome length/read count rather than the legacy unsharded ``chr4``
+    DeepSomatic outlier. Returned shards are ordered heaviest-first so the
+    scheduler dispatches ``shard_00`` onto the fastest GPU slot first.
     """
     if num_shards < 1:
         raise ValueError("num_shards must be >= 1")
     lengths = contig_lengths or GRCH38_CONTIG_LENGTHS
-    weights = contig_weights if contig_weights is not None else FUSED_CALL_PHASE_CONTIG_WEIGHTS
+    weights = contig_weights if contig_weights is not None else {c: lengths[c] / 1e7 for c in lengths}
     n = min(num_shards, len(lengths))
     items = sorted(
         ((float(weights.get(c, lengths[c] / 1e7)), c, int(lengths[c])) for c in lengths),

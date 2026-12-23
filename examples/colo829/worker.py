@@ -2941,6 +2941,7 @@ def rank_unified(out, config, bindings):
             "--output-passing-variants-csv", all_five / "passing.csv",
             "--output-ascii-report", all_five / "report.txt",
             "--output-json-file", all_five / "report.json",
+            "--duplicate-candidates", "best",
             "--force-overwrite",
         ]
         run(*all_five_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
@@ -2958,6 +2959,7 @@ def rank_unified(out, config, bindings):
             "--output-patient-id", "COLO829_UNC_LOH",
             "--output-csv", unc_loh / "ranked.csv",
             "--output-tumor-board-dossier", unc_loh / "dossier.json",
+            "--duplicate-candidates", "best",
             "--no-output-epitopes",
             "--force-overwrite",
         ]
