@@ -576,6 +576,20 @@ class _ParsedSvEvent:
     chrom2: str
     pos2: int
     is_interchromosomal: bool
+    orientation: str | None = None
+    svlen: int | None = None
+
+    @property
+    def sort_key(self) -> tuple[str, int, str, int, str, str, int]:
+        return (
+            self.chrom1,
+            self.pos1,
+            self.chrom2,
+            self.pos2,
+            self.svtype,
+            self.orientation or "",
+            self.svlen or 0,
+        )
 
 
 def _norm_sv_chrom(chrom: str) -> str:
@@ -590,9 +604,74 @@ def _norm_sv_chrom(chrom: str) -> str:
     return c
 
 
+def _canonical_svtype(raw: str, alt: str) -> str:
+    """Normalize SVTYPE tokens (e.g. ``DUP:TANDEM`` -> ``DUP``, ``INV_LIKE`` -> ``INV``, ``TRA`` -> ``BND``)."""
+    tok = raw.strip().upper()
+    if not tok or tok == "SV":
+        au = alt.strip().upper()
+        if au.startswith("<") and au.endswith(">"):
+            tok = au[1:-1]
+        elif "[" in au or "]" in au:
+            tok = "BND"
+    if tok.startswith("DEL"):
+        return "DEL"
+    if tok.startswith("DUP"):
+        return "DUP"
+    if tok.startswith("INS"):
+        return "INS"
+    if tok.startswith("INV"):
+        return "INV"
+    if tok in ("BND", "TRA") or tok.startswith("BND:"):
+        return "BND"
+    if tok.startswith("CNV"):
+        return "CNV"
+    return tok or "SV"
+
+
+def _parse_bnd_orientation(alt: str) -> str | None:
+    """Parse VCF 4.2 breakend orientation as ``(local_strand, mate_strand)`` (``+-``, ``++``, ``-+``, ``--``)."""
+    s = alt.strip()
+    if "[" in s:
+        if s.startswith("["):
+            return "--"
+        if s.endswith("["):
+            return "+-"
+    if "]" in s:
+        if s.startswith("]"):
+            return "-+"
+        if s.endswith("]"):
+            return "++"
+    return None
+
+
+def _swap_bnd_orientation(orient: str | None) -> str | None:
+    if orient is None or len(orient) != 2:
+        return orient
+    return orient[1] + orient[0]
+
+
+def _parse_svlen(info: str, ref: str, alt: str, pos1: int, pos2: int, svtype: str) -> int | None:
+    for tok in info.split(";"):
+        if tok.startswith("SVLEN="):
+            raw = tok.split("=", 1)[1].split(",")[0].strip()
+            try:
+                val = abs(int(float(raw)))
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    if svtype != "BND" and not alt.startswith("<") and "[" not in alt and "]" not in alt:
+        diff = abs(len(alt) - len(ref))
+        if diff > 0:
+            return diff
+    if svtype not in ("BND", "INS") and pos2 > pos1:
+        return pos2 - pos1
+    return None
+
+
 def _load_sv_events(vcf_path: str | Path, *, pass_only: bool = True) -> list[_ParsedSvEvent]:
     events: list[_ParsedSvEvent] = []
-    seen_pairs: set[tuple[str, int, str, int]] = set()
+    seen_pairs: set[tuple[str, int, str, int, str, str]] = set()
     p = Path(vcf_path)
     with _open_vcf_text(p) as fh:
         for line in fh:
@@ -605,45 +684,50 @@ def _load_sv_events(vcf_path: str | Path, *, pass_only: bool = True) -> list[_Pa
                 continue
             chrom = _norm_sv_chrom(cols[0])
             pos = int(cols[1])
+            ref = cols[3]
             alt = cols[4]
             info = cols[7]
-            svtype = "SV"
+            raw_svtype = "SV"
             end_pos: int | None = None
             for tok in info.split(";"):
                 if tok.startswith("SVTYPE="):
-                    svtype = tok.split("=", 1)[1].upper()
+                    raw_svtype = tok.split("=", 1)[1].upper()
                 elif tok.startswith("END="):
                     val = tok.split("=", 1)[1]
                     if val.isdigit():
                         end_pos = int(val)
+            svtype = _canonical_svtype(raw_svtype, alt)
+            orient = _parse_bnd_orientation(alt)
             mate_c_raw, mate_p = parse_sv_mate_chrom(cols[0], alt, info)
             mate_c = _norm_sv_chrom(mate_c_raw) if mate_c_raw else None
             if mate_c and mate_c != chrom:
-                pair = sorted([(chrom, pos), (mate_c, mate_p or 0)])
-                (c1, p1), (c2, p2) = pair[0], pair[1]
+                c1, p1, c2, p2 = chrom, pos, mate_c, mate_p or 0
+                canon_orient = orient
+                if (c2, p2) < (c1, p1):
+                    c1, p1, c2, p2 = c2, p2, c1, p1
+                    canon_orient = _swap_bnd_orientation(orient)
                 # Deduplicate reciprocal mate BND records into one canonical inter-chromosomal event
-                key = (c1, p1 // 50, c2, p2 // 50)
+                key = (c1, p1 // 50, c2, p2 // 50, "BND", canon_orient or "")
                 if key in seen_pairs:
                     continue
                 seen_pairs.add(key)
-                events.append(_ParsedSvEvent(c1, p1, "BND", c2, p2, True))
+                events.append(_ParsedSvEvent(c1, p1, "BND", c2, p2, True, orientation=canon_orient, svlen=None))
             else:
-                # Handle intra-chromosomal bracket BND records (e.g. Valle-Inclan 2022 DEL/INV/DUP & Severus INV_LIKE)
                 if end_pos is None and mate_c == chrom and mate_p is not None:
-                    p1, p2 = (pos, mate_p) if pos <= mate_p else (mate_p, pos)
-                    key = (chrom, p1 // 50, chrom, p2 // 50)
-                    if key in seen_pairs:
-                        continue
-                    seen_pairs.add(key)
-                    events.append(_ParsedSvEvent(chrom, p1, svtype, chrom, p2, False))
+                    if pos <= mate_p:
+                        p1, p2_ord, canon_orient = pos, mate_p, orient
+                    else:
+                        p1, p2_ord, canon_orient = mate_p, pos, _swap_bnd_orientation(orient)
                 else:
-                    p2 = end_pos if end_pos is not None else pos
-                    p1, p2_ord = (pos, p2) if pos <= p2 else (p2, pos)
-                    key = (chrom, p1 // 50, chrom, p2_ord // 50)
-                    if key in seen_pairs:
-                        continue
-                    seen_pairs.add(key)
-                    events.append(_ParsedSvEvent(chrom, p1, svtype, chrom, p2_ord, False))
+                    p2_raw = end_pos if end_pos is not None else pos
+                    p1, p2_ord = (pos, p2_raw) if pos <= p2_raw else (p2_raw, pos)
+                    canon_orient = orient
+                svlen = _parse_svlen(info, ref, alt, p1, p2_ord, svtype)
+                key = (chrom, p1 // 50, chrom, p2_ord // 50, svtype, canon_orient or "")
+                if key in seen_pairs:
+                    continue
+                seen_pairs.add(key)
+                events.append(_ParsedSvEvent(chrom, p1, svtype, chrom, p2_ord, False, orientation=canon_orient, svlen=svlen))
     return events
 
 
@@ -659,21 +743,43 @@ class SvTruthBenchmarkResult:
     tp: int
     fp: int
     fn: int
-    precision: float
-    recall: float
-    f1: float
+    precision: float | None
+    recall: float | None
+    f1: float | None
     truth_interchr_bnd: int
     called_interchr_bnd: int
     tp_interchr_bnd: int
-    interchr_bnd_recall: float
-    interchr_bnd_precision: float
+    interchr_bnd_recall: float | None
+    interchr_bnd_precision: float | None
+    evaluable: bool = True
+    unevaluable_reason: str | None = None
+    interchr_bnd_evaluable: bool = True
+    coordinate_only_tp: int = 0
+    coordinate_only_f1: float | None = None
     wall_seconds: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def _sv_events_match(a: _ParsedSvEvent, b: _ParsedSvEvent, slop: int) -> bool:
+def _sv_types_compatible(a: _ParsedSvEvent, b: _ParsedSvEvent) -> bool:
+    """Require matching SV class and compatible breakend orientation (never match DEL vs DUP)."""
+    if a.is_interchromosomal != b.is_interchromosomal:
+        return False
+    if a.is_interchromosomal:
+        return not (a.orientation and b.orientation and a.orientation != b.orientation)
+    if a.svtype == b.svtype:
+        return not (a.svtype == "BND" and a.orientation and b.orientation and a.orientation != b.orientation)
+    # Allow explicit intra-chromosomal BND <-> canonical class match ONLY when orientation agrees.
+    bnd_class_orient = {"DEL": ("+-",), "DUP": ("-+",), "INV": ("++", "--")}
+    if a.svtype == "BND" and b.svtype in bnd_class_orient:
+        return a.orientation in bnd_class_orient[b.svtype]
+    if b.svtype == "BND" and a.svtype in bnd_class_orient:
+        return b.orientation in bnd_class_orient[a.svtype]
+    return False
+
+
+def _sv_coords_match(a: _ParsedSvEvent, b: _ParsedSvEvent, slop: int) -> bool:
     if a.is_interchromosomal != b.is_interchromosomal:
         return False
     if a.is_interchromosomal:
@@ -686,41 +792,114 @@ def _sv_events_match(a: _ParsedSvEvent, b: _ParsedSvEvent, slop: int) -> bool:
     return a.chrom1 == b.chrom1 and abs(a.pos1 - b.pos1) <= slop and abs(a.pos2 - b.pos2) <= slop
 
 
+def _sv_events_match(a: _ParsedSvEvent, b: _ParsedSvEvent, slop: int, *, min_size_ratio: float = 0.5) -> bool:
+    if not _sv_coords_match(a, b, slop):
+        return False
+    if not _sv_types_compatible(a, b):
+        return False
+    if not a.is_interchromosomal and a.svlen and b.svlen:
+        lo, hi = (a.svlen, b.svlen) if a.svlen <= b.svlen else (b.svlen, a.svlen)
+        if (hi - lo) > slop and (lo / hi) < min_size_ratio:
+            return False
+    return True
+
+
+def _deterministic_one_to_one_match(
+    called: Sequence[_ParsedSvEvent],
+    truth: Sequence[_ParsedSvEvent],
+    *,
+    slop: int,
+    require_type_and_size: bool = True,
+    min_size_ratio: float = 0.5,
+) -> tuple[set[int], set[int]]:
+    """Order-independent minimum-distance one-to-one bipartite assignment."""
+    candidates: list[tuple[int, int, tuple, tuple, int, int]] = []
+    for ci, c_ev in enumerate(called):
+        for ti, t_ev in enumerate(truth):
+            ok = (
+                _sv_events_match(c_ev, t_ev, slop, min_size_ratio=min_size_ratio)
+                if require_type_and_size
+                else _sv_coords_match(c_ev, t_ev, slop)
+            )
+            if not ok:
+                continue
+            dist = abs(c_ev.pos1 - t_ev.pos1) + abs(c_ev.pos2 - t_ev.pos2)
+            sdiff = abs((c_ev.svlen or 0) - (t_ev.svlen or 0))
+            candidates.append((dist, sdiff, c_ev.sort_key, t_ev.sort_key, ci, ti))
+    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    matched_called: set[int] = set()
+    matched_truth: set[int] = set()
+    for _, _, _, _, ci, ti in candidates:
+        if ci in matched_called or ti in matched_truth:
+            continue
+        matched_called.add(ci)
+        matched_truth.add(ti)
+    return matched_called, matched_truth
+
+
 def benchmark_sv_vcf_against_truth(
     called_vcf: str | Path,
     truth_vcf: str | Path,
     *,
     method_name: str,
     breakpoint_slop_bp: int = 500,
+    min_size_ratio: float = 0.5,
     wall_seconds: float | None = None,
 ) -> SvTruthBenchmarkResult:
-    """Benchmark an SV callset against a somatic SV truth VCF (including inter-chromosomal BND recall)."""
+    """Benchmark an SV callset against a somatic SV truth VCF with class, orientation, and size checks."""
     called = _load_sv_events(called_vcf, pass_only=True)
     truth = _load_sv_events(truth_vcf, pass_only=True)
 
-    matched_truth: set[int] = set()
-    matched_called: set[int] = set()
-    for ci, c_ev in enumerate(called):
-        for ti, t_ev in enumerate(truth):
-            if ti in matched_truth:
-                continue
-            if _sv_events_match(c_ev, t_ev, breakpoint_slop_bp):
-                matched_truth.add(ti)
-                matched_called.add(ci)
-                break
+    matched_called, matched_truth = _deterministic_one_to_one_match(
+        called, truth, slop=breakpoint_slop_bp, require_type_and_size=True, min_size_ratio=min_size_ratio,
+    )
+    _, coord_matched_truth = _deterministic_one_to_one_match(
+        called, truth, slop=breakpoint_slop_bp, require_type_and_size=False,
+    )
 
     tp = len(matched_truth)
     fp = len(called) - len(matched_called)
     fn = len(truth) - tp
-    prec = round(tp / len(called), 4) if called else 0.0
-    rec = round(tp / len(truth), 4) if truth else 0.0
-    f1 = round((2 * prec * rec) / (prec + rec), 4) if (prec + rec) > 0 else 0.0
+
+    evaluable = True
+    unevaluable_reason: str | None = None
+    if not called and not truth:
+        evaluable = False
+        unevaluable_reason = "empty_called_and_truth"
+        prec: float | None = None
+        rec: float | None = None
+        f1: float | None = None
+    elif not truth:
+        evaluable = False
+        unevaluable_reason = "empty_truth_set"
+        prec = 0.0
+        rec = None
+        f1 = None
+    elif not called:
+        prec = None
+        rec = 0.0
+        f1 = 0.0
+    else:
+        prec = round(tp / len(called), 4)
+        rec = round(tp / len(truth), 4)
+        f1 = round((2 * prec * rec) / (prec + rec), 4) if (prec + rec) > 0 else 0.0
+
+    coord_tp = len(coord_matched_truth)
+    if called and truth:
+        cp = coord_tp / len(called)
+        cr = coord_tp / len(truth)
+        coord_f1: float | None = round((2 * cp * cr) / (cp + cr), 4) if (cp + cr) > 0 else 0.0
+    elif truth:
+        coord_f1 = 0.0
+    else:
+        coord_f1 = None
 
     t_bnd = [i for i, e in enumerate(truth) if e.is_interchromosomal]
     c_bnd = [i for i, e in enumerate(called) if e.is_interchromosomal]
     tp_bnd = sum(1 for i in t_bnd if i in matched_truth)
-    bnd_rec = round(tp_bnd / len(t_bnd), 4) if t_bnd else 1.0
-    bnd_prec = round(tp_bnd / len(c_bnd), 4) if c_bnd else (1.0 if not t_bnd else 0.0)
+    bnd_evaluable = bool(t_bnd)
+    bnd_rec: float | None = round(tp_bnd / len(t_bnd), 4) if t_bnd else None
+    bnd_prec: float | None = round(tp_bnd / len(c_bnd), 4) if c_bnd else (None if not t_bnd else 0.0)
 
     return SvTruthBenchmarkResult(
         schema=SV_BENCHMARK_SCHEMA,
@@ -739,6 +918,11 @@ def benchmark_sv_vcf_against_truth(
         tp_interchr_bnd=tp_bnd,
         interchr_bnd_recall=bnd_rec,
         interchr_bnd_precision=bnd_prec,
+        evaluable=evaluable,
+        unevaluable_reason=unevaluable_reason,
+        interchr_bnd_evaluable=bnd_evaluable,
+        coordinate_only_tp=coord_tp,
+        coordinate_only_f1=coord_f1,
         wall_seconds=wall_seconds,
     )
 
@@ -751,8 +935,15 @@ def format_sv_benchmark_markdown_table(results: Sequence[SvTruthBenchmarkResult]
     ]
     for r in results:
         wt = f"{r.wall_seconds:.1f}s" if r.wall_seconds is not None else "n/a"
+        p_s = f"{r.precision:.4f}" if r.precision is not None else "n/a"
+        r_s = f"{r.recall:.4f}" if r.recall is not None else "n/a"
+        f_s = f"{r.f1:.4f}" if r.f1 is not None else "n/a"
+        bnd_s = (
+            f"{r.interchr_bnd_recall:.4f} ({r.tp_interchr_bnd}/{r.truth_interchr_bnd})"
+            if r.interchr_bnd_recall is not None
+            else "n/a (0/0)"
+        )
         lines.append(
-            f"| {r.method_name} | {r.tp} | {r.fp} | {r.fn} | {r.precision:.4f} | {r.recall:.4f} | "
-            f"{r.f1:.4f} | {r.interchr_bnd_recall:.4f} ({r.tp_interchr_bnd}/{r.truth_interchr_bnd}) | {wt} |"
+            f"| {r.method_name} | {r.tp} | {r.fp} | {r.fn} | {p_s} | {r_s} | {f_s} | {bnd_s} | {wt} |"
         )
     return "\n".join(lines) + "\n"

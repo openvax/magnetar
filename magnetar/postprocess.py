@@ -486,43 +486,82 @@ def run_postprocess_pipeline(
         except (OSError, ValueError) as exc:
             warnings_list.append(f"Holistic sleuth QC skipped: {exc}")
 
-    # 3. Truth-set benchmarking (only when local truth VCFs are configured & accessible)
+    # 3. Truth-set benchmarking (exact effective callset, honoring requested BED/truth scopes)
     benchmark_reports: dict[str, str] = {}
     bm_dir = root / "benchmark"
-    if eff_truth_snv and Path(str(eff_truth_snv)).is_file() and assembled.vcf_paths:
-        try:
-            bm_snv = benchmark_against_truth(
-                assembled.vcf_paths[0],
-                eff_truth_snv,
-                truth_regions_bed=eff_truth_bed if eff_truth_bed and Path(str(eff_truth_bed)).is_file() else None,
-                is_sv=False,
-                label=f"{eff_sample}_somatic_snv",
+    resolved_truth_bed: Path | None = None
+    truth_bed_missing = False
+    if eff_truth_bed:
+        bed_candidate = Path(str(eff_truth_bed)).expanduser().resolve()
+        if bed_candidate.is_file():
+            resolved_truth_bed = bed_candidate
+        else:
+            truth_bed_missing = True
+            warnings_list.append(
+                f"Requested truth_regions_bed not found ({bed_candidate}); refusing to run unscoped truth benchmark."
             )
-            bm_dir.mkdir(parents=True, exist_ok=True)
-            snv_json = bm_dir / f"{eff_sample}.benchmark_snv.json"
-            snv_md = bm_dir / f"{eff_sample}.benchmark_snv.md"
-            snv_json.write_text(json.dumps(bm_snv.to_dict(), indent=2), encoding="utf-8")
-            snv_md.write_text(bm_snv.render_markdown(), encoding="utf-8")
-            benchmark_reports["somatic_snv"] = str(snv_json)
-        except (OSError, ValueError) as exc:
-            warnings_list.append(f"Somatic SNV truth benchmark skipped: {exc}")
 
-    if eff_truth_sv and Path(str(eff_truth_sv)).is_file() and assembled.sv_vcf_path:
-        try:
-            bm_sv = benchmark_against_truth(
-                assembled.sv_vcf_path,
-                eff_truth_sv,
-                is_sv=True,
-                label=f"{eff_sample}_somatic_sv",
-            )
-            bm_dir.mkdir(parents=True, exist_ok=True)
-            sv_json = bm_dir / f"{eff_sample}.benchmark_sv.json"
-            sv_md = bm_dir / f"{eff_sample}.benchmark_sv.md"
-            sv_json.write_text(json.dumps(bm_sv.to_dict(), indent=2), encoding="utf-8")
-            sv_md.write_text(bm_sv.render_markdown(), encoding="utf-8")
-            benchmark_reports["somatic_sv"] = str(sv_json)
-        except (OSError, ValueError) as exc:
-            warnings_list.append(f"Somatic SV truth benchmark skipped: {exc}")
+    if eff_truth_snv:
+        snv_truth_p = Path(str(eff_truth_snv)).expanduser().resolve()
+        if not snv_truth_p.is_file():
+            warnings_list.append(f"Requested truth_somatic_vcf not found: {snv_truth_p}")
+        elif truth_bed_missing:
+            warnings_list.append("Somatic SNV truth benchmark skipped because requested truth_regions_bed is unavailable.")
+        elif assembled.vcf_paths:
+            try:
+                effective_vcfs = sorted(str(Path(p).expanduser().resolve()) for p in assembled.vcf_paths)
+                bm_snv = benchmark_against_truth(
+                    effective_vcfs,
+                    snv_truth_p,
+                    truth_regions_bed=resolved_truth_bed,
+                    is_sv=False,
+                    label=f"{eff_sample}_somatic_snv",
+                )
+                bm_dir.mkdir(parents=True, exist_ok=True)
+                snv_json = bm_dir / f"{eff_sample}.benchmark_snv.json"
+                snv_md = bm_dir / f"{eff_sample}.benchmark_snv.md"
+                snv_json.write_text(json.dumps(bm_snv.to_dict(), indent=2), encoding="utf-8")
+                snv_md.write_text(bm_snv.render_markdown(), encoding="utf-8")
+                benchmark_reports["somatic_snv"] = str(snv_json)
+                if len(effective_vcfs) > 1:
+                    for v_idx, vp in enumerate(effective_vcfs, start=1):
+                        v_stem = Path(vp).name.split(".")[0]
+                        sub_bm = benchmark_against_truth(
+                            vp,
+                            snv_truth_p,
+                            truth_regions_bed=resolved_truth_bed,
+                            is_sv=False,
+                            label=f"{eff_sample}_somatic_snv_{v_stem}_{v_idx}",
+                        )
+                        sub_json = bm_dir / f"{eff_sample}.benchmark_snv.{v_idx}_{v_stem}.json"
+                        sub_json.write_text(json.dumps(sub_bm.to_dict(), indent=2), encoding="utf-8")
+                        benchmark_reports[f"somatic_snv_{v_idx}_{v_stem}"] = str(sub_json)
+            except (OSError, ValueError) as exc:
+                warnings_list.append(f"Somatic SNV truth benchmark skipped: {exc}")
+
+    if eff_truth_sv:
+        sv_truth_p = Path(str(eff_truth_sv)).expanduser().resolve()
+        if not sv_truth_p.is_file():
+            warnings_list.append(f"Requested truth_sv_vcf not found: {sv_truth_p}")
+        elif truth_bed_missing:
+            warnings_list.append("Somatic SV truth benchmark skipped because requested truth_regions_bed is unavailable.")
+        elif assembled.sv_vcf_path:
+            try:
+                bm_sv = benchmark_against_truth(
+                    assembled.sv_vcf_path,
+                    sv_truth_p,
+                    truth_regions_bed=resolved_truth_bed,
+                    is_sv=True,
+                    label=f"{eff_sample}_somatic_sv",
+                )
+                bm_dir.mkdir(parents=True, exist_ok=True)
+                sv_json = bm_dir / f"{eff_sample}.benchmark_sv.json"
+                sv_md = bm_dir / f"{eff_sample}.benchmark_sv.md"
+                sv_json.write_text(json.dumps(bm_sv.to_dict(), indent=2), encoding="utf-8")
+                sv_md.write_text(bm_sv.render_markdown(), encoding="utf-8")
+                benchmark_reports["somatic_sv"] = str(sv_json)
+            except (OSError, ValueError) as exc:
+                warnings_list.append(f"Somatic SV truth benchmark skipped: {exc}")
 
     # 4. Build unified Vaxrank command that preserves standalone Isovar + Topiary + Vaxrank outputs
     vx_out_dir = Path(vaxrank_output_dir).expanduser().resolve() if vaxrank_output_dir else (root / "vaxrank")

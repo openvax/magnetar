@@ -17,6 +17,7 @@ from __future__ import annotations
 import csv
 import math
 import statistics
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -70,8 +71,13 @@ def _spearman(xs: list[float], ys: list[float]) -> float | None:
     return _pearson(_ranks(xs), _ranks(ys))
 
 
-def _load_snv_vafs(vcf_paths: list[Path]) -> dict[tuple[str, int, str, str], float | None]:
+def _load_snv_vafs(
+    vcf_paths: list[Path],
+    *,
+    allow_unfiltered_dot: bool = True,
+) -> dict[tuple[str, int, str, str], float | None]:
     calls: dict[tuple[str, int, str, str], float | None] = {}
+    allowed_filters = ("PASS", ".") if allow_unfiltered_dot else ("PASS",)
     for vp in vcf_paths:
         sample_names: list[str] = []
         tumor_idx: int | None = None
@@ -88,7 +94,7 @@ def _load_snv_vafs(vcf_paths: list[Path]) -> dict[tuple[str, int, str, str], flo
                 if len(cols) < 8:
                     continue
                 filt = cols[6] or "."
-                if filt not in ("PASS", "."):
+                if filt not in allowed_filters:
                     continue
                 try:
                     pos = int(cols[1])
@@ -101,10 +107,11 @@ def _load_snv_vafs(vcf_paths: list[Path]) -> dict[tuple[str, int, str, str], flo
                     if (tumor_idx is not None and len(cols) > 9 + tumor_idx)
                     else []
                 )
+                canon_c = canonical_chrom(cols[0])
                 for idx, alt in enumerate(cols[4].split(",")):
                     if not alt or alt == ".":
                         continue
-                    key = normalize_allele(cols[0], pos, cols[3], alt)
+                    key = normalize_allele(canon_c, pos, cols[3], alt)
                     vaf, _ = _extract_vaf_and_dp(info_map, fmt_keys, s_vals, idx, key[3])
                     if key not in calls or (calls[key] is None and vaf is not None):
                         calls[key] = vaf
@@ -377,10 +384,10 @@ def compare_pipeline_runs(
 
 
 def _load_bed_intervals(bed_path: Path) -> dict[str, list[tuple[int, int]]]:
-    """Load 0-based half-open BED intervals per chromosome (converted to 1-based inclusive)."""
+    """Load and validate 0-based half-open BED intervals per chromosome (converted to 1-based inclusive)."""
     intervals: dict[str, list[tuple[int, int]]] = {}
     with _open_vcf_text(bed_path) as fh:
-        for line in fh:
+        for lineno, line in enumerate(fh, start=1):
             stripped = line.strip()
             if not stripped or stripped.startswith(("#", "track", "browser")):
                 continue
@@ -388,13 +395,17 @@ def _load_bed_intervals(bed_path: Path) -> dict[str, list[tuple[int, int]]]:
             if len(cols) < 3:
                 cols = stripped.split()
             if len(cols) < 3:
-                continue
+                raise ValueError(f"Malformed BED line {lineno} in {bed_path}: expected >=3 columns, got {stripped!r}")
             try:
-                start = int(cols[1]) + 1
-                end = int(cols[2])
-            except ValueError:
-                continue
-            intervals.setdefault(canonical_chrom(cols[0]), []).append((start, end))
+                start0 = int(cols[1])
+                end0 = int(cols[2])
+            except ValueError as exc:
+                raise ValueError(f"Non-integer BED coordinates on line {lineno} in {bed_path}: {stripped!r}") from exc
+            if start0 < 0 or end0 <= start0:
+                raise ValueError(
+                    f"Invalid half-open BED interval [{start0}, {end0}) on line {lineno} in {bed_path}"
+                )
+            intervals.setdefault(canonical_chrom(cols[0]), []).append((start0 + 1, end0))
     return intervals
 
 
@@ -414,16 +425,22 @@ class TruthBenchmarkReport:
     tp: int
     fp: int
     fn: int
-    precision: float
-    recall: float
-    f1: float
+    precision: float | None
+    recall: float | None
+    f1: float | None
     called_total: int
     truth_total: int
+    called_before_bed: int = 0
+    truth_before_bed: int = 0
+    evaluable: bool = True
+    unevaluable_reason: str | None = None
+    called_vcfs: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": TRUTH_BENCHMARK_SCHEMA,
             **asdict(self),
+            "called_vcfs": list(self.called_vcfs) if self.called_vcfs else [self.called_vcf],
         }
 
     def render_markdown(self) -> str:
@@ -434,31 +451,44 @@ class TruthBenchmarkReport:
             f"- **Truth VCF:** `{self.truth_vcf}`",
         ]
         if self.truth_regions_bed:
-            lines.append(f"- **High-confidence BED:** `{self.truth_regions_bed}`")
+            lines.append(
+                f"- **High-confidence BED:** `{self.truth_regions_bed}` "
+                f"(called: {self.called_before_bed} -> {self.called_total}, truth: {self.truth_before_bed} -> {self.truth_total})"
+            )
+        if not self.evaluable:
+            lines.append(f"- **Status:** `UNEVALUABLE` (`{self.unevaluable_reason}`)")
+        p_s = f"{self.precision:.4f}" if self.precision is not None else "n/a"
+        r_s = f"{self.recall:.4f}" if self.recall is not None else "n/a"
+        f_s = f"{self.f1:.4f}" if self.f1 is not None else "n/a"
         lines.extend([
             "",
             "| TP | FP | FN | Precision | Recall | F1 |",
             "|---:|---:|---:|---:|---:|---:|",
-            f"| {self.tp} | {self.fp} | {self.fn} | {self.precision:.4f} | {self.recall:.4f} | {self.f1:.4f} |",
+            f"| {self.tp} | {self.fp} | {self.fn} | {p_s} | {r_s} | {f_s} |",
             "",
         ])
         return "\n".join(lines)
 
 
 def benchmark_against_truth(
-    called_vcf: str | Path,
+    called_vcf: str | Path | Sequence[str | Path],
     truth_vcf: str | Path,
     *,
     truth_regions_bed: str | Path | None = None,
     is_sv: bool = False,
     slop_bp: int = 500,
     label: str = "called",
+    allow_unfiltered_dot: bool = True,
 ) -> TruthBenchmarkReport:
-    """Score a called somatic SNV/indel or SV VCF against a reference truth set (e.g. COLO829)."""
-    c_path = Path(called_vcf).expanduser().resolve()
+    """Score one or more called somatic SNV/indel or SV VCFs against a reference truth set."""
+    raw_called = [called_vcf] if isinstance(called_vcf, (str, Path)) else list(called_vcf)
+    if not raw_called:
+        raise ValueError("called_vcf must contain at least one VCF path")
+    c_paths = [Path(p).expanduser().resolve() for p in raw_called]
+    for cp in c_paths:
+        if not cp.is_file():
+            raise FileNotFoundError(f"Called VCF not found: {cp}")
     t_path = Path(truth_vcf).expanduser().resolve()
-    if not c_path.is_file():
-        raise FileNotFoundError(f"Called VCF not found: {c_path}")
     if not t_path.is_file():
         raise FileNotFoundError(f"Truth VCF not found: {t_path}")
 
@@ -472,8 +502,10 @@ def benchmark_against_truth(
         bed_str = str(bed_p)
 
     if not is_sv:
-        called_keys = set(_load_snv_vafs([c_path]))
-        truth_keys = set(_load_snv_vafs([t_path]))
+        called_keys = set(_load_snv_vafs(c_paths, allow_unfiltered_dot=allow_unfiltered_dot))
+        truth_keys = set(_load_snv_vafs([t_path], allow_unfiltered_dot=allow_unfiltered_dot))
+        called_before_bed = len(called_keys)
+        truth_before_bed = len(truth_keys)
         if bed_intervals is not None:
             called_keys = {k for k in called_keys if _in_bed_intervals(k[0], k[1], bed_intervals)}
             truth_keys = {k for k in truth_keys if _in_bed_intervals(k[0], k[1], bed_intervals)}
@@ -484,16 +516,18 @@ def benchmark_against_truth(
         truth_total = len(truth_keys)
         vclass = "snv_indel"
     else:
-        called_svs = _load_sv_events([c_path])
+        called_svs = _load_sv_events(c_paths)
         truth_svs = _load_sv_events([t_path])
+        called_before_bed = len(called_svs)
+        truth_before_bed = len(truth_svs)
         if bed_intervals is not None:
             called_svs = [e for e in called_svs if _in_bed_intervals(e[0], e[1], bed_intervals)]
             truth_svs = [e for e in truth_svs if _in_bed_intervals(e[0], e[1], bed_intervals)]
         matched_t: set[int] = set()
         tp = 0
-        for cc, cp, ct, ce, cmc, cmp_pos in called_svs:
+        for cc, cp_pos, ct, ce, cmc, cmp_pos in called_svs:
             for idx, (tc, tp_pos, tt, te, tmc, tmp_pos) in enumerate(truth_svs):
-                if idx in matched_t or cc != tc or ct != tt or abs(cp - tp_pos) > slop_bp:
+                if idx in matched_t or cc != tc or ct != tt or abs(cp_pos - tp_pos) > slop_bp:
                     continue
                 if ct == "BND" and cmc and tmc and (
                     cmc != tmc or (cmp_pos is not None and tmp_pos is not None and abs(cmp_pos - tmp_pos) > slop_bp)
@@ -510,13 +544,36 @@ def benchmark_against_truth(
         truth_total = len(truth_svs)
         vclass = "sv"
 
-    prec = round(tp / (tp + fp), 4) if (tp + fp) else 1.0
-    rec = round(tp / (tp + fn), 4) if (tp + fn) else 1.0
-    f1 = round((2.0 * prec * rec) / (prec + rec), 4) if (prec + rec) else 0.0
+    evaluable = True
+    unevaluable_reason: str | None = None
+    if called_total == 0 and truth_total == 0:
+        evaluable = False
+        if bed_intervals is not None and (called_before_bed > 0 or truth_before_bed > 0):
+            unevaluable_reason = "no_variants_after_bed_filter"
+        else:
+            unevaluable_reason = "empty_called_and_truth"
+        prec: float | None = None
+        rec: float | None = None
+        f1: float | None = None
+    elif truth_total == 0:
+        evaluable = False
+        unevaluable_reason = "empty_truth_set"
+        prec = 0.0
+        rec = None
+        f1 = None
+    elif called_total == 0:
+        prec = None
+        rec = 0.0
+        f1 = 0.0
+    else:
+        prec = round(tp / (tp + fp), 4)
+        rec = round(tp / (tp + fn), 4)
+        f1 = round((2.0 * prec * rec) / (prec + rec), 4) if (prec + rec) > 0 else 0.0
+
     return TruthBenchmarkReport(
         label=label,
         variant_class=vclass,
-        called_vcf=str(c_path),
+        called_vcf=str(c_paths[0]) if len(c_paths) == 1 else ",".join(str(p) for p in c_paths),
         truth_vcf=str(t_path),
         truth_regions_bed=bed_str,
         tp=tp,
@@ -527,4 +584,9 @@ def benchmark_against_truth(
         f1=f1,
         called_total=called_total,
         truth_total=truth_total,
+        called_before_bed=called_before_bed,
+        truth_before_bed=truth_before_bed,
+        evaluable=evaluable,
+        unevaluable_reason=unevaluable_reason,
+        called_vcfs=tuple(str(p) for p in c_paths),
     )

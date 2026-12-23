@@ -43,6 +43,7 @@ from .consensus import (
     _open_vcf_text,
     _parse_info_field,
     _pick_tumor_sample_index,
+    canonical_chrom,
     normalize_allele,
 )
 
@@ -507,7 +508,7 @@ def _load_germline_genotypes(vcf_path: Path) -> dict[tuple[str, int, str, str], 
                 continue
             gt = _normalize_gt(sample_vals[gt_idx])
             if gt is not None:
-                gts[(cols[0], pos, ref, alt)] = gt
+                gts[(canonical_chrom(cols[0]), pos, ref, alt)] = gt
     return gts
 
 
@@ -1246,7 +1247,7 @@ class HolisticSleuthReport:
     """Complete sample-set sleuthing & biological QC summary for one patient."""
 
     sample: str
-    verdict: str  # "PASS" | "WARN" | "ALERT"
+    verdict: str  # "PASS" | "WARN" | "ALERT" | "INCONCLUSIVE"
     annotated_cancer_type: str | None = None
     inferred_cancer_type: str | None = None
     gene_list_metadata: dict[str, Any] = field(default_factory=dict)
@@ -1255,6 +1256,7 @@ class HolisticSleuthReport:
     replicate_agreement: list[dict[str, Any]] = field(default_factory=list)
     multisite_clonality: dict[str, Any] = field(default_factory=dict)
     rna_sleuthing: dict[str, Any] = field(default_factory=dict)
+    check_statuses: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1269,6 +1271,7 @@ class HolisticSleuthReport:
             "replicate_agreement": self.replicate_agreement,
             "multisite_clonality": self.multisite_clonality,
             "rna_sleuthing": self.rna_sleuthing,
+            "check_statuses": self.check_statuses,
         }
 
     def render_markdown(self) -> str:
@@ -1382,6 +1385,14 @@ def run_holistic_sleuth(
     rep_rows: list[dict[str, Any]] = []
     clonality_summary: dict[str, Any] = {}
     rna_summary: dict[str, Any] = {}
+    check_statuses: dict[str, dict[str, Any]] = {
+        "sample_swap": {"status": "skipped", "reason": "requires >=2 germline/fingerprint VCFs"},
+        "replicate_agreement": {"status": "skipped", "reason": "no somatic assay VCFs supplied"},
+        "somatic_drivers": {"status": "skipped", "reason": "no somatic or site VCFs supplied"},
+        "rna_expression": {"status": "skipped", "reason": "no gene expression table supplied"},
+        "trufflepig": {"status": "skipped", "reason": "no trufflepig output supplied"},
+    }
+    substantive_checks_ran = 0
 
     if normal_specimen_type and str(normal_specimen_type).strip().lower().replace("-", "_") == "lcl":
         all_findings.append(
@@ -1400,10 +1411,42 @@ def run_holistic_sleuth(
     if germline_vcfs and len(germline_vcfs) >= 2:
         swap_rows, swap_findings = check_sample_swaps(germline_vcfs)
         all_findings.extend(swap_findings)
+        if any(r["status"] == "POSSIBLE_SAMPLE_SWAP" for r in swap_rows):
+            check_statuses["sample_swap"] = {"status": "failed", "pairs": len(swap_rows)}
+            substantive_checks_ran += 1
+        elif any(r["status"] == "LOW_OVERLAP" for r in swap_rows):
+            check_statuses["sample_swap"] = {
+                "status": "inconclusive",
+                "pairs": len(swap_rows),
+                "reason": "insufficient shared informative germline SNPs (<5)",
+            }
+        elif any(r["status"] == "BORDERLINE" for r in swap_rows):
+            check_statuses["sample_swap"] = {"status": "warn", "pairs": len(swap_rows)}
+            substantive_checks_ran += 1
+        elif swap_rows:
+            check_statuses["sample_swap"] = {"status": "passed", "pairs": len(swap_rows)}
+            substantive_checks_ran += 1
+    elif germline_vcfs:
+        check_statuses["sample_swap"] = {
+            "status": "skipped",
+            "reason": f"only {len(germline_vcfs)} germline VCF supplied; paired identity check requires >=2",
+        }
 
     if assay_somatic_vcfs:
         rep_rows, rep_findings, loaded_assays = check_replicate_agreement(assay_somatic_vcfs)
         all_findings.extend(rep_findings)
+        if rep_rows:
+            rep_sevs = {f.severity for f in rep_findings if f.category == "replicate_agreement"}
+            check_statuses["replicate_agreement"] = {
+                "status": "failed" if "ALERT" in rep_sevs else ("warn" if "WARN" in rep_sevs else "passed"),
+                "pairs": len(rep_rows),
+            }
+            substantive_checks_ran += 1
+        else:
+            check_statuses["replicate_agreement"] = {
+                "status": "skipped",
+                "reason": "single somatic assay supplied; cross-assay agreement requires >=2",
+            }
     else:
         loaded_assays = {}
 
@@ -1414,6 +1457,12 @@ def run_holistic_sleuth(
             gene_panels=panels,
         )
         all_findings.extend(cl_findings)
+        cl_sevs = {f.severity for f in cl_findings}
+        check_statuses["somatic_drivers"] = {
+            "status": "failed" if "ALERT" in cl_sevs else ("warn" if "WARN" in cl_sevs else "passed"),
+            "variants": clonality_summary.get("total_unique_mutations", 0),
+        }
+        substantive_checks_ran += 1
     elif loaded_assays:
         # Single-site / multi-assay somatic driver, hotspot, and immune-escape audit
         merged_meta: dict[tuple[str, int, str, str], dict[str, Any]] = {}
@@ -1492,6 +1541,12 @@ def run_holistic_sleuth(
             "drivers_detected": drivers_found,
             "immune_escape_hits": immune_escape_hits,
         }
+        check_statuses["somatic_drivers"] = {
+            "status": "warn" if immune_escape_hits else "passed",
+            "variants": len(merged_meta),
+            "drivers_detected": len(drivers_found),
+        }
+        substantive_checks_ran += 1
 
     if gene_expression_tsv is not None or trufflepig_path is not None:
         rna_summary, rna_findings = sleuth_bulk_rna(
@@ -1502,14 +1557,39 @@ def run_holistic_sleuth(
             gene_panels=panels,
         )
         all_findings.extend(rna_findings)
+        rna_sevs = {f.severity for f in rna_findings}
+        if gene_expression_tsv is not None:
+            check_statuses["rna_expression"] = {
+                "status": "failed" if "ALERT" in rna_sevs else ("warn" if "WARN" in rna_sevs else "passed"),
+                "inferred_cancer_type": rna_summary.get("inferred_cancer_type"),
+            }
+            substantive_checks_ran += 1
+        if trufflepig_path is not None:
+            check_statuses["trufflepig"] = {
+                "status": "failed" if "ALERT" in rna_sevs else ("warn" if "WARN" in rna_sevs else "passed"),
+            }
+            substantive_checks_ran += 1
 
-    severities = {f.severity for f in all_findings}
-    if "ALERT" in severities:
-        verdict = "ALERT"
-    elif "WARN" in severities:
-        verdict = "WARN"
+    if substantive_checks_ran == 0:
+        if not all_findings:
+            all_findings.append(
+                SleuthFinding(
+                    severity="WARN",
+                    category="qc_coverage",
+                    code="NO_EVIDENCE_SUPPLIED",
+                    summary="No substantive Sleuth QC checks ran (missing germline, somatic, and RNA evidence).",
+                    detail="Supply paired germline VCFs, somatic VCFs, and/or gene expression before claiming QC pass.",
+                )
+            )
+        verdict = "INCONCLUSIVE"
     else:
-        verdict = "PASS"
+        severities = {f.severity for f in all_findings}
+        if "ALERT" in severities:
+            verdict = "ALERT"
+        elif "WARN" in severities:
+            verdict = "WARN"
+        else:
+            verdict = "PASS"
 
     report = HolisticSleuthReport(
         sample=sample,
@@ -1522,6 +1602,7 @@ def run_holistic_sleuth(
         replicate_agreement=rep_rows,
         multisite_clonality=clonality_summary,
         rna_sleuthing=rna_summary,
+        check_statuses=check_statuses,
     )
 
     if output_dir is not None:

@@ -2388,7 +2388,9 @@ def audit_table(handle, name):
         raise ValueError(f"Missing or ambiguous sequence column in {name}")
     index = header.index(column)
     predicted = header.index(predicted_column) if name == "isovar.csv" else None
-    count, hits, effect_hits = 0, set(), set()
+    allele_col = next((c for c in ("allele", "best_allele", "mhc_allele", "presenting_hla") if c in header), None)
+    allele_idx = header.index(allele_col) if allele_col is not None else None
+    count, hits, effect_hits, observed_alleles = 0, set(), set(), set()
     for row in rows:
         if len(row) != len(header):
             raise ValueError(f"Malformed table {name}")
@@ -2400,12 +2402,81 @@ def audit_table(handle, name):
             hits.update(p for p in PEPTIDES if p in row[index])
         if predicted is not None:
             effect_hits.update(p for p in PEPTIDES if p in row[predicted])
+        if allele_idx is not None and row[allele_idx].strip():
+            for tok in re.split(r"[,;\s]+", row[allele_idx].strip()):
+                if tok:
+                    observed_alleles.add(tok)
     if not count:
         raise ValueError(f"Empty table {name}")
     result = {"rows": count, "peptides": sorted(hits), "column": column}
     if predicted is not None:
         result["predicted_effect_peptides"] = sorted(effect_hits)
+    if allele_col is not None:
+        result["observed_alleles"] = sorted(observed_alleles)
     return result
+
+
+def evaluate_colo829_audit(
+    audit: dict,
+    *,
+    expected_min_peptides: int = 3,
+    expected_min_predicted_peptides: int = 5,
+    loh_excluded_alleles: tuple[str, ...] = ("HLA-B*08:01", "HLA-C*07:06"),
+    isovar_shared_replay: bool = True,
+) -> dict:
+    """Evaluate machine-checkable COLO829 correctness gates across both HLA conditions (#140)."""
+    checks: dict[str, dict] = {}
+    failed_gates: list[str] = []
+
+    def _rec(name: str, ok: bool, detail: str) -> None:
+        checks[name] = {"passed": ok, "detail": detail}
+        if not ok:
+            failed_gates.append(name)
+
+    for tbl_key in ("all-five/ranked.csv", "all-five/isovar.csv", "all-five/epitopes.tsv", "unc-loh/ranked.csv"):
+        tbl = audit.get(tbl_key) or {}
+        found = tbl.get("peptides") or []
+        ok = len(found) >= expected_min_peptides
+        _rec(
+            f"control_recovery:{tbl_key}",
+            ok,
+            f"recovered {len(found)}/{expected_min_peptides} required controls ({found})",
+        )
+
+    iso = audit.get("all-five/isovar.csv") or {}
+    pred_found = iso.get("predicted_effect_peptides") or []
+    _rec(
+        "predicted_effect_controls:all-five/isovar.csv",
+        len(pred_found) >= expected_min_predicted_peptides,
+        f"recovered {len(pred_found)}/{expected_min_predicted_peptides} predicted controls ({pred_found})",
+    )
+
+    unc_ranked = audit.get("unc-loh/ranked.csv") or {}
+    unc_alleles = set(unc_ranked.get("observed_alleles") or ())
+    leaked = sorted(a for a in loh_excluded_alleles if a in unc_alleles)
+    _rec(
+        "loh_excluded_alleles_absent:unc-loh/ranked.csv",
+        not leaked,
+        f"excluded alleles leaked={leaked}" if leaked else "no excluded LOH alleles present",
+    )
+
+    sleuth_verdict = audit.get("final")
+    sleuth_checks = audit.get("sleuth_checks") or {}
+    identity_status = (sleuth_checks.get("sample_swap") or {}).get("status", "skipped")
+    checks["sleuth_qc"] = {
+        "passed": sleuth_verdict not in ("ALERT", "INCONCLUSIVE"),
+        "verdict": sleuth_verdict,
+        "paired_identity_status": identity_status,
+    }
+    if sleuth_verdict in ("ALERT", "INCONCLUSIVE"):
+        failed_gates.append("sleuth_qc")
+
+    return {
+        "passed": len(failed_gates) == 0,
+        "failed_gates": failed_gates,
+        "isovar_shared_from_all_five": isovar_shared_replay,
+        "checks": checks,
+    }
 
 
 def filter_for_evidence(out):
@@ -2770,16 +2841,29 @@ def rank_unified(out, config, bindings):
     def _run_sleuth_and_profiler() -> tuple[dict, object | None]:
         side_audit: dict = {}
         cn_res = None
-        for stage in ("early", "final"):
-            result = run_holistic_sleuth(
-                sample="COLO829",
-                annotated_cancer_type="SKCM",
-                specimen_type="cell_line",
-                gene_expression_tsv="expression.tsv",
-                output_dir=out / stage,
-                assay_somatic_vcfs={"pacbio": coding} if stage == "final" else None,
-            )
-            side_audit[stage] = result.verdict
+        # Single unified Sleuth pass with LCL matched-normal context (avoid redundant duplicate RNA work; #170).
+        final_result = run_holistic_sleuth(
+            sample="COLO829",
+            annotated_cancer_type="SKCM",
+            specimen_type="cell_line",
+            normal_specimen_type="lcl",
+            gene_expression_tsv="expression.tsv",
+            output_dir=out / "final",
+            assay_somatic_vcfs={"pacbio": coding},
+        )
+        check_statuses = getattr(final_result, "check_statuses", {}) or {}
+        rna_status = (check_statuses.get("rna_expression") or {}).get("status")
+        early_verdict = (
+            {"passed": "PASS", "warn": "WARN", "failed": "ALERT"}.get(rna_status, final_result.verdict)
+            if rna_status
+            else final_result.verdict
+        )
+        side_audit["early"] = early_verdict
+        side_audit["final"] = final_result.verdict
+        side_audit["sleuth_checks"] = check_statuses
+        side_audit["sleuth_identity_verified"] = (
+            (check_statuses.get("sample_swap") or {}).get("status") == "passed"
+        )
         try:
             from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
             from magnetar.tumor_profiler import (
@@ -2997,6 +3081,8 @@ def rank_unified(out, config, bindings):
             with table.open(newline="") as handle:
                 audit[name] = audit_table(handle, table.name)
     audit.update(side_audit)
+    audit["unc-loh/isovar.csv"]["copied_from"] = "all-five/isovar.csv"
+    audit["correctness_gates"] = evaluate_colo829_audit(audit, isovar_shared_replay=True)
 
     # Emit static zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier (#95 §4)
     try:

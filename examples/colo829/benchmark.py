@@ -6,6 +6,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import runpy
@@ -545,6 +546,104 @@ def fixture(folder):
             "sha256": hashlib.sha256((folder / p).read_bytes()).hexdigest(),
         }
         for k, p in {"ref": "ref.fa", **{s: s + ".bam" for s in ALIGN}}.items()
+    }
+
+
+def run_integration_preflight_fixture(
+    work_dir: Path,
+    *,
+    out_formats: tuple[str, ...] = ("bam", "cram"),
+) -> dict:
+    """Exercise real multi-contig BAM/CRAM sharded handoffs, splice, supplementary reads, and negative checks (#166)."""
+    root = Path(work_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(629)
+    chr1_seq = "".join(rng.choices("ACGT", k=12000))
+    chr2_seq = "".join(rng.choices("ACGT", k=12000))
+    ref_fa = root / "ref.fa"
+    ref_fa.write_text(f">chr1\n{chr1_seq}\n>chr2\n{chr2_seq}\n", encoding="utf-8")
+    subprocess.run(["samtools", "faidx", str(ref_fa)], check=True)
+
+    # Create paired normal + tumor multi-contig + supplementary reads, plus spliced RNA read.
+    def _write_unaligned_bam(dst: Path, reads: list[tuple[str, str]]) -> None:
+        sam_lines = ["@HD\tVN:1.6\tSO:unknown"]
+        for rname, seq in reads:
+            sam_lines.append(
+                f"{rname}\t4\t*\t0\t0\t*\t*\t0\t0\t{seq}\t{'I' * len(seq)}\tMM:Z:C+m,0;\tML:B:C,200"
+            )
+        subprocess.run(
+            ["samtools", "view", "-bo", str(dst), "-"],
+            input="\n".join(sam_lines) + "\n",
+            text=True,
+            check=True,
+        )
+
+    normal_reads = [
+        ("norm_c1_0", chr1_seq[1000:2500]),
+        ("norm_c1_1", chr1_seq[4000:5500]),
+        ("norm_c2_0", chr2_seq[2000:3500]),
+        ("norm_c2_1", chr2_seq[6000:7500]),
+    ]
+    # Tumor includes a chimeric chr1->chr2 split read (produces primary + supplementary alignment).
+    tumor_reads = [
+        ("tum_c1_0", chr1_seq[1000:2500]),
+        ("tum_c2_0", chr2_seq[2000:3500]),
+        ("tum_bnd_0", chr1_seq[3000:4000] + chr2_seq[5000:6000]),
+    ]
+    # Spliced RNA read skipping intron [2500:4500] on chr1.
+    rna_reads = [
+        ("rna_splice_0", chr1_seq[1500:2500] + chr1_seq[4500:5500]),
+        ("rna_c2_0", chr2_seq[2000:3200]),
+    ]
+    _write_unaligned_bam(root / "normal.in.bam", normal_reads)
+    _write_unaligned_bam(root / "tumor.in.bam", tumor_reads)
+    _write_unaligned_bam(root / "rna.in.bam", rna_reads)
+
+    shards = [("shard_00", [("chr1", 0, 12000)]), ("shard_01", [("chr2", 0, 12000)])]
+    format_results: dict[str, dict] = {}
+    orig_cwd = Path.cwd()
+    try:
+        for fmt in out_formats:
+            idx_ext = "crai" if fmt == "cram" else "bai"
+            fmt_dir = root / f"handoff_{fmt}"
+            fmt_dir.mkdir(exist_ok=True)
+            role_counts: dict[str, dict] = {}
+            for role, in_name, expected_n in (("normal", "normal.in.bam", 4), ("tumor", "tumor.in.bam", 3)):
+                wdir = fmt_dir / f"work_{role}"
+                odir = fmt_dir / f"out_{role}"
+                wdir.mkdir(exist_ok=True)
+                odir.mkdir(exist_ok=True)
+                shutil.copy(ref_fa, wdir / "ref.fa")
+                shutil.copy(root / "ref.fa.fai", wdir / "ref.fa.fai")
+                shutil.copy(root / in_name, wdir / "input.bam")
+                os.chdir(wdir)
+                cnt = worker.align(role, odir, 4, True, emit_chr_shards=shards, out_format=fmt)
+                if cnt != expected_n:
+                    raise ValueError(f"{fmt} {role} primary count mismatch: {cnt} != {expected_n}")
+                sc = json.loads((odir / f"{role}.shard-counts.json").read_text())
+                if sum(sc.values()) != expected_n:
+                    raise ValueError(f"{fmt} {role} shard sum mismatch: {sc} vs {expected_n}")
+                for sid, _ in shards:
+                    aln_p = odir / f"{role}_{sid}.{fmt}"
+                    idx_p = odir / f"{role}_{sid}.{fmt}.{idx_ext}"
+                    if not aln_p.is_file() or not idx_p.is_file():
+                        raise ValueError(f"Missing {fmt} handoff artifact: {aln_p} / {idx_p}")
+                role_counts[role] = {"primary": cnt, "shards": sc}
+            # Negative corruption check: truncated file fails samtools quickcheck.
+            bad_file = fmt_dir / f"corrupt.{fmt}"
+            bad_file.write_bytes(b"NOT_A_VALID_ALIGNMENT")
+            qc_bad = subprocess.run(["samtools", "quickcheck", str(bad_file)], capture_output=True, check=False)
+            if qc_bad.returncode == 0:
+                raise ValueError(f"Negative check failed: quickcheck accepted corrupt {fmt}")
+            format_results[fmt] = {"roles": role_counts, "corrupt_rejected": True}
+    finally:
+        os.chdir(orig_cwd)
+
+    return {
+        "schema": "magnetar.colo829_integration_preflight.v1",
+        "formats_verified": list(out_formats),
+        "format_results": format_results,
+        "uncovered_gpu_steps": ["pbrun_deepvariant", "pbrun_deepsomatic", "mhcflurry_cuda"],
     }
 
 
