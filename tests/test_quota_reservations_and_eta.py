@@ -424,3 +424,129 @@ def test_run_report_includes_quota_events_and_bandwidth_stall_attribution(tmp_pa
 def test_default_flex_start_wait_is_180_seconds_and_prewarm_helper_validates_pool():
     assert DEFAULT_FLEX_START_WAIT_SECONDS == 180
     assert benchmark.build_colo829_prewarm_controller(None, {}, {}) is None
+
+
+def test_spillover_stockout_preserves_quota_blocked_candidates_and_waits_for_sibling_release(tmp_path: Path, monkeypatch):
+    """Regression for COLO829 r12 shard_00/05 failure: spillover stockout must never drop sibling-blocked shapes."""
+    from runplz import CapacityExhausted
+
+    plan_a100 = _plan(machine="a2-highgpu-4g", gpu="A100", gpu_count=4, vcpus=48, memory_gb=340)
+    plan_g4 = _plan(
+        machine="g4-standard-96", gpu="G4", gpu_count=2, vcpus=96, memory_gb=360,
+        provisioning="flex_start", boot_type="hyperdisk-balanced",
+    )
+    reservations = quota.Reservations()
+
+    def _fake_assess(cand, data, *, pending=(), max_age=300):
+        if cand["gpu"] == "G4":
+            return {"status": "unknown", "checks": [{"metric": "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS", "headroom": None, "requested": 2}]}
+        used_a100 = sum(c["gpu_count"] for c in pending if c.get("gpu") == "A100")
+        fits = used_a100 + cand["gpu_count"] <= 4
+        return {"status": "fits" if fits else "exhausted", "checks": [{"metric": "NVIDIA_A100_GPUS", "headroom": 4 - used_a100, "requested": 4}]}
+
+    monkeypatch.setattr(quota, "snapshot", lambda cand, **kw: {"regional_quotas": {"CPUS": {"limit": 5000, "usage": 0}}})
+    monkeypatch.setattr(quota, "assess", _fake_assess)
+
+    f1: Future = Future()
+    f2_a100: Future = Future()
+    launched: list[tuple[str, str]] = []
+
+    def _spawn_s1_a100(*a, retries=0):
+        launched.append(("s1", "A100"))
+        return f1
+
+    def _spawn_s2_g4_stockout(*a, retries=0):
+        launched.append(("s2", "G4"))
+        bad: Future = Future()
+        bad.set_exception(CapacityExhausted("G4 Flex-Start stocked out", attempts=1, waited_seconds=87))
+        return bad
+
+    def _spawn_s2_a100(*a, retries=0):
+        launched.append(("s2", "A100"))
+        return f2_a100
+
+    p1 = PlacementPool([(SimpleNamespace(spawn=_spawn_s1_a100), plan_a100)], tmp_path / "s1.jsonl", reservations=reservations)
+    p2 = PlacementPool(
+        [(SimpleNamespace(spawn=_spawn_s2_a100), plan_a100), (SimpleNamespace(spawn=_spawn_s2_g4_stockout), plan_g4)],
+        tmp_path / "s2.jsonl",
+        reservations=reservations,
+    )
+    stages = {
+        "s1": {"stage_id": "s1", "depends_on": (), "resources": {"min_cpu": 48, "min_memory_gb": 340, "gpu": "A100", "min_gpus": 4}},
+        "s2": {"stage_id": "s2", "depends_on": (), "resources": {"min_cpu": 48, "min_memory_gb": 340, "gpu": "A100", "min_gpus": 4}},
+    }
+
+    def _finish():
+        deadline = time.monotonic() + 3.0
+        while ("s2", "G4") not in launched and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.15)  # allow s2 to requeue after G4 stockout and hit QuotaBackpressureError on A100
+        f1.set_result({"ok": True})
+        deadline2 = time.monotonic() + 3.0
+        while ("s2", "A100") not in launched and time.monotonic() < deadline2:
+            time.sleep(0.02)
+        f2_a100.set_result({"ok": True})
+
+    t = threading.Thread(target=_finish, daemon=True)
+    t.start()
+    observe_run(dispatch_ready, stages, {"s1": p1, "s2": p2}, None, 2, tmp_path, "r12-repro")
+    t.join(timeout=3.0)
+
+    assert launched == [("s1", "A100"), ("s2", "G4"), ("s2", "A100")]
+    assert reservations.pending() == {}
+    events_txt = (tmp_path / "events.jsonl").read_text(encoding="utf-8")
+    assert '"state": "quota_wait"' in events_txt
+    assert '"state": "failed"' not in events_txt
+
+
+def test_arrange_trims_catalog_unlisted_zones_preventing_validation_error(tmp_path: Path, monkeypatch):
+    """Regression for COLO829 r12 g2-standard-96 us-central1-f validation error: prune unlisted zones."""
+    from dataclasses import dataclass
+
+    from magnetar import providers
+
+    @dataclass(frozen=True)
+    class _FakeGcpCfg:
+        zone: str
+        fallback_zones: tuple[str, ...]
+
+    zones = ("us-central1-a", "us-central1-b", "us-central1-f")
+    cands = [
+        {
+            "provider": "gcp", "project": "demo-proj", "region": "us-central1", "zone": z,
+            "machine": "g2-standard-96", "gpu": "L4", "gpu_count": 8, "vcpus": 96, "memory_gb": 384,
+            "boot_type": "pd-ssd", "boot_gb": 1000, "provisioning": "on_demand", "worker_lifetime_seconds": 3600,
+        }
+        for z in zones
+    ]
+    plan = {
+        "ok": True,
+        "worker": {
+            "detached": False, "on_finish": "delete", "reuse": False,
+            "lifetime": {"termination_action": "DELETE", "worker_lifetime_seconds": 3600, "survives_launcher_loss": True},
+        },
+        "candidates": cands,
+    }
+    app = SimpleNamespace(gcp_config=_FakeGcpCfg(zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-f")))
+
+    def _plan_fn(backend, worker_lifetime_seconds=None):
+        active_zones = (app.gcp_config.zone, *app.gcp_config.fallback_zones)
+        return {**plan, "candidates": [c for c in cands if c["zone"] in active_zones]}
+
+    fn = SimpleNamespace(app=app, plan=_plan_fn, spawn=lambda *a, **kw: Future())
+    pool = PlacementPool([(fn, plan)], tmp_path / "unlisted.jsonl", discover=True)
+
+    def _fake_order_zones(scope, group, *, locality=None, flows=(), record=None):
+        for c in group:
+            cov = "unlisted" if c["zone"] == "us-central1-f" else "listed"
+            if record:
+                record(f"catalog {cov}, no forecast", zone=c["zone"], provisioning=c["provisioning"])
+        return list(group)
+
+    monkeypatch.setattr(providers, "order_zones", _fake_order_zones)
+    arranged = pool.arrange(fn, plan, ())
+    assert [c["zone"] for c in arranged["candidates"]] == ["us-central1-a", "us-central1-b"]
+    assert app.gcp_config.fallback_zones == ("us-central1-b",)
+    log_txt = (tmp_path / "unlisted.jsonl").read_text(encoding="utf-8")
+    assert "trimmed unlisted zone" in log_txt
+

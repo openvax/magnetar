@@ -428,7 +428,8 @@ def dispatch_ready(
                                 explain(key, "waiting", "quota backpressure")
                                 emit(key, shard, "quota_wait", None)
                                 waiting.add((key, shard))
-                            deferred[key] = time.monotonic() + 5
+                            # Poll every 30s while siblings are active; immediate wakeup fires on sibling completion.
+                            deferred[key] = time.monotonic() + (30.0 if active else 5.0)
                             continue
                         raise
                 except BaseException:
