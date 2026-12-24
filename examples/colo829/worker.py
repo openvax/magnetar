@@ -12,6 +12,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1880,6 +1881,7 @@ def align(
                 ["bash", "-euo", "pipefail", "-c", command, "align", rg],
                 stdin=subprocess.PIPE,
                 stderr=err_fh,
+                start_new_session=True,
             )
             children.append(child)
             t = threading.Thread(target=feed_child, args=(i, child), daemon=True)
@@ -1951,13 +1953,21 @@ def align(
         cancel_event.set()
         raise
     finally:
-        if cancel_event.is_set() or producer_error is not None:
+        def _signal_child_group(proc: subprocess.Popen, sig: int) -> None:
+            if proc.poll() is not None:
+                return
+            try:
+                os.killpg(proc.pid, sig)
+            except (ProcessLookupError, PermissionError, OSError):
+                with suppress(OSError):
+                    proc.send_signal(sig)
+
+        aborted = cancel_event.is_set() or producer_error is not None
+        if aborted:
             for q in queues:
                 _drain_queue(q)
             for child in children:
-                if child.poll() is None:
-                    with suppress(OSError):
-                        child.terminate()
+                _signal_child_group(child, signal.SIGTERM)
         else:
             for q in queues:
                 while not cancel_event.is_set():
@@ -1967,22 +1977,54 @@ def align(
                     except queue.Full:
                         continue
             if cancel_event.is_set():
+                aborted = True
                 for q in queues:
                     _drain_queue(q)
                 for child in children:
-                    if child.poll() is None:
-                        with suppress(OSError):
-                            child.terminate()
+                    _signal_child_group(child, signal.SIGTERM)
+
         for t in feeders:
-            t.join(timeout=10.0)
+            if aborted:
+                t.join(timeout=10.0)
+            else:
+                # Normal completion: let feeders flush buffered FASTQ batches and close stdin cleanly.
+                while t.is_alive() and not cancel_event.is_set():
+                    t.join(timeout=1.0)
+                if cancel_event.is_set():
+                    aborted = True
+                    for q in queues:
+                        _drain_queue(q)
+                    for child in children:
+                        _signal_child_group(child, signal.SIGTERM)
+                    t.join(timeout=10.0)
+
         codes: list[int] = []
         for child in children:
-            try:
-                codes.append(child.wait(timeout=15))
-            except subprocess.TimeoutExpired:
-                with suppress(OSError):
-                    child.kill()
-                codes.append(child.wait())
+            if aborted or cancel_event.is_set():
+                aborted = True
+                _signal_child_group(child, signal.SIGTERM)
+                try:
+                    codes.append(child.wait(timeout=15))
+                except subprocess.TimeoutExpired:
+                    _signal_child_group(child, signal.SIGKILL)
+                    codes.append(child.wait())
+            else:
+                # Normal completion: wait without an arbitrary 15s cap so samtools sort can finish
+                # merging in-memory and temporary blocks after minimap2 exits.
+                while True:
+                    try:
+                        codes.append(child.wait(timeout=2.0))
+                        break
+                    except subprocess.TimeoutExpired:
+                        if cancel_event.is_set():
+                            aborted = True
+                            _signal_child_group(child, signal.SIGTERM)
+                            try:
+                                codes.append(child.wait(timeout=15))
+                            except subprocess.TimeoutExpired:
+                                _signal_child_group(child, signal.SIGKILL)
+                                codes.append(child.wait())
+                            break
         for err_fh in stderr_files:
             with suppress(OSError):
                 err_fh.close()
@@ -4970,12 +5012,15 @@ def execute(config, bindings):
     if ramdisk_budget:
         record["scratch_budget"] = dict(ramdisk_budget)
     os.environ["TMPDIR"] = scratch_base
+    orig_cwd = Path.cwd()
     with ExitStack() as scratch_stack:
         if ramdisk_path and ramdisk_budget.get("mounted_by_worker"):
             scratch_stack.callback(
                 lambda p=ramdisk_path: subprocess.run(["sudo", "umount", p], check=False, timeout=15)
             )
-        root = scratch_stack.enter_context(tempfile.TemporaryDirectory(dir=scratch_base))
+        root = scratch_stack.enter_context(tempfile.TemporaryDirectory(dir=scratch_base, ignore_cleanup_errors=True))
+        # LIFO order: leave `root` BEFORE TemporaryDirectory cleanup and ramdisk umount!
+        scratch_stack.callback(lambda d=orig_cwd: os.chdir(d))
         os.chdir(root)
         try:
             if not tiny:

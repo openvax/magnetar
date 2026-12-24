@@ -846,3 +846,193 @@ def test_align_gpu_cram_skips_idxstats_and_keeps_chunked_shard_intermediate_bam(
     assert cnt2 == 8
     assert seen_chunked_formats == ["bam", "cram"]
     assert not any(len(argv) >= 2 and argv[0] == "samtools" and argv[1] == "idxstats" for argv in seen_runs)
+
+
+def test_prewarm_never_triggers_on_tiny_failure_diagnostics_or_after_parent_failure():
+    warmed: list[str] = []
+
+    class _Pool:
+        def warm(self, fn):
+            warmed.append(fn.name)
+            return "warm-handle"
+
+    class _App:
+        def __init__(self):
+            self.worker_pool = _Pool()
+
+    class _Fn:
+        def __init__(self, name: str):
+            self.name = name
+            self.app = _App()
+
+    stages = {
+        "normal": {"depends_on": [], "outputs": {}},
+        "tumor": {"depends_on": [], "outputs": {}},
+        "call_phase_shard_00": {"depends_on": ["normal", "tumor"], "outputs": {}},
+    }
+    fns = {k: _Fn(k) for k in stages}
+    ctrl = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+    assert ctrl is not None
+
+    # 1. Tiny ~10 KiB diagnostic uploads from failed aligners must not satisfy parent gates.
+    assert ctrl.on_publication("tumor", fields={"uploaded_bytes": 10_385}) == []
+    assert ctrl.on_publication("normal", fields={"uploaded_bytes": 9_127}) == []
+    assert warmed == []
+
+    # 2. Recording a parent failure permanently blocks downstream prewarming even if sibling publishes >1 MiB.
+    ctrl.on_failure("tumor")
+    assert ctrl.on_publication("normal", fields={"uploaded_bytes": 100 << 20}) == []
+    assert warmed == []
+    assert any("upstream parent failed" in s["reason"] for s in ctrl.skipped)
+
+    # 3. Healthy >1 MiB publications from both parents do trigger prewarm.
+    ctrl_ok = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+    assert ctrl_ok is not None
+    assert ctrl_ok.on_publication("tumor", fields={"uploaded_bytes": 50 << 20}) == []
+    started = ctrl_ok.on_publication("normal", fields={"uploaded_bytes": 50 << 20})
+    assert [s for s, _ in started] == ["call_phase_shard_00"]
+    assert warmed == ["call_phase_shard_00"]
+
+
+def test_dispatch_ready_disables_publication_prewarm_during_failure_drain():
+    from concurrent.futures import Future
+
+    from magnetar.dispatch import dispatch_ready
+
+    pub_events: list[str] = []
+    failed_events: list[str] = []
+
+    class _Handle:
+        def __init__(self, fut: Future, obs_events: list[dict]):
+            self._fut = fut
+            self._obs = obs_events
+
+        def done(self):
+            return self._fut.done()
+
+        def result(self):
+            return self._fut.result()
+
+        def observations(self, cursor=0):
+            return {"status": "finished", "cursor": len(self._obs), "events": self._obs[cursor:]}
+
+    f_tumor: Future = Future()
+    f_normal: Future = Future()
+    f_tumor.set_exception(RuntimeError("tumor failed"))
+
+    normal_obs: list[dict] = []
+
+    class _Fn:
+        def __init__(self, handle):
+            self._handle = handle
+
+        def spawn(self, *a):
+            return self._handle
+
+    def _finish_normal():
+        # Emit normal's publication event only AFTER tumor has failed (during finally drain).
+        normal_obs.append({"kind": "publication", "observed_at": 1798071300.0, "uploaded_bytes": 10 << 20})
+        f_normal.set_result({"count": 1})
+
+    stages = {
+        "tumor": {"depends_on": [], "outputs": {}},
+        "normal": {"depends_on": [], "outputs": {}},
+    }
+    fns = {
+        "tumor": _Fn(_Handle(f_tumor, [])),
+        "normal": _Fn(_Handle(f_normal, normal_obs)),
+    }
+
+    def _emit(key, shard, state, receipt):
+        if key == "tumor" and state == "failed":
+            _finish_normal()
+
+    _emit.decision = lambda *a, **kw: None  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="tumor failed"):
+        dispatch_ready(
+            stages,
+            fns,
+            cleanup=lambda _k: None,
+            max_workers=2,
+            emit=_emit,
+            on_publication=lambda k, _s, _f: pub_events.append(k),
+            on_failure=lambda k, _s=None: failed_events.append(k),
+        )
+    assert failed_events == ["tumor"]
+    assert pub_events == []
+
+
+def test_align_normal_completion_does_not_kill_slow_sorting_partitions(tmp_path: Path, monkeypatch):
+    # Exercise worker.align() end-to-end with a slow sorting partition whose child.wait(timeout=...)
+    # raises subprocess.TimeoutExpired twice before exiting 0, proving healthy samtools sort is
+    # never SIGKILLed on normal completion (#r14-v027 regression).
+    work = tmp_path / "work"
+    out = tmp_path / "out"
+    work.mkdir()
+    out.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+    (work / "ref.fa").write_text(">chr1\nACGTACGT\n", encoding="utf-8")
+    (work / "input.bam").write_bytes(b"bam")
+
+    import io
+
+    fastq_payload = b"@r1\nACGT\n+\nIIII\n@r2\nACGT\n+\nIIII\n"
+    killed_pids: list[int] = []
+
+    class _SlowSortChild:
+        def __init__(self, idx: int):
+            self.pid = 90000 + idx
+            self.stdin = io.BytesIO()
+            self._polls_left = 2
+            self._done = False
+
+        def poll(self):
+            return 0 if self._done else None
+
+        def wait(self, timeout=None):
+            if self._polls_left > 0:
+                self._polls_left -= 1
+                raise worker.subprocess.TimeoutExpired("bash", timeout or 2.0)
+            self._done = True
+            return 0
+
+        def send_signal(self, sig):
+            killed_pids.append(self.pid)
+
+    class _FakeSource:
+        def __init__(self):
+            self.stdin = None
+            self.stdout = io.BytesIO(fastq_payload)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    child_idx = [0]
+
+    def _fake_popen(argv, **kw):
+        if argv and argv[0] == "bash" and len(argv) >= 6 and argv[5] == "align":
+            assert kw.get("start_new_session") is True
+            c = _SlowSortChild(child_idx[0])
+            child_idx[0] += 1
+            return c
+        return _FakeSource()
+
+    monkeypatch.setattr(worker, "ensure_bam_reset_fastq", lambda: None)
+    monkeypatch.setattr(worker.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(worker, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(worker.os, "killpg", lambda pid, sig: killed_pids.append(pid))
+    monkeypatch.setattr(worker.subprocess, "check_output", lambda *a, **kw: b"2")
+
+    cnt = worker.align("normal", out, cpus=4, tiny=True, out_format="bam")
+    assert cnt == 2
+    assert killed_pids == []
