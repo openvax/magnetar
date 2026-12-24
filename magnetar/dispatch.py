@@ -112,9 +112,10 @@ class PlacementTrace:
     Keep provider time and omit arguments, IDs and raw errors.
     """
 
-    def __init__(self, decide, stages, *, on_publication=None):
+    def __init__(self, decide, stages, *, on_publication=None, on_allocation=None):
         self.decide = decide
         self.on_publication = on_publication
+        self.on_allocation = on_allocation
         self.cursors = {}
         self.obs_cursors = {}
         self.ordinals = {
@@ -129,7 +130,7 @@ class PlacementTrace:
         import time
         from contextlib import suppress
 
-        if not self.decide:
+        if not self.decide and not callable(self.on_publication) and not callable(self.on_allocation):
             return
         now = time.monotonic()
         cursor = self.cursors.setdefault(id(handle), [0, 0.0])
@@ -180,7 +181,8 @@ class PlacementTrace:
             retries = row.get("retries")
             if type(retries) is int and retries >= 0:
                 fields["retries"] = retries
-            self.decide(key, "publication", "live upload progress", **fields)
+            if self.decide:
+                self.decide(key, "publication", "live upload progress", **fields)
             if callable(self.on_publication):
                 self.on_publication(key, shard, fields)
             return
@@ -206,7 +208,8 @@ class PlacementTrace:
             fields["ram_gib"] = round(float(observed["ram_bytes"]) / (1 << 30), 2)
         if type(observed.get("vram_bytes")) in (int, float) and observed["vram_bytes"] >= 0:
             fields["vram"] = round(float(observed["vram_bytes"]) / (1 << 30), 2)
-        self.decide(key, action, detail, **fields)
+        if self.decide:
+            self.decide(key, action, detail, **fields)
 
     def transition(self, key, shard, row, prev):
         import re
@@ -242,9 +245,16 @@ class PlacementTrace:
             if state in reasons:
                 if type(start) in (float, int) and 0 <= start <= row["timestamp"]:
                     fields["elapsed_s"] = round(row["timestamp"] - start, 3)
-                self.decide(key, "request" if state == "requested" else state, reasons[state], **fields)
+                if self.decide:
+                    self.decide(key, "request" if state == "requested" else state, reasons[state], **fields)
+                if callable(self.on_allocation) and state in ("allocated", "reused"):
+                    self.on_allocation(key, shard, state, fields)
         teardown = row.get("teardown")
-        if teardown != prev.get("teardown") and teardown in ("requested", "released", "failed", "retained", "unknown"):
+        if (
+            self.decide
+            and teardown != prev.get("teardown")
+            and teardown in ("requested", "released", "failed", "retained", "unknown")
+        ):
             self.decide(key, "teardown", "worker teardown " + teardown, **fields)
 
 
@@ -261,6 +271,7 @@ def dispatch_ready(
     on_publication=None,
     on_spawn=None,
     on_failure=None,
+    on_allocation=None,
     quota_wait_seconds=300,
 ):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
@@ -309,7 +320,7 @@ def dispatch_ready(
     # No extra status transitions. Observers can attach a separate trace.
     decide = getattr(emit, "decision", None)
     blocked = {}
-    trace = PlacementTrace(decide, stages, on_publication=on_publication)
+    trace = PlacementTrace(decide, stages, on_publication=on_publication, on_allocation=on_allocation)
 
     def _active_resource_usage():
         usage = []
@@ -569,6 +580,7 @@ def observe_run(
     on_publication=None,
     on_spawn=None,
     on_failure=None,
+    on_allocation=None,
 ):
     """Keep a driver-local, append-only history without arguments or worker logs."""
     import inspect
@@ -641,7 +653,12 @@ def observe_run(
             stream.write("\n")
         emit(None, None, "started", None)
         extra_kw = {}
-        if on_publication is not None or on_spawn is not None or on_failure is not None:
+        if (
+            on_publication is not None
+            or on_spawn is not None
+            or on_failure is not None
+            or on_allocation is not None
+        ):
             sig = inspect.signature(dispatch)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
             if on_publication is not None and ("on_publication" in sig.parameters or has_var_kw):
@@ -650,6 +667,8 @@ def observe_run(
                 extra_kw["on_spawn"] = on_spawn
             if on_failure is not None and ("on_failure" in sig.parameters or has_var_kw):
                 extra_kw["on_failure"] = on_failure
+            if on_allocation is not None and ("on_allocation" in sig.parameters or has_var_kw):
+                extra_kw["on_allocation"] = on_allocation
         try:
             if quota_db is not None:
                 guard = GcpQuota(functions, stages, quota_db, quota_wait)

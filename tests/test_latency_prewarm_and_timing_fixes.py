@@ -1141,3 +1141,243 @@ def test_ultra_shard_and_rank_profiles_include_high_availability_gpu_failover_sh
         allow_remote=True, pipeline_profile="ultra", preferred_gpu="G4",
     )
     assert cap["planned_upper_usd"] < 150.0
+
+
+def test_prewarm_stockout_ledger_dedup_race_guard_and_truthful_reuse(tmp_path: Path, monkeypatch):
+    """#200: stockout-aware prewarm, CapacityExhausted ledger feedback, arrange() guard, dedup skips, truthful reuse."""
+    from concurrent.futures import Future
+    from dataclasses import dataclass
+
+    from runplz import CapacityExhausted
+
+    import magnetar.providers as mprov
+    from magnetar.dispatch import dispatch_ready
+    from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger, build_prewarm_triggers
+
+    @dataclass
+    class _Cfg:
+        zone: str
+        fallback_zones: tuple[str, ...]
+
+    def _make_plan(machine: str, zone: str, prov: str = "flex_start"):
+        return {
+            "ok": True,
+            "worker": {
+                "detached": False,
+                "on_finish": "delete",
+                "reuse": False,
+                "lifetime": {
+                    "survives_launcher_loss": True,
+                    "termination_action": "DELETE",
+                    "worker_lifetime_seconds": 2700,
+                },
+            },
+            "candidates": [
+                {
+                    "provider": "gcp",
+                    "project": "demo-proj",
+                    "region": "us-east1",
+                    "zone": zone,
+                    "machine": machine,
+                    "gpu": "G4" if machine.startswith("g4-") else "L4",
+                    "gpu_count": 2 if machine.startswith("g4-") else 4,
+                    "boot_type": "pd-ssd",
+                    "boot_gb": 1000,
+                    "provisioning": prov,
+                    "vcpus": 96 if machine.startswith("g4-") else 48,
+                    "memory_gb": 360 if machine.startswith("g4-") else 192,
+                    "worker_lifetime_seconds": 2700,
+                }
+            ],
+        }
+
+    warm_futures: list[tuple[str, Future]] = []
+
+    class _FakePool:
+        def __init__(self, machine: str):
+            self.machine = machine
+
+        def warm(self, fn):
+            fut: Future = Future()
+            warm_futures.append((self.machine, fut))
+            return fut
+
+    class _FakeApp:
+        def __init__(self, machine: str, zone: str):
+            self.gcp_config = _Cfg(zone=zone, fallback_zones=("us-east1-d",))
+            self.worker_pool = _FakePool(machine)
+
+    class _FakeFn:
+        def __init__(self, machine: str, zone: str):
+            self.name = machine
+            self.app = _FakeApp(machine, zone)
+
+        def plan(self, *_a, **_kw):
+            return _make_plan(self.name, self.app.gcp_config.zone)
+
+    g4_fn = _FakeFn("g4-standard-96", "us-east1-b")
+    g4_fn_1 = _FakeFn("g4-standard-96", "us-east1-b")
+    l4_fn = _FakeFn("g2-standard-48", "us-east1-b")
+    g4_plan = _make_plan("g4-standard-96", "us-east1-b", "flex_start")
+    l4_plan = _make_plan("g2-standard-48", "us-east1-b", "on_demand")
+
+    ledger = StockoutLedger(ttl_seconds=600.0)
+    pool0 = PlacementPool([(g4_fn, g4_plan), (l4_fn, l4_plan)], tmp_path / "p0.jsonl", stockout_ledger=ledger)
+    pool1 = PlacementPool([(g4_fn_1, g4_plan), (l4_fn, l4_plan)], tmp_path / "p1.jsonl", stockout_ledger=ledger)
+
+    stages = {
+        "normal": {"depends_on": []},
+        "tumor": {"depends_on": []},
+        "shard_00": {"depends_on": ["normal", "tumor"]},
+        "shard_01": {"depends_on": ["normal", "tumor"]},
+    }
+    functions = {"shard_00": pool0, "shard_01": pool1}
+    ctrl = PrewarmController(
+        None,
+        build_prewarm_triggers(stages, functions),
+        required_parents={"shard_00": ("normal", "tumor"), "shard_01": ("normal", "tumor")},
+        stockout_ledger=ledger,
+        placement_pools=functions,
+    )
+
+    # 1. Deduplicate repeated waiting-for-remaining-parents publication ticks.
+    for _ in range(10):
+        assert ctrl.on_publication("tumor") == []
+    waiting_skips = [s for s in ctrl.skipped if s["stage"] == "shard_00"]
+    assert len(waiting_skips) == 1
+
+    # 2. Final parent arrives -> shard_00 warms g4-standard-96; active warm guards arrange() against gcp_config mutation.
+    started = ctrl.on_publication("normal")
+    assert [s for s, _ in started] == ["shard_00", "shard_01"]
+    shard0_fut = dict(started)["shard_00"]
+    assert warm_futures[0][0] == "g4-standard-96"
+
+    def _boom_order_zones(*_a, **_kw):
+        raise AssertionError("arrange() must not probe/mutate gcp_config while warm future is active")
+
+    monkeypatch.setattr(mprov, "order_zones", _boom_order_zones)
+    arranged_while_warm = pool0.arrange(g4_fn, g4_plan, ())
+    assert arranged_while_warm["candidates"][0]["zone"] == "us-east1-b"
+    assert g4_fn.app.gcp_config.zone == "us-east1-b"
+
+    # 3. Warm future fails with CapacityExhausted -> StockoutLedger immediately marks g4-standard-96 dry!
+    err = CapacityExhausted("G4 stocked out in us-east1", attempts=2, waited_seconds=180.0)
+    shard0_fut.set_exception(err)
+    assert ledger.is_stocked_out(g4_plan["candidates"][0])
+    assert "shard_00" in ctrl.warm_failed
+    assert not pool0.has_active_warm(g4_fn)
+
+    # 4. Downstream stage with shared StockoutLedger skips stocked-out g4-standard-96 and warms g2-standard-48!
+    pool2 = PlacementPool([(g4_fn, g4_plan), (l4_fn, l4_plan)], tmp_path / "p2.jsonl", stockout_ledger=ledger)
+    ctrl2 = PrewarmController(
+        None,
+        {"normal": (("shard_02", g4_fn),)},
+        stockout_ledger=ledger,
+        placement_pools={"shard_02": pool2},
+    )
+    started2 = ctrl2.on_publication("normal")
+    assert [s for s, _ in started2] == ["shard_02"]
+    assert ctrl2.attempted[0]["machine"] == "g2-standard-48"
+    dict(started2)["shard_02"].set_result("worker-l4-1")
+
+    # 5. Truthful reuse accounting:
+    # 5a. Fallback to a different shape or failed warm records a MISS, never fake reuse.
+    ctrl.on_spawn("shard_00", spawned_fn=l4_fn, machine="g2-standard-48")
+    assert ctrl.summary()["reused_count"] == 0
+    assert ctrl.summary()["missed_count"] == 1
+
+    # 5b. Cold allocation event on a warmed stage records a MISS.
+    ctrl2.on_allocation("shard_02", None, "allocated", {"machine": "g2-standard-48"})
+    assert ctrl2.summary()["reused_count"] == 0
+    assert ctrl2.summary()["missed_count"] == 1
+
+    # 5c. Provider-verified allocation == "reused" through dispatch_ready + PlacementTrace records verified reuse!
+    class _ReuseHandle:
+        def __init__(self, machine: str):
+            self._machine = machine
+
+        def done(self):
+            return True
+
+        def result(self):
+            return {"count": 1}
+
+        def events(self, redact=True):
+            return [{"timestamp": 1700000000.0, "allocation": "reused", "machine": self._machine}]
+
+    class _ReuseStage:
+        def __init__(self, machine: str):
+            self.machine = machine
+
+        def spawn(self, *args):
+            return _ReuseHandle(self.machine)
+
+    ctrl3 = PrewarmController(
+        None,
+        {"upstream": (("downstream", l4_fn),)},
+        stockout_ledger=ledger,
+        placement_pools={"downstream": PlacementPool([(l4_fn, l4_plan)], tmp_path / "p3.jsonl")},
+    )
+    started3 = ctrl3.on_publication("upstream")
+    dict(started3)["downstream"].set_result("worker-l4-2")
+    dispatch_ready(
+        {"downstream": {"depends_on": [], "outputs": {}}},
+        {"downstream": _ReuseStage("g2-standard-48")},
+        cleanup=lambda _k: None,
+        max_workers=1,
+        on_allocation=ctrl3.on_allocation,
+    )
+    s3 = ctrl3.summary()
+    assert s3["reused_count"] == 1
+    assert s3["missed_count"] == 0
+    assert s3["reused"][0]["verified"] is True
+    assert s3["reused"][0]["machine"] == "g2-standard-48"
+
+
+@pytest.mark.skipif(
+    shutil.which("samtools") is None or shutil.which("minimap2") is None,
+    reason="samtools and minimap2 required",
+)
+def test_cpu_align_nonsharded_cram_skips_idxstats(tmp_path: Path, monkeypatch):
+    """#201: CPU align() with out_format='cram' and emit_chr_shards=None skips unsupported samtools idxstats."""
+    work = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    work.mkdir()
+    out_dir.mkdir()
+    monkeypatch.chdir(work)
+    monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+
+    # Deterministic 2 kb reference + 2 unaligned PacBio-like reads.
+    motifs = ["ACGTACGTAA", "GCTAGCTACC", "TTAGCGATGA", "CGATCGTTAG", "ATGCGCTAGC"]
+    seq = "".join(motifs[(i * 7 + 3) % len(motifs)] for i in range(200))
+    (work / "ref.fa").write_text(f">chr1\n{seq}\n", encoding="utf-8")
+    subprocess.run(["samtools", "faidx", "ref.fa"], check=True)
+    sam = "\n".join([
+        "@HD\tVN:1.6\tSO:unsorted",
+        f"read1\t4\t*\t0\t0\t*\t*\t0\t0\t{seq[200:700]}\t{'I' * 500}",
+        f"read2\t4\t*\t0\t0\t*\t*\t0\t0\t{seq[1000:1500]}\t{'I' * 500}",
+    ]) + "\n"
+    subprocess.run(["samtools", "view", "-bo", "input.bam", "-"], input=sam.encode(), check=True)
+
+    seen_cmds: list[tuple[str, ...]] = []
+    real_run = worker.run
+
+    def _spy_run(*argv, **options):
+        cmd = tuple(str(a) for a in argv)
+        seen_cmds.append(cmd)
+        if cmd and cmd[0] == "cramino":
+            if options.get("stdout") is not None:
+                options["stdout"].write("stub cramino qc\n")
+            return None
+        return real_run(*argv, **options)
+
+    monkeypatch.setattr(worker, "run", _spy_run)
+    monkeypatch.setattr(worker, "ensure_bam_reset_fastq", lambda: None)
+
+    count = worker.align("normal", out_dir, 4, tiny=False, emit_chr_shards=None, out_format="cram")
+    assert count == 2
+    assert (out_dir / "normal.cram").is_file()
+    assert (out_dir / "normal.cram.crai").is_file()
+    assert (out_dir / "normal.qc.txt").is_file()
+    assert not (out_dir / "normal.idxstats.tsv").exists()
+    assert not any(len(c) >= 2 and c[0] == "samtools" and c[1] == "idxstats" for c in seen_cmds)
