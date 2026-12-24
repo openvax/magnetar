@@ -51,12 +51,38 @@ from .assemble import (
     run_vaxrank,
 )
 from .compare import benchmark_against_truth
-from .consensus import _open_vcf_text, canonical_chrom
+from .consensus import (
+    AssayCallsetProvenance,
+    _extract_vaf_and_dp,
+    _open_vcf_text,
+    _parse_info_field,
+    _pick_tumor_sample_index,
+    _safe_int,
+    canonical_chrom,
+)
+from .longitudinal import (
+    LongitudinalEvidenceItem,
+    RunReceipt,
+    SpecimenScope,
+    export_longitudinal_to_vaxrank,
+    normalize_genomic_target,
+    normalize_reference_build,
+    normalize_sorted_fraction,
+    normalize_target_id,
+)
 from .manifest import PatientManifest, load_patient_manifest
 from .planner import PipelineInputs
+from .purity import (
+    PurityEstimate,
+    PurityEvidenceRecord,
+    PurityMethod,
+    PurityUncertainty,
+    SpecimenIdentity,
+)
 from .sleuth import HolisticSleuthReport, run_holistic_sleuth
 
 POSTPROCESS_SUMMARY_SCHEMA = "magnetar.postprocess_summary.v1"
+PATIENT_RECONCILIATION_SCHEMA = "magnetar.patient_reconciliation.v1"
 
 
 def extract_coding_exons_bed(
@@ -906,6 +932,10 @@ def run_postprocess_pipeline(
     *,
     sample: str | None = None,
     manifest: PatientManifest | str | Path | None = None,
+    specimen_id: str | None = None,
+    site: str | None = None,
+    timepoint: str | None = None,
+    callset_provenance: Mapping[str, AssayCallsetProvenance] | None = None,
     cancer_type: str | None = None,
     specimen_type: str | None = None,
     mhc_alleles: Sequence[str] = (),
@@ -934,7 +964,7 @@ def run_postprocess_pipeline(
         pm = load_patient_manifest(manifest)
 
     if pm is not None:
-        pm = pm.select_specimen()
+        pm = pm.select_specimen(specimen_id=specimen_id, site=site, timepoint=timepoint)
     eff_sample = sample or (pm.patient_id if pm is not None else "patient")
     eff_cancer = cancer_type or (pm.cancer_type if pm is not None else None)
     eff_specimen = specimen_type or (pm.specimen_type if pm is not None else None)
@@ -971,9 +1001,10 @@ def run_postprocess_pipeline(
         cancer_type=eff_cancer,
         reconcile_multi_assay=reconcile_vcfs,
         assay_platforms={a.assay_id: a.platform for a in pm.assays if a.is_dna and a.role == "tumor"} if pm else None,
+        callset_provenance=callset_provenance,
         reference_fasta=existing.reference_fasta,
         annotation_gtf=existing.annotation_gtf,
-        specimen_id=existing.specimen_id,
+        specimen_id=specimen_id or existing.specimen_id,
     )
     warnings_list.extend(assembled.warnings)
 
@@ -1136,13 +1167,514 @@ def run_postprocess_pipeline(
     return result
 
 
+@dataclass(frozen=True)
+class SpecimenDirectorySpec:
+    """Specification of one specimen/biopsy/visit output directory for patient reconciliation (#218).
+
+    Parameters
+    ----------
+    specimen_id : str
+        Unique specimen/biopsy identifier.
+    output_dir : str or pathlib.Path
+        Directory holding this specimen's pipeline artifacts.
+    timepoint_id : str, default "T0"
+        Collection visit label (e.g. ``T0``, ``T1``, ``progression``).
+    timepoint_index : int, default 0
+        Monotonic visit order index (0-based).
+    region_id : str, default ""
+        Anatomical site or region identifier (defaults to ``site`` or ``specimen_id``).
+    aliquot_id : str, default ""
+        Aliquot identifier within ``specimen_id`` (defaults to ``specimen_id``).
+    library_id : str, default ""
+        Sequencing library identifier (defaults to ``aliquot_id`` or ``specimen_id``).
+    sorted_fraction : str, default "unsorted"
+        Sorted cell fraction (e.g. ``unsorted``, ``cd45_neg_epcam_pos``).
+    site : str, optional
+        Optional site selector matching ``PatientManifest``.
+    manifest : PatientManifest, optional
+        Optional specimen-specific or patient-wide manifest.
+    callset_provenance : Mapping[str, AssayCallsetProvenance], optional
+        Explicit per-VCF provenance for within-specimen multi-assay consensus.
+    coverage_by_target : Mapping[str, tuple[int, int]], optional
+        Optional ``{target_id: (alt_reads, depth)}`` measurements for loci absent
+        from this specimen's somatic VCF (distinguishing callable zero-alt loci
+        from inadequate-coverage loci).
+    rna_support_by_target : Mapping[str, tuple[int, int]], optional
+        Optional ``{target_id: (alt_reads, depth)}`` bulk-RNA observations per locus.
+    purity_estimate : PurityEstimate or PurityEvidenceRecord, optional
+        Explicit specimen/aliquot purity record (never averaged across specimens).
+    tumor_purity : float, optional
+        Optional scalar purity override for this specimen.
+    cancer_type : str, optional
+        Optional cancer type metadata for this specimen.
+    specimen_type : str, optional
+        Optional specimen type metadata (default ``tissue``).
+    """
+
+    specimen_id: str
+    output_dir: str | Path
+    timepoint_id: str = "T0"
+    timepoint_index: int = 0
+    region_id: str = ""
+    aliquot_id: str = ""
+    library_id: str = ""
+    sorted_fraction: str = "unsorted"
+    site: str | None = None
+    manifest: PatientManifest | None = None
+    callset_provenance: Mapping[str, AssayCallsetProvenance] | None = None
+    coverage_by_target: Mapping[str, tuple[int, int]] | None = None
+    rna_support_by_target: Mapping[str, tuple[int, int]] | None = None
+    purity_estimate: PurityEstimate | PurityEvidenceRecord | None = None
+    tumor_purity: float | None = None
+    cancer_type: str | None = None
+    specimen_type: str | None = None
+
+
+@dataclass(frozen=True)
+class PatientReconciliationResult:
+    """Patient-wide longitudinal reconciliation across finalized biopsies and visits (#218)."""
+
+    schema: str
+    patient_id: str
+    reference_build: str
+    output_dir: str
+    specimen_results: dict[str, dict[str, Any]]
+    target_union: tuple[str, ...]
+    longitudinal_export: dict[str, Any]
+    longitudinal_observations_path: str
+    clonality_input_paths: tuple[str, ...]
+    purity_evidence_paths: tuple[str, ...]
+    selected_specimen_id: str | None
+    selected_vaxrank_command: tuple[str, ...]
+    summary_path: str
+    warnings: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **asdict(self),
+            "target_union": list(self.target_union),
+            "clonality_input_paths": list(self.clonality_input_paths),
+            "purity_evidence_paths": list(self.purity_evidence_paths),
+            "selected_vaxrank_command": list(self.selected_vaxrank_command),
+            "warnings": list(self.warnings),
+        }
+
+
+def _read_somatic_vcf_target_evidence(
+    vcf_path: str | Path,
+) -> dict[str, tuple[str, int, str, str, int | None, int | None, float | None]]:
+    """Extract normalized ``target_id -> (chrom, pos, ref, alt, alt_count, depth, vaf)``."""
+    out: dict[str, tuple[str, int, str, str, int | None, int | None, float | None]] = {}
+    path = Path(vcf_path).expanduser().resolve()
+    if not path.is_file():
+        return out
+    sample_names: list[str] = []
+    tumor_idx: int | None = None
+    with _open_vcf_text(path) as fh:
+        for line in fh:
+            if not line or line.startswith("##"):
+                continue
+            if line.startswith("#CHROM"):
+                cols = line.rstrip("\r\n").split("\t")
+                sample_names = cols[9:] if len(cols) > 9 else []
+                tumor_idx = _pick_tumor_sample_index(sample_names)
+                continue
+            cols = line.rstrip("\r\n").split("\t")
+            if len(cols) < 8:
+                continue
+            filt = cols[6] or "."
+            if filt not in ("PASS", "."):
+                continue
+            chrom = canonical_chrom(cols[0])
+            try:
+                pos = int(cols[1])
+            except ValueError:
+                continue
+            ref = cols[3]
+            alts = [a for a in cols[4].split(",") if a and a != "."]
+            info_map = _parse_info_field(cols[7])
+            fmt_keys = cols[8].split(":") if len(cols) > 8 else []
+            sample_vals = (
+                cols[9 + tumor_idx].split(":")
+                if (tumor_idx is not None and len(cols) > 9 + tumor_idx)
+                else []
+            )
+            fmt = dict(zip(fmt_keys, sample_vals, strict=False))
+            for alt_idx, alt in enumerate(alts):
+                if alt.startswith("<") or "[" in alt or "]" in alt:
+                    continue
+                tid, n_chrom, n_pos, n_ref, n_alt = normalize_genomic_target(chrom, pos, ref, alt)
+                vaf, dp = _extract_vaf_and_dp(info_map, fmt_keys, sample_vals, alt_idx, n_alt)
+                alt_count: int | None = None
+                if "AD" in fmt and fmt["AD"] not in ("", "."):
+                    ad_parts = [_safe_int(tok) for tok in fmt["AD"].split(",")]
+                    if alt_idx + 1 < len(ad_parts) and ad_parts[alt_idx + 1] is not None:
+                        alt_count = ad_parts[alt_idx + 1]
+                if alt_count is None and vaf is not None and dp is not None and dp > 0:
+                    alt_count = round(vaf * dp)
+                prev = out.get(tid)
+                if prev is None or (dp or 0) > (prev[5] or 0):
+                    out[tid] = (n_chrom, n_pos, n_ref, n_alt, alt_count, dp, vaf)
+    return out
+
+
+def reconcile_patient_specimens(
+    patient_id: str,
+    specimens: Sequence[SpecimenDirectorySpec],
+    output_dir: str | Path,
+    *,
+    reference_build: str = "GRCh38",
+    manifest: PatientManifest | str | Path | None = None,
+    selected_specimen_id: str | None = None,
+    reconcile_vcfs: bool = True,
+    run_sleuth: bool = True,
+    min_dna_depth: float = 20.0,
+    vaxrank_bin: str | None = None,
+    mhc_predictor: str | None = None,
+) -> PatientReconciliationResult:
+    """Finalize each biopsy/visit independently and export patient-wide longitudinal evidence (#218).
+
+    Parameters
+    ----------
+    patient_id : str
+        Patient identifier shared across all specimens.
+    specimens : sequence of SpecimenDirectorySpec
+        One entry per distinct biopsy, region, visit, or sorted aliquot.
+        Input order has no effect on the reconciled outputs.
+    output_dir : str or pathlib.Path
+        Patient-level output directory receiving ``longitudinal/`` artifacts and
+        ``<patient_id>.patient_reconciliation.json``.
+    reference_build : str, default "GRCh38"
+        Reference genome build shared across all specimens.
+    manifest : PatientManifest or path, optional
+        Optional patient-wide manifest; each specimen selects its own matching
+        collection via ``select_specimen(specimen_id=..., site=..., timepoint=...)``.
+    selected_specimen_id : str, optional
+        Specimen whose assembled direct inputs are paired with the patient-wide
+        ``--longitudinal-observations`` and ``--clonality-input`` flags in
+        ``selected_vaxrank_command`` (defaults to the latest visit if unique).
+    reconcile_vcfs : bool, default True
+        Reconcile multiple compatible assays within each specimen before unioning.
+    run_sleuth : bool, default True
+        Run per-specimen holistic Sleuth QC independently.
+    min_dna_depth : float, default 20.0
+        Minimum DNA depth threshold forwarded to ``export_longitudinal_to_vaxrank``.
+    vaxrank_bin : str, optional
+        Optional Vaxrank binary override for ``selected_vaxrank_command``.
+    mhc_predictor : str, optional
+        Optional MHC predictor override for ``selected_vaxrank_command``.
+
+    Returns
+    -------
+    PatientReconciliationResult
+    """
+    if not specimens:
+        raise ValueError("reconcile_patient_specimens requires at least one SpecimenDirectorySpec")
+    norm_ref = normalize_reference_build(reference_build)
+    out_root = Path(output_dir).expanduser().resolve()
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    patient_manifest: PatientManifest | None = None
+    if isinstance(manifest, PatientManifest):
+        patient_manifest = manifest
+    elif manifest is not None:
+        patient_manifest = load_patient_manifest(manifest)
+
+    # Sort deterministically by identity so directory or argument ordering never changes results.
+    ordered_specs = sorted(
+        specimens,
+        key=lambda sp: (
+            int(sp.timepoint_index),
+            str(sp.timepoint_id),
+            str(sp.specimen_id),
+            str(sp.region_id or sp.site or sp.specimen_id),
+            str(sp.aliquot_id or sp.specimen_id),
+            normalize_sorted_fraction(sp.sorted_fraction),
+        ),
+    )
+
+    seen_keys: set[tuple[str, str, str, str, str]] = set()
+    for sp in ordered_specs:
+        key = (
+            sp.specimen_id,
+            sp.timepoint_id,
+            sp.region_id or sp.site or sp.specimen_id,
+            sp.aliquot_id or sp.specimen_id,
+            normalize_sorted_fraction(sp.sorted_fraction),
+        )
+        if key in seen_keys:
+            raise ValueError(f"Duplicate specimen/aliquot identity in reconcile_patient_specimens: {key!r}")
+        seen_keys.add(key)
+
+    specimen_results: dict[str, PostprocessResult] = {}
+    specimen_variants: dict[str, dict[str, tuple[str, int, str, str, int | None, int | None, float | None]]] = {}
+    purity_inputs: list[PurityEstimate | PurityEvidenceRecord | str | Path] = []
+    warnings_list: list[str] = []
+    target_coords: dict[str, tuple[str, int, str, str]] = {}
+
+    for sp in ordered_specs:
+        sp_manifest = sp.manifest if sp.manifest is not None else patient_manifest
+        pp = run_postprocess_pipeline(
+            sp.output_dir,
+            sample=sp.specimen_id,
+            manifest=sp_manifest,
+            specimen_id=sp.specimen_id if sp_manifest is not None else None,
+            site=sp.site if sp_manifest is not None else None,
+            timepoint=sp.timepoint_id if (sp_manifest is not None and sp.manifest is None) else None,
+            callset_provenance=sp.callset_provenance,
+            cancer_type=sp.cancer_type,
+            specimen_type=sp.specimen_type,
+            tumor_purity=sp.tumor_purity,
+            reconcile_vcfs=reconcile_vcfs,
+            run_sleuth=run_sleuth,
+            execute_vaxrank=False,
+            vaxrank_bin=vaxrank_bin,
+            mhc_predictor=mhc_predictor,
+        )
+        specimen_results[sp.specimen_id] = pp
+        warnings_list.extend(f"[{sp.specimen_id}] {w}" for w in pp.warnings)
+
+        # Parse this specimen's reconciled/assembled somatic VCF(s).
+        sp_vars: dict[str, tuple[str, int, str, str, int | None, int | None, float | None]] = {}
+        for vcf_p in pp.assembled.get("vcf_paths") or ():
+            for tid, tup in _read_somatic_vcf_target_evidence(vcf_p).items():
+                prev = sp_vars.get(tid)
+                if prev is None or (tup[5] or 0) > (prev[5] or 0):
+                    sp_vars[tid] = tup
+                target_coords.setdefault(tid, (tup[0], tup[1], tup[2], tup[3]))
+        specimen_variants[sp.specimen_id] = sp_vars
+
+        region = sp.region_id or sp.site or sp.specimen_id
+        aliquot = sp.aliquot_id or sp.specimen_id
+        frac = normalize_sorted_fraction(sp.sorted_fraction)
+        if sp.purity_estimate is not None:
+            purity_inputs.append(sp.purity_estimate)
+        else:
+            asm_purity_paths = pp.assembled.get("purity_evidence_paths") or ()
+            if asm_purity_paths:
+                purity_inputs.extend(asm_purity_paths)
+            elif sp.tumor_purity is not None:
+                purity_inputs.append(
+                    PurityEstimate(
+                        estimate_id=f"{sp.specimen_id}_declared_purity",
+                        specimen=SpecimenIdentity(
+                            specimen_id=sp.specimen_id,
+                            patient_id=patient_id,
+                            aliquot_id=aliquot,
+                            fraction=frac,
+                            anatomic_region=region,
+                            collection_timepoint=sp.timepoint_id,
+                        ),
+                        assay="dna_wgs",
+                        quantity="dna_tumor_cell_fraction",
+                        units="fraction_of_cells",
+                        point_estimate=float(sp.tumor_purity),
+                        uncertainty=PurityUncertainty(status="point_only_unquantified"),
+                        method=PurityMethod(name="declared_specimen_purity"),
+                        modality="dna",
+                    )
+                )
+
+    target_union = tuple(sorted(target_coords))
+    expected_visits = tuple(
+        sorted({(sp.timepoint_id, int(sp.timepoint_index)) for sp in ordered_specs}, key=lambda x: (x[1], x[0]))
+    )
+
+    items: list[LongitudinalEvidenceItem] = []
+    for sp in ordered_specs:
+        region = sp.region_id or sp.site or sp.specimen_id
+        aliquot = sp.aliquot_id or sp.specimen_id
+        lib = sp.library_id or aliquot
+        frac = normalize_sorted_fraction(sp.sorted_fraction)
+        pp = specimen_results[sp.specimen_id]
+        scope = SpecimenScope(
+            patient_id=patient_id,
+            reference_build=norm_ref,
+            timepoint_id=sp.timepoint_id,
+            timepoint_index=int(sp.timepoint_index),
+            region_id=region,
+            specimen_id=sp.specimen_id,
+            aliquot_id=aliquot,
+            library_id=lib,
+            pipeline_group=f"magnetar_{sp.specimen_id}",
+            sorted_fraction=frac,
+        )
+        dna_receipt = RunReceipt(
+            run_id=f"reconcile_{patient_id}_{sp.specimen_id}",
+            stage_id=f"dna_finalize_{sp.specimen_id}",
+            uri=str(pp.summary_path or pp.output_dir),
+            committed=True,
+            tool_name="magnetar_postprocess",
+        )
+        rna_receipt = RunReceipt(
+            run_id=f"reconcile_{patient_id}_{sp.specimen_id}",
+            stage_id=f"rna_finalize_{sp.specimen_id}",
+            uri=str(pp.assembled.get("rna_bam_path") or pp.output_dir),
+            committed=True,
+            tool_name="magnetar_rna",
+        )
+        sp_vars = specimen_variants[sp.specimen_id]
+        cov_map = {normalize_target_id(k)[0]: v for k, v in (sp.coverage_by_target or {}).items()}
+        rna_map = {normalize_target_id(k)[0]: v for k, v in (sp.rna_support_by_target or {}).items()}
+
+        for tid in target_union:
+            chrom, pos, ref, alt = target_coords[tid]
+            if tid in sp_vars:
+                _, _, _, _, alt_c, dp, vaf = sp_vars[tid]
+                ref_c = max(0, dp - alt_c) if (dp is not None and alt_c is not None) else None
+                items.append(
+                    LongitudinalEvidenceItem(
+                        scope=scope,
+                        target_id=tid,
+                        run_receipt=dna_receipt,
+                        assay="bulk_dna",
+                        target_resolution="allele",
+                        measurement_type="dna_ccf",
+                        contig=chrom,
+                        position=pos,
+                        ref=ref,
+                        alt=alt,
+                        ref_count=ref_c,
+                        alt_count=alt_c,
+                        depth=dp,
+                        value=vaf,
+                        vcf_only_absent=False,
+                    )
+                )
+            elif tid in cov_map:
+                alt_c, dp = cov_map[tid]
+                ref_c = max(0, dp - alt_c)
+                vaf_val = (alt_c / dp) if dp > 0 else None
+                items.append(
+                    LongitudinalEvidenceItem(
+                        scope=scope,
+                        target_id=tid,
+                        run_receipt=dna_receipt,
+                        assay="bulk_dna",
+                        target_resolution="allele",
+                        measurement_type="dna_ccf",
+                        contig=chrom,
+                        position=pos,
+                        ref=ref,
+                        alt=alt,
+                        ref_count=ref_c,
+                        alt_count=alt_c,
+                        depth=dp,
+                        value=vaf_val,
+                        vcf_only_absent=False,
+                    )
+                )
+            else:
+                items.append(
+                    LongitudinalEvidenceItem(
+                        scope=scope,
+                        target_id=tid,
+                        run_receipt=dna_receipt,
+                        assay="bulk_dna",
+                        target_resolution="allele",
+                        measurement_type="dna_ccf",
+                        contig=chrom,
+                        position=pos,
+                        ref=ref,
+                        alt=alt,
+                        vcf_only_absent=True,
+                    )
+                )
+
+            if tid in rna_map:
+                rna_alt, rna_dp = rna_map[tid]
+                rna_ref = max(0, rna_dp - rna_alt)
+                rna_val = (rna_alt / rna_dp) if rna_dp > 0 else None
+                rna_powered = rna_dp >= 10
+                items.append(
+                    LongitudinalEvidenceItem(
+                        scope=scope,
+                        target_id=tid,
+                        run_receipt=rna_receipt,
+                        assay="bulk_rna",
+                        target_resolution="allele",
+                        measurement_type="rna_alt_fraction",
+                        contig=chrom,
+                        position=pos,
+                        ref=ref,
+                        alt=alt,
+                        ref_count=rna_ref,
+                        alt_count=rna_alt,
+                        depth=rna_dp,
+                        value=rna_val,
+                        coverage_or_power=float(rna_dp),
+                        minimum_power=10.0,
+                        adequately_powered=rna_powered,
+                        vcf_only_absent=False,
+                    )
+                )
+
+    long_res = export_longitudinal_to_vaxrank(
+        items,
+        out_root / "longitudinal",
+        purity_inputs=purity_inputs or None,
+        patient_id=patient_id,
+        reference_build=norm_ref,
+        expected_visits=expected_visits,
+        min_dna_depth=min_dna_depth,
+        write_tsv=True,
+    )
+    warnings_list.extend(long_res.warnings)
+
+    eff_selected: str | None = selected_specimen_id
+    if eff_selected is not None and eff_selected not in specimen_results:
+        raise ValueError(
+            f"selected_specimen_id={eff_selected!r} not found in specimens {sorted(specimen_results)}"
+        )
+    if eff_selected is None:
+        max_tp = max(int(sp.timepoint_index) for sp in ordered_specs)
+        latest = [sp.specimen_id for sp in ordered_specs if int(sp.timepoint_index) == max_tp]
+        eff_selected = latest[0] if len(latest) == 1 else ordered_specs[-1].specimen_id
+
+    selected_cmd: tuple[str, ...] = ()
+    sel_pp = specimen_results.get(eff_selected) if eff_selected is not None else None
+    if sel_pp is not None and sel_pp.vaxrank_command:
+        cmd_list = list(sel_pp.vaxrank_command)
+        if "--longitudinal-observations" not in cmd_list:
+            cmd_list.extend(["--longitudinal-observations", long_res.longitudinal_observations_json_path])
+        existing_clon = set(cmd_list)
+        for cpath in long_res.clonality_input_paths:
+            if cpath not in existing_clon:
+                cmd_list.extend(["--clonality-input", cpath])
+        selected_cmd = tuple(cmd_list)
+
+    summary_path = out_root / f"{patient_id}.patient_reconciliation.json"
+    result = PatientReconciliationResult(
+        schema=PATIENT_RECONCILIATION_SCHEMA,
+        patient_id=patient_id,
+        reference_build=norm_ref,
+        output_dir=str(out_root),
+        specimen_results={sid: pp.to_dict() for sid, pp in specimen_results.items()},
+        target_union=target_union,
+        longitudinal_export=long_res.to_dict(),
+        longitudinal_observations_path=long_res.longitudinal_observations_json_path,
+        clonality_input_paths=long_res.clonality_input_paths,
+        purity_evidence_paths=long_res.purity_evidence_paths,
+        selected_specimen_id=eff_selected,
+        selected_vaxrank_command=selected_cmd,
+        summary_path=str(summary_path),
+        warnings=tuple(warnings_list),
+    )
+    summary_path.write_text(json.dumps(result.to_dict(), indent=2) + "\n", encoding="utf-8")
+    return result
+
+
 __all__ = [
+    "PATIENT_RECONCILIATION_SCHEMA",
     "POSTPROCESS_SUMMARY_SCHEMA",
     "GermlinePrefilterResult",
+    "PatientReconciliationResult",
     "PostprocessResult",
+    "SpecimenDirectorySpec",
     "extract_coding_exons_bed",
     "prefilter_germline_near_somatic",
     "prefilter_vcf_to_bed",
+    "reconcile_patient_specimens",
     "run_postprocess_pipeline",
     "sanitize_sv_vcf_for_varcode",
 ]

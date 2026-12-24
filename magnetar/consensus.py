@@ -233,6 +233,57 @@ def _extract_vaf_and_dp(
 
 
 @dataclass(frozen=True)
+class AssayCallsetProvenance:
+    """Structured provenance for a single VCF callset in consensus reconciliation (#229).
+
+    Parameters
+    ----------
+    assay_id : str
+        Canonical assay identifier invariant to output directory naming.
+    platform : str, default "unknown"
+        Sequencing platform (``illumina``, ``pacbio``, ``ont``, ``longread``,
+        or ``unknown``). Unrecognized tokens stay ``unknown``.
+    library_id : str, default ""
+        Physical sequencing library identifier. Multiple callers or technical
+        reruns sharing the same ``library_id`` count as one independent assay.
+    specimen_id : str, default ""
+        Specimen/biopsy identifier. Reconciling distinct non-empty specimens
+        in a single-specimen consensus call is rejected.
+    caller : str, default ""
+        Variant caller identifier (e.g. ``deepsomatic``, ``mutect2``, ``strelka2``).
+    aliquot_id : str, default ""
+        Optional aliquot identifier within ``specimen_id``.
+    """
+
+    assay_id: str
+    platform: str = "unknown"
+    library_id: str = ""
+    specimen_id: str = ""
+    caller: str = ""
+    aliquot_id: str = ""
+
+    def __post_init__(self) -> None:
+        clean_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(self.assay_id).strip())
+        if not clean_id:
+            raise ValueError("AssayCallsetProvenance.assay_id must be non-empty")
+        object.__setattr__(self, "assay_id", clean_id)
+        norm_plat = classify_assay_platform(self.platform) if str(self.platform or "").strip() else "unknown"
+        object.__setattr__(self, "platform", norm_plat)
+        object.__setattr__(self, "library_id", str(self.library_id or "").strip())
+        object.__setattr__(self, "specimen_id", str(self.specimen_id or "").strip())
+        object.__setattr__(self, "caller", re.sub(r"[^A-Za-z0-9._-]+", "_", str(self.caller or "").strip()))
+        object.__setattr__(self, "aliquot_id", str(self.aliquot_id or "").strip())
+
+    @property
+    def independent_assay_key(self) -> tuple[str, str]:
+        """Identity key distinguishing independent libraries from same-library reruns/callers."""
+        return (self.specimen_id, self.library_id or self.assay_id)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class AssayVariantCall:
     """Single-assay somatic SNV/indel observation."""
 
@@ -246,6 +297,13 @@ class AssayVariantCall:
     vaf: float | None = None
     dp: int | None = None
     qual: float | None = None
+    library_id: str = ""
+    specimen_id: str = ""
+    caller: str = ""
+
+    @property
+    def independent_assay_key(self) -> tuple[str, str]:
+        return (self.specimen_id, self.library_id or self.assay)
 
 
 @dataclass(frozen=True)
@@ -259,8 +317,10 @@ class ConsensusSomaticSummary:
     multi_assay_variants: int
     single_lr_variants: int
     single_sr_variants: int
+    unknown_platform_variants: int = 0
     per_assay_counts: dict[str, int] = field(default_factory=dict)
     tier_counts: dict[str, int] = field(default_factory=dict)
+    provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -271,15 +331,16 @@ class ConsensusSomaticSummary:
         }
 
 
-def _assign_consensus_tier(calls: list[AssayVariantCall]) -> tuple[str, int, bool, bool]:
+def _assign_consensus_tier(calls: list[AssayVariantCall]) -> tuple[str, int, int, bool, bool]:
     platforms = {c.platform for c in calls} - {"unknown"}
+    indep_assays = {c.independent_assay_key for c in calls}
     has_lr = bool(platforms & {"pacbio", "ont", "longread"})
     has_sr = "illumina" in platforms
     max_dp = max((c.dp for c in calls if c.dp is not None), default=0)
 
     if len(platforms) >= 2:
         tier = "MULTI_PLATFORM"
-    elif len(calls) >= 2:
+    elif len(indep_assays) >= 2:
         tier = "MULTI_ASSAY"
     elif has_lr:
         tier = "SINGLE_LR"
@@ -287,7 +348,7 @@ def _assign_consensus_tier(calls: list[AssayVariantCall]) -> tuple[str, int, boo
         tier = "SINGLE_SR_DEEP"
     else:
         tier = "SINGLE_ASSAY"
-    return tier, len(platforms), has_sr, has_lr
+    return tier, len(indep_assays), len(platforms), has_sr, has_lr
 
 
 def reconcile_somatic_vcfs(
@@ -300,15 +361,19 @@ def reconcile_somatic_vcfs(
     min_assays: int = 1,
     reference_contigs: Mapping[str, int] | list[str] | tuple[str, ...] | None = None,
     assay_platforms: Mapping[str, str] | None = None,
+    callset_provenance: Mapping[str, AssayCallsetProvenance] | None = None,
 ) -> ConsensusSomaticSummary:
     """Reconcile multi-modality somatic SNV/indel VCFs into one annotated consensus VCF.
 
     Variants are normalized to minimal representation with consistent chromosome
     alias reconciliation (``1`` <-> ``chr1``, ``X`` <-> ``chrX``, ``MT`` <-> ``chrM``,
     while preserving alternate contigs verbatim), matched across assays, and
-    annotated with ``ASSAY_SUPPORT``, ``N_ASSAYS``, ``N_PLATFORMS``,
-    ``SR_SUPPORTED``, ``LR_SUPPORTED``, ``CONSENSUS_TIER``, ``ASSAY_VAFS``,
-    ``ASSAY_DPS``, ``MAX_VAF``, ``MEDIAN_VAF``, and ``MAX_DP``.
+    annotated with ``ASSAY_SUPPORT``, ``N_CALLSETS``, ``N_ASSAYS``,
+    ``N_PLATFORMS``, ``PLATFORMS``, ``SR_SUPPORTED``, ``LR_SUPPORTED``,
+    ``CONSENSUS_TIER``, ``ASSAY_VAFS``, ``ASSAY_DPS``, ``MAX_VAF``,
+    ``MEDIAN_VAF``, and ``MAX_DP``. When ``callset_provenance`` is provided,
+    independent libraries, platforms, and callers are counted explicitly and
+    results are invariant to directory names and input ordering.
     """
     if not assay_vcfs:
         raise ValueError("assay_vcfs must contain at least one assay -> VCF path entry")
@@ -328,22 +393,55 @@ def reconcile_somatic_vcfs(
                 raise ValueError(f"Ambiguous reference contig alias mapping for {ck!r}: {ref_alias_map[ck]!r} vs {cname!r}")
             ref_alias_map[ck] = cname
 
+    # Resolve canonical callset identities & check single-specimen integrity up front.
+    resolved_entries: list[tuple[str, Path, AssayCallsetProvenance]] = []
+    seen_specimens: set[str] = set()
+    used_labels: dict[str, int] = {}
+    for raw_label, raw_path in assay_vcfs.items():
+        vpath = Path(raw_path).expanduser().resolve()
+        if not vpath.is_file():
+            raise FileNotFoundError(f"Somatic VCF not found for assay {raw_label!r}: {vpath}")
+        prov = None
+        if callset_provenance is not None:
+            prov = callset_provenance.get(raw_label) or callset_provenance.get(str(vpath)) or callset_provenance.get(str(raw_path))
+        if prov is None:
+            clean_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_label).strip())
+            if not clean_fallback:
+                raise ValueError(f"Invalid empty assay label for {raw_path!r}")
+            plat_str = clean_fallback if assay_platforms is None else assay_platforms.get(raw_label, "")
+            prov = AssayCallsetProvenance(assay_id=clean_fallback, platform=plat_str)
+        if prov.specimen_id:
+            seen_specimens.add(prov.specimen_id)
+        base_lbl = f"{prov.assay_id}:{prov.caller}" if (prov.caller and prov.assay_id in used_labels) else prov.assay_id
+        if base_lbl in used_labels:
+            used_labels[base_lbl] += 1
+            callset_label = f"{base_lbl}_{used_labels[base_lbl]}"
+        else:
+            used_labels[base_lbl] = 1
+            callset_label = base_lbl
+        resolved_entries.append((callset_label, vpath, prov))
+
+    if len(seen_specimens) > 1:
+        raise ValueError(
+            f"Refusing to pool somatic VCFs across distinct specimens {sorted(seen_specimens)} in one consensus VCF. "
+            "Finalize each specimen separately and use reconcile_patient_specimens()."
+        )
+
+    # Sort canonically by (callset_label, assay_id, library_id, caller) so input order has zero effect.
+    resolved_entries.sort(key=lambda item: (item[0], item[2].assay_id, item[2].library_id, item[2].caller))
+
     grouped: dict[tuple[str, int, str, str], dict[str, AssayVariantCall]] = defaultdict(dict)
     output_chrom_by_canon: dict[str, str] = {}
     contigs_seen: list[str] = []
     per_assay_counts: dict[str, int] = {}
+    provenance_map: dict[str, dict[str, Any]] = {}
     allowed_filters = ("PASS", ".") if allow_unfiltered_dot else ("PASS",)
     contig_lengths_seen: dict[str, int] = {}
 
-    for assay_label, raw_path in assay_vcfs.items():
-        clean_label = re.sub(r"[^A-Za-z0-9._-]+", "_", str(assay_label).strip())
-        if not clean_label:
-            raise ValueError(f"Invalid empty assay label for {raw_path!r}")
-        vpath = Path(raw_path).expanduser().resolve()
-        if not vpath.is_file():
-            raise FileNotFoundError(f"Somatic VCF not found for assay {clean_label!r}: {vpath}")
-        platform = classify_assay_platform(clean_label if assay_platforms is None else assay_platforms.get(assay_label, ""))
+    for clean_label, vpath, prov in resolved_entries:
+        platform = prov.platform
         per_assay_counts[clean_label] = 0
+        provenance_map[clean_label] = prov.to_dict()
         sample_names: list[str] = []
         tumor_idx: int | None = None
 
@@ -427,6 +525,9 @@ def reconcile_somatic_vcfs(
                         vaf=vaf,
                         dp=dp,
                         qual=qual,
+                        library_id=prov.library_id,
+                        specimen_id=prov.specimen_id,
+                        caller=prov.caller,
                     )
                     key = (canon_c, n_pos, n_ref, n_alt)
                     prev = grouped[key].get(clean_label)
@@ -445,8 +546,10 @@ def reconcile_somatic_vcfs(
         "##source=magnetar.consensus",
         *[f"##contig=<ID={c}>" for c in sorted(contigs_seen, key=_chrom_sort_key)],
         '##INFO=<ID=ASSAY_SUPPORT,Number=.,Type=String,Description="Sorted assay/caller labels supporting this somatic allele">',
-        '##INFO=<ID=N_ASSAYS,Number=1,Type=Integer,Description="Number of assays supporting this somatic allele">',
-        '##INFO=<ID=N_PLATFORMS,Number=1,Type=Integer,Description="Number of distinct sequencing technologies supporting this allele">',
+        '##INFO=<ID=N_CALLSETS,Number=1,Type=Integer,Description="Number of callsets supporting this somatic allele">',
+        '##INFO=<ID=N_ASSAYS,Number=1,Type=Integer,Description="Number of independent assays/libraries supporting this somatic allele">',
+        '##INFO=<ID=N_PLATFORMS,Number=1,Type=Integer,Description="Number of distinct known sequencing technologies supporting this allele">',
+        '##INFO=<ID=PLATFORMS,Number=.,Type=String,Description="Sorted known sequencing platforms supporting this allele (or unknown)">',
         '##INFO=<ID=SR_SUPPORTED,Number=0,Type=Flag,Description="Supported by at least one short-read (Illumina) assay">',
         '##INFO=<ID=LR_SUPPORTED,Number=0,Type=Flag,Description="Supported by at least one long-read (PacBio/ONT) assay">',
         '##INFO=<ID=CONSENSUS_TIER,Number=1,Type=String,Description="Confidence tier: MULTI_PLATFORM, MULTI_ASSAY, SINGLE_LR, SINGLE_SR_DEEP, or SINGLE_ASSAY">',
@@ -467,6 +570,7 @@ def reconcile_somatic_vcfs(
     multi_assay = 0
     single_lr = 0
     single_sr = 0
+    unknown_plat = 0
 
     for (canon_c, pos, ref, alt), assay_map in sorted(
         grouped.items(),
@@ -478,27 +582,33 @@ def reconcile_somatic_vcfs(
             else output_chrom_by_canon.get(canon_c, canon_c)
         )
         calls = [assay_map[k] for k in sorted(assay_map)]
-        if len(calls) < min_assays:
+        tier, n_indep_assays, n_plat, has_sr, has_lr = _assign_consensus_tier(calls)
+        if n_indep_assays < min_assays:
             continue
-        tier, n_plat, has_sr, has_lr = _assign_consensus_tier(calls)
         tier_counts[tier] += 1
         if n_plat >= 2:
             multi_plat += 1
-        if len(calls) >= 2:
+        if n_indep_assays >= 2:
             multi_assay += 1
         elif has_lr:
             single_lr += 1
-        else:
+        elif has_sr:
             single_sr += 1
+        else:
+            unknown_plat += 1
 
+        known_platforms = sorted({c.platform for c in calls} - {"unknown"})
+        plat_tag = ",".join(known_platforms) if known_platforms else "unknown"
         vafs = [c.vaf for c in calls if c.vaf is not None]
         dps = [c.dp for c in calls if c.dp is not None]
         quals = [c.qual for c in calls if c.qual is not None]
 
         info_parts = [
             f"ASSAY_SUPPORT={','.join(c.assay for c in calls)}",
-            f"N_ASSAYS={len(calls)}",
+            f"N_CALLSETS={len(calls)}",
+            f"N_ASSAYS={n_indep_assays}",
             f"N_PLATFORMS={n_plat}",
+            f"PLATFORMS={plat_tag}",
             f"CONSENSUS_TIER={tier}",
         ]
         if has_sr:
@@ -538,8 +648,10 @@ def reconcile_somatic_vcfs(
         multi_assay_variants=multi_assay,
         single_lr_variants=single_lr,
         single_sr_variants=single_sr,
+        unknown_platform_variants=unknown_plat,
         per_assay_counts=dict(per_assay_counts),
         tier_counts=dict(sorted(tier_counts.items())),
+        provenance=provenance_map,
     )
 
 
@@ -562,6 +674,13 @@ class AssaySVCall:
     mate_chrom: str | None
     mate_pos: int | None
     raw_info: dict[str, str]
+    library_id: str = ""
+    specimen_id: str = ""
+    caller: str = ""
+
+    @property
+    def independent_assay_key(self) -> tuple[str, str]:
+        return (self.specimen_id, self.library_id or self.assay)
 
 
 @dataclass(frozen=True)
@@ -574,7 +693,9 @@ class ConsensusSVSummary:
     multi_platform_events: int
     longread_anchored_events: int
     shortread_only_events: int
+    unknown_platform_events: int = 0
     per_assay_counts: dict[str, int] = field(default_factory=dict)
+    provenance: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -674,33 +795,65 @@ def reconcile_sv_vcfs(
     pass_only: bool = True,
     min_assays: int = 1,
     assay_platforms: Mapping[str, str] | None = None,
+    callset_provenance: Mapping[str, AssayCallsetProvenance] | None = None,
 ) -> ConsensusSVSummary:
     """Cluster & reconcile somatic SV VCFs across short- and long-read callers.
 
     When both long-read (Severus / minisv / PacBio / ONT) and short-read
     (Manta / DELLY) callers support the same event, emits the long-read
     breakpoint coordinates as the primary VCF record while recording full
-    orthogonal support in ``INFO/ASSAY_SUPPORT``, ``INFO/SR_SUPPORTED``,
-    ``INFO/LR_SUPPORTED``, and ``INFO/PREF_BREAKPOINT_SOURCE``.
+    orthogonal support in ``INFO/ASSAY_SUPPORT``, ``INFO/N_CALLSETS``,
+    ``INFO/N_ASSAYS``, ``INFO/N_PLATFORMS``, ``INFO/PLATFORMS``,
+    ``INFO/SR_SUPPORTED``, ``INFO/LR_SUPPORTED``, and
+    ``INFO/PREF_BREAKPOINT_SOURCE``.
     """
     if not assay_sv_vcfs:
         raise ValueError("assay_sv_vcfs must contain at least one assay -> SV VCF path entry")
     if min_assays < 1:
         raise ValueError("min_assays must be >= 1")
 
+    resolved_entries: list[tuple[str, Path, AssayCallsetProvenance]] = []
+    seen_specimens: set[str] = set()
+    used_labels: dict[str, int] = {}
+    for raw_label, raw_path in assay_sv_vcfs.items():
+        vpath = Path(raw_path).expanduser().resolve()
+        if not vpath.is_file():
+            raise FileNotFoundError(f"Somatic SV VCF not found for assay {raw_label!r}: {vpath}")
+        prov = None
+        if callset_provenance is not None:
+            prov = callset_provenance.get(raw_label) or callset_provenance.get(str(vpath)) or callset_provenance.get(str(raw_path))
+        if prov is None:
+            clean_fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_label).strip())
+            if not clean_fallback:
+                raise ValueError(f"Invalid empty SV assay label for {raw_path!r}")
+            plat_str = clean_fallback if assay_platforms is None else assay_platforms.get(raw_label, "")
+            prov = AssayCallsetProvenance(assay_id=clean_fallback, platform=plat_str)
+        if prov.specimen_id:
+            seen_specimens.add(prov.specimen_id)
+        base_lbl = f"{prov.assay_id}:{prov.caller}" if (prov.caller and prov.assay_id in used_labels) else prov.assay_id
+        if base_lbl in used_labels:
+            used_labels[base_lbl] += 1
+            callset_label = f"{base_lbl}_{used_labels[base_lbl]}"
+        else:
+            used_labels[base_lbl] = 1
+            callset_label = base_lbl
+        resolved_entries.append((callset_label, vpath, prov))
+
+    if len(seen_specimens) > 1:
+        raise ValueError(
+            f"Refusing to pool somatic SV VCFs across distinct specimens {sorted(seen_specimens)} in one consensus VCF."
+        )
+    resolved_entries.sort(key=lambda item: (item[0], item[2].assay_id, item[2].library_id, item[2].caller))
+
     all_calls: list[AssaySVCall] = []
     contigs_seen: list[str] = []
     per_assay_counts: dict[str, int] = {}
+    provenance_map: dict[str, dict[str, Any]] = {}
 
-    for assay_label, raw_path in assay_sv_vcfs.items():
-        clean_label = re.sub(r"[^A-Za-z0-9._-]+", "_", str(assay_label).strip())
-        if not clean_label:
-            raise ValueError(f"Invalid empty SV assay label for {raw_path!r}")
-        vpath = Path(raw_path).expanduser().resolve()
-        if not vpath.is_file():
-            raise FileNotFoundError(f"Somatic SV VCF not found for assay {clean_label!r}: {vpath}")
-        platform = classify_assay_platform(clean_label if assay_platforms is None else assay_platforms.get(assay_label, ""))
+    for clean_label, vpath, prov in resolved_entries:
+        platform = prov.platform
         per_assay_counts[clean_label] = 0
+        provenance_map[clean_label] = prov.to_dict()
 
         with _open_vcf_text(vpath) as fh:
             for line in fh:
@@ -744,6 +897,9 @@ def reconcile_sv_vcfs(
                         mate_chrom=mate_chrom,
                         mate_pos=mate_pos,
                         raw_info=info_map,
+                        library_id=prov.library_id,
+                        specimen_id=prov.specimen_id,
+                        caller=prov.caller,
                     )
                 )
                 per_assay_counts[clean_label] += 1
@@ -770,8 +926,10 @@ def reconcile_sv_vcfs(
         '##INFO=<ID=SVLEN,Number=1,Type=Integer,Description="Length of structural variant">',
         '##INFO=<ID=CHR2,Number=1,Type=String,Description="Mate chromosome for breakend/translocation">',
         '##INFO=<ID=ASSAY_SUPPORT,Number=.,Type=String,Description="Sorted assay/caller labels supporting this somatic SV event">',
-        '##INFO=<ID=N_ASSAYS,Number=1,Type=Integer,Description="Number of unique assays/callers supporting this somatic SV">',
-        '##INFO=<ID=N_PLATFORMS,Number=1,Type=Integer,Description="Number of distinct sequencing technologies supporting this somatic SV">',
+        '##INFO=<ID=N_CALLSETS,Number=1,Type=Integer,Description="Number of unique callsets supporting this somatic SV">',
+        '##INFO=<ID=N_ASSAYS,Number=1,Type=Integer,Description="Number of independent assays/libraries supporting this somatic SV">',
+        '##INFO=<ID=N_PLATFORMS,Number=1,Type=Integer,Description="Number of distinct known sequencing technologies supporting this somatic SV">',
+        '##INFO=<ID=PLATFORMS,Number=.,Type=String,Description="Sorted known sequencing platforms supporting this somatic SV (or unknown)">',
         '##INFO=<ID=SR_SUPPORTED,Number=0,Type=Flag,Description="Supported by at least one short-read SV caller">',
         '##INFO=<ID=LR_SUPPORTED,Number=0,Type=Flag,Description="Supported by at least one long-read SV caller">',
         '##INFO=<ID=PREF_BREAKPOINT_SOURCE,Number=1,Type=String,Description="Assay/caller providing the canonical breakpoint coordinates (long-read prioritized)">',
@@ -782,18 +940,20 @@ def reconcile_sv_vcfs(
     multi_plat = 0
     lr_anchored = 0
     sr_only = 0
+    unknown_plat = 0
 
     for idx, cluster in enumerate(clusters, start=1):
-        # Deduplicate per-assay entries within the same event
+        # Deduplicate per-callset entries within the same event
         by_assay: dict[str, AssaySVCall] = {}
         for c in cluster:
             if c.assay not in by_assay:
                 by_assay[c.assay] = c
         unique_calls = [by_assay[k] for k in sorted(by_assay)]
-        if len(unique_calls) < min_assays:
+        indep_assays = {c.independent_assay_key for c in unique_calls}
+        if len(indep_assays) < min_assays:
             continue
 
-        # Prioritize long-read breakpoint representation (PacBio > ONT > generic LR > Illumina)
+        # Prioritize long-read breakpoint representation (PacBio > ONT > generic LR > Illumina > unknown)
         plat_rank = {"pacbio": 0, "ont": 1, "longread": 2, "illumina": 3}
         rep = min(unique_calls, key=lambda c: (plat_rank.get(c.platform, 9), c.assay))
         platforms = {c.platform for c in unique_calls} - {"unknown"}
@@ -805,7 +965,10 @@ def reconcile_sv_vcfs(
             lr_anchored += 1
         elif has_sr:
             sr_only += 1
+        else:
+            unknown_plat += 1
 
+        plat_tag = ",".join(sorted(platforms)) if platforms else "unknown"
         info_parts = [f"SVTYPE={rep.svtype}"]
         if rep.end is not None and rep.svtype != "BND":
             info_parts.append(f"END={rep.end}")
@@ -816,8 +979,10 @@ def reconcile_sv_vcfs(
             info_parts.append(f"CHR2={rep.mate_chrom}")
         info_parts.extend([
             f"ASSAY_SUPPORT={','.join(c.assay for c in unique_calls)}",
-            f"N_ASSAYS={len(unique_calls)}",
+            f"N_CALLSETS={len(unique_calls)}",
+            f"N_ASSAYS={len(indep_assays)}",
             f"N_PLATFORMS={len(platforms)}",
+            f"PLATFORMS={plat_tag}",
             f"PREF_BREAKPOINT_SOURCE={rep.assay}",
         ])
         if has_sr:
@@ -838,5 +1003,7 @@ def reconcile_sv_vcfs(
         multi_platform_events=multi_plat,
         longread_anchored_events=lr_anchored,
         shortread_only_events=sr_only,
+        unknown_platform_events=unknown_plat,
         per_assay_counts=dict(per_assay_counts),
+        provenance=provenance_map,
     )
