@@ -1,7 +1,7 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.2.25",
-  "updated_date": "2026-12-23",
+  "report_version": "0.2.35",
+  "updated_date": "2026-12-24",
   "engineering_target_seconds": 3600,
   "runs": [
     {
