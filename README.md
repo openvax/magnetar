@@ -68,6 +68,13 @@ plan. Each worker checks required commands before transferring the libraries.
 The driver publishes verified results under an isolated run prefix after
 postprocessing. Read `publication_receipt.json` for the exact destination.
 
+Compiled workflows resolve object metadata during submission. In Python, call
+`bind_external_inputs(worker_workflow(spec))` before rendering a driver that
+uses external objects. Each worker stages its own files and checks their
+identities. Keep reference indexes next to the corresponding data files,
+including `.fa.fai`, `.bam.bai` and `.cram.crai`. Directory inputs such as a
+STAR genome index still need a worker-visible filesystem.
+
 ### 2. Inspect Typed Stages in Python (No Submission)
 
 ```python

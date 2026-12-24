@@ -182,6 +182,7 @@ def _probe_samtools_libdeflate(samtools_path: str) -> tuple[bool | None, str]:
             [samtools_path, "version"],
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=5,
             check=False,
         )

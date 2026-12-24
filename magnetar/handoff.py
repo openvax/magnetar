@@ -255,3 +255,67 @@ def combine_handoff_metrics(batches: dict[str, dict]) -> dict:
             int_vals = [int(v) for v in vals if v is not None]
             summary[counter] = max(int_vals) if counter == "peak_concurrency" else sum(int_vals)
     return summary
+
+
+def external_files(stage):
+    """Enumerate source files, keeping paired lanes and implicit indexes separate."""
+    lists = stage.get("file_lists", {})
+    for key, value in stage["inputs"].items():
+        paths = lists.get(key) or (value.split(",") if key in ("rna_r1", "rna_r2") else [value])
+        for uri in paths:
+            if "://" not in uri:
+                continue
+            yield uri, uri
+            if key in ("ref", "reference", "ref_fa") and uri.lower().endswith((".fa", ".fasta", ".fna")):
+                yield uri, uri + ".fai"
+            if "bam" in key and "ubam" not in key and uri.lower().endswith((".bam", ".cram")):
+                yield uri, uri + (".bai" if uri.lower().endswith(".bam") else ".crai")
+
+
+def describe_external(uri, endpoint=None):
+    """Identify a readable single file without fetching the payload on the driver."""
+    storage = import_module("runplz.storage")
+    kwargs = {"endpoint_url": endpoint} if uri.startswith(("s3://", "r2://")) and endpoint else {}
+    ref = storage.ref(uri, kind="file", **kwargs)
+    info = ref.stat()
+    if info.is_dir or not info.size or not (info.digest or info.version or info.etag):
+        raise ValueError("A worker input needs nonempty content and a digest, version or ETag")
+    return {"size": info.size, "version": info.version, "digest": info.digest, "etag": info.etag}
+
+
+def fetch_external(stage, registry, directory, workers, endpoint=None):
+    """Materialize only this worker's inputs and validate the pinned versions."""
+    from concurrent.futures import ThreadPoolExecutor
+    from urllib.parse import urlsplit
+
+    storage = import_module("runplz.storage")
+    paths = {}
+    for parent, uri in external_files(stage):
+        name = Path(urlsplit(uri).path).name
+        if not name or name in (".", ".."):
+            raise ValueError("Expected a single input object")
+        # A sibling index must share a directory with its data file. Equally
+        # named objects in different buckets must never overwrite one another.
+        path = directory / hashlib.sha256(parent.encode()).hexdigest() / name
+        paths[uri] = path
+
+    def fetch(uri):
+        identity = registry[uri]
+        options = {"endpoint_url": endpoint} if uri.startswith(("s3://", "r2://")) and endpoint else {}
+        ref = storage.ref(uri, kind="file", version=identity["version"], digest=identity["digest"], **options)
+        dest = paths[uri]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if not identity["version"] and not identity["digest"] and describe_external(uri, endpoint) != identity:
+            raise ValueError("Input changed after preflight")
+        ref.materialize(dest, verify_digest=True)
+        if dest.stat().st_size != identity["size"] or describe_external(uri, endpoint) != identity:
+            raise ValueError("Input changed during materialization")
+        return uri, str(dest)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(len(paths), workers))) as pool:
+        result = dict(pool.map(fetch, paths))
+    for key in ("rna_r1", "rna_r2"):
+        value = stage["inputs"].get(key, "")
+        if "," in value and "://" in value:
+            result[value] = ",".join(result.get(part, part) for part in value.split(","))
+    return result

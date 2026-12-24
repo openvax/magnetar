@@ -887,7 +887,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.workflow_command == "build":
             from pathlib import Path
 
-            from .submission import submit_workflow, worker_workflow
+            from .submission import bind_external_inputs, submit_workflow, worker_workflow
 
             submission = None
             try:
@@ -950,7 +950,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     wf_spec.metadata["mirror"] = rt.mirror
                 out_dir = Path(wf_spec.output_uri)
                 if args.submit:
-                    wf_spec = worker_workflow(wf_spec)
+                    wf_spec = bind_external_inputs(worker_workflow(wf_spec))
                     out_dir.mkdir(parents=True, exist_ok=False)
                 spec_path = save_workflow_spec(wf_spec, out_dir / "workflow_spec.json")
                 script_path = out_dir / f"{wf_spec.name}.py"
