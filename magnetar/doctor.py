@@ -64,7 +64,7 @@ _TOOL_BINARIES: dict[str, tuple[tuple[str, bool], ...]] = {
     "arcashla": (("git", False), ("bedtools", False), ("samtools", False)),
     "piscem": (("piscem", True), ("piscem-infer", True)),
     "simpleaf": (("simpleaf", False),),
-    "starsolo": (("STAR", True), ("samtools", False)),
+    "starsolo": (("STAR", False), ("samtools", False)),
     "cellsnp-lite": (("cellsnp-lite", False),),
     "skera": (("skera", False),),
     "isoseq": (("lima", False), ("isoseq", False), ("minimap2", True), ("samtools", False)),

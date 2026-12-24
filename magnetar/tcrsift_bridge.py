@@ -227,10 +227,67 @@ def simpleaf_expression(matrix: Path, barcodes: Path, genes: Path, output: Path)
     return output
 
 
+def starsolo(
+    work: Path, index: str, chemistry: str, cpus: str, whitelist: str, reads: Sequence[str],
+) -> tuple[Path, ...]:
+    """Align a paired 10x library, returning the indexed alignment and filtered counts."""
+    if not Path(index).is_dir() or not Path(whitelist).is_file():
+        raise ValueError("STARsolo needs a mounted genome index and a barcode whitelist")
+    if not reads or len(reads) % 2 or any("," in item for item in reads):
+        raise ValueError("STARsolo expects paired FASTQs with no commas in their paths")
+    if chemistry not in {"10xv2", "10xv3", "5prime"}:
+        raise ValueError(f"Unsupported STARsolo chemistry {chemistry!r}")
+    compressed = {path.endswith(".gz") for path in reads}
+    if len(compressed) > 1:
+        raise ValueError("STARsolo needs consistently compressed or plain FASTQs")
+    if whitelist.endswith(".gz"):
+        target = work / "barcodes.txt"
+        with gzip.open(whitelist, "rb") as src, target.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+        whitelist = str(target)
+    r1, r2 = (",".join(reads[mate::2]) for mate in range(2))
+    # The 5-prime option is for paired cDNA with R1 extending past the adapter.
+    mates = [r2, r1]
+    if chemistry == "5prime":
+        mates = [r1, r2, "--soloBarcodeMate", "1", "--clip5pNbases", "39", "0"]
+    prefix = str(work / "solo.")
+    subprocess.run([
+        "STAR", "--runThreadN", cpus, "--genomeDir", index, "--readFilesIn", *mates,
+        *(["--readFilesCommand", "gunzip", "-c"] if True in compressed else []),
+        "--soloType", "CB_UMI_Simple", "--soloCBwhitelist", whitelist,
+        "--soloUMIlen", "12" if chemistry == "10xv3" else "10",
+        "--outSAMtype", "BAM", "SortedByCoordinate", "--outSAMattributes", "NH", "HI", "nM", "AS", "CR", "UR", "CB", "UB",
+        "--outFileNamePrefix", prefix,
+    ], check=True)
+    bam = Path(prefix + "Aligned.sortedByCoord.out.bam")
+    subprocess.run(["samtools", "index", "-@", cpus, str(bam)], check=True)
+    mex = Path(prefix + "Solo.out") / "Gene" / "filtered"
+    return bam, Path(str(bam) + ".bai"), mex / "matrix.mtx", mex / "barcodes.tsv", mex / "features.tsv"
+
+
 def single_cell_worker(tool: str, work_dir: str, *args: str) -> None:
     """Bind staged, worker-local paths for V(D)J, GEX conversion and TCR prioritization."""
     work = Path(work_dir)
-    if tool == "cellranger-vdj":
+    if tool == "starsolo":
+        index, chemistry, cpus, whitelist, *reads = args[5:]
+        sources = starsolo(work, index, chemistry, cpus, whitelist, reads)
+        for src, dest in zip(sources, args[:5], strict=True):
+            if not src.is_file() or not src.stat().st_size:
+                raise ValueError(f"Missing STARsolo output {src.name}")
+            shutil.move(src, dest)
+    elif tool == "cellsnp-lite":
+        bam, barcodes, variants, cpus, dest = args
+        output = work / "cellsnp"
+        subprocess.run([
+            "cellsnp-lite", "-s", bam, "-b", barcodes, "-R", variants, "-O", str(output),
+            "-p", cpus, "--genotype", "--gzip",
+        ], check=True)
+        result = output / "cellSNP.cells.vcf.gz"
+        with gzip.open(result, "rt") as stream:
+            if not any(line.startswith("#CHROM\t") and len(line.rstrip().split("\t")) > 9 for line in stream):
+                raise ValueError("cellsnp-lite produced no per-cell genotype columns")
+        shutil.move(result, dest)
+    elif tool == "cellranger-vdj":
         ref, cpus, annotations, fasta, *reads = args
         sources = iter(map(Path, reads))
         result = cellranger_vdj(Path(ref), list(zip(sources, sources, strict=True)), work, int(cpus))

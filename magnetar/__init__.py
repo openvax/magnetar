@@ -798,6 +798,7 @@ from .tcrsift_bridge import (
     build_tcrsift_command,
     normalize_tcrsift_context,
     render_tcrsift_samples_yaml,
+    simpleaf_expression,
     write_tcrsift_sample_sheet,
 )
 from .translocation_recovery import (
@@ -864,6 +865,7 @@ from .workflow import (
     render_multicontainer_runplz_script,
     resolve_stage_acceleration_policy,
     save_workflow_spec,
+    single_cell_stages,
 )
 from .yaml_io import (
     dumps_yaml,
@@ -1597,6 +1599,8 @@ __all__ = [
     "separate_biological_samples",
     "serve_dashboard",
     "sh",
+    "simpleaf_expression",
+    "single_cell_stages",
     "sleuth_bulk_rna",
     "slice_bam_by_bai",
     "solve_nnls",

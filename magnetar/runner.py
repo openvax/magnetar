@@ -2481,43 +2481,23 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
     if "starsolo" in tools:
         blocks.append('''
     # --- Stage: STARsolo (10x scRNA spliced alignment + barcoded BAM + filtered MEX counts) ---
+    if "starsolo" in stages:
+        solo_dir = out_dir / "starsolo"
+        scrna_bam_path = solo_dir / f"{sample}.Aligned.sortedByCoord.out.bam"
+        scrna_gex_dir = solo_dir / f"{sample}.Solo.out" / "Gene" / "filtered"
     if "starsolo" in stages and not stage_already_done("starsolo"):
         st_t0 = time.time()
         try:
-            star_bin = shutil.which("STAR")
-            if star_bin is None:
-                raise RuntimeError("STAR not found on PATH; run inside ajslee/star:2.7.11b.")
             if rna_r1 is None or rna_r2 is None:
-                raise RuntimeError("starsolo requires paired 10x scRNA FASTQs (--rna-fastq-1 and --rna-fastq-2).")
-            solo_dir = out_dir / "starsolo"
-            solo_dir.mkdir(exist_ok=True)
-            idx_dir = fetch_local(inputs["star_index"], work_dir) if inputs.get("star_index") else (work_dir / "star_index")
-            idx_dir.mkdir(parents=True, exist_ok=True)
-            wl_raw = inputs.get("barcode_whitelist")
-            wl_arg = str(fetch_local(wl_raw, work_dir)) if wl_raw else "None"
-            read_cmd = ["--readFilesCommand", "zcat"] if str(rna_r1).endswith(".gz") else []
-            run_cmd([
-                star_bin,
-                "--runThreadN", str(ncpu),
-                "--genomeDir", str(idx_dir),
-                "--readFilesIn", str(rna_r2), str(rna_r1),
-                *read_cmd,
-                "--soloType", "CB_UMI_Simple",
-                "--soloCBwhitelist", wl_arg,
-                "--outSAMtype", "BAM", "SortedByCoordinate",
-                "--outSAMattributes", "NH", "HI", "nM", "AS", "CR", "UR", "CB", "UB",
-                "--outFileNamePrefix", str(solo_dir / f"{sample}."),
-            ])
-            cand_bam = solo_dir / f"{sample}.Aligned.sortedByCoord.out.bam"
-            if cand_bam.is_file():
-                if not Path(str(cand_bam) + ".bai").is_file():
-                    run_cmd(["samtools", "index", "-@", str(ncpu), str(cand_bam)])
-                scrna_bam_path = cand_bam
-                rna_bam_path = cand_bam
-            filt_mex = solo_dir / f"{sample}.Solo.out" / "Gene" / "filtered"
-            scrna_gex_dir = filt_mex if filt_mex.is_dir() else solo_dir
-            produced = [str(p.relative_to(out_dir)) for p in sorted(solo_dir.rglob("*")) if p.is_file()]
-            manifest["stages"]["starsolo"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+                raise RuntimeError("starsolo requires paired 10x scRNA FASTQs")
+            scrna_gex_dir.mkdir(exist_ok=True, parents=True)
+            outputs = [scrna_bam_path, Path(str(scrna_bam_path) + ".bai")]
+            outputs.extend(scrna_gex_dir / name for name in ("matrix.mtx", "barcodes.tsv", "features.tsv"))
+            single_cell_worker("starsolo", str(work_dir), *map(str, outputs), inputs["star_index"],
+                               inputs.get("scrna_chemistry") or "10xv3", str(ncpu),
+                               str(fetch_local(inputs["barcode_whitelist"], work_dir)), str(rna_r1), str(rna_r2))
+            manifest["stages"]["starsolo"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1),
+                                               "outputs": [str(p.relative_to(out_dir)) for p in outputs]}
         except Exception as exc:
             record_stage_error("starsolo", exc)
 ''')
@@ -2528,29 +2508,19 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
     if "cellsnp-lite" in stages and not stage_already_done("cellsnp-lite"):
         st_t0 = time.time()
         try:
-            csnp_bin = shutil.which("cellsnp-lite")
-            if csnp_bin is None:
-                raise RuntimeError("cellsnp-lite not found on PATH; run inside quay.io/biocontainers/cellsnp-lite:1.2.3--h919a2d8_2.")
             bam_in = scrna_bam_path or rna_bam_path
-            if bam_in is None or somatic_vcf_path is None:
-                raise RuntimeError("cellsnp-lite requires a barcoded scRNA BAM (from starsolo or --rna-bam) and a somatic VCF.")
-            csnp_dir = out_dir / "cellsnp_lite"
-            csnp_dir.mkdir(exist_ok=True)
-            bc_file: Path | None = None
-            if scrna_gex_dir is not None:
-                for cand_name in ("barcodes.tsv", "barcodes.tsv.gz"):
-                    c_p = scrna_gex_dir / cand_name
-                    if c_p.is_file():
-                        bc_file = c_p
-                        break
-            if bc_file is None and inputs.get("barcode_whitelist"):
-                bc_file = fetch_local(inputs["barcode_whitelist"], work_dir)
-            cmd = [csnp_bin, "-s", str(bam_in), "-R", str(somatic_vcf_path), "-O", str(csnp_dir), "-p", str(ncpu), "--gzip"]
-            if bc_file is not None:
-                cmd.extend(["-b", str(bc_file)])
-            run_cmd(cmd)
-            produced = [str(p.relative_to(out_dir)) for p in sorted(csnp_dir.glob("*")) if p.is_file()]
-            manifest["stages"]["cellsnp-lite"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            if bam_in is None or somatic_vcf_path is None or scrna_gex_dir is None:
+                raise RuntimeError("cellsnp-lite needs a barcoded scRNA BAM, filtered barcodes and a somatic VCF")
+            barcodes = next((scrna_gex_dir / name for name in ("barcodes.tsv", "barcodes.tsv.gz")
+                             if (scrna_gex_dir / name).is_file()), None)
+            if not barcodes:
+                raise ValueError("Missing filtered cell barcodes")
+            dest = out_dir / "cellsnp_lite" / "cellSNP.cells.vcf.gz"
+            dest.parent.mkdir(exist_ok=True)
+            single_cell_worker("cellsnp-lite", str(work_dir), str(bam_in), str(barcodes), str(somatic_vcf_path),
+                               str(ncpu), str(dest))
+            manifest["stages"]["cellsnp-lite"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1),
+                                                   "outputs": [str(dest.relative_to(out_dir))]}
         except Exception as exc:
             record_stage_error("cellsnp-lite", exc)
 ''')
@@ -3447,7 +3417,7 @@ def parse_lilac_alleles(lilac_tsv: Path) -> list[str]:
     return alleles
 
 
-{inspect.getsource(tcrsift_bridge).replace("from __future__ import annotations", "") if tools & {"simpleaf", "cellranger-vdj", "tcrsift"} else ""}
+{inspect.getsource(tcrsift_bridge).replace("from __future__ import annotations", "") if tools & {"simpleaf", "starsolo", "cellsnp-lite", "cellranger-vdj", "tcrsift"} else ""}
 {inspect.getsource(hla)}
 {inspect.getsource(read_inputs)}
 
