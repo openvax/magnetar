@@ -24,5 +24,5 @@ jobs:
       - run: ruff check magnetar tests examples/colo829
       - run: ty check --error-on-warning magnetar
       - name: Install alignment tools for worker integration tests
-        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends minimap2 samtools
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends minimap2 samtools libhts-dev bcftools
       - run: pytest -v tests/
