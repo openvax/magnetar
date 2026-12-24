@@ -951,7 +951,7 @@ class RemoteControllerSpec:
     gcs_input_files: Mapping[str, str] = field(default_factory=dict)
     repo_url: str = "https://github.com/openvax/magnetar.git"
     repo_ref: str = "main"
-    install_runplz_spec: str = "runplz==5.24.3"
+    install_runplz_spec: str = "runplz==5.25.10"
     extra_pip_packages: tuple[str, ...] = ("google-crc32c==1.9.1",)
     service_account: str | None = None
     scopes: str = "cloud-platform"
