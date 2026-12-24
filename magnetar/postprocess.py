@@ -40,7 +40,7 @@ import shutil
 import subprocess
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -926,6 +926,8 @@ def run_postprocess_pipeline(
     elif manifest is not None:
         pm = load_patient_manifest(manifest)
 
+    if pm is not None:
+        pm = pm.select_specimen()
     eff_sample = sample or (pm.patient_id if pm is not None else "patient")
     eff_cancer = cancer_type or (pm.cancer_type if pm is not None else None)
     eff_specimen = specimen_type or (pm.specimen_type if pm is not None else None)
@@ -941,33 +943,9 @@ def run_postprocess_pipeline(
         if tumor_purity is None:
             eff_purity = base_inputs.tumor_purity
         eff_cancer = cancer_type or base_inputs.cancer_type
-        existing = PipelineInputs(
-            sample=eff_sample,
-            species=base_inputs.species,
-            genome_build=base_inputs.genome_build,
-            cancer_type=eff_cancer,
-            tumor_purity=eff_purity,
-            purity_aliquot_id=base_inputs.purity_aliquot_id,
-            suspected_purity=base_inputs.suspected_purity,
-            suspected_cancer_type=base_inputs.suspected_cancer_type,
-            allow_rna_purity_proxy=base_inputs.allow_rna_purity_proxy,
-            reference_fasta=base_inputs.reference_fasta,
-            annotation_gtf=base_inputs.annotation_gtf,
-            rna_bam=base_inputs.rna_bam,
-            existing_vcf=base_inputs.existing_vcf,
-            existing_sv_vcf=base_inputs.existing_sv_vcf,
-            existing_germline_vcf=base_inputs.existing_germline_vcf,
-            existing_rna_bam=base_inputs.existing_rna_bam,
-            existing_fusions=base_inputs.existing_fusions,
-            existing_mhc_alleles=eff_alleles,
-            existing_mhc_status=base_inputs.existing_mhc_status,
-            existing_gene_expression=base_inputs.existing_gene_expression,
-            existing_clonality_input=base_inputs.existing_clonality_input,
-            existing_cn_segments=base_inputs.existing_cn_segments,
-            existing_purity_evidence=base_inputs.existing_purity_evidence,
-            specimen_id=base_inputs.specimen_id,
-            site=base_inputs.site,
-            timepoint=base_inputs.timepoint,
+        existing = replace(
+            base_inputs, sample=eff_sample, cancer_type=eff_cancer,
+            tumor_purity=eff_purity, existing_mhc_alleles=eff_alleles,
         )
     else:
         existing = PipelineInputs(
@@ -985,6 +963,7 @@ def run_postprocess_pipeline(
         tumor_purity=eff_purity,
         cancer_type=eff_cancer,
         reconcile_multi_assay=reconcile_vcfs,
+        assay_platforms={a.assay_id: a.platform for a in pm.assays if a.is_dna and a.role == "tumor"} if pm else None,
     )
     warnings_list.extend(assembled.warnings)
 

@@ -13,6 +13,7 @@ import math
 import shutil
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 
 
@@ -85,8 +86,9 @@ def typing_reads(bam: Path, prefix: Path, threads: int) -> tuple[list[str], int]
     return ["-u", str(singles)], n
 
 
-def run_starphase(bam: Path, reference: Path, output: Path, work: Path, download) -> None:
+def run_starphase(bam: Path, reference: Path, output: Path, work: Path, download) -> float:
     """Run a pinned pb-StarPhase on indexed HiFi normal DNA independently of T1K."""
+    started = time.monotonic()
     base = "https://github.com/PacificBiosciences/pb-StarPhase"
     archive = "pbstarphase-v2.3.0-x86_64-unknown-linux-gnu.tar.gz"
     database = "pbstarphase_20261030.json.gz"
@@ -135,6 +137,7 @@ def run_starphase(bam: Path, reference: Path, output: Path, work: Path, download
         ],
         check=True,
     )
+    return time.monotonic() - started
 
 
 def reconcile_hla(normal: Path, independent: Path) -> dict[str, dict]:
