@@ -88,6 +88,28 @@ def test_vdj_cannot_borrow_other_cells_or_pick_an_ambiguous_library(tmp_path):
         replace(pt, assays=(vdj, matched, replace(matched, assay_id="g2", gex_dir="/data/gex2"))).til_vdj_gex_pairs()
 
 
+def test_cell_genotypes_follow_matching_visit_and_real_caller_path():
+    normal = AssayInput(assay_id="n", platform="illumina", assay_type="wgs", role="normal", bam="/n.bam")
+    primary = replace(normal, assay_id="p", role="tumor", bam="/p.bam", timepoint="baseline")
+    met = replace(primary, assay_id="m", bam="/m.bam", timepoint="progression")
+    gex = AssayInput(assay_id="g", role="tumor", platform="illumina", assay_type="scrna",
+                     timepoint="progression", fastq_1="/g_R1.fq", fastq_2="/g_R2.fq", barcode_whitelist="/wl")
+    pt = PatientManifest(patient_id="P", assays=(normal, primary, met, gex), star_index="/idx")
+    for ordered in (pt.assays, pt.assays[::-1]):
+        wf = compile_manifest_to_workflow(replace(pt, assays=ordered), scrna_quantifier="starsolo")
+        stages = wf.stage_map()
+        geno = stages["cellsnp_lite_g"]
+        assert set(geno.depends_on) == {"starsolo_g", "snv_illumina_wgs_m"}
+        assert geno.inputs["somatic_vcf"] == stages["snv_illumina_wgs_m"].outputs["somatic_vcf"]
+        assert geno.inputs["bai"] == stages["starsolo_g"].outputs["bai"]
+    ambiguous = replace(pt, assays=(normal, primary, met, replace(gex, timepoint=None)))
+    with pytest.raises(ValueError, match="Ambiguous DNA support"):
+        compile_manifest_to_workflow(ambiguous, scrna_quantifier="starsolo")
+    unmatched = replace(pt, assays=(normal, primary, gex))
+    with pytest.raises(ValueError, match="matched somatic VCF"):
+        compile_manifest_to_workflow(unmatched, scrna_quantifier="starsolo", include_cellsnp_lite=True)
+
+
 def test_all_10x_lanes_are_individually_staged():
     gex = AssayInput(assay_id="g", role="tumor", platform="illumina", assay_type="scrna",
                      fastq_1="gs://b/g_L001_R1.fq.gz", fastq_2="gs://b/g_L001_R2.fq.gz", additional_fastq_1=("gs://b/g_L002_R1.fq.gz",),
@@ -314,6 +336,8 @@ bam.parent.mkdir(parents=True, exist_ok=True)
 bam.write_bytes(b"BARCODED_BAM")
 filt = pathlib.Path(pref + "Solo.out/Gene/filtered")
 filt.mkdir(parents=True, exist_ok=True)
+(filt / "features.tsv").write_text("CD3D\\tCD3D\\tGene Expression\\n")
+assert args[args.index("--soloUMIlen") + 1] == "12"
 (filt / "barcodes.tsv").write_text("AAACCCAAGAAACACT-1\\n")
 (filt / "matrix.mtx").write_text("%%MatrixMarket matrix coordinate integer general\\n1 1 1\\n1 1 5\\n")
 """,
@@ -326,7 +350,10 @@ import pathlib, sys
 args = sys.argv[1:]
 out_d = pathlib.Path(args[args.index("-O") + 1])
 out_d.mkdir(parents=True, exist_ok=True)
-(out_d / "cellSNP.cells.vcf.gz").write_bytes(b"VCF_GZ")
+import gzip
+assert "--genotype" in args and "-b" in args
+with gzip.open(out_d / "cellSNP.cells.vcf.gz", "wt") as f:
+    f.write("#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO\\tFORMAT\\tAAACCCAAGAAACACT-1\\n")
 """,
     )
     _make_shim(
@@ -371,10 +398,14 @@ out_d = pathlib.Path(args[args.index("-o") + 1])
         f.write_text("@r1\nACGTACGT\n+\nIIIIIIII\n", encoding="utf-8")
     som_vcf.write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n", encoding="utf-8")
 
+    whitelist = tmp_path / "wl.txt"
+    whitelist.write_text("AAACCCAAGAAACACT\n")
     out_dir = tmp_path / "til_run_out"
     plan = build_plan(
         PipelineInputs(
             sample="PT_TIL",
+            star_index=str(tmp_path),
+            barcode_whitelist=str(whitelist),
             rna_fastq_1=str(r1),
             rna_fastq_2=str(r2),
             vdj_fastq_1=str(v1),

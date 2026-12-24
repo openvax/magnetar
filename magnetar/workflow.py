@@ -1571,6 +1571,129 @@ def normal_typing_stage(
     )
 
 
+def single_cell_stages(
+    manifest: PatientManifest,
+    rna: AssayInput,
+    sc_quant: str,
+    callers: Sequence[StageSpec],
+    *,
+    require_cell_genotypes: bool,
+) -> tuple[StageSpec, ...]:
+    """Plan one Illumina GEX library with only its compatible DNA callers.
+
+    Parameters
+    ----------
+    manifest, rna
+        Reference resources and one paired 10x expression library.
+    sc_quant
+        Either simpleaf or starsolo.
+    callers
+        Somatic SNV stages from this specimen only.
+    require_cell_genotypes
+        Reject missing genotyping inputs when per-cell calls were requested.
+
+    Returns
+    -------
+    tuple of StageSpec
+        Expression stage followed by optional cellsnp-lite genotyping.
+    """
+    if sc_quant not in ("simpleaf", "starsolo"):
+        raise ValueError(f"Unknown GEX quantifier {sc_quant!r}")
+    if require_cell_genotypes and sc_quant != "starsolo":
+        raise ValueError("Per-cell genotyping requires STARsolo alignment")
+    stages: list[StageSpec] = []
+    mod_slug = _slug_id(rna.assay_id)
+    pairs = zip(rna.all_fastq_1, rna.all_fastq_2, strict=True)
+    reads = {f"lane_{idx}_r{n}": mate for idx, pair in enumerate(pairs, 1)
+             for n, mate in enumerate(pair, 1)}
+    if not reads:
+        raise ValueError(f"Missing paired GEX reads for {rna.assay_id}")
+    sc_id = f"{sc_quant}_{mod_slug}"
+    if sc_quant == "starsolo":
+        solo_bam = f"{mod_slug}/Aligned.sortedByCoord.out.bam"
+        solo_mex = f"{mod_slug}/Solo.out/Gene/filtered"
+        stages.append(
+            StageSpec(
+                stage_id=sc_id, tool="starsolo", modality=rna.modality_key,
+                container_image=_container_for("starsolo"),
+                resources=ResourceProfile(min_cpu=16, min_memory_gb=36, local_nvme_gb=250, timeout_seconds=10800),
+                inputs={**reads, "index": manifest.star_index or "", "whitelist": rna.barcode_whitelist or ""},
+                params={"chemistry": rna.chemistry or "10xv3"},
+                outputs={
+                    "scrna_bam": solo_bam, "bai": solo_bam + ".bai", "matrix": f"{solo_mex}/matrix.mtx",
+                    "barcodes": f"{solo_mex}/barcodes.tsv", "genes": f"{solo_mex}/features.tsv",
+                },
+                shell=(
+                    'python3 "$MAGNETAR_SCRATCH_DIR/single_cell.py" starsolo "$MAGNETAR_SCRATCH_DIR" '
+                    '{scrna_bam} {bai} {matrix} {barcodes} {genes} {index} {chemistry} {cpus} {whitelist} '
+                    + " ".join("{" + key + "}" for key in reads)
+                ),
+                notes="Generate a barcoded alignment and filtered 10x count matrix.",
+            )
+        )
+        vcf_in = manifest.existing_vcf
+        deps = [sc_id]
+        if vcf_in and len(manifest.specimens()) > 1:
+            raise ValueError("A patient-wide VCF cannot label cells across multiple specimens")
+        if not vcf_in and callers:
+            if len(callers) != 1:
+                raise ValueError(f"Ambiguous DNA support for {rna.assay_id}. Select one matched VCF.")
+            caller = callers[0]
+            if caller.is_scattered:
+                raise ValueError("Gather the matched somatic VCF before running cellsnp-lite")
+            vcf_in = caller.outputs["somatic_vcf"]
+            deps.append(caller.stage_id)
+        if require_cell_genotypes and not vcf_in:
+            raise ValueError(f"cellsnp-lite requires a matched somatic VCF for {rna.assay_id}")
+        if vcf_in:
+            csnp_id = f"cellsnp_lite_{mod_slug}"
+            stages.append(
+                StageSpec(
+                    stage_id=csnp_id, tool="cellsnp-lite", modality=rna.modality_key,
+                    container_image=_container_for("cellsnp-lite"),
+                    resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=7200),
+                    depends_on=tuple(deps),
+                    inputs={"scrna_bam": solo_bam, "bai": solo_bam + ".bai",
+                            "barcodes": f"{solo_mex}/barcodes.tsv", "somatic_vcf": vcf_in},
+                    outputs={"cell_vcf": f"{mod_slug}/cellsnp_lite/cellSNP.cells.vcf.gz"},
+                    shell=(
+                        'python3 "$MAGNETAR_SCRATCH_DIR/single_cell.py" cellsnp-lite "$MAGNETAR_SCRATCH_DIR" '
+                        '{scrna_bam} {barcodes} {somatic_vcf} {cpus} {cell_vcf}'
+                    ),
+                    notes="Genotype filtered cells at loci from the same specimen.",
+                )
+            )
+        return tuple(stages)
+    sc_out_dir = f"{mod_slug}/simpleaf_quant"
+    stages.append(
+        StageSpec(
+            stage_id=sc_id,
+            tool="simpleaf",
+            modality=rna.modality_key,
+            container_image=_container_for("simpleaf"),
+            resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=3600),
+            inputs={
+                **reads, "index": manifest.simpleaf_index or "",
+                **({"whitelist": rna.barcode_whitelist} if rna.barcode_whitelist else {}),
+            },
+            outputs={
+                "matrix": f"{sc_out_dir}/matrix.mtx.gz", "genes": f"{sc_out_dir}/features.tsv.gz",
+                "barcodes": f"{sc_out_dir}/barcodes.tsv.gz",
+            },
+            params={"chemistry": rna.chemistry or "10xv3"},
+            shell=(
+                'python3 "$MAGNETAR_SCRATCH_DIR/single_cell.py" simpleaf "$MAGNETAR_SCRATCH_DIR" '
+                '{matrix} {barcodes} {genes} {index} {chemistry} {cpus} '
+                + ("{whitelist} " if rna.barcode_whitelist else "'' ")
+                + " ".join("{" + key + "}" for key in reads)
+            ),
+            notes="Rust piscem + alevin-fry 10x scRNA quantification (~4-8 GB RAM).",
+        )
+    )
+
+    return tuple(stages)
+
+
 def compile_manifest_to_workflow(
     manifest: PatientManifest | str | Path,
     *,
@@ -1660,8 +1783,7 @@ def compile_manifest_to_workflow(
 
     stages: list[StageSpec] = []
     leaf_stage_ids: list[str] = []
-    snv_stage_ids: list[str] = []
-    sv_stage_ids: list[str] = []
+    snv_sources: dict[str, AssayInput] = {}
     sv_sources: dict[str, AssayInput] = {}
     gex_stage_by_assay_id: dict[str, tuple[str | None, str]] = {}
     chroms = tuple(str(c) for c in scatter_chromosomes if str(c).strip())
@@ -1905,7 +2027,7 @@ def compile_manifest_to_workflow(
                         inputs={"tumor_bam": tum_bam_ref, **({"normal_bam": norm_bam_ref} if norm else {}), "ref": ref_fa},
                     )
                 )
-            snv_stage_ids.append(snv_id)
+            snv_sources[snv_id] = tum
             leaf_stage_ids.append(snv_id)
 
             # Somatic SVs (Manta)
@@ -1933,7 +2055,6 @@ def compile_manifest_to_workflow(
                     notes="Short-read Manta somatic SV calling (feeds Arriba -d and cross-modality SV merge).",
                 )
             )
-            sv_stage_ids.append(sv_id)
             sv_sources[sv_id] = tum
             leaf_stage_ids.append(sv_id)
 
@@ -2144,7 +2265,7 @@ def compile_manifest_to_workflow(
                                       "--reads_tumor={tumor_bam}", "--output_vcf={somatic_vcf}", "--num_shards={cpus}"),
                     notes="Tumor-only SNV/indel inference. Somatic Severus requires a matched normal.",
                 ))
-                snv_stage_ids.append(snv_id)
+                snv_sources[snv_id] = tum
                 leaf_stage_ids.append(snv_id)
                 continue
             if tum.platform == "ont":
@@ -2262,7 +2383,7 @@ def compile_manifest_to_workflow(
                         outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
                     )
                 )
-            snv_stage_ids.append(snv_id)
+            snv_sources[snv_id] = tum
             leaf_stage_ids.append(snv_id)
 
             # Long-read somatic SVs: Severus (~20-36 min, ~23 GB RAM on COLO829)
@@ -2288,7 +2409,6 @@ def compile_manifest_to_workflow(
                     notes="Severus breakpoint-graph long-read somatic SV calling (ONT & PacBio production standard).",
                 )
             )
-            sv_stage_ids.append(sv_id)
             sv_sources[sv_id] = tum
             leaf_stage_ids.append(sv_id)
 
@@ -2364,7 +2484,6 @@ def compile_manifest_to_workflow(
                         notes="Heng Li lh3/minisv multi-reference + personal normal somatic SV filter.",
                     )
                 )
-                sv_stage_ids.append(msv_id)
                 sv_sources[msv_id] = tum
                 leaf_stage_ids.append(msv_id)
 
@@ -2606,98 +2725,14 @@ def compile_manifest_to_workflow(
             # Illumina 10x scRNA: lightweight Rust simpleaf (~8 GB) or STARsolo + cellsnp-lite
             if rna.gex_dir and not rna.fastq_1:
                 gex_stage_by_assay_id[rna.assay_id] = (None, rna.gex_dir)
-            elif sc_quant == "starsolo":
-                solo_id = f"starsolo_{mod_slug}"
-                solo_bam = f"{mod_slug}/Aligned.sortedByCoord.out.bam"
-                solo_mex = f"{mod_slug}/Solo.out/Gene/filtered"
-                stages.append(
-                    StageSpec(
-                        stage_id=solo_id,
-                        tool="starsolo",
-                        modality=rna.modality_key,
-                        container_image=_container_for("starsolo"),
-                        resources=ResourceProfile(min_cpu=16, min_memory_gb=36, local_nvme_gb=250, timeout_seconds=10800),
-                        inputs={
-                            "rna_r1": rna.fastq_1 or "",
-                            "rna_r2": rna.fastq_2 or "",
-                            "whitelist": rna.barcode_whitelist or "whitelist.txt",
-                        },
-                        outputs={"scrna_bam": solo_bam, "counts_dir": solo_mex},
-                        command_template=(
-                            "STAR", "--runThreadN", "{cpus}", "--soloType", "CB_UMI_Simple",
-                            "--soloCBwhitelist", "{whitelist}",
-                            "--readFilesIn", "{rna_r2}", "{rna_r1}",
-                            "--outSAMtype", "BAM", "SortedByCoordinate",
-                        ),
-                        notes="10x scRNA STARsolo alignment producing barcoded BAM + filtered MEX counts.",
-                    )
-                )
-                gex_stage_by_assay_id[rna.assay_id] = (solo_id, solo_mex)
-                leaf_stage_ids.append(solo_id)
-
-                preferred_snv = snv_stage_ids[0] if snv_stage_ids else None
-                if preferred_snv or manifest.existing_vcf or include_cellsnp_lite:
-                    csnp_id = f"cellsnp_lite_{mod_slug}"
-                    csnp_deps = tuple(d for d in (solo_id, preferred_snv) if d)
-                    vcf_in = manifest.existing_vcf or (f"{preferred_snv}/somatic.vcf.gz" if preferred_snv else "")
-                    stages.append(
-                        StageSpec(
-                            stage_id=csnp_id,
-                            tool="cellsnp-lite",
-                            modality=rna.modality_key,
-                            container_image=_container_for("cellsnp-lite"),
-                            resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=7200),
-                            depends_on=csnp_deps,
-                            inputs={
-                                "scrna_bam": solo_bam,
-                                "barcodes": f"{solo_mex}/barcodes.tsv",
-                                "somatic_vcf": vcf_in,
-                            },
-                            outputs={"cell_vcf": f"{mod_slug}/cellsnp_lite/cellSNP.cells.vcf.gz"},
-                            command_template=(
-                                "cellsnp-lite", "-s", "{scrna_bam}", "-b", "{barcodes}",
-                                "-R", "{somatic_vcf}", "-p", "{cpus}", "--gzip",
-                            ),
-                            notes="Per-cell somatic mutant allele genotyping on STARsolo barcoded BAM.",
-                        )
-                    )
-                    leaf_stage_ids.append(csnp_id)
             else:
-                sc_id = f"simpleaf_{mod_slug}"
-                sc_out_dir = f"{mod_slug}/simpleaf_quant"
-                pairs = zip(rna.all_fastq_1, rna.all_fastq_2, strict=True)
-                reads = {f"lane_{idx}_r{n}": mate for idx, pair in enumerate(pairs, 1)
-                         for n, mate in enumerate(pair, 1)}
-                if not reads:
-                    raise ValueError(f"Missing paired GEX reads for {rna.assay_id}")
-
-                stages.append(
-                    StageSpec(
-                        stage_id=sc_id,
-                        tool="simpleaf",
-                        modality=rna.modality_key,
-                        container_image=_container_for("simpleaf"),
-                        resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=3600),
-                        inputs={
-                            **reads, "index": manifest.simpleaf_index or "",
-                            **({"whitelist": rna.barcode_whitelist} if rna.barcode_whitelist else {}),
-                        },
-                        outputs={
-                            "matrix": f"{sc_out_dir}/matrix.mtx.gz", "genes": f"{sc_out_dir}/features.tsv.gz",
-                            "barcodes": f"{sc_out_dir}/barcodes.tsv.gz",
-                        },
-                        params={"chemistry": rna.chemistry or "10xv3"},
-                        shell=(
-                            'python3 "$MAGNETAR_SCRATCH_DIR/single_cell.py" simpleaf "$MAGNETAR_SCRATCH_DIR" '
-                            '{matrix} {barcodes} {genes} {index} {chemistry} {cpus} '
-                            + ("{whitelist} " if rna.barcode_whitelist else "'' ")
-                            + " ".join("{" + key + "}" for key in reads)
-                        ),
-                        notes="Rust piscem + alevin-fry 10x scRNA quantification (~4-8 GB RAM).",
-                    )
+                calls = [s for s in stages if s.stage_id in snv_sources and snv_sources[s.stage_id].compatible_with(rna)]
+                library = single_cell_stages(
+                    manifest, rna, sc_quant, calls, require_cell_genotypes=include_cellsnp_lite,
                 )
-                gex_stage_by_assay_id[rna.assay_id] = (sc_id, sc_out_dir)
-                leaf_stage_ids.append(sc_id)
+                stages.extend(library)
+                leaf_stage_ids.extend(stage.stage_id for stage in library)
+                gex_stage_by_assay_id[rna.assay_id] = (library[0].stage_id, str(Path(library[0].outputs["matrix"]).parent))
 
         else:
             # Long-read RNA (PacBio Kinnex scRNA or ONT/PacBio bulk RNA)
@@ -2967,10 +3002,10 @@ def compile_manifest_to_workflow(
                     gex_stage_id, gex_out_dir = gex_stage_by_assay_id[matched_gex.assay_id]
                     if gex_stage_id:
                         tcrsift_deps.append(gex_stage_id)
-                    if gex_stage_id and sc_quant != "starsolo":
-                        tcrsift_inputs[f"gex_dir_{idx}"] = f"{gex_out_dir}/matrix.mtx.gz"
-                        tcrsift_inputs[f"gex_genes_{idx}"] = f"{gex_out_dir}/features.tsv.gz"
-                        tcrsift_inputs[f"gex_barcodes_{idx}"] = f"{gex_out_dir}/barcodes.tsv.gz"
+                        counts = next(s.outputs for s in stages if s.stage_id == gex_stage_id)
+                        tcrsift_inputs[f"gex_dir_{idx}"] = counts["matrix"]
+                        tcrsift_inputs[f"gex_genes_{idx}"] = counts["genes"]
+                        tcrsift_inputs[f"gex_barcodes_{idx}"] = counts["barcodes"]
                     else:
                         tcrsift_inputs[f"gex_dir_{idx}"] = gex_out_dir
                 elif matched_gex.gex_dir:
@@ -3565,7 +3600,7 @@ def execute_stage_command(
                 "MAGNETAR_OUT_DIR": str(out_dir),
                 "TMPDIR": str(stage_scratch),
             }}
-            if meta["tool"] in ("simpleaf", "cellranger-vdj", "tcrsift"):
+            if meta["tool"] in ("simpleaf", "starsolo", "cellsnp-lite", "cellranger-vdj", "tcrsift"):
                 (stage_scratch / "single_cell.py").write_text(SINGLE_CELL_SOURCE)
             if meta["tool"] == "t1k-dna":
                 (stage_scratch / "hla.py").write_text(HLA_SOURCE)

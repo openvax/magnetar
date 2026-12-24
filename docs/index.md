@@ -20,7 +20,7 @@ magnetar preflight  (expand patterns, R1<->R2 lockstep, BGZF EOF, BAM/CRAM heade
 WorkflowSpec DAG    (@task / @workflow DSL or compile_manifest_to_workflow + RuntimeProfile YAML)
    │
    ▼
-runplz >= 5.21.0    (per-stage containers, bounded .spawn() calls, Retries, local_nvme_gb/$RUNPLZ_SCRATCH, R2/GCS outputs)
+runplz >= 5.25.10    (per-stage containers, bounded .spawn() calls, Retries, local_nvme_gb/$RUNPLZ_SCRATCH, R2/GCS outputs)
    ├─ Short-read DNA (ILMN WES / WGS)  ─▶ align -> DeepSomatic / Mutect2 + Manta/DELLY + PURPLE + LILAC
    ├─ Long-read DNA (ONT / PacBio)     ─▶ align (uBAM MM/ML preserved) -> ClairS/DeepSomatic + Severus + hifiasm/minisv + modkit
    ├─ Bulk RNA (ILMN)                  ─▶ STAR (Pass-1 streaming) -> Arriba (-d SVs) + piscem -> Trufflepig + T1K
@@ -40,7 +40,7 @@ magnetar assemble   (canonical vaxrank_inputs.json -> openvax / vaxrank)
 ## Ecosystem Split
 
 - **[`openvax/openvax`](https://github.com/openvax/openvax)**: Lightweight, zero-dependency CLI front door. Routes directly to `vaxrank` when VCFs + RNA BAM + HLA alleles already exist, and delegates heavy NGS work to `magnetar` when starting from FASTQs, BAM/CRAM/uBAMs, vendor PDFs, or multi-modality manifests.
-- **[`openvax/magnetar`](https://github.com/openvax/magnetar)** (this repo): Heavyweight NGS orchestration, multi-modality consensus, holistic QC sleuthing, and `runplz >= 5.21.0` code generation. Core stays pure Python stdlib (zero mandatory third-party deps).
+- **[`openvax/magnetar`](https://github.com/openvax/magnetar)** (this repo): Heavyweight NGS orchestration, multi-modality consensus, holistic QC sleuthing, and `runplz >= 5.25.10` code generation. Core stays pure Python stdlib (zero mandatory third-party deps).
 - **[`pirl-unc/runplz`](https://github.com/pirl-unc/runplz)**: Single execution backend across [Slurm HPC](https://slurm.schedmd.com/) ([Apptainer](https://apptainer.org/)/Singularity), [Google Cloud (GCP)](https://cloud.google.com/compute), [Modal](https://modal.com/), [NVIDIA Brev](https://brev.nvidia.com/), [AWS](https://aws.amazon.com/ec2/), [Google Colab](https://colab.research.google.com/), SSH, and local execution.
 - **[`pirl-unc/pirlygenes`](https://github.com/pirl-unc/pirlygenes)** & **[`pirl-unc/trufflepig`](https://github.com/pirl-unc/trufflepig)**: Curated cancer/TME/immune-escape/parenchyma gene panels and bulk RNA deconvolution / cancer-type matching used by `magnetar sleuth`.
 
@@ -56,6 +56,6 @@ To sanity-check modern defaults against historical OpenVax runs, select the `ope
 - [Typed Stage & Tool Reference](stages.md)
 - [Curated Tool Reference (Repos, Papers, Containers, GPU)](tools.md)
 - [Patient YAML Manifests, Mirrors & Preflight](manifests.md)
-- [Workflow DSL, Runtime Profiles & `runplz >= 5.21.0`](dsl.md)
+- [Workflow DSL, Runtime Profiles & `runplz >= 5.25.10`](dsl.md)
 - [CRAM-Native Chain & Methylation-Preserving uBAM Streaming](cram-and-ubam.md)
 - [Holistic QC (`magnetar sleuth`) & Truth-Set Benchmarking](sleuth.md)

@@ -1,6 +1,6 @@
-# Workflow DSL, Runtime Profiles & `runplz >= 5.21.0`
+# Workflow DSL, Runtime Profiles & `runplz >= 5.25.10`
 
-`magnetar` provides a clean Python DSL (`@task`, `@workflow`, `sh()`, `temp()`, `.map()`) that keeps **scientific workflow logic completely separate from cluster/GPU configuration** and compiles strictly to **[`runplz`](https://github.com/pirl-unc/runplz) (`>=5.21.0`)**.
+`magnetar` provides a clean Python DSL (`@task`, `@workflow`, `sh()`, `temp()`, `.map()`) that keeps **scientific workflow logic completely separate from cluster/GPU configuration** and compiles strictly to **[`runplz`](https://github.com/pirl-unc/runplz) (`>=5.25.10`)**.
 
 ## Writing a Reusable Workflow
 
@@ -67,7 +67,7 @@ magnetar workflow build --manifest colo829.yaml --profile slurm-hpc.yaml --outpu
 
 GPU stages declare a minimum memory requirement with `vram_gb` (`min_gpu_memory_gb`). A runtime profile can request a specific `gpu_model`. Machine selection depends on the backend. See [scheduling and storage](execution-and-storage.md) for how to plan placement and costs.
 
-## `runplz >= 5.21.0` Features Emitted Automatically
+## `runplz >= 5.25.10` Features Emitted Automatically
 
 | Feature | How `magnetar` wires it |
 |---|---|

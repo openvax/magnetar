@@ -334,6 +334,7 @@ class PipelinePlan:
         """Report absent assay-specific resources before a remote job is started."""
         requirements = {
             "simpleaf": ("simpleaf_index",),
+            "starsolo": ("star_index", "barcode_whitelist"),
             "cellranger-vdj": ("vdj_reference", "vdj_fastq_2"),
             "skera": ("kinnex_adapters",),
             "isoseq": ("isoseq_primers", "barcode_whitelist"),

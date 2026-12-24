@@ -1,16 +1,25 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.41` (updated 2026-12-24)**
+> **Living Technical Report — `magnetar v0.2.42` (updated 2026-12-24)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
-> **Status on 2026-12-23:** No end-to-end run has yet completed under 60 minutes. The fastest completed end-to-end benchmark remains the historical December 20, 2026 two-H100 run (`4h 07m 57s`). The December 23, 2026 `r13` 4-shard `ultra` trace failed during ranking at `136m 04s` before the `#121` shard-balancing fix and `v0.2.17`–`v0.2.25` correctness/latency fixes. A clean post-fix 6-shard `ultra` run (`r14`) is queued pending verification go-ahead.
+> **Status on 2026-12-24** The fastest recorded completion is the December 20 two-H100 run (4h 07m 57s) with a coding small-variant baseline. The four-shard r13 attempt failed during ranking at 136m 04s. The [r14-v029 attempt](https://github.com/openvax/magnetar/issues/204) measured 34.6, 36.5 and 43.8 minutes for the initial tasks before a placement failure. Neither attempt establishes the full workflow's runtime.
 
 Machine-readable sanitized timing and SV-benchmark summary: [`docs/benchmarks/colo829_timings.json`](benchmarks/colo829_timings.json).
 
 ---
 
 ## December 24 validation scope
+
+Per-cell genotyping uses the compatible biopsy's declared somatic VCF.
+A two-visit test reorders the assays and checks the selected DNA stage.
+STARsolo and cellsnp-lite command tests use stand-ins. The native
+[STARsolo](https://github.com/alexdobin/STAR/blob/master/docs/STARsolo.md)
+and [cellsnp-lite](https://cellsnp-lite.readthedocs.io/en/latest/main/manual.html)
+outputs still need a paired-library benchmark. The optional installation
+floors now include the Vaxrank 3.156.0 T1K quality check and runplz 5.25.10
+transfer checks. Historical benchmark environments are recorded separately.
 
 For 10x data the preset and compiled workflow share the same worker for
 selected V(D)J lanes and simpleaf quantification. Gene-level alevin-fry
@@ -114,7 +123,7 @@ Cumulative elapsed milestones reconstructed from `r13` worker records:
 | `rank_unified` worker started | `96m 30s` | `6m 50s` cold startup gap (addressed by `#159`) |
 | `rank_unified` failed | `136m 04s` | **No verified endpoint**; received `18,833 MiB` inputs including `10,613 MiB` full RNA BAM+BAI |
 
-### 1.2 Balanced Whole-Chromosome Sharding Layout (Static Length Audit; Wall-Clock Pending `r14`)
+### 1.2 Balanced Whole-Chromosome Sharding Layout (Static Length Audit; Full Delivery Pending)
 
 Independent recomputation of whole-chromosome shard genomic lengths after the `#121` greedy balancing change:
 
@@ -122,7 +131,7 @@ Independent recomputation of whole-chromosome shard genomic lengths after the `#
 |---|---:|---:|---:|---|
 | `r13` legacy 4-shard (`ultra`) | `320 Mb` | `1,139 Mb` | `3.56x` | Failed at `136m 04s` |
 | Balanced 4-shard (`v0.2.16+`) | `767 Mb` | `776 Mb` | `1.01x` | Pending live run |
-| Balanced 6-shard (`v0.2.16+`) | `508 Mb` | `521 Mb` | `1.03x` | Pending live `r14` verification |
+| Balanced 6-shard (`v0.2.16+`) | `508 Mb` | `521 Mb` | `1.03x` | Full delivery unverified |
 
 ### 1.3 Re-Scored SV & Cross-Shard Translocation Ablation (Step 4A / Step 4C)
 

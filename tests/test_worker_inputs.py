@@ -15,6 +15,29 @@ from magnetar.submission import bind_external_inputs, submission_command, worker
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 
 
+@pytest.mark.parametrize("platform", ["pacbio_hifi", "ont"])
+@pytest.mark.parametrize("use_gpu", [False, True])
+@pytest.mark.parametrize("aligned", ["normal", "tumor"])
+def test_mixed_aligned_and_fastq_pair(platform, use_gpu, aligned):
+    patient = load_patient_manifest(EXAMPLES / "pacbio_wgs_kinnex.yaml")
+    _, tumor, normal = patient.dna_pairs()[0]
+    assays = tuple(
+        replace(a, platform=platform, ubam=None, bam=f"/input/{aligned}.bam")
+        if a.role == aligned else replace(a, platform=platform, ubam=None, fastq_1=f"/input/{a.role}.fq.gz")
+        for a in (tumor, normal)
+    )
+    wf = compile_manifest_to_workflow(
+        replace(patient, assays=assays), runtime=BackendRuntimeConfig(backend="local", use_gpu=use_gpu),
+    )
+    alignment, = (s for s in wf.stages if s.stage_id.startswith("align_"))
+    generated = "tumor_bam" if aligned == "normal" else "normal_bam"
+    for prefix in ("snv_", "sv_severus"):
+        stage = next(s for s in wf.stages if s.stage_id.startswith(prefix))
+        assert stage.inputs[aligned + "_bam"] == f"/input/{aligned}.bam"
+        assert alignment.stage_id in stage.depends_on
+        assert stage.inputs[generated] == alignment.outputs[generated]
+
+
 @pytest.mark.skipif(not all(map(shutil.which, ("minimap2", "samtools"))), reason="alignment tools unavailable")
 @pytest.mark.parametrize("platform", ["pacbio_hifi", "ont"])
 def test_two_real_cpu_alignments(tmp_path, monkeypatch, platform):
