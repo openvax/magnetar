@@ -2374,8 +2374,9 @@ def build_colo829_prewarm_controller(
     *,
     record=None,
     unsupported: dict[str, str] | None = None,
+    stockout_ledger: StockoutLedger | None = None,
 ) -> PrewarmController | None:
-    """Create a ``PrewarmController`` wired to live per-app ``worker_pool`` scopes and final-parent gates (#159)."""
+    """Create a ``PrewarmController`` wired to live per-app ``worker_pool`` scopes and final-parent gates (#159, #200)."""
     triggers = build_prewarm_triggers(stages, functions)
     if not triggers:
         return None
@@ -2394,6 +2395,7 @@ def build_colo829_prewarm_controller(
         if st.get("depends_on")
     }
     min_pub = {role: 1 << 20 for role in ("normal", "tumor", "rna") if role in stages}
+    placement_pools = {sid: fn for sid, fn in functions.items() if isinstance(fn, PlacementPool)}
     return PrewarmController(
         pool,
         triggers,
@@ -2401,6 +2403,8 @@ def build_colo829_prewarm_controller(
         required_parents=req_parents,
         unsupported=unsupported,
         min_publication_bytes=min_pub,
+        stockout_ledger=stockout_ledger,
+        placement_pools=placement_pools,
     )
 
 
@@ -2656,6 +2660,7 @@ def main():
     on_publication = None
     on_spawn = None
     on_failure = None
+    on_allocation = None
     prewarm = None
     prewarm_stack = None
     if not local and args.pipeline_profile in ("fast", "ultra"):
@@ -2667,10 +2672,24 @@ def main():
             for sid, msg in prewarm_statuses.items()
             if msg.startswith("unsupported:")
         }
-        prewarm = build_colo829_prewarm_controller(None, stages, functions, unsupported=unsupported_map)
+        prewarm = build_colo829_prewarm_controller(
+            None,
+            stages,
+            functions,
+            unsupported=unsupported_map,
+            stockout_ledger=stockout_ledger,
+        )
         if prewarm is not None:
             on_publication = prewarm.on_publication
-            on_spawn = lambda stage_key, _shard=None: prewarm.record_reuse(stage_key)
+            on_allocation = prewarm.on_allocation
+
+            def _on_spawn(stage_key, _shard=None):
+                fn_or_pool = functions.get(stage_key)
+                spawned_fn = fn_or_pool.active_fn if isinstance(fn_or_pool, PlacementPool) else fn_or_pool
+                machine = fn_or_pool.selected if isinstance(fn_or_pool, PlacementPool) else None
+                prewarm.on_spawn(stage_key, spawned_fn=spawned_fn, machine=machine)
+
+            on_spawn = _on_spawn
             on_failure = prewarm.on_failure
     try:
         observe_run(
@@ -2679,6 +2698,7 @@ def main():
             on_publication=on_publication,
             on_spawn=on_spawn,
             on_failure=on_failure,
+            on_allocation=on_allocation,
         )
         delivery.save(root, invocation)
         progress.update(state="completed", metrics=delivery.metrics)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from concurrent.futures import CancelledError
 from contextlib import ExitStack, suppress
 from typing import Any
 
@@ -122,6 +123,25 @@ class StockoutLedger:
             return True
 
 
+def is_capacity_stockout_error(exc: BaseException, *, require_explicit_uncreated: bool = True) -> bool:
+    """Return True if ``exc`` indicates a pre-allocation provider capacity or zone stockout."""
+    try:
+        from runplz import CapacityExhausted
+    except ImportError:
+        is_capacity = type(exc).__name__ == "CapacityExhausted"
+    else:
+        is_capacity = isinstance(exc, CapacityExhausted)
+    worker_created = getattr(exc, "worker_created", None)
+    uncreated_ok = (worker_created is False) if require_explicit_uncreated else (worker_created is not True)
+    msg = str(exc).lower()
+    is_precreate_zone_unavailable = worker_created is not True and (
+        "does not exist in zone" in msg
+        or "zone_resource_pool_exhausted" in msg
+        or "resource_availability" in msg
+    )
+    return bool((is_capacity and uncreated_ok) or is_precreate_zone_unavailable)
+
+
 class PlacementPool:
     """One unsharded stage. Keep each runplz job and its hardware plan together.
 
@@ -177,7 +197,10 @@ class PlacementPool:
         self.selected = None
         self._last_candidate = None
         self._active_candidate = None
+        self._active_fn = None
         self._reservation_token = None
+        self._warm_futures: dict[int, Any] = {}
+        self._warm_lock = threading.Lock()
         self.unknown_priority = None
         self.placement_observer = None
         scopes = set()
@@ -307,6 +330,14 @@ class PlacementPool:
         group = plan["candidates"]
         first = group[0]
         if first["provider"] != "gcp":
+            return plan
+        if self.has_active_warm(fn):
+            self.record(
+                "kept prewarmed zone config (warm worker active)",
+                zone=first["zone"],
+                provisioning=first["provisioning"],
+                eligible=True,
+            )
             return plan
         scope = inventory.Scope("gcp", first["project"], first["region"], tuple(c["zone"] for c in group))
         forecast_events: list[str] = []
@@ -446,10 +477,43 @@ class PlacementPool:
             return None
         return self._candidate_resources(self._active_candidate)
 
+    @property
+    def active_fn(self) -> Any:
+        """Return the concrete ``runplz`` function currently active in ``spawn()``, if any."""
+        return self._active_fn
+
+    def register_warm_future(self, fn: Any, future: Any) -> None:
+        """Record an active ``pool.warm(fn)`` handle so ``arrange()`` never races ``gcp_config``."""
+        with self._warm_lock:
+            self._warm_futures[id(fn)] = future
+
+    def has_active_warm(self, fn: Any) -> bool:
+        """Return True if ``fn`` has a running or succeeded warm future (never if warm failed)."""
+        with self._warm_lock:
+            future = self._warm_futures.get(id(fn))
+        if future is None:
+            return False
+        done_fn = getattr(future, "done", None)
+        if not callable(done_fn):
+            return True
+        if not done_fn():
+            return True
+        cancelled_fn = getattr(future, "cancelled", None)
+        if callable(cancelled_fn) and cancelled_fn():
+            return False
+        exc_fn = getattr(future, "exception", None)
+        if callable(exc_fn):
+            try:
+                return exc_fn() is None
+            except (CancelledError, TimeoutError, RuntimeError):
+                return False
+        return True
+
     def release_reservation(self):
         token = self._reservation_token
         self._reservation_token = None
         self._active_candidate = None
+        self._active_fn = None
         if token is not None and self.reservations is not None:
             with suppress(OSError, RuntimeError, ValueError):
                 self.reservations.release(token)
@@ -606,6 +670,7 @@ class PlacementPool:
                     self.before_submit(plan, *args)
                 self._last_candidate = candidate
                 self._active_candidate = candidate
+                self._active_fn = fn
                 return fn.spawn(*args, retries=0)
             if scope_key not in snapshots:
                 if provider == "aws":
@@ -698,6 +763,7 @@ class PlacementPool:
                         raise
                 self._last_candidate = chosen_cand
                 self._active_candidate = chosen_cand
+                self._active_fn = fn
                 self._quota_blocked = list(quota_blocked)
                 try:
                     return fn.spawn(*args, retries=0)
@@ -727,19 +793,15 @@ class PlacementPool:
         raise RuntimeError("No placement with verified quota headroom")
 
     def retry_placement(self, exc):
-        from runplz import CapacityExhausted
-
-        is_capacity = isinstance(exc, CapacityExhausted)
-        worker_created = getattr(exc, "worker_created", None)
-        msg = str(exc).lower()
-        is_precreate_zone_unavailable = worker_created is not True and (
-            "does not exist in zone" in msg
-            or "zone_resource_pool_exhausted" in msg
-            or "resource_availability" in msg
-        )
-        if not ((is_capacity and worker_created is False) or is_precreate_zone_unavailable):
+        if not is_capacity_stockout_error(exc, require_explicit_uncreated=True):
             self.release_reservation()
             return False
+        try:
+            from runplz import CapacityExhausted
+
+            is_capacity = isinstance(exc, CapacityExhausted)
+        except ImportError:
+            is_capacity = type(exc).__name__ == "CapacityExhausted"
         if is_capacity:
             self.record("stockout")
         else:
@@ -812,6 +874,8 @@ class PrewarmController:
         budget_guard=None,
         unsupported: dict[str, str] | None = None,
         min_publication_bytes: dict[str, int] | None = None,
+        stockout_ledger: StockoutLedger | None = None,
+        placement_pools: dict[str, PlacementPool] | None = None,
     ):
         self.pool = pool
         self.triggers = {k: tuple(v) for k, v in triggers.items()}
@@ -826,16 +890,88 @@ class PrewarmController:
         self.min_publication_bytes: dict[str, int] = {
             str(k): int(v) for k, v in (min_publication_bytes or {}).items() if int(v) > 0
         }
+        self.stockout_ledger = stockout_ledger
+        self.placement_pools: dict[str, PlacementPool] = dict(placement_pools or {})
         self.warmed: dict[str, object] = {}
+        self._warmed_fn: dict[str, object] = {}
+        self._warmed_machine: dict[str, str | None] = {}
+        self._warmed_candidate: dict[str, dict | None] = {}
+        self.warm_failed: dict[str, str] = {}
         self.seen_parents: dict[str, set[str]] = {}
         self.failed_parents: set[str] = set()
         self.attempted: list[dict[str, Any]] = []
         self.skipped: list[dict[str, Any]] = []
         self.reused: list[dict[str, Any]] = []
+        self.missed: list[dict[str, Any]] = []
         self.unsupported: dict[str, str] = dict(unsupported or {})
         self.warm_started_at: dict[str, float] = {}
         self.idle_seconds: dict[str, float] = {}
+        self._recorded_outcomes: set[str] = set()
+        self._seen_skip_keys: set[tuple[str, str, str]] = set()
         self._lock = threading.Lock()
+
+    def _record_skip_locked(
+        self,
+        target_stage: str,
+        upstream_stage: str,
+        reason: str,
+        *,
+        event_kind: str | None = "prewarm skipped",
+    ) -> None:
+        key = (target_stage, upstream_stage, reason)
+        if key in self._seen_skip_keys:
+            return
+        self._seen_skip_keys.add(key)
+        self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": reason})
+        if self.record and event_kind:
+            self.record(target_stage, event_kind, reason)
+
+    def _resolve_warm_target(self, target_stage: str, default_fn: object) -> tuple[object | None, dict | None, PlacementPool | None, str | None]:
+        """Select the highest-priority non-stocked-out candidate for ``target_stage``."""
+        pool_obj = self.placement_pools.get(target_stage)
+        if pool_obj is None:
+            return default_fn, None, None, None
+        choices = list(pool_obj.remaining)
+        if not choices:
+            return None, None, pool_obj, "no remaining placement candidates"
+        for cand_fn, cand_plan in choices:
+            cands = cand_plan.get("candidates") or ()
+            cand = cands[0] if cands else None
+            if self.stockout_ledger is not None and self.stockout_ledger.is_stocked_out(cand):
+                continue
+            return cand_fn, cand, pool_obj, None
+        return None, None, pool_obj, "all candidates marked stocked out"
+
+    def _attach_warm_callback(self, target_stage: str, candidate: dict | None, future: object) -> None:
+        add_cb = getattr(future, "add_done_callback", None)
+        if not callable(add_cb):
+            return
+
+        def _on_done(fut):
+            exc: BaseException | None = None
+            try:
+                if callable(getattr(fut, "cancelled", None)) and fut.cancelled():
+                    exc = RuntimeError("prewarm cancelled")
+                else:
+                    exc = fut.exception()
+            except (CancelledError, TimeoutError, RuntimeError) as err:
+                exc = err
+            if exc is None:
+                return
+            detail = f"{type(exc).__name__}: {exc}"
+            with self._lock:
+                self.warm_failed[target_stage] = detail
+            if is_capacity_stockout_error(exc, require_explicit_uncreated=False):
+                if self.stockout_ledger is not None and candidate is not None:
+                    self.stockout_ledger.mark_stockout(candidate)
+                if self.record:
+                    with suppress(Exception):
+                        self.record(target_stage, "prewarm stockout", detail[:240])
+            elif self.record:
+                with suppress(Exception):
+                    self.record(target_stage, "prewarm failed", detail[:240])
+
+        add_cb(_on_done)
 
     def on_failure(self, stage: str, shard=None) -> None:
         """Mark ``stage`` as failed so downstream targets are never prewarmed after failure."""
@@ -876,87 +1012,209 @@ class PrewarmController:
                 )
                 if failed_deps:
                     reason = f"upstream parent failed: {sorted(failed_deps)}"
-                    self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": reason})
-                    if self.record:
-                        self.record(target_stage, "prewarm skipped", reason)
+                    self._record_skip_locked(target_stage, upstream_stage, reason)
                     continue
                 if req and len(req) > 1:
                     seen = self.seen_parents.setdefault(target_stage, set())
                     seen.add(upstream_stage)
                     remaining = req - seen
                     if remaining:
-                        self.skipped.append(
-                            {
-                                "stage": target_stage,
-                                "upstream": upstream_stage,
-                                "reason": f"waiting for remaining parents: {sorted(remaining)}",
-                            }
+                        self._record_skip_locked(
+                            target_stage,
+                            upstream_stage,
+                            f"waiting for remaining parents: {sorted(remaining)}",
+                            event_kind=None,
                         )
                         continue
                 if target_stage in self.unsupported:
                     reason = self.unsupported[target_stage]
-                    self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": reason})
-                    if self.record:
-                        self.record(target_stage, "prewarm unsupported", reason)
+                    self._record_skip_locked(target_stage, upstream_stage, reason, event_kind="prewarm unsupported")
+                    continue
+                target_fn, cand_dict, pool_obj, skip_reason = self._resolve_warm_target(target_stage, fn)
+                if target_fn is None:
+                    self._record_skip_locked(target_stage, upstream_stage, skip_reason or "no warm target")
                     continue
                 if self.budget_guard is not None:
-                    allowed, why = self.budget_guard(target_stage, fn)
+                    allowed, why = self.budget_guard(target_stage, target_fn)
                     if not allowed:
-                        self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": why})
-                        if self.record:
-                            self.record(target_stage, "prewarm skipped", why)
+                        self._record_skip_locked(target_stage, upstream_stage, why)
                         continue
-                pool = self._pool_for(fn)
+                pool = self._pool_for(target_fn)
                 if pool is None or not callable(getattr(pool, "warm", None)):
                     reason = "no active runplz worker_pool on target app"
                     self.unsupported[target_stage] = reason
-                    self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": reason})
-                    if self.record:
-                        self.record(target_stage, "prewarm unsupported", reason)
+                    self._record_skip_locked(target_stage, upstream_stage, reason, event_kind="prewarm unsupported")
                     continue
                 try:
-                    future = pool.warm(fn)
+                    future = pool.warm(target_fn)
                 except (ValueError, RuntimeError) as exc:
-                    self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": str(exc)})
-                    if self.record:
-                        self.record(target_stage, "prewarm skipped", str(exc))
+                    self._record_skip_locked(target_stage, upstream_stage, str(exc))
                     continue
                 now = time.monotonic()
+                machine = cand_dict.get("machine") if isinstance(cand_dict, dict) else None
                 self.warmed[target_stage] = future
+                self._warmed_fn[target_stage] = target_fn
+                self._warmed_machine[target_stage] = machine
+                self._warmed_candidate[target_stage] = cand_dict
                 self.warm_started_at[target_stage] = now
-                self.attempted.append({"stage": target_stage, "upstream": upstream_stage, "at": time.time()})
+                if pool_obj is not None:
+                    pool_obj.register_warm_future(target_fn, future)
+                attempt_entry: dict[str, Any] = {
+                    "stage": target_stage,
+                    "upstream": upstream_stage,
+                    "at": time.time(),
+                }
+                if machine:
+                    attempt_entry["machine"] = machine
+                self.attempted.append(attempt_entry)
                 started.append((target_stage, future))
                 if self.record:
                     self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
+            self._attach_warm_callback(target_stage, cand_dict, future)
         return started
 
-    def record_reuse(self, target_stage: str) -> float | None:
-        """Record that ``target_stage`` leased its warmed worker and return elapsed idle seconds."""
+    def _record_miss_locked(
+        self,
+        target_stage: str,
+        reason: str,
+        *,
+        machine: str | None = None,
+    ) -> None:
+        if target_stage in self._recorded_outcomes:
+            return
+        self._recorded_outcomes.add(target_stage)
+        entry: dict[str, Any] = {"stage": target_stage, "reason": reason, "at": time.time()}
+        warmed_machine = self._warmed_machine.get(target_stage)
+        if warmed_machine:
+            entry["warmed_machine"] = warmed_machine
+        if machine:
+            entry["spawned_machine"] = machine
+        self.missed.append(entry)
+
+    def on_spawn(
+        self,
+        target_stage: str,
+        shard=None,
+        *,
+        spawned_fn: object | None = None,
+        machine: str | None = None,
+    ) -> None:
+        """Validate a newly spawned stage against any prewarmed target without fabricating reuse."""
+        with self._lock:
+            if target_stage not in self.warm_started_at or target_stage in self._recorded_outcomes:
+                return
+            warm_err = self.warm_failed.get(target_stage)
+            if warm_err:
+                self._record_miss_locked(target_stage, f"prewarm failed: {warm_err}", machine=machine)
+                return
+            warmed_fn = self._warmed_fn.get(target_stage)
+            if spawned_fn is not None and warmed_fn is not None and spawned_fn is not warmed_fn:
+                self._record_miss_locked(
+                    target_stage,
+                    "spawned fallback target instead of prewarmed target",
+                    machine=machine,
+                )
+                return
+            warmed_machine = self._warmed_machine.get(target_stage)
+            if machine is not None and warmed_machine is not None and machine != warmed_machine:
+                self._record_miss_locked(
+                    target_stage,
+                    f"spawned {machine} instead of prewarmed {warmed_machine}",
+                    machine=machine,
+                )
+
+    def on_allocation(
+        self,
+        target_stage: str,
+        shard=None,
+        state: str = "",
+        fields: dict[str, Any] | None = None,
+    ) -> float | None:
+        """Record authoritative ``runplz`` allocation truth (``reused`` vs ``allocated``)."""
+        machine = fields.get("machine") if isinstance(fields, dict) else None
+        if state == "reused":
+            return self.record_reuse(target_stage, machine=machine, allocation="reused")
+        if state == "allocated":
+            return self.record_reuse(target_stage, machine=machine, allocation="allocated")
+        return None
+
+    def record_reuse(
+        self,
+        target_stage: str,
+        *,
+        spawned_fn: object | None = None,
+        machine: str | None = None,
+        allocation: str | None = None,
+    ) -> float | None:
+        """Record verified prewarmed-worker reuse for ``target_stage``, or a miss on fallback/cold boot."""
         with self._lock:
             t0 = self.warm_started_at.get(target_stage)
             if t0 is None:
                 return None
+            if target_stage in self._recorded_outcomes:
+                return self.idle_seconds.get(target_stage)
+            warm_err = self.warm_failed.get(target_stage)
+            if warm_err:
+                self._record_miss_locked(target_stage, f"prewarm failed: {warm_err}", machine=machine)
+                return None
+            warmed_fn = self._warmed_fn.get(target_stage)
+            if spawned_fn is not None and warmed_fn is not None and spawned_fn is not warmed_fn:
+                self._record_miss_locked(
+                    target_stage,
+                    "spawned fallback target instead of prewarmed target",
+                    machine=machine,
+                )
+                return None
+            warmed_machine = self._warmed_machine.get(target_stage)
+            if machine is not None and warmed_machine is not None and machine != warmed_machine:
+                self._record_miss_locked(
+                    target_stage,
+                    f"spawned {machine} instead of prewarmed {warmed_machine}",
+                    machine=machine,
+                )
+                return None
+            if allocation == "allocated":
+                self._record_miss_locked(
+                    target_stage,
+                    "cold allocation (prewarmed worker not reused)",
+                    machine=machine,
+                )
+                return None
             idle = round(max(0.0, time.monotonic() - t0), 3)
             self.idle_seconds[target_stage] = idle
-            self.reused.append({"stage": target_stage, "idle_seconds": idle, "at": time.time()})
+            self._recorded_outcomes.add(target_stage)
+            entry: dict[str, Any] = {
+                "stage": target_stage,
+                "idle_seconds": idle,
+                "verified": allocation == "reused",
+                "at": time.time(),
+            }
+            eff_machine = machine or warmed_machine
+            if eff_machine:
+                entry["machine"] = eff_machine
+            self.reused.append(entry)
             return idle
 
     def summary(self) -> dict[str, Any]:
-        """Return structured prewarming telemetry for run audit and benchmarking (#159)."""
+        """Return structured prewarming telemetry for run audit and benchmarking (#159, #200)."""
         with self._lock:
             now = time.monotonic()
             idle_map = dict(self.idle_seconds)
             for stage, t0 in self.warm_started_at.items():
-                if stage not in idle_map:
+                if stage not in idle_map and stage not in self.warm_failed and stage not in self._recorded_outcomes:
                     idle_map[stage] = round(max(0.0, now - t0), 3)
             return {
                 "attempted_count": len(self.attempted),
                 "skipped_count": len(self.skipped),
                 "reused_count": len(self.reused),
+                "missed_count": len(self.missed),
+                "warm_failed_count": len(self.warm_failed),
                 "unsupported_count": len(self.unsupported),
                 "attempted": list(self.attempted),
                 "skipped": list(self.skipped),
                 "reused": list(self.reused),
+                "missed": list(self.missed),
+                "warm_failed": dict(self.warm_failed),
                 "unsupported": dict(self.unsupported),
                 "idle_seconds": idle_map,
                 "total_idle_seconds": round(sum(idle_map.values()), 3),

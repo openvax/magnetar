@@ -2168,14 +2168,13 @@ def align(
                     cram_args.extend(["--reference", "ref.fa"])
                 cram_args.append(bam)
                 run(*cram_args, stdout=handle)
-        def _idxstats():
-            with (out / f"{role}.idxstats.tsv").open("w") as handle:
-                idx_cmd = ["samtools", "idxstats", "-@", str(min(16, max(2, cpus // 8)))]
-                if ext == "cram":
-                    idx_cmd.extend(["--input-fmt-option", "reference=ref.fa"])
-                idx_cmd.append(str(bam))
-                run(*idx_cmd, stdout=handle)
-        qc_calls.extend([_cramino, _idxstats])
+        qc_calls.append(_cramino)
+        if ext == "bam":
+            def _idxstats():
+                with (out / f"{role}.idxstats.tsv").open("w") as handle:
+                    idx_cmd = ["samtools", "idxstats", "-@", str(min(16, max(2, cpus // 8))), str(bam)]
+                    run(*idx_cmd, stdout=handle)
+            qc_calls.append(_idxstats)
     results = parallel(*qc_calls)
     primary = results[1]
     if count != primary:

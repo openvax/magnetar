@@ -356,6 +356,7 @@ from .placement import (
     QuotaBackpressureError,
     StockoutLedger,
     build_prewarm_triggers,
+    is_capacity_stockout_error,
     open_prewarm_scopes,
 )
 from .planner import (
@@ -1433,6 +1434,7 @@ __all__ = [
     "intake_from_sources",
     "inventory_artifacts",
     "is_canonical_human_contig",
+    "is_capacity_stockout_error",
     "is_cloudflare_r2_uri",
     "is_coordinate_sorted_alignment",
     "is_cross_shard_interchromosomal_bnd",
