@@ -43,7 +43,7 @@ runplz = ["runplz>=5.21.0"]
 sleuth = ["pirlygenes"]
 tcrsift = ["tcrsift"]
 vaxrank = ["vaxrank>=3.139.4"]
-dev = ["packaging>=24.0", "pytest>=8.0", "ruff>=0.8", "ty>=0.0.1a1"]
+dev = ["mhcgnomes>=3.107,<4", "packaging>=24.0", "pytest>=8.0", "ruff>=0.8", "ty>=0.0.1a1"]
 
 [project.scripts]
 magnetar = "magnetar.cli:main"

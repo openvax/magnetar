@@ -76,6 +76,14 @@ class PipelineInputs:
     rna_fastq_1_lanes: tuple[str, ...] = field(default_factory=tuple)
     rna_fastq_2_lanes: tuple[str, ...] = field(default_factory=tuple)
     dna_platform: str | None = None  # "illumina" | "pacbio_hifi" | "ont"
+    dna_assay_type: str | None = None
+    rna_assay_type: str | None = None
+    tumor_dna_bams: tuple[str, ...] = ()
+    normal_dna_bams: tuple[str, ...] = ()
+    rna_bams: tuple[str, ...] = ()
+    tumor_dna_ubams: tuple[str, ...] = ()
+    normal_dna_ubams: tuple[str, ...] = ()
+    rna_ubams: tuple[str, ...] = ()
     rna_platform: str | None = None  # "illumina" | "pacbio_hifi" | "ont"
     realign_tumor_dna: bool = False
     realign_normal_dna: bool = False
@@ -109,6 +117,8 @@ class PipelineInputs:
     existing_cn_segments: str | None = None
     existing_purity_evidence: str | None = None
     tumor_purity: float | None = None
+    suspected_purity: float | None = None
+    suspected_cancer_type: str | None = None
     purity_aliquot_id: str | None = None
     allow_rna_purity_proxy: bool = False
     allow_hmf_no_small_variant: bool = False
@@ -140,9 +150,28 @@ class PipelineInputs:
         build_map = {"grch37": "GRCh37", "hg19": "GRCh37", "b37": "GRCh37", "grch38": "GRCh38", "hg38": "GRCh38"}
         object.__setattr__(self, "genome_build", build_map.get(build_raw.lower(), build_raw))
 
+        for library in ("tumor_dna", "normal_dna", "rna"):
+            lanes = []
+            for kind in ("fastq_1", "fastq_2", "bam", "ubam"):
+                key = f"{library}_{kind}"
+                group = key + ("_lanes" if kind.startswith("fastq") else "s")
+                paths = tuple(getattr(self, group))
+                scalar = getattr(self, key)
+                if paths:
+                    if len(set(paths)) != len(paths) or (scalar and paths[0] != scalar):
+                        raise ValueError(f"Inconsistent or duplicate inputs for {key}")
+                    object.__setattr__(self, key, paths[0])
+                    object.__setattr__(self, group, paths)
+                if kind.startswith("fastq"):
+                    lanes.append(len(paths) or int(bool(scalar)))
+            if lanes[1] and lanes[0] != lanes[1]:
+                raise ValueError(f"Mismatched FASTQ lane counts for {library}")
+
         if self.rna_sra_url:
             object.__setattr__(self, "rna_sra_url", expand_sra_accession(self.rna_sra_url))
 
+        if self.suspected_purity is not None and not 0 <= float(self.suspected_purity) <= 1:
+            raise ValueError("suspected_purity must be between zero and one")
         if self.tumor_purity is not None and not (0.0 <= float(self.tumor_purity) <= 1.0):
             raise ValueError(f"tumor_purity must be in [0.0, 1.0]; got {self.tumor_purity!r}")
 
@@ -196,6 +225,12 @@ class PipelineInputs:
                 slots.add(name)
         if self.existing_rna_bam:
             slots.add("rna_bam")
+        for library in ("tumor_dna", "normal_dna", "rna"):
+            if getattr(self, f"realign_{library}") and f"{library}_bam" in slots:
+                slots.remove(f"{library}_bam")
+                slots.add(f"{library}_fastq_1")
+                if (self.rna_platform if library == "rna" else self.dna_platform) == "illumina":
+                    slots.add(f"{library}_fastq_2")
         if self.existing_gene_expression:
             slots.add("gene_expression_table")
         if self.existing_vcf:
@@ -436,6 +471,10 @@ def build_plan(
                 if lr_rna_tool not in preset_tool_list:
                     preset_tool_list.append(lr_rna_tool)
 
+        if has_rna and not rna_is_long and effective_preset == "openvax-longread":
+            preset_tool_list = [t for t in preset_tool_list if t not in ("pbfusion", "oarfish", "skera", "isoseq")]
+            preset_tool_list.extend(["star", "arriba", "piscem"])
+
         selected_names: list[str] = []
         simulated = set(available)
         for tool_name in preset_tool_list:
@@ -499,6 +538,14 @@ def build_plan(
                 selected_names.append(tool_name)
                 simulated |= _derive_slots(spec, simulated, rna_is_long_read=rna_is_long)
 
+        if inputs.is_human and "normal_dna_bam" in simulated and "t1k-dna" in selected_names:
+            if inputs.dna_platform == "pacbio_hifi" and inputs.genome_build == "GRCh38" and inputs.dna_assay_type == "wgs":
+                if "pbstarphase" not in skip_set:
+                    selected_names.append("pbstarphase")
+            elif inputs.dna_platform == "illumina" and "lilac" not in skip_set and "lilac" not in selected_names:
+                selected_names.append("lilac")
+            else:
+                notes.append("Independent DNA typing unavailable for this protocol. HLA remains unconfirmed.")
         if not selected_names:
             raise ValueError(
                 f"Preset {preset_norm!r} has no runnable stages for the supplied inputs "
@@ -518,6 +565,10 @@ def build_plan(
         if not selected_names:
             raise ValueError("All selected tools were excluded by skip_tools")
 
+    if "pbstarphase" in selected_names and (
+        inputs.genome_build != "GRCh38" or inputs.dna_platform != "pacbio_hifi" or inputs.dna_assay_type != "wgs"
+    ):
+        raise ValueError("pb-StarPhase requires human PacBio HiFi WGS on GRCh38")
     ordered_specs = sorted((get_tool(n) for n in selected_names), key=lambda s: (s.execution_order, s.name))
     available_slots = inputs.available_raw_slots()
     stages: list[PipelineStage] = []

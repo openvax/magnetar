@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.25` (updated 2026-12-23)**
+> **Living Technical Report — `magnetar v0.2.35` (updated 2026-12-24)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -9,6 +9,23 @@
 Machine-readable sanitized timing and SV-benchmark summary: [`docs/benchmarks/colo829_timings.json`](benchmarks/colo829_timings.json).
 
 ---
+
+## December 24 validation scope
+
+The preset checks assay compatibility before execution. It collects matched-normal
+HLA calls separately from tumor DNA and RNA. For paired HiFi DNA the second
+caller is [pb-StarPhase](https://github.com/PacificBiosciences/pb-StarPhase/releases/tag/v2.3.0)
+with the 20261030 database. For paired Illumina DNA it is LILAC.
+Comparisons use unordered allele pairs at protein resolution. A missing allele
+in tumor DNA alone does not establish loss of heterozygosity. Unresolved
+class I comparisons block automated ranking.
+
+Local regression tests cover read retention using samtools, allele disagreement,
+mixed-platform planning, and receipt validation. The compiled workflow now
+represents matched DNA alignments as separate indexed outputs. Schedule
+estimates cover declared stages only. End-to-end accuracy, speed of the second
+caller and time to verified delivery still require measurement on reference
+samples. The historical times below predate these changes.
 
 ## 0. Completion & Timing Endpoint Definitions
 

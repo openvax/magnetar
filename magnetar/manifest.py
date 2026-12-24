@@ -355,6 +355,12 @@ class AssayInput:
                 f"Assay {self.assay_id!r} must provide at least one of fastq_1, bam, ubam, sra_url, vdj_dir, or gex_dir."
             )
 
+    def compatible_with(self, other: AssayInput) -> bool:
+        """Reject contradictory specimen, anatomic site or visit identifiers."""
+        return all(not a or not b or a == b for a, b in (
+            (self.specimen_id, other.specimen_id), (self.site, other.site), (self.timepoint, other.timepoint)
+        ))
+
     @property
     def all_fastq_1(self) -> tuple[str, ...]:
         return ((self.fastq_1,) if self.fastq_1 else ()) + self.additional_fastq_1
@@ -508,6 +514,8 @@ class PatientManifest:
     existing_cn_segments: str | None = None
     existing_purity_evidence: str | None = None
     tumor_purity: float | None = None
+    suspected_purity: float | None = None
+    suspected_cancer_type: str | None = None
     allow_rna_purity_proxy: bool = False
 
     def __post_init__(self) -> None:
@@ -545,6 +553,9 @@ class PatientManifest:
         if self.tumor_purity is not None and not (0.0 <= float(self.tumor_purity) <= 1.0):
             raise ValueError(f"tumor_purity must be in [0.0, 1.0]; got {self.tumor_purity!r}")
 
+        if self.suspected_purity is not None and not 0 <= float(self.suspected_purity) <= 1:
+            raise ValueError("suspected_purity must be between zero and one")
+
     def modalities(self) -> tuple[str, ...]:
         """Return deduplicated modality keys present (e.g. ``('illumina_wgs', 'pacbio_hifi_scrna')``)."""
         return tuple(dict.fromkeys(a.modality_key for a in self.assays))
@@ -578,15 +589,25 @@ class PatientManifest:
         pairs: list[tuple[str, AssayInput, AssayInput | None]] = []
         for mod_key, bucket in by_mod.items():
             normals = bucket["normal"]
-            for idx, tum in enumerate(bucket["tumor"]):
+            for tum in bucket["tumor"]:
                 if tum.matched_normal_id:
                     matched_norm = by_id.get(tum.matched_normal_id)
                     if matched_norm is None:
                         raise ValueError(
                             f"Tumor assay {tum.assay_id!r} references unknown matched_normal_id={tum.matched_normal_id!r}."
                         )
+                    if matched_norm.role != "normal" or matched_norm.modality_key != mod_key:
+                        raise ValueError(f"{tum.assay_id} requires a normal {mod_key} assay, got {matched_norm.assay_id}")
+                elif len(normals) > 1:
+                    raise ValueError(f"Multiple {mod_key} normals for {tum.assay_id}. Specify matched_normal_id.")
                 else:
-                    matched_norm = normals[idx] if idx < len(normals) else (normals[0] if normals else None)
+                    matched_norm = normals[0] if normals else None
+                if matched_norm:
+                    shared = set(tum.all_bams + tum.all_ubams + tum.all_fastq_1 + tum.all_fastq_2).intersection(
+                        matched_norm.all_bams + matched_norm.all_ubams + matched_norm.all_fastq_1 + matched_norm.all_fastq_2
+                    )
+                    if shared:
+                        raise ValueError(f"Tumor {tum.assay_id} and normal {matched_norm.assay_id} share input reads")
                 pairs.append((mod_key, tum, matched_norm))
         return tuple(pairs)
 
@@ -613,13 +634,14 @@ class PatientManifest:
         vdj_assays = [a for a in self.assays if a.is_vdj or bool(a.vdj_dir)]
         if not vdj_assays:
             return ()
-        gex_pool = [a for a in self.assays if a.assay_type == "scrna" and not a.is_long_read]
+        gex_assays = [a for a in self.assays if a.assay_type == "scrna" and not a.is_long_read]
         pairs: list[tuple[AssayInput, AssayInput | None]] = []
         for vdj in vdj_assays:
             if vdj.assay_type == "scrna":
                 # Combined GEX + pre-built vdj_dir on one AssayInput
                 pairs.append((vdj, vdj))
                 continue
+            gex_pool = [a for a in gex_assays if vdj.compatible_with(a)]
             matched_gex: AssayInput | None = None
             if vdj.aliquot_id:
                 matched_gex = next((g for g in gex_pool if g.aliquot_id == vdj.aliquot_id), None)
@@ -746,6 +768,8 @@ class PatientManifest:
             existing_cn_segments=_rw(self.existing_cn_segments),
             existing_purity_evidence=_rw(self.existing_purity_evidence),
             tumor_purity=self.tumor_purity,
+            suspected_purity=self.suspected_purity,
+            suspected_cancer_type=self.suspected_cancer_type,
             allow_rna_purity_proxy=self.allow_rna_purity_proxy,
         )
 
@@ -811,29 +835,23 @@ class PatientManifest:
         chosen_timepoint = chosen_tum_dna.timepoint if chosen_tum_dna else None
         chosen_spec = chosen_tum_dna.specimen_id if chosen_tum_dna else specimen_id
 
-        chosen_rna: AssayInput | None = None
-        rnas = src.rna_assays()
-        if rna_modality is not None:
-            for r in rnas:
-                if r.modality_key == rna_modality:
-                    chosen_rna = r
-                    break
-            if chosen_rna is None:
-                raise ValueError(f"RNA modality {rna_modality!r} not found in manifest for {src.patient_id!r}")
-        elif rnas:
-            def _rna_rank(a: AssayInput) -> tuple[int, int, int]:
-                site_mismatch = 0 if (not chosen_site or not a.site or a.site == chosen_site) else 1
-                tp_mismatch = 0 if (not chosen_timepoint or not a.timepoint or a.timepoint == chosen_timepoint) else 1
-                p_idx = rna_priority.index(a.modality_key) if a.modality_key in rna_priority else len(rna_priority)
-                return (site_mismatch, tp_mismatch, p_idx)
-
-            ranked_rna = sorted(rnas, key=_rna_rank)
-            chosen_rna = ranked_rna[0]
-            if len(ranked_rna) > 1:
-                notes.append(
-                    f"Single-assay projection selected RNA assay {chosen_rna.assay_id}; "
-                    f"excluded: {', '.join(r.assay_id for r in ranked_rna[1:])}."
-                )
+        rnas = [a for a in src.rna_assays() if (
+            (not chosen_tum_dna or (a.role == "tumor" and a.compatible_with(chosen_tum_dna)))
+            and (rna_modality is None or a.modality_key == rna_modality)
+        )]
+        if rna_modality and not rnas:
+            raise ValueError(f"No compatible RNA modality {rna_modality!r} for specimen {chosen_spec!r}")
+        rnas.sort(key=lambda a: (
+            bool(chosen_spec and not a.specimen_id),
+            bool(chosen_timepoint and not a.timepoint),
+            bool(chosen_site and not a.site),
+            rna_priority.index(a.modality_key) if a.modality_key in rna_priority else len(rna_priority),
+            a.assay_id,
+        ))
+        chosen_rna = rnas[0] if rnas else None
+        excluded = [a.assay_id for a in src.rna_assays() if a != chosen_rna]
+        if excluded:
+            notes.append(f"Single-assay projection excluded RNA assays {', '.join(excluded)}.")
 
         dna_platform = (
             chosen_tum_dna.platform
@@ -858,7 +876,7 @@ class PatientManifest:
         til_pairs = src.til_vdj_gex_pairs()
         compatible_til = [
             pair for pair in til_pairs
-            if not chosen_site or not pair[0].site or pair[0].site == chosen_site
+            if not chosen_tum_dna or all(a is None or a.compatible_with(chosen_tum_dna) for a in pair)
         ]
         if til_pairs and not compatible_til:
             notes.append(
@@ -868,11 +886,10 @@ class PatientManifest:
         chosen_vdj: AssayInput | None = compatible_til[0][0] if compatible_til else None
         chosen_til_gex: AssayInput | None = compatible_til[0][1] if compatible_til else None
 
-        eff_purity = (
-            src.tumor_purity
-            if src.tumor_purity is not None
-            else (chosen_tum_dna.tumor_purity if (chosen_tum_dna and chosen_tum_dna.tumor_purity is not None) else None)
-        )
+        eff_purity = chosen_tum_dna.tumor_purity if chosen_tum_dna else None
+        if eff_purity is None:
+            eff_purity = src.tumor_purity
+        dna = chosen_tum_dna or chosen_norm_dna
 
         return PipelineInputs(
             sample=src.patient_id,
@@ -886,7 +903,11 @@ class PatientManifest:
             tumor_dna_fastq_2_lanes=chosen_tum_dna.all_fastq_2 if chosen_tum_dna else (),
             normal_dna_fastq_1_lanes=chosen_norm_dna.all_fastq_1 if chosen_norm_dna else (),
             normal_dna_fastq_2_lanes=chosen_norm_dna.all_fastq_2 if chosen_norm_dna else (),
+            tumor_dna_bams=chosen_tum_dna.all_bams if chosen_tum_dna else (),
+            tumor_dna_ubams=chosen_tum_dna.all_ubams if chosen_tum_dna else (),
             tumor_dna_bam=chosen_tum_dna.bam if chosen_tum_dna else None,
+            normal_dna_bams=chosen_norm_dna.all_bams if chosen_norm_dna else (),
+            normal_dna_ubams=chosen_norm_dna.all_ubams if chosen_norm_dna else (),
             normal_dna_bam=chosen_norm_dna.bam if chosen_norm_dna else None,
             tumor_dna_ubam=chosen_tum_dna.all_ubams[0] if (chosen_tum_dna and chosen_tum_dna.all_ubams) else (chosen_tum_dna.ubam if chosen_tum_dna else None),
             normal_dna_ubam=chosen_norm_dna.all_ubams[0] if (chosen_norm_dna and chosen_norm_dna.all_ubams) else (chosen_norm_dna.ubam if chosen_norm_dna else None),
@@ -895,9 +916,13 @@ class PatientManifest:
             rna_fastq_1_lanes=chosen_rna.all_fastq_1 if chosen_rna else (),
             rna_fastq_2_lanes=chosen_rna.all_fastq_2 if chosen_rna else (),
             rna_sra_url=chosen_rna.sra_url if chosen_rna else None,
+            rna_bams=chosen_rna.all_bams if chosen_rna else (),
+            rna_ubams=chosen_rna.all_ubams if chosen_rna else (),
             rna_bam=chosen_rna.bam if chosen_rna else None,
             rna_ubam=chosen_rna.all_ubams[0] if (chosen_rna and chosen_rna.all_ubams) else (chosen_rna.ubam if chosen_rna else None),
             dna_platform=dna_platform,
+            dna_assay_type=dna.assay_type if dna else None,
+            rna_assay_type=chosen_rna.assay_type if chosen_rna else None,
             rna_platform=rna_platform,
             realign_tumor_dna=bool(chosen_tum_dna.realign) if chosen_tum_dna else False,
             realign_normal_dna=bool(chosen_norm_dna.realign) if chosen_norm_dna else False,
@@ -924,9 +949,11 @@ class PatientManifest:
             existing_cn_segments=src.existing_cn_segments,
             existing_purity_evidence=src.existing_purity_evidence,
             tumor_purity=eff_purity,
+            suspected_purity=src.suspected_purity,
+            suspected_cancer_type=src.suspected_cancer_type,
             purity_aliquot_id=chosen_tum_dna.aliquot_id if chosen_tum_dna else None,
             allow_rna_purity_proxy=src.allow_rna_purity_proxy,
-            cancer_type=src.cancer_type,
+            cancer_type=(chosen_tum_dna.cancer_type if chosen_tum_dna else None) or src.cancer_type,
             scrna_chemistry=chosen_rna.chemistry if chosen_rna else None,
             barcode_whitelist=chosen_rna.barcode_whitelist if chosen_rna else None,
             vdj_fastq_1=chosen_vdj.fastq_1 if (chosen_vdj and chosen_vdj.is_vdj) else None,
@@ -976,6 +1003,8 @@ class PatientManifest:
             "existing_cn_segments": self.existing_cn_segments,
             "existing_purity_evidence": self.existing_purity_evidence,
             "tumor_purity": self.tumor_purity,
+            "suspected_purity": self.suspected_purity,
+            "suspected_cancer_type": self.suspected_cancer_type,
             "allow_rna_purity_proxy": self.allow_rna_purity_proxy,
         }
 
@@ -1037,6 +1066,8 @@ class PatientManifest:
             existing_purity_evidence=payload.get("existing_purity_evidence"),
             tumor_purity=payload.get("tumor_purity"),
             allow_rna_purity_proxy=bool(payload.get("allow_rna_purity_proxy", False)),
+            suspected_purity=payload.get("suspected_purity"),
+            suspected_cancer_type=payload.get("suspected_cancer_type"),
         )
 
     @classmethod
@@ -1268,6 +1299,8 @@ class PatientManifest:
             species=species,
             genome_build=genome_build,
             cancer_type=str(cancer_type) if cancer_type else None,
+            suspected_cancer_type=pat.get("suspected_cancer_type"),
+            suspected_purity=pat.get("suspected_purity"),
             sex=sex,
             specimen_type=effective_spec,
             assays=tuple(assays_out),
@@ -1308,6 +1341,10 @@ class PatientManifest:
             pat_sec["species"] = self.species
         if self.cancer_type:
             pat_sec["cancer_type"] = self.cancer_type
+        if self.suspected_cancer_type:
+            pat_sec["suspected_cancer_type"] = self.suspected_cancer_type
+        if self.suspected_purity is not None:
+            pat_sec["suspected_purity"] = self.suspected_purity
         if self.sex:
             pat_sec["sex"] = self.sex
         if self.tumor_purity is not None:

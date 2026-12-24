@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import gzip
 import importlib
@@ -31,6 +32,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
+from .hla import parse_t1k_alleles, protein_allele, reconcile_hla
 from .hmf import HmfOutputManifest, purple_outputs_to_purity_estimate
 from .longitudinal import CrossPatientError
 from .purity import (
@@ -678,10 +680,12 @@ class AssembledVaxrankInputs:
     purity_evidence_path: str | None = None
     purity_evidence_paths: tuple[str, ...] = field(default_factory=tuple)
     tumor_purity: float | None = None
+    measured_purity: float | None = None
     cancer_type: str | None = None
     mhc_alleles_path: str | None = None
     mhc_allele_status_path: str | None = None
     mhc_baf_audit_path: str | None = None
+    unresolved_hla_loci: tuple[str, ...] = ()
     gene_expression_table_path: str | None = None
     tcrsift_candidates_path: str | None = None
     scrna_outputs: dict[str, list[str]] = field(default_factory=dict)
@@ -725,7 +729,9 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         "cn_segments": [],
         "purity_evidence": [],
         "lilac": [],
+        "trufflepig": [],
         "t1k_dna": [],
+        "pbstarphase": [],
         "t1k_rna": [],
         "lohhla": [],
         "arcashla": [],
@@ -746,20 +752,20 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
     committed_files: set[Path] | None = None
     manifest_file = root / "magnetar_manifest.json"
     if manifest_file.is_file():
-        try:
-            m_data = json.loads(manifest_file.read_text(encoding="utf-8"))
-            if isinstance(m_data, dict) and isinstance(m_data.get("stages"), dict):
-                c_set: set[Path] = set()
-                for st_info in m_data["stages"].values():
-                    if isinstance(st_info, dict) and st_info.get("status") == "ok":
-                        for rel in st_info.get("outputs") or ():
-                            cand = (root / rel).resolve()
-                            if cand.is_file():
-                                c_set.add(cand)
-                if c_set:
-                    committed_files = c_set
-        except (OSError, json.JSONDecodeError):
-            committed_files = None
+        data = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or not isinstance(data.get("stages"), dict):
+            raise ValueError(f"Invalid pipeline manifest {manifest_file}")
+        committed_files = set()
+        if data.get("status") != "ok":
+            return found
+        for receipt in data["stages"].values():
+            if isinstance(receipt, dict) and receipt.get("status") == "ok":
+                for rel in receipt.get("outputs") or ():
+                    cand = (root / rel).resolve()
+                    if not cand.is_relative_to(root.resolve()):
+                        raise ValueError("Stage output escapes patient directory")
+                    if cand.is_file():
+                        committed_files.add(cand)
 
     _EXCLUDED_DIRS = frozenset({"_work", "_staging", "_tmp", ".tmp"})
     for path in sorted(root.rglob("*")):
@@ -768,17 +774,16 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         rel_parts = path.relative_to(root).parts
         if any(p in _EXCLUDED_DIRS or p.startswith(("_staging", "failed_")) for p in rel_parts):
             continue
-        if (
-            committed_files is not None
-            and path.resolve() not in committed_files
-            and not (len(rel_parts) == 1 or rel_parts[0] == "consensus")
-        ):
-            # Allow top-level consensus/benchmark/canonical summaries written alongside committed stage outputs.
+        if committed_files is not None and path.resolve() not in committed_files:
             continue
         name_l = path.name.lower()
         rel_l = str(path.relative_to(root)).lower()
 
-        if name_l.endswith(".lilac.tsv"):
+        if name_l == "normal.pbstarphase.json":
+            found["pbstarphase"].append(path)
+        elif "trufflepig" in rel_l and name_l.endswith("-report.json"):
+            found["trufflepig"].append(path)
+        elif name_l.endswith(".lilac.tsv"):
             found["lilac"].append(path)
         elif "hlalossprediction" in name_l and name_l.endswith((".tsv", ".txt", ".csv")):
             found["lohhla"].append(path)
@@ -816,14 +821,14 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
                 found["somatic_vcf"].append(path)
         elif name_l.endswith((".bam", ".cram")):
             if (
-                "star" in rel_l or "isoseq" in rel_l or "aligned.sortedbycoord.out.bam" in name_l
-                or "tumor_rna" in name_l or name_l in ("rna.bam", "rna.cram", "rna.splice.bam", "rna.from_cram.bam")
+                "star" in rel_l or name_l.endswith((".isoseq.aligned.bam", ".rna.splice.bam", ".aligned.sortedbycoord.out.bam")) or "tumor_rna" in name_l or name_l in ("rna.bam", "rna.cram", "rna.splice.bam", "rna.from_cram.bam")
             ):
                 found["rna_bam"].append(path)
         elif name_l.endswith((".breakpoints.groups.bed", ".breakpoints.groups.bed.gz")):
             found["fusion_breakpoints"].append(path)
         elif (
             name_l in (
+                "arriba.fusions.tsv",
                 "fusions.tsv",
                 "fusions.tsv.gz",
                 "star-fusion.fusion_predictions.tsv",
@@ -920,7 +925,15 @@ def assemble_vaxrank_inputs(
         )
 
     root = Path(output_dir).expanduser().resolve()
+    receipt = root / "magnetar_manifest.json"
+    if receipt.is_file():
+        run = json.loads(receipt.read_text())
+        if run.get("status") != "ok" or run.get("sample", sample) != sample:
+            raise ValueError("Cannot assemble an incomplete, failed or mismatched patient run")
     discovered = discover_outputs(root)
+    for key in ("rna_bam", "gene_expression"):
+        if len(discovered[key]) > 1:
+            raise ValueError(f"Multiple {key} inputs. Assemble each specimen and visit separately.")
     warnings_list: list[str] = []
 
     effective_genome_build = (
@@ -955,6 +968,30 @@ def assemble_vaxrank_inputs(
     mhc_status_path: Path | None = None
     mhc_alleles_path: Path | None = None
     alleles_out: list[str] = []
+    dna_candidates = _prefer_t1k_genotype_files(discovered["t1k_dna"])
+    normals = [p for p in dna_candidates if p.name.endswith("_normal_dna_genotype.tsv")]
+    if len(normals) > 1 or (not normals and len(dna_candidates) > 1):
+        raise ValueError("Ambiguous T1K sample identity. Select one matched normal before assembly.")
+    normal = normals[0] if normals else None
+    genotype = normal or next(iter(dna_candidates), None)
+    inherited = set(parse_t1k_alleles(genotype)) if genotype else set()
+    independent = discovered["pbstarphase"] or discovered["lilac"]
+    unresolved: set[str] = set()
+    if normal and independent:
+        if len(independent) != 1:
+            raise ValueError("Multiple independent HLA results for this specimen")
+        decisions = reconcile_hla(normal, independent[0])
+        (root / "hla_concordance.json").write_text(json.dumps(decisions, indent=2) + "\n")
+        inherited = {a for d in decisions.values() if d["status"] == "confirmed" for a in d["t1k"]}
+        unresolved = {k for k in ("HLA-A", "HLA-B", "HLA-C") if decisions[k]["status"] != "confirmed"}
+        if existing_inputs and any(protein_allele(a) not in inherited for a in existing_inputs.existing_mhc_alleles):
+            unresolved.add("supplied typing")
+    elif genotype:
+        unresolved.add("independent normal typing")
+    if unresolved:
+        warnings_list.append(f"Unresolved HLA evidence for {', '.join(sorted(unresolved))}")
+    if genotype:
+        alleles_out = sorted(inherited)
 
     try:
         mhc_status_mod = importlib.import_module("vaxrank.mhc_allele_status")
@@ -968,22 +1005,23 @@ def assemble_vaxrank_inputs(
             merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "lilac", tumor_purity=effective_purity_arg))
         for p in discovered["lohhla"]:
             merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "lohhla", tumor_purity=effective_purity_arg))
-        if merged_bundle is None and discovered["t1k_dna"]:
-            dna_candidates = _prefer_t1k_genotype_files(discovered["t1k_dna"])
-            dna_paths = sorted(dna_candidates, key=lambda p: (0 if "tumor" in p.name.lower() else 1, p.name))
-            t1k_dna = load_mhc_status_from_tool(dna_paths[0], "t1k")
-            merged_bundle = MHCAlleleStatusBundle(
+        if genotype:
+            t1k_dna = load_mhc_status_from_tool(genotype, "t1k")
+            dna_bundle = MHCAlleleStatusBundle(
                 alleles=tuple(
                     replace(r, bulk_rna_tpm=None, bulk_rna_allele_ratio=None, assay_source="T1K_DNA", notes="T1K DNA genotyping")
                     for r in t1k_dna.alleles
                 ),
                 source_path=t1k_dna.source_path,
             )
+            merged_bundle = merge_mhc_allele_status_bundles(dna_bundle, merged_bundle) if merged_bundle else dna_bundle
         for p in _prefer_t1k_genotype_files(discovered["t1k_rna"]):
             merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "t1k", tumor_purity=effective_purity_arg))
         for p in discovered["arcashla"]:
             merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "arcashla", tumor_purity=effective_purity_arg))
 
+        if genotype and merged_bundle is not None:
+            merged_bundle = replace(merged_bundle, alleles=tuple(r for r in merged_bundle.alleles if r.allele in inherited))
         if merged_bundle is not None and not merged_bundle.is_empty():
             mhc_status_path = root / "mhc_allele_status.json"
             mhc_status_path.write_text(json.dumps(merged_bundle.to_dict(), indent=2), encoding="utf-8")
@@ -992,16 +1030,19 @@ def assemble_vaxrank_inputs(
                 mhc_alleles_path = root / "mhc_alleles.txt"
                 mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
     except ImportError:
-        if discovered["lilac"]:
+        if discovered["lilac"] and not genotype:
             alleles_out = _extract_alleles_from_lilac_fallback(discovered["lilac"][0])
             if alleles_out:
                 mhc_alleles_path = root / "mhc_alleles.txt"
                 mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
             warnings_list.append("Install `vaxrank` to merge multi-assay LILAC/T1K/LOHHLA outputs into mhc_allele_status.json.")
 
+    if alleles_out and mhc_alleles_path is None:
+        mhc_alleles_path = root / "mhc_alleles.txt"
+        mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
     if mhc_status_path is None and existing_inputs is not None and existing_inputs.existing_mhc_status:
         mhc_status_path = Path(existing_inputs.existing_mhc_status)
-    if not alleles_out and existing_inputs is not None and existing_inputs.existing_mhc_alleles:
+    if not genotype and not alleles_out and existing_inputs is not None and existing_inputs.existing_mhc_alleles:
         alleles_out = list(existing_inputs.existing_mhc_alleles)
         mhc_alleles_path = root / "mhc_alleles.txt"
         mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
@@ -1448,6 +1489,7 @@ def assemble_vaxrank_inputs(
         sample=sample,
         cloud_output_uri=cloud_output_uri,
         mhc_alleles=tuple(alleles_out),
+        unresolved_hla_loci=tuple(sorted(unresolved)),
         vcf_paths=vcf_paths,
         sv_vcf_path=sv_vcf_path,
         germline_vcf_path=germline_vcf_path,
@@ -1465,6 +1507,7 @@ def assemble_vaxrank_inputs(
         purity_evidence_path=purity_evidence_path,
         purity_evidence_paths=tuple(purity_evidence_paths_list),
         tumor_purity=resolved_purity,
+        measured_purity=purity_selection.selected_purity if purity_selection is not None else None,
         cancer_type=effective_cancer_type,
         mhc_alleles_path=str(mhc_alleles_path) if mhc_alleles_path else None,
         mhc_allele_status_path=str(mhc_status_path) if mhc_status_path else None,
@@ -1497,10 +1540,46 @@ def build_vaxrank_command(
     cmd: list[str] = [exe] if exe else [sys.executable, "-m", "vaxrank.cli.entry_point"]
     cmd.extend(assembled.recommended_vaxrank_flags)
     extra_list = [str(tok) for tok in extra_args if str(tok)]
-    if output_dir is not None and "--output-dir" not in extra_list:
+    options = {arg.split("=", 1)[0] for arg in cmd + extra_list}
+    if not options.intersection({"--predictor", "--mhc-predictor"}):
+        cmd.extend(["--mhc-predictor", "mhcflurry"])
+    if output_dir is not None and "--output-dir" not in options:
         cmd.extend(["--output-dir", str(Path(output_dir).expanduser().resolve())])
     cmd.extend(extra_list)
     return tuple(cmd)
+
+
+def requested_design_files(arguments: Sequence[str]) -> tuple[Path, ...]:
+    """Resolve expected Vaxrank files for single and mixed vaccine output directories."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--vaccine-type", nargs="+", choices=("peptide", "mrna"), default=("peptide", "mrna"))
+    parser.add_argument("--output-dir", type=Path)
+    opts, _ = parser.parse_known_args(arguments)
+    if opts.output_dir is None:
+        return ()
+    modalities = tuple(dict.fromkeys(opts.vaccine_type))
+    expected = []
+    for kind in modalities:
+        folder = opts.output_dir / kind if len(modalities) > 1 else opts.output_dir
+        names = ("vaccine.fasta", "order_form.csv") if kind == "peptide" else (
+            "full.fasta", "cds.fasta", "no_polyA.fasta", "mrna-sequence-parts.csv"
+        )
+        expected.extend(folder / filename for filename in ("manifest.json", *names))
+    return tuple(expected)
+
+
+def validate_vaxrank_installation(vaxrank_bin: str | None) -> None:
+    """Resolve the requested executable before committing to upstream compute."""
+    exe = vaxrank_bin or os.environ.get("MAGNETAR_VAXRANK_BIN") or "vaxrank"
+    if shutil.which(exe):
+        return
+    if not vaxrank_bin and not os.environ.get("MAGNETAR_VAXRANK_BIN"):
+        try:
+            importlib.import_module("vaxrank.cli.entry_point")
+            return
+        except ImportError as exc:
+            raise FileNotFoundError("Install Vaxrank or supply --vaxrank-bin before running the pipeline.") from exc
+    raise FileNotFoundError(f"Vaxrank executable not found or not executable: {exe!r}")
 
 
 def run_vaxrank(
@@ -1512,6 +1591,8 @@ def run_vaxrank(
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Execute Vaxrank directly on ``assembled`` pipeline outputs."""
+    if assembled.unresolved_hla_loci:
+        raise ValueError(f"Resolve HLA evidence before ranking: {', '.join(assembled.unresolved_hla_loci)}")
     if not assembled.recommended_vaxrank_flags:
         raise ValueError("Cannot run Vaxrank: no assembled input flags were produced.")
     cmd = build_vaxrank_command(
@@ -1520,17 +1601,24 @@ def run_vaxrank(
         output_dir=output_dir,
         extra_args=extra_args,
     )
-    if vaxrank_bin and not Path(vaxrank_bin).is_file() and shutil.which(vaxrank_bin) is None:
-        raise FileNotFoundError(f"Vaxrank executable not found: {vaxrank_bin!r}")
-    if not vaxrank_bin and not os.environ.get("MAGNETAR_VAXRANK_BIN") and shutil.which("vaxrank") is None:
-        try:
-            importlib.import_module("vaxrank.cli.entry_point")
-        except ImportError as exc:
-            raise FileNotFoundError(
-                "Vaxrank is not installed on PATH or in this Python environment; "
-                "install `vaxrank` or pass --vaxrank-bin."
-            ) from exc
+    validate_vaxrank_installation(vaxrank_bin)
+    expected = requested_design_files(cmd[1:])
+    previous = {p: p.stat().st_mtime_ns for p in expected if p.is_file()}
     proc = subprocess.run(list(cmd), text=True, check=False)
     if check and proc.returncode != 0:
         raise RuntimeError(f"Vaxrank exited with code {proc.returncode}: {' '.join(cmd)}")
+    if check:
+        for path in expected:
+            if not path.is_file() or not path.stat().st_size or previous.get(path) == path.stat().st_mtime_ns:
+                raise RuntimeError(f"Missing, empty or stale Vaxrank design output {path}")
+            if path.suffix == ".json":
+                manifest = json.loads(path.read_text())
+                if not isinstance(manifest, dict) or not manifest:
+                    raise ValueError(f"Invalid design manifest {path}")
+            if path.suffix == ".fasta":
+                with path.open() as handle:
+                    if not handle.readline().startswith(">") or not any(
+                        line.strip() and not line.startswith(">") for line in handle
+                    ):
+                        raise ValueError(f"Missing design sequence in {path}")
     return proc

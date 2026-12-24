@@ -170,6 +170,7 @@ from .gpu_context import (
     PolicyScoringResult,
 )
 from .handoff import combine_handoff_metrics
+from .hla import reconcile_hla
 from .hmf import (
     HMF_BUNDLE_SCHEMA,
     HMF_BUNDLE_SCHEMA_VERSION,
@@ -376,6 +377,7 @@ from .postprocess import (
     POSTPROCESS_SUMMARY_SCHEMA,
     GermlinePrefilterResult,
     PostprocessResult,
+    evaluate_sample,
     extract_coding_exons_bed,
     prefilter_germline_near_somatic,
     prefilter_vcf_to_bed,
@@ -854,6 +856,7 @@ from .workflow import (
     StageSpec,
     WorkflowSpec,
     compile_manifest_to_workflow,
+    dna_alignment_stage,
     load_runtime_profile,
     load_workflow_spec,
     render_multicontainer_runplz_script,
@@ -1394,11 +1397,13 @@ __all__ = [
     "detect_vendor_hint",
     "discover_cross_shard_breakend_windows",
     "discover_outputs",
+    "dna_alignment_stage",
     "dumps_yaml",
     "ensure_align_profile_scan",
     "estimate_dag_eta_with_source",
     "evaluate_competitive_realignment_filter",
     "evaluate_property_equivalence",
+    "evaluate_sample",
     "evaluate_with_vaxrank_estimator",
     "exact_binomial_two_sided_pvalue",
     "expand_brace_pattern",
@@ -1531,6 +1536,7 @@ __all__ = [
     "read_alignment_header",
     "read_bam_header_text",
     "read_prebake_progress",
+    "reconcile_hla",
     "reconcile_shard_vcf_files",
     "reconcile_shard_vcf_records",
     "reconcile_somatic_vcfs",

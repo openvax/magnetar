@@ -32,11 +32,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import hla, read_inputs
 from .assemble import (
     AssembledVaxrankInputs,
     assemble_vaxrank_inputs,
     build_vaxrank_command,
     run_vaxrank,
+    validate_vaxrank_installation,
 )
 from .hmf import (
     HMF_OUTPUT_MANIFEST_SCHEMA,
@@ -56,7 +58,9 @@ from .hmf import (
     build_purple_command,
 )
 from .planner import PipelinePlan
+from .postprocess import evaluate_sample
 from .registry import TOOL_RESOURCE_URLS, VALID_BACKENDS
+from .version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +181,9 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
         apt.extend(["bcftools", "tabix"])
     if "mhc-baf" in tools:
         pip.append("pysam")
+    if tools & {"t1k-dna", "t1k-rna", "lilac", "pbstarphase"}:
+        pip.append("mhcgnomes>=3.107,<4")
+        apt.append("samtools")
     if tools & {"lilac", "purple", "mutect2"}:
         apt.append("default-jre-headless")
     if tools & {"minibwa", "hifiasm", "minisv", "t1k-dna", "t1k-rna"}:
@@ -646,7 +653,13 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 model_type = inputs.get("deepsomatic_model")
                 if not model_type:
                     tum_low = str(tum_full_bam).lower()
-                    if inputs.get("minimap2_preset") == "map-hifi" or any(tok in tum_low for tok in ("pacbio", "hifi", "pbmm2", "revio")):
+                    if inputs.get("dna_platform") == "illumina":
+                        base_model = "WES" if inputs.get("dna_assay_type") == "wes" else "WGS"
+                    elif inputs.get("dna_platform") == "pacbio_hifi":
+                        base_model = "PACBIO"
+                    elif inputs.get("dna_platform") == "ont":
+                        base_model = "ONT"
+                    elif inputs.get("minimap2_preset") == "map-hifi" or any(tok in tum_low for tok in ("pacbio", "hifi", "pbmm2", "revio")):
                         base_model = "PACBIO"
                     elif inputs.get("minimap2_preset") == "map-ont" or inputs.get("long_reads") or any(tok in tum_low for tok in ("ont", "nanopore", "promethion", "dorado")):
                         base_model = "ONT"
@@ -1671,7 +1684,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             record_stage_error("purple", exc)
 ''')
 
-    if tools & {"lilac", "t1k-dna", "mhc-baf"}:
+    if tools & {"lilac", "t1k-dna", "mhc-baf", "pbstarphase"}:
         blocks.append('''
     # --- Prepare MHC + APM BAM slices (handles local/remote BAM AND CRAM!) ---
     norm_src = str(norm_full_bam) if norm_full_bam is not None else inputs.get("normal_dna_bam")
@@ -1744,6 +1757,22 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             record_stage_error("lilac", exc)
 ''')
 
+    if "pbstarphase" in tools:
+        blocks.append("""
+    starphase_future = None
+    if not stage_already_done("pbstarphase"):
+        if norm_slice is None:
+            raise ValueError("Missing matched normal for pb-StarPhase")
+        starphase_start = time.monotonic()
+        starphase_output = out_dir / "normal.pbstarphase.json"
+        starphase_ref = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+        starphase_bam = norm_full_bam if norm_full_bam and norm_full_bam.suffix == ".bam" else norm_slice
+        starphase_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        starphase_future = starphase_pool.submit(
+            run_starphase, starphase_bam, starphase_ref, starphase_output, work_dir / "pbstarphase", download_file
+        )
+""")
+
     if "t1k-dna" in tools:
         blocks.append('''
     # --- Stage: T1K DNA cross-species MHC genotyping ---
@@ -1754,25 +1783,46 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             t1k_dna_out = out_dir / "t1k_dna"
             t1k_dna_out.mkdir(exist_ok=True)
             produced = []
-            for label, bam_p in [(f"{sample}_normal_dna", norm_slice), (f"{sample}_tumor_dna", tum_slice)]:
+            read_counts = {}
+            threads = max(1, ncpu - int("pbstarphase" in stages))
+            for role, bam_p in (("normal", norm_slice), ("tumor", tum_slice)):
                 if bam_p is None:
                     continue
-                nsort = work_dir / f"{label}.nsort.bam"
-                r1 = work_dir / f"{label}_1.fq.gz"
-                r2 = work_dir / f"{label}_2.fq.gz"
-                run_cmd(["samtools", "sort", "-n", "-@", str(ncpu), "-o", str(nsort), str(bam_p)])
-                run_cmd(["samtools", "fastq", "-@", str(ncpu), "-1", str(r1), "-2", str(r2), "-0", "/dev/null", "-s", "/dev/null", "-n", str(nsort)])
-                run_cmd([str(t1k_dir / "run-t1k"), "-1", str(r1), "-2", str(r2), "--preset", "hla-wgs", "-f", str(hlaidx / "hlaidx_dna_seq.fa"), "-t", str(ncpu), "-o", label, "--od", str(t1k_dna_out)])
+                label = f"{sample}_{role}_dna"
+                read_args, count = typing_reads(bam_p, work_dir / label, threads)
+                read_counts[role] = count
                 gt = t1k_dna_out / f"{label}_genotype.tsv"
-                if gt.exists():
-                    produced.append(str(gt.relative_to(out_dir)))
-                    for a in parse_t1k_alleles(gt):
-                        if a not in discovered_alleles:
-                            discovered_alleles.append(a)
-            manifest["stages"]["t1k-dna"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+                gt.unlink(missing_ok=True)
+                run_cmd([str(t1k_dir / "run-t1k"), *read_args, "--preset", "hla-wgs", "-f",
+                         str(hlaidx / "hlaidx_dna_seq.fa"), "-t", str(threads), "-o", label, "--od", str(t1k_dna_out)])
+                calls = parse_t1k_alleles(gt)
+                if not calls and (role == "normal" or norm_slice is None):
+                    raise ValueError(f"No supported T1K genotype from {role} DNA")
+                produced.append(str(gt.relative_to(out_dir)))
+                if role == "normal" or norm_slice is None:
+                    discovered_alleles.extend(a for a in calls if a not in discovered_alleles)
+            manifest["stages"]["t1k-dna"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1),
+                                             "reads": read_counts, "outputs": produced}
         except Exception as exc:
             record_stage_error("t1k-dna", exc)
 ''')
+
+    if "pbstarphase" in tools:
+        blocks.append("""
+    if starphase_future is not None:
+        try:
+            starphase_future.result()
+            if not json.loads(starphase_output.read_text()).get("gene_details"):
+                raise ValueError("No pb-StarPhase genotype results")
+            manifest["stages"]["pbstarphase"] = {
+                "status": "ok", "outputs": [starphase_output.name], "version": "2.3.0", "database": "20261030",
+                "elapsed_s": round(time.monotonic() - starphase_start, 1),
+            }
+        except Exception as exc:
+            record_stage_error("pbstarphase", exc)
+        finally:
+            starphase_pool.shutdown()
+""")
 
     if "mhc-baf" in tools:
         blocks.append('''
@@ -2090,13 +2140,13 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         try:
             t1k_dir, hlaidx = ensure_t1k(work_dir, ncpu)
             ref_rna_fa = hlaidx / "hlaidx_rna_seq.fa"
-            if discovered_alleles:
+            if discovered_alleles and "t1k-dna" not in stages:
                 personal_fa = work_dir / f"{sample}_personal_hla_rna.fa"
                 if filter_hla_fasta_by_prefixes(ref_rna_fa, personal_fa, discovered_alleles) > 0:
                     ref_rna_fa = personal_fa
             t1k_rna_out = out_dir / "t1k_rna"
             t1k_rna_out.mkdir(exist_ok=True)
-            cmd = [str(t1k_dir / "run-t1k"), "-1", str(rna_r1)]
+            cmd = [str(t1k_dir / "run-t1k"), "-1" if rna_r2 is not None else "-u", str(rna_r1)]
             if rna_r2 is not None:
                 cmd.extend(["-2", str(rna_r2)])
             cmd.extend(["--preset", "hla", "-f", str(ref_rna_fa), "-t", str(ncpu), "-o", f"{sample}_rna", "--od", str(t1k_rna_out)])
@@ -2643,11 +2693,11 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             tp_out = out_dir / "trufflepig"
             tp_out.mkdir(exist_ok=True)
             tp_cmd = [tp_bin] if tp_bin else [sys.executable, "-m", "trufflepig"]
-            tp_cmd.extend(["run", str(gene_expr_src), "--output-dir", str(tp_out), "--sample-id", sample, "--no-figures"])
+            tp_cmd.extend(["run", "--sample", str(gene_expr_src), "--workspace", str(tp_out), "--no-figures"])
             if inputs.get("cancer_type"):
                 tp_cmd.extend(["--cancer-type", str(inputs["cancer_type"])])
             run_cmd(tp_cmd)
-            produced = [str(p.relative_to(out_dir)) for p in sorted(tp_out.glob("*")) if p.is_file()]
+            produced = [str(p.relative_to(out_dir)) for p in sorted(tp_out.rglob("*")) if p.is_file()]
             manifest["stages"]["trufflepig"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
         except Exception as exc:
             record_stage_error("trufflepig", exc)
@@ -3364,6 +3414,14 @@ def materialize_rna_fastqs(
         if len(candidates) == 1:
             return candidates[0], None
         raise RuntimeError(f"fasterq-dump produced no FASTQ files from {{sra_file}}")
+    if inputs.get("rna_ubam"):
+        source = fetch_local(inputs["rna_ubam"], work)
+        single = work / "rna.flnc.fastq.gz"
+        run_cmd(["samtools", "fastq", "-@", str(ncpu), "-0", str(single), "-n", str(source)])
+        with gzip.open(single, "rb") as fq:
+            if not fq.readline():
+                raise ValueError("No single-end reads in bulk RNA uBAM")
+        return single, None
     rna_aln_src = inputs.get("rna_bam") or inputs.get("existing_rna_bam")
     if rna_aln_src:
         aln_local = fetch_local(rna_aln_src, work)
@@ -3404,36 +3462,14 @@ def parse_lilac_alleles(lilac_tsv: Path) -> list[str]:
             raw = (row.get("Allele") or "").strip()
             if not raw:
                 continue
-            pref = raw if raw.startswith("HLA-") else f"HLA-{{raw}}"
+            pref = protein_allele(raw)
             if pref not in alleles:
                 alleles.append(pref)
     return alleles
 
 
-def parse_t1k_alleles(genotype_tsv: Path) -> list[str]:
-    alleles: list[str] = []
-    if not genotype_tsv.is_file():
-        return alleles
-    with open(genotype_tsv, encoding="utf-8") as fh:
-        for line in fh:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("#"):
-                continue
-            cols = stripped.split("\\t")
-            if len(cols) < 3:
-                continue
-            for idx in (2, 5):
-                if len(cols) <= idx:
-                    continue
-                tok = cols[idx].strip()
-                if not tok or tok == "." or "*" not in tok:
-                    continue
-                gene, fields = tok.split("*", 1)
-                field_parts = fields.split(":")
-                pref = f"{{gene}}*{{':'.join(field_parts[:2])}}" if len(field_parts) >= 2 else tok
-                if pref not in alleles:
-                    alleles.append(pref)
-    return alleles
+{inspect.getsource(hla)}
+{inspect.getsource(read_inputs)}
 
 
 def filter_hla_fasta_by_prefixes(src_fa: Path, dst_fa: Path, prefixes: list[str]) -> int:
@@ -3563,7 +3599,7 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
     _ACTIVE_LOG_DIR.mkdir(parents=True, exist_ok=True)
     ncpu = max(1, os.cpu_count() or 2)
 
-    inputs = PLAN["inputs"]
+    inputs = dict(PLAN["inputs"])
     sample = inputs["sample"]
     genome_build = inputs["genome_build"]
     is_human = str(inputs.get("species") or "human").strip().lower() in (
@@ -3581,6 +3617,7 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
             if (
                 isinstance(prior_payload, dict)
                 and isinstance(prior_payload.get("stages"), dict)
+                and prior_payload.get("status") == "ok"
                 and prior_payload.get("sample") == sample
                 and prior_payload.get("genome_build") == genome_build
                 and prior_payload.get("preset") == PLAN["preset"]
@@ -3590,13 +3627,32 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         except (OSError, json.JSONDecodeError):
             prior_stages = {{}}
 
+    # Cache one identity per original input, before rewriting any paths.
+    originals = dict(inputs)
+    local_ids = {{}}
+    mutable_inputs = False
+    for value in originals.values():
+        for item in value if isinstance(value, (list, tuple)) else [value]:
+            if not isinstance(item, str) or not item or item in local_ids:
+                continue
+            if is_remote_uri(item):
+                mutable_inputs = True
+            elif Path(item).is_file():
+                local_ids[item] = file_identity(Path(item))
+            elif Path(item).is_dir():
+                mutable_inputs = True
+
     def _stage_input_fingerprint(stage_name: str) -> str:
         payload = {{
             "stage": stage_name,
             "sample": sample,
             "genome_build": genome_build,
             "preset": PLAN["preset"],
-            "inputs": inputs,
+            "inputs": originals,
+            "input_content": local_ids,
+            "tools": stages,
+            "resources": RESOURCE_URLS,
+            "version": {__version__!r},
         }}
         return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode("utf-8")).hexdigest()[:24]
 
@@ -3621,21 +3677,11 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         if not isinstance(prev, dict) or prev.get("status") != "ok":
             return False
         expected_fp = _stage_input_fingerprint(stage_name)
-        if prev.get("input_fingerprint") and prev.get("input_fingerprint") != expected_fp:
+        if mutable_inputs or prev.get("input_fingerprint") != expected_fp:
             return False
-        outs = prev.get("outputs") or []
-        if not outs:
+        actual = receipt_files(out_dir, prev.get("outputs") or [])
+        if not actual or prev.get("output_hashes") != actual:
             return False
-        for rel in outs:
-            p = out_dir / rel
-            if not p.is_file() or p.stat().st_size == 0:
-                return False
-            # Reject stale companion index older than its alignment or VCF (#127).
-            for ext, idx_ext in ((".bam", ".bai"), (".cram", ".crai"), (".vcf.gz", ".tbi")):
-                if p.name.endswith(ext):
-                    idx_p = Path(str(p) + idx_ext)
-                    if idx_p.is_file() and idx_p.stat().st_mtime + 1.0 < p.stat().st_mtime:
-                        return False
         manifest["stages"][stage_name] = {{**prev, "resumed": True}}
         print(f"[magnetar] resuming: skipping completed stage {{stage_name}}", flush=True)
         return True
@@ -3679,6 +3725,11 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
             manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
             raise exc
 
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    inputs = prepare_libraries(
+        inputs, work_dir, ncpu, fetch_local,
+        lambda: ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir),
+    )
     need_full_dna = any(t in stages for t in ("cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
     norm_full_bam: Path | None = fetch_local(inputs["normal_dna_bam"], work_dir) if (need_full_dna and inputs.get("normal_dna_bam")) else None
     tum_full_bam: Path | None = fetch_local(inputs["tumor_dna_bam"], work_dir) if (need_full_dna and inputs.get("tumor_dna_bam")) else None
@@ -3707,7 +3758,7 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         and bool(inputs.get("stream_inputs", True))
     )
     if not star_will_stream_rna and any(t in stages for t in ("star", "star-fusion", "t1k-rna", "piscem", "oarfish", "kallisto", "salmon", "simpleaf", "starsolo")):
-        if inputs.get("rna_fastq_1") or inputs.get("rna_sra_url") or (rna_aln_src and "skera" not in stages and "isoseq" not in stages):
+        if inputs.get("rna_fastq_1") or inputs.get("rna_sra_url") or ((rna_aln_src or inputs.get("rna_ubam")) and "skera" not in stages and "isoseq" not in stages):
             rna_ref_fa: Path | None = None
             if (
                 not inputs.get("rna_fastq_1")
@@ -3735,6 +3786,17 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
             raise RuntimeError(f"Non-human species {{inputs.get('species')!r}} requires --transcriptome-fasta for RNA quantification.")
         tx_to_gene = parse_cdna_tx_to_gene(cdna_fa)
 {stage_code}
+    for stage in stages:
+        detail = manifest["stages"].get(stage)
+        if detail is None:
+            record_stage_error(stage, RuntimeError("Planned stage produced no receipt"))
+        elif detail.get("status") == "ok":
+            if not detail.get("outputs"):
+                record_stage_error(stage, RuntimeError("No output produced by planned stage"))
+                continue
+            detail["input_fingerprint"] = _stage_input_fingerprint(stage)
+            if not detail.get("resumed") and not mutable_inputs:
+                detail["output_hashes"] = receipt_files(out_dir, detail["outputs"])
     manifest["elapsed_s"] = round(time.time() - t0, 1)
     manifest["peak_rss_mb"] = _peak_rss_mb()
     if failed_stages:
@@ -3913,6 +3975,8 @@ def run_pipeline(
             executed=False,
         )
 
+    if execute_vaxrank:
+        validate_vaxrank_installation(vaxrank_bin)
     if plan.backend != "local":
         resolved_exe = shutil.which(cmd[0]) if not Path(cmd[0]).is_file() else cmd[0]
         if resolved_exe is None:
@@ -3938,6 +4002,7 @@ def run_pipeline(
         genome=genome,
     )
 
+    evaluate_sample(assembled, plan.inputs, for_ranking=execute_vaxrank)
     vaxrank_cmd: tuple[str, ...] | None = None
     vaxrank_rc: int | None = None
     if execute_vaxrank:

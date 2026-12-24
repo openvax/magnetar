@@ -85,6 +85,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `parakeet_clonality` | — | `python:3.12-slim` | Same |
 | `parakeet_profiler` | — | `python:3.12-slim` | Same |
 | `pbfusion` | 0.5.1 | `ajslee/pbfusion:0.5.1` | Same |
+| `pbstarphase` | — | `ubuntu:22.04` | — |
 | `piscem` | — | `ubuntu:22.04` | Same |
 | `purple` | 4.0.2 | `quay.io/biocontainers/hmftools-purple:4.0.2--hdfd78af_0` | Same |
 | `pyclone_vi` | 0.1.6 | `quay.io/biocontainers/pyclone-vi:0.1.6--pyhdfd78af_0` | — |

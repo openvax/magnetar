@@ -56,15 +56,20 @@ def _write_vcf_text(path: Path, lines: list[str]) -> Path:
 
 
 def classify_assay_platform(assay_label: str) -> str:
-    """Classify an assay/caller label into ``'pacbio'``, ``'ont'``, or ``'illumina'``."""
-    low = str(assay_label or "").strip().lower()
-    if any(tok in low for tok in ("pacbio", "hifi", "pb_", "pb-", "_pb", "revio", "ccs", "pbmm2")):
-        return "pacbio"
-    if any(tok in low for tok in ("ont", "nanopore", "promethion", "dorado", "clairs_ont")):
-        return "ont"
-    if any(tok in low for tok in ("severus", "minisv", "savana", "nanomonsv", "sniffles", "longread", "lr_")):
+    """Recognize explicit platform tokens, leaving arbitrary identifiers unknown."""
+    tokens = set(re.findall(r"[a-z0-9]+", str(assay_label).lower()))
+    platforms = {
+        name for name, aliases in (
+            ("pacbio", {"pacbio", "hifi", "pb", "revio", "ccs"}),
+            ("ont", {"ont", "nanopore", "promethion"}),
+            ("illumina", {"illumina", "ilmn", "sr", "shortread"}),
+        ) if tokens & aliases
+    }
+    if len(platforms) == 1:
+        return platforms.pop()
+    if not platforms and tokens & {"longread", "lr", "severus", "minisv", "nanomonsv"}:
         return "longread"
-    return "illumina"
+    return "unknown"
 
 
 def is_long_read_assay(assay_label: str) -> bool:
@@ -267,9 +272,9 @@ class ConsensusSomaticSummary:
 
 
 def _assign_consensus_tier(calls: list[AssayVariantCall]) -> tuple[str, int, bool, bool]:
-    platforms = {c.platform for c in calls}
-    has_lr = any(is_long_read_assay(c.assay) for c in calls)
-    has_sr = any(not is_long_read_assay(c.assay) for c in calls)
+    platforms = {c.platform for c in calls} - {"unknown"}
+    has_lr = bool(platforms & {"pacbio", "ont", "longread"})
+    has_sr = "illumina" in platforms
     max_dp = max((c.dp for c in calls if c.dp is not None), default=0)
 
     if len(platforms) >= 2:
@@ -294,6 +299,7 @@ def reconcile_somatic_vcfs(
     allow_unfiltered_dot: bool = True,
     min_assays: int = 1,
     reference_contigs: Mapping[str, int] | list[str] | tuple[str, ...] | None = None,
+    assay_platforms: Mapping[str, str] | None = None,
 ) -> ConsensusSomaticSummary:
     """Reconcile multi-modality somatic SNV/indel VCFs into one annotated consensus VCF.
 
@@ -336,7 +342,7 @@ def reconcile_somatic_vcfs(
         vpath = Path(raw_path).expanduser().resolve()
         if not vpath.is_file():
             raise FileNotFoundError(f"Somatic VCF not found for assay {clean_label!r}: {vpath}")
-        platform = classify_assay_platform(clean_label)
+        platform = classify_assay_platform(clean_label if assay_platforms is None else assay_platforms.get(assay_label, ""))
         per_assay_counts[clean_label] = 0
         sample_names: list[str] = []
         tumor_idx: int | None = None
@@ -667,6 +673,7 @@ def reconcile_sv_vcfs(
     size_ratio_tolerance: float = 0.5,
     pass_only: bool = True,
     min_assays: int = 1,
+    assay_platforms: Mapping[str, str] | None = None,
 ) -> ConsensusSVSummary:
     """Cluster & reconcile somatic SV VCFs across short- and long-read callers.
 
@@ -692,7 +699,7 @@ def reconcile_sv_vcfs(
         vpath = Path(raw_path).expanduser().resolve()
         if not vpath.is_file():
             raise FileNotFoundError(f"Somatic SV VCF not found for assay {clean_label!r}: {vpath}")
-        platform = classify_assay_platform(clean_label)
+        platform = classify_assay_platform(clean_label if assay_platforms is None else assay_platforms.get(assay_label, ""))
         per_assay_counts[clean_label] = 0
 
         with _open_vcf_text(vpath) as fh:
@@ -789,14 +796,14 @@ def reconcile_sv_vcfs(
         # Prioritize long-read breakpoint representation (PacBio > ONT > generic LR > Illumina)
         plat_rank = {"pacbio": 0, "ont": 1, "longread": 2, "illumina": 3}
         rep = min(unique_calls, key=lambda c: (plat_rank.get(c.platform, 9), c.assay))
-        platforms = {c.platform for c in unique_calls}
-        has_lr = any(is_long_read_assay(c.assay) for c in unique_calls)
-        has_sr = any(not is_long_read_assay(c.assay) for c in unique_calls)
+        platforms = {c.platform for c in unique_calls} - {"unknown"}
+        has_lr = bool(platforms & {"pacbio", "ont", "longread"})
+        has_sr = "illumina" in platforms
         if len(platforms) >= 2:
             multi_plat += 1
         if has_lr:
             lr_anchored += 1
-        else:
+        elif has_sr:
             sr_only += 1
 
         info_parts = [f"SVTYPE={rep.svtype}"]

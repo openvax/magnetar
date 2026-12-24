@@ -51,6 +51,7 @@ READ_ACCESS = {
             "parakeet_clonality",
             "parakeet_profiler",
             "pbfusion",
+            "pbstarphase",
             "pyclone_vi",
             "samtools",
             "simpleaf",
