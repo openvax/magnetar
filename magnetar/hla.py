@@ -4,6 +4,7 @@ These functions also run in standalone runplz scripts. Keep third-party
 imports local so planning does not require HLA dependencies.
 """
 
+import concurrent.futures
 import csv
 import gzip
 import hashlib
@@ -14,7 +15,48 @@ import shutil
 import subprocess
 import tarfile
 import time
+import zipfile
 from pathlib import Path
+
+T1K_COMMIT = "9f09f4dccee4e7501b98a4e822943c0fb26a4e25"
+HLA_RELEASE = "3650"
+HLA_SHA256 = "01aa70fed700cd3dc6e59a800ee2479582d0ac35e5e27df39b5db42ae54a1668"
+
+
+def cached_hla_file(url: str, dest: Path) -> Path:
+    """Stage a public versioned HLA resource, never patient data, from DataCache."""
+    cache = importlib.import_module("datacache")
+    key = hashlib.sha256(url.encode()).hexdigest() + "-" + dest.name
+    return Path(shutil.copyfile(cache.fetch_file(url, filename=key, subdir="magnetar"), dest))
+
+
+def ensure_t1k(work: Path, ncpu: int) -> tuple[Path, Path]:
+    """Prepare the same pinned T1K and IPD-IMGT/HLA reference on all workers."""
+    t1k = work / "T1K"
+    index = work / "hlaidx"
+    if not t1k.exists():
+        subprocess.run(
+            ["git", "clone", "--depth", "1", "--branch", "v1.0.10", "https://github.com/mourisl/T1K.git", t1k],
+            check=True,
+        )
+    if subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=t1k, text=True).strip() != T1K_COMMIT:
+        raise ValueError("Unexpected T1K source revision")
+    if not (t1k / "genotyper").is_file():
+        subprocess.run(["make", f"-j{ncpu}"], cwd=t1k, check=True)
+    if not all((index / f"hlaidx_{kind}_seq.fa").is_file() for kind in ("dna", "rna")):
+        index.mkdir(parents=True, exist_ok=True)
+        archive = cached_hla_file(
+            f"https://raw.githubusercontent.com/ANHIG/IMGTHLA/{HLA_RELEASE}/hla.dat.zip", work / "hla.dat.zip"
+        )
+        with archive.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != HLA_SHA256:
+                raise ValueError("IPD-IMGT/HLA archive checksum mismatch")
+        with zipfile.ZipFile(archive) as files:
+            data = files.extract("hla.dat", work)
+        subprocess.run(
+            ["perl", t1k / "t1k-build.pl", "-o", index, "--prefix", "hlaidx", "-d", data], cwd=work, check=True,
+        )
+    return t1k, index
 
 
 def protein_allele(name: str) -> str:
@@ -53,7 +95,7 @@ def t1k_genotypes(path: Path) -> dict[str, list[str]]:
 
 
 def parse_t1k_alleles(genotype_tsv: Path) -> list[str]:
-    """Return only unambiguous supported alleles for RNA reference selection."""
+    """Return unambiguous alleles with positive per-allele quality."""
     return list(
         dict.fromkeys(call for pair in t1k_genotypes(genotype_tsv).values() for call in pair if "," not in call)
     )
@@ -62,28 +104,57 @@ def parse_t1k_alleles(genotype_tsv: Path) -> list[str]:
 def typing_reads(bam: Path, prefix: Path, threads: int) -> tuple[list[str], int]:
     """Extract complete pairs or a single stream including category zero and singleton reads."""
     sorted_bam = Path(str(prefix) + ".names.bam")
-    first, second, singles = [Path(str(prefix) + ext) for ext in (".1.fq.gz", ".2.fq.gz", ".single.fq.gz")]
+    first, second, unpaired, orphans = [
+        Path(str(prefix) + ext) for ext in (".1.fq.gz", ".2.fq.gz", ".unpaired.fq.gz", ".orphans.fq.gz")
+    ]
     cpus = str(max(1, threads))
     subprocess.run(["samtools", "sort", "-n", "-@", cpus, "-o", sorted_bam, bam], check=True)
     subprocess.run(
-        ["samtools", "fastq", "-@", cpus, "-1", first, "-2", second, "-0", singles, "-s", singles, "-n", sorted_bam],
+        ["samtools", "fastq", "-@", cpus, "-1", first, "-2", second, "-0", unpaired, "-s", orphans, "-n", sorted_bam],
         check=True,
     )
     counts = []
-    for path in (first, second, singles):
+    for path in (first, second, unpaired, orphans):
         with gzip.open(path, "rb") as handle:
-            counts.append(sum(1 for _ in handle) // 4)
+            lines = sum(1 for _ in handle)
+        if lines % 4:
+            raise ValueError(f"Truncated FASTQ file {path.name}")
+        counts.append(lines // 4)
     n = sum(counts)
     if not n or counts[0] != counts[1]:
         raise ValueError(f"Empty or inconsistent HLA read set from {bam.name}")
-    if not counts[2]:
+    if not any(counts[2:]):
         return ["-1", str(first), "-2", str(second)], n
-    if counts[0]:
-        # T1K cannot mix -u with -1/-2. Keep every record, distinguishing mates.
-        singles = Path(str(prefix) + ".mixed.fq")
-        with singles.open("wb") as output:
-            subprocess.run(["samtools", "fastq", "-@", cpus, "-N", sorted_bam], stdout=output, check=True)
+    if not counts[0] and not all(counts[2:]):
+        return ["-u", str(unpaired if counts[2] else orphans)], n
+    # Distinguish mates in mixed single-end mode. Never let two BGZF writers share a file.
+    singles = Path(str(prefix) + ".mixed.fq")
+    with singles.open("wb") as output:
+        subprocess.run(["samtools", "fastq", "-@", cpus, "-N", sorted_bam], stdout=output, check=True)
+    with singles.open("rb") as stream:
+        if sum(1 for _ in stream) != n * 4:
+            raise ValueError("Read count changed during mixed HLA conversion")
     return ["-u", str(singles)], n
+
+
+def type_dna_reads(bam: Path, label: str, work: Path, output: Path, cpus: int) -> dict:
+    """Run T1K and keep complete but unsupported genotypes as explicit no-calls."""
+    t1k, index = ensure_t1k(work, cpus)
+    args, count = typing_reads(bam, work / label, cpus)
+    output.mkdir(exist_ok=True, parents=True)
+    genotype = output / f"{label}_genotype.tsv"
+    genotype.unlink(missing_ok=True)
+    subprocess.run(
+        [t1k / "run-t1k", *args, "--preset", "hla-wgs", "-f", index / "hlaidx_dna_seq.fa",
+         "-t", str(cpus), "-o", label, "--od", output], cwd=work, check=True,
+    )
+    if not genotype.is_file() or not genotype.stat().st_size:
+        raise ValueError("T1K did not produce a genotype table")
+    calls = parse_t1k_alleles(genotype)
+    return {
+        "reads": count, "alleles": calls, "status": "called" if calls else "no_call",
+        "genotypes": t1k_genotypes(genotype), "t1k_commit": T1K_COMMIT, "ipd_release": HLA_RELEASE,
+    }
 
 
 def run_starphase(bam: Path, reference: Path, output: Path, work: Path, download) -> float:
@@ -195,3 +266,68 @@ def reconcile_hla(normal: Path, independent: Path) -> dict[str, dict]:
             status = "confirmed"
         result[locus] = {"status": status, "t1k": calls, "independent": candidates}
     return result
+
+
+def type_matched_normal(
+    alignment: str,
+    reference: str,
+    build: str,
+    cpus: str,
+    work: str,
+    t1k_path: str,
+    evidence_path: str,
+    independent_path: str | None = None,
+) -> None:
+    """Type a matched normal on a compiled worker with one copy of the alignment.
+
+    Parameters
+    ----------
+    alignment, reference
+        Indexed normal DNA BAM or CRAM and corresponding FASTA.
+    build, cpus, work
+        Assembly name, allocated worker threads and attempt-local scratch directory.
+    t1k_path, evidence_path
+        Output paths for raw calls and evidence including read counts.
+    independent_path
+        Enable pb-StarPhase on GRCh38 HiFi when an output path is bound.
+
+    Returns
+    -------
+    None
+        The worker stages all requested result files for atomic publication.
+    """
+    scratch, ref = Path(work), Path(reference)
+    threads = max(1, int(cpus) - int(bool(independent_path)))
+    header = subprocess.check_output(["samtools", "view", "-H", alignment], text=True)
+    contigs = {tag[3:] for row in header.splitlines() if row.startswith("@SQ\t")
+               for tag in row.split("\t") if tag.startswith("SN:")}
+    chrom = contigs & {"chr6", "6"}
+    if len(chrom) != 1:
+        raise ValueError("Expected a unique chromosome 6 reference for HLA typing")
+    bounds = "28500000-33600000" if build == "GRCh38" else "28000000-34000000"
+    region = chrom.pop() + ":" + bounds
+    subset = scratch / "normal.mhc.bam"
+    subprocess.run(
+        ["samtools", "view", "-@", str(threads - 1), "-T", ref, "-bo", subset, alignment, region], check=True,
+    )
+    genotype = Path(t1k_path)
+    label = genotype.name.removesuffix("_genotype.tsv")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = None
+        if independent_path:
+            if build != "GRCh38":
+                raise ValueError("The pb-StarPhase database requires GRCh38")
+            source = Path(alignment)
+            if source.suffix.lower() == ".cram":
+                subprocess.run(["samtools", "index", subset], check=True)
+                source = subset
+            future = pool.submit(
+                run_starphase, source, ref, Path(independent_path), scratch / "starphase", cached_hla_file
+            )
+        record = type_dna_reads(subset, label, scratch, scratch, threads)
+        shutil.copyfile(scratch / genotype.name, genotype)
+        if future and independent_path:
+            elapsed = future.result()
+            record["pb_starphase"] = {"version": "2.3.0", "database": "20261030", "elapsed_s": round(elapsed, 2)}
+            record["concordance"] = reconcile_hla(genotype, Path(independent_path))
+    Path(evidence_path).write_text(json.dumps(record, indent=2) + "\n")

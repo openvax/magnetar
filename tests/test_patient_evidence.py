@@ -312,3 +312,52 @@ def test_pre_call_alignment_checks_reject_swaps_and_reference_mismatch(tmp_path)
     assert list(json.loads((run / "magnetar_manifest.json").read_text())["stages"]) == ["alignment_qc"]
     with pytest.raises(ValueError, match="Incompatible alignment references"):
         check_alignments({"normal": normal, "tumor": bam("other_build", "C", 2200)}, report)
+
+
+@pytest.mark.skipif(not shutil.which("samtools"), reason="samtools unavailable")
+@pytest.mark.parametrize("orphan", (False, True))
+def test_parallel_hla_fastq_streams_retain_every_name_and_base(tmp_path, orphan):
+    import random
+
+    rng = random.Random(93)
+    reads = {f"molecule{i}": "".join(rng.choices("ACGT", k=2800)) for i in range(50)}
+    sam = "@HD\tVN:1.6\n@SQ\tSN:chr6\tLN:30000\n"
+    sam += "".join(
+        f"{name}\t0\tchr6\t101\t60\t2800M\t*\t0\t0\t{seq}\t{'I' * len(seq)}\n" for name, seq in reads.items()
+    )
+    if orphan:
+        sam += "orphan\t77\t*\t0\t0\t*\t*\t0\t0\tACGT\tIIII\n"
+        reads["orphan"] = "ACGT"
+    bam = tmp_path / "input.bam"
+    subprocess.run(["samtools", "view", "-bo", bam, "-"], check=True, input=sam, text=True)
+    args, count = typing_reads(bam, tmp_path / "normal", 3)
+    assert args[0] == "-u" and count == len(reads)
+    opener = gzip.open if args[1].endswith(".gz") else open
+    with opener(args[1], "rt") as fastq:
+        observed = {name[1:].strip().removesuffix("/1"): seq.strip()
+                    for name, seq, _, _ in zip(fastq, fastq, fastq, fastq, strict=True)}
+    assert observed == reads
+
+
+def test_hifi_compiled_typing_depends_only_on_normal_and_reconciles_no_call(tmp_path):
+    manifest = load_patient_manifest(EXAMPLES / "pacbio_wgs_kinnex.yaml")
+    wf = compile_manifest_to_workflow(manifest, output=str(tmp_path))
+    typing = next(stage for stage in wf.stages if stage.tool == "t1k-dna")
+    assert len(typing.depends_on) == 1
+    normal = wf.stage_map()[typing.depends_on[0]]
+    assert normal.outputs["normal_bam"] == typing.inputs["normal_bam"]
+    assert "tumor_bam" not in typing.inputs
+    assert "independent" in typing.outputs
+    primary = tmp_path / typing.outputs["genotype"]
+    primary.parent.mkdir(parents=True)
+    primary.write_text("HLA-A\t1\tHLA-A*01:11N\t0.905797\t0\t.\t0\t-1\n")
+    second = tmp_path / typing.outputs["independent"]
+    second.write_text(json.dumps({"gene_details": {"HLA-A": {
+        "diplotypes": [{"hap1": "01:01:01", "hap2": "02:01:01"}],
+    }}}))
+    assembled = assemble_vaxrank_inputs(tmp_path)
+    assert "HLA-A" in assembled.unresolved_hla_loci
+    retained = json.loads((tmp_path / "hla_concordance.json").read_text())["HLA-A"]
+    assert retained["status"] == "no_call"
+    assert retained["independent"] == [["HLA-A*01:01", "HLA-A*02:01"]]
+    assert retained["t1k"] == []

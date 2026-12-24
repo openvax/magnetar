@@ -80,8 +80,11 @@ Single-cell RNA is handled separately. For raw Kinnex arrays, provide
 The preset reports missing kit resources during planning. It keeps
 cell-level matrices separate from bulk gene expression.
 
-For paired HiFi WGS the preset runs T1K and pb-StarPhase on normal DNA.
-Review both calls if they disagree. Tumor allele dropout alone cannot
+For paired GRCh38 HiFi WGS, both the preset and the compiled workflow
+run T1K and pb-StarPhase on normal DNA. For local typing install
+`magnetar[hla]` and the toolchain for samtools, git, make, Perl and C++.
+The pinned pb-StarPhase executable needs Linux x86-64. Review
+`hla_concordance.json` if either caller is uncertain or disagrees. Tumor allele dropout alone cannot
 establish HLA loss. Install `magnetar[vaxrank]` on the driver for ranking.
 Supply a complete `--worker-image` when the preset needs external binaries
 such as DeepSomatic, HiPhase and pbfusion on GCP. A dry run only builds the
