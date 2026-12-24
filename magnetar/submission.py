@@ -13,7 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .handoff import plan_handoff
+from .handoff import describe_external, external_files, plan_handoff
 from .manifest import PatientManifest
 from .operations import read_status
 from .postprocess import run_postprocess_pipeline
@@ -26,6 +26,29 @@ def worker_workflow(spec: WorkflowSpec) -> WorkflowSpec:
     if not workers:
         raise ValueError("No worker stages to submit. Use magnetar finalize on existing outputs.")
     return replace(spec, stages=workers)
+
+
+def bind_external_inputs(spec: WorkflowSpec) -> WorkflowSpec:
+    """Record immutable object identities on the driver before allocating workers.
+
+    Parameters
+    ----------
+    spec
+        Worker workflow, with all lane patterns expanded.
+
+    Returns
+    -------
+    WorkflowSpec
+        A new workflow with identities shared by stages that consume the same files.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    uris = sorted({uri for stage in spec.stages for _, uri in external_files(stage.to_dict())})
+    if not uris:
+        return spec
+    with ThreadPoolExecutor(max_workers=min(len(uris), spec.runtime.handoff_concurrency)) as pool:
+        identities = dict(zip(uris, pool.map(lambda uri: describe_external(uri, spec.runtime.s3_endpoint_url), uris)))
+    return replace(spec, metadata={**spec.metadata, "external_inputs": identities})
 
 
 def submission_command(spec: WorkflowSpec, script: Path, lifetime: int | None) -> list[str]:
@@ -53,8 +76,9 @@ def submission_command(spec: WorkflowSpec, script: Path, lifetime: int | None) -
         for key, value in stage.inputs.items():
             if not value:
                 issues.append(f"{stage.stage_id}: empty input {key}")
-            elif "://" in value:
-                issues.append(f"{stage.stage_id}: stage {key} on a worker-visible filesystem first")
+        for _, uri in external_files(stage.to_dict()):
+            if uri not in spec.metadata.get("external_inputs", {}):
+                issues.append(f"{stage.stage_id}: unverified external input. Call bind_external_inputs before submission")
     if issues:
         raise ValueError("Cannot submit this plan. " + ". ".join(issues))
     command = ["runplz", rt.backend, str(script), "--outputs-dir", str(script.parent / "jobs")]

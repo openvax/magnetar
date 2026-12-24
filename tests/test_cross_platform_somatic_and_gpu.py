@@ -323,7 +323,7 @@ def test_doctor_reports_samtools_libdeflate_status(tmp_path, monkeypatch):
     assert "without libdeflate" in sam_chk.detail
     assert any("libdeflate" in w for w in rep_no.warnings)
 
-    sam.write_text("#!/usr/bin/env bash\necho 'samtools 1.25'\necho 'Features: libdeflate=yes'\n", encoding="utf-8")
+    sam.write_text("#!/usr/bin/env bash\nprintf 'samtools 1.25\\nBuild: \\253\\n'\necho 'Features: libdeflate=yes'\n", encoding="utf-8")
     rep_yes = run_doctor(tools=("minimap2",), backend="local")
     sam_chk_yes = next(c for c in rep_yes.checks if c.name == "samtools")
     assert "libdeflate fast BGZF enabled" in sam_chk_yes.detail

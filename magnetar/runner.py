@@ -3178,10 +3178,15 @@ def detect_bam_chr_prefix(bam_source: str, ref_fa: Path | None = None) -> str:
         cmd.extend(["-T", str(ref_fa)])
     cmd.append(bam_source)
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc.check_returncode()
     for line in proc.stdout.splitlines():
-        if line.startswith("@SQ") and "SN:chr6" in line:
-            return "chr"
-    return ""
+        fields = line.split("\\t")
+        if fields[0] == "@SQ":
+            if "SN:chr6" in fields:
+                return "chr"
+            if "SN:6" in fields:
+                return ""
+    raise ValueError("MHC slicing requires chr6 or 6 in the alignment header")
 
 
 def slice_dna_alignment(
@@ -3195,8 +3200,6 @@ def slice_dna_alignment(
 ) -> Path:
     """Slice MHC + APM regions from a local or remote BAM or CRAM into an indexed BAM."""
     out_bam = work / f"{{label}}.mhc_apm.slice.bam"
-    if out_bam.exists() and out_bam.stat().st_size > 1000:
-        return out_bam
 
     is_cram = aln_source.lower().split("?", 1)[0].endswith(".cram")
     idx_local: Path | None = None
@@ -3208,13 +3211,7 @@ def slice_dna_alignment(
         except Exception:
             idx_local = None
 
-    prefix = "chr" if genome_build == "GRCh38" else ""
-    try:
-        detected = detect_bam_chr_prefix(aln_source, ref_fa=ref_fa)
-        if detected or genome_build == "GRCh37":
-            prefix = detected
-    except Exception:
-        pass
+    prefix = detect_bam_chr_prefix(aln_source, ref_fa=ref_fa)
     regions = (
         [f"{{prefix}}6:20000000-21000000", f"{{prefix}}6:28000000-34000000", f"{{prefix}}6:45000000-46000000", f"{{prefix}}6:100000000-101000000", f"{{prefix}}15:44950000-45050000"]
         if genome_build == "GRCh37"
@@ -3599,6 +3596,13 @@ def rollup_oarfish_to_gene_tpm(quant_path: Path, tx_to_gene: dict[str, tuple[str
 
 
 def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail_fast: bool = False) -> dict:
+    """Reuse verified outputs only. A previous sample's intermediate files must never be inputs."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="attempt-", dir=work_dir) as attempt:
+        return execute_stages(out_dir, Path(attempt), resume=resume, fail_fast=fail_fast)
+
+
+def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bool) -> dict:
     global _ACTIVE_LOG_DIR
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3813,8 +3817,9 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         if detail is None:
             record_stage_error(stage, RuntimeError("Planned stage produced no receipt"))
         elif detail.get("status") == "ok":
-            if not detail.get("outputs"):
-                record_stage_error(stage, RuntimeError("No output produced by planned stage"))
+            outputs = detail.get("outputs") or []
+            if not outputs or any(not (out_dir / name).exists() for name in outputs):
+                record_stage_error(stage, RuntimeError("Missing declared output from planned stage"))
                 continue
             detail["input_fingerprint"] = _stage_input_fingerprint(stage)
             if not detail.get("resumed") and not mutable_inputs:

@@ -54,7 +54,10 @@ def test_pacbio_kinnex_compiled_workflow_is_submittable_with_zero_unbound_output
     spec = compile_manifest_to_workflow(pm, output=str(tmp_path / "out"), runtime=rt, run_name="pacbio-sub-test")
     w = worker_workflow(spec)
     localized = tuple(
-        replace(s, inputs={k: v.replace("gs://", "/data/") for k, v in s.inputs.items()})
+        replace(
+            s, inputs={k: v.replace("gs://", "/data/") for k, v in s.inputs.items()},
+            file_lists={k: tuple(v.replace("gs://", "/data/") for v in paths) for k, paths in s.file_lists.items()},
+        )
         for s in w.stages
     )
     w_local = replace(w, stages=localized)

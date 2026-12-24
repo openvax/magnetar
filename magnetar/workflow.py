@@ -2984,7 +2984,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     if links and spec.output_uri.startswith(("gs://", "r2://", "s3://")):
         raise ValueError("Use a local plan directory when handoff_root is configured")
     worker_code = "\n".join(inspect.getsource(part) for part in (stage_store, contracts, thread_budget, native_environment))
-    if links:
+    external = bool(spec.metadata.get("external_inputs"))
+    if links or external:
         worker_code += "\n" + inspect.getsource(handoff)
     code_hash = hashlib.sha256((worker_code + inspect.getsource(render_multicontainer_runplz_script)).encode()).hexdigest()
     app_slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-") or "magnetar-workflow"
@@ -3118,16 +3119,25 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         stage_inputs=stage_inputs,
         stage_outputs=stage_outputs,
         stage_file_lists=stage_lists,
-        handoff_paths={"fetched" if links else "None"},
+        handoff_paths={"fetched" if links or external else "None"},
         handoff_metrics={"transfer" if links else "None"},
     )'''
-        if links:
+        if links or external:
             setup = """    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNPLZ_SCRATCH")) as tmp:
         fetched = {}
         transfer = {}
-        if handoff_files:
-            slots = min(int(base_ctx["cpus"]), WORKFLOW_SPEC["runtime"]["handoff_concurrency"])
+        slots = min(int(base_ctx["cpus"]), WORKFLOW_SPEC["runtime"]["handoff_concurrency"])
+"""
+            if links:
+                setup += """        if handoff_files:
             fetched = fetch_handoff(handoff_files, Path(tmp), slots, metrics=transfer)
+"""
+            if external:
+                setup += """        if not os.environ.get("MAGNETAR_DRY_RUN", "").lower() in ("1", "true", "yes"):
+            fetched.update(fetch_external(
+                stage_meta, WORKFLOW_SPEC["metadata"]["external_inputs"], Path(tmp) / "external",
+                slots, WORKFLOW_SPEC["runtime"].get("s3_endpoint_url"),
+            ))
 """
             execution = setup + textwrap.indent(execution, "    ")
         fn_blocks.append(f'''
@@ -3358,7 +3368,7 @@ def execute_stage_command(
     # depend on the randomly allocated worker staging directory.
     paths.extend(handoff_paths or {{}})
     files = {{p: Path(resolve_input(p)) for p in paths}}
-    inputs = None if dry_run or any("://" in p for p in paths) else input_hashes(files)
+    inputs = None if dry_run or any("://" in str(p) for p in files.values()) else input_hashes(files)
     fingerprint = compute_stage_fingerprint(stage_id, logical_cmd, shard, inputs, exp)
     reusable = inputs is not None and bool(exp)
     store.share = store.share and bool((declared.get("reference") or declared.get("ref")) and inputs)
