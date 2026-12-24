@@ -500,6 +500,7 @@ class PatientManifest:
     annotation_gtf: str | None = None
     star_index: str | None = None
     snp_panel_vcf: str | None = None
+    fingerprint_panel_vcf: str | None = None
     truth_somatic_vcf: str | None = None
     truth_sv_vcf: str | None = None
     truth_regions_bed: str | None = None
@@ -817,6 +818,7 @@ class PatientManifest:
             annotation_gtf=_rw(self.annotation_gtf),
             star_index=_rw(self.star_index),
             snp_panel_vcf=_rw(self.snp_panel_vcf),
+            fingerprint_panel_vcf=_rw(self.fingerprint_panel_vcf),
             truth_somatic_vcf=_rw(self.truth_somatic_vcf),
             truth_sv_vcf=_rw(self.truth_sv_vcf),
             truth_regions_bed=_rw(self.truth_regions_bed),
@@ -1003,6 +1005,7 @@ class PatientManifest:
             annotation_gtf=src.annotation_gtf,
             star_index=src.star_index,
             snp_panel_vcf=src.snp_panel_vcf,
+            fingerprint_panel_vcf=src.fingerprint_panel_vcf,
             long_reads=long_reads,
             minimap2_preset=mm_preset,
             existing_vcf=src.existing_vcf,
@@ -1056,6 +1059,7 @@ class PatientManifest:
             "annotation_gtf": self.annotation_gtf,
             "star_index": self.star_index,
             "snp_panel_vcf": self.snp_panel_vcf,
+            "fingerprint_panel_vcf": self.fingerprint_panel_vcf,
             "truth_somatic_vcf": self.truth_somatic_vcf,
             "truth_sv_vcf": self.truth_sv_vcf,
             "truth_regions_bed": self.truth_regions_bed,
@@ -1118,6 +1122,7 @@ class PatientManifest:
             annotation_gtf=payload.get("annotation_gtf"),
             star_index=payload.get("star_index"),
             snp_panel_vcf=payload.get("snp_panel_vcf"),
+            fingerprint_panel_vcf=payload.get("fingerprint_panel_vcf"),
             truth_somatic_vcf=payload.get("truth_somatic_vcf"),
             truth_sv_vcf=payload.get("truth_sv_vcf"),
             truth_regions_bed=payload.get("truth_regions_bed"),
@@ -1377,6 +1382,7 @@ class PatientManifest:
             annotation_gtf=ref.get("transcripts") or ref.get("gtf") or ref.get("annotation_gtf"),
             star_index=ref.get("star_index"),
             snp_panel_vcf=ref.get("snp_panel_vcf") or ref.get("dbsnp"),
+            fingerprint_panel_vcf=ref.get("fingerprint_panel_vcf"),
             truth_somatic_vcf=truth.get("somatic_vcf") or truth.get("somatic"),
             truth_sv_vcf=truth.get("sv_vcf") or truth.get("sv"),
             truth_regions_bed=truth.get("regions_bed") or truth.get("highconf_bed"),
@@ -1515,6 +1521,8 @@ class PatientManifest:
             ref_sec["transcriptome"] = self.transcriptome_fasta
         if self.star_index:
             ref_sec["star_index"] = self.star_index
+        if self.fingerprint_panel_vcf:
+            ref_sec["fingerprint_panel_vcf"] = self.fingerprint_panel_vcf
         if self.snp_panel_vcf:
             ref_sec["dbsnp"] = self.snp_panel_vcf
         out["reference"] = ref_sec

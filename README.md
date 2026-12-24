@@ -59,6 +59,16 @@ For example, `magnetar run --manifest examples/multisite_multimodal.yaml --timep
 shows the selected primary biopsy and lists the assays excluded by the preset. The preset chooses DNA and RNA
 tools separately, so HiFi DNA can accompany Illumina bulk RNA.
 
+To screen the tumor and normal before somatic calling, supply a small
+common-SNP panel matching the reference with `--fingerprint-panel-vcf`.
+The preset writes `alignment_qc.json` and stops if fewer than five sites
+have comparable variant genotypes or concordance is below 75%. These are
+screening thresholds. Review borderline results and the number of sites
+compared. Without a panel, the paired DNA fingerprint is unassessed.
+The specimen report in `sleuth/` shows the recorded and inferred values
+together. With Trufflepig it includes RNA purity confidence and available
+cell fractions. RNA purity requires explicit opt-in for use as a DNA proxy.
+
 For paired HiFi WGS the preset runs T1K and pb-StarPhase on normal DNA.
 Review both calls if they disagree. Tumor allele dropout alone cannot
 establish HLA loss. Install `magnetar[vaxrank]` on the driver for ranking.

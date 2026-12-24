@@ -59,7 +59,7 @@ from .hmf import (
 from .io import resolve_s3_endpoint_url
 from .planner import PipelinePlan
 from .postprocess import evaluate_sample
-from .registry import TOOL_RESOURCE_URLS, VALID_BACKENDS
+from .registry import TOOL_RESOURCE_URLS, TRUFFLEPIG_REQUIREMENT, VALID_BACKENDS
 from .version import __version__
 
 logger = logging.getLogger(__name__)
@@ -160,7 +160,7 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
         "hiphase", "longphase", "severus", "minisv", "savana", "nanomonsv", "sniffles2",
     }:
         apt.extend(["bcftools", "tabix"])
-    if plan.inputs.snp_panel_vcf:
+    if plan.inputs.fingerprint_panel_vcf:
         apt.extend(["samtools", "bcftools"])
     if "mhc-baf" in tools:
         pip.append("pysam")
@@ -185,7 +185,7 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
     if "sniffles2" in tools:
         pip.append("sniffles")
     if "trufflepig" in tools:
-        pip.append("pirl-trufflepig==1.33.5")
+        pip.append(TRUFFLEPIG_REQUIREMENT)
     if "tcrsift" in tools:
         pip.append("tcrsift")
     if "arcashla" in tools:
@@ -533,11 +533,11 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
 
     blocks.append("""
     # Use alignment metadata immediately, while an identity alert can still stop calling.
-    if inputs.get("dna_assay_id") or inputs.get("snp_panel_vcf"):
+    if inputs.get("dna_assay_id") or inputs.get("fingerprint_panel_vcf"):
         libraries = {role: path for role, path in (
             ("normal", norm_full_bam), ("tumor", tum_full_bam), ("rna", rna_bam_path)
         ) if path is not None}
-        panel = inputs.get("snp_panel_vcf")
+        panel = inputs.get("fingerprint_panel_vcf")
         if libraries or panel:
             qc_path = out_dir / "alignment_qc.json"
             try:
@@ -2149,10 +2149,6 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         try:
             t1k_dir, hlaidx = ensure_t1k(work_dir, ncpu)
             ref_rna_fa = hlaidx / "hlaidx_rna_seq.fa"
-            if discovered_alleles and "t1k-dna" not in stages:
-                personal_fa = work_dir / f"{sample}_personal_hla_rna.fa"
-                if filter_hla_fasta_by_prefixes(ref_rna_fa, personal_fa, discovered_alleles) > 0:
-                    ref_rna_fa = personal_fa
             t1k_rna_out = out_dir / "t1k_rna"
             t1k_rna_out.mkdir(exist_ok=True)
             cmd = [str(t1k_dir / "run-t1k"), "-1" if rna_r2 is not None else "-u", str(rna_r1)]
@@ -2724,7 +2720,21 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 ):
                     raise ValueError("Unexpected Trufflepig purity record schema or specimen")
                 target = tp_out / (sample + suffix)
-                shutil.copy2(source, target)
+                if suffix == "-report.json":
+                    if not isinstance(content.get("headline"), dict):
+                        raise ValueError("Missing Trufflepig report headline")
+                    # Keep composition evidence separate from therapy and treatment sections.
+                    summary = {"headline": content["headline"], "specimen_id": specimen}
+                    components = source.with_name(source.name.removesuffix(suffix) + "-decomposition-components.tsv")
+                    if components.is_file():
+                        with components.open() as stream:
+                            summary["deconvolution"] = {
+                                row["component"]: float(row["fraction"])
+                                for row in csv.DictReader(stream, delimiter="\t")
+                            }
+                    target.write_text(json.dumps(summary, allow_nan=False))
+                else:
+                    shutil.copy2(source, target)
                 produced.append(str(target.relative_to(out_dir)))
             manifest["stages"]["trufflepig"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
         except Exception as exc:
@@ -2752,7 +2762,7 @@ def render_runplz_script(
         'Image.from_registry("ubuntu:22.04")\n        .apt_install(' + ", ".join(map(repr, apt_pkgs)) + ")" + pip_chain
     )
     binaries = worker_binaries(plan.tool_names, use_gpu=plan.inputs.use_gpu)
-    if plan.inputs.snp_panel_vcf:
+    if plan.inputs.fingerprint_panel_vcf:
         binaries["alignment_qc"] = ["samtools", "bcftools"]
     stage_code = _stage_blocks_for_plan(tools)
     hmf_helper_code = ""
@@ -3477,42 +3487,6 @@ def parse_lilac_alleles(lilac_tsv: Path) -> list[str]:
 {inspect.getsource(read_inputs)}
 
 
-def filter_hla_fasta_by_prefixes(src_fa: Path, dst_fa: Path, prefixes: list[str]) -> int:
-    all_prefixes = list(dict.fromkeys([*prefixes, "TAP1*01:01", "TAP2*01:01"]))
-    kept: dict[str, tuple[str, str, str]] = {{}}
-    cur_hdr: str | None = None
-    cur_seq: list[str] = []
-
-    def _flush() -> None:
-        if not cur_hdr:
-            return
-        name = cur_hdr[1:].split()[0]
-        for pref in all_prefixes:
-            if name == pref or name.startswith(pref + ":"):
-                if pref not in kept or len(name) < len(kept[pref][0]):
-                    kept[pref] = (name, cur_hdr, "".join(cur_seq))
-                break
-
-    with open(src_fa, encoding="utf-8") as fh:
-        for line in fh:
-            if line.startswith(">"):
-                _flush()
-                cur_hdr = line.strip()
-                cur_seq = []
-            else:
-                cur_seq.append(line.strip())
-    _flush()
-    if not kept:
-        shutil.copy2(src_fa, dst_fa)
-        return 0
-    with open(dst_fa, "w", encoding="utf-8") as oh:
-        for pref in all_prefixes:
-            if pref in kept:
-                _, hdr, seq = kept[pref]
-                oh.write(f"{{hdr}}\\n{{seq}}\\n")
-    return len(kept)
-
-
 def parse_cdna_tx_to_gene(cdna_fa: Path) -> dict[str, tuple[str, str]]:
     mapping: dict[str, tuple[str, str]] = {{}}
     opener = gzip.open if str(cdna_fa).endswith(".gz") else open
@@ -3756,7 +3730,7 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
         inputs, work_dir, ncpu, fetch_local,
         lambda: ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir),
     )
-    need_full_dna = bool(inputs.get("snp_panel_vcf")) or any(t in stages for t in ("pbstarphase", "cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
+    need_full_dna = bool(inputs.get("fingerprint_panel_vcf")) or any(t in stages for t in ("pbstarphase", "cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
     norm_full_bam: Path | None = fetch_local(inputs["normal_dna_bam"], work_dir) if (need_full_dna and inputs.get("normal_dna_bam")) else None
     tum_full_bam: Path | None = fetch_local(inputs["tumor_dna_bam"], work_dir) if (need_full_dna and inputs.get("tumor_dna_bam")) else None
     somatic_vcf_path: Path | None = fetch_local(inputs["existing_vcf"], work_dir) if inputs.get("existing_vcf") else None

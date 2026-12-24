@@ -825,7 +825,14 @@ sample = json.loads(Path(sys.argv[sys.argv.index("--clinical-context") + 1]).rea
 assert "--cancer-type" not in sys.argv
 out_dir = out_dir / "analyze"
 out_dir.mkdir(parents=True, exist_ok=True)
-(out_dir / f"{{sample}}-report.json").write_text(json.dumps({{"schema_version":2, "headline":{{"cancer_type":"SKCM"}}}}))
+(out_dir / f"{{sample}}-report.json").write_text(json.dumps({{
+    "schema_version":2, "headline":{{
+        "cancer_type":"SKCM","cancer_type_confidence":"moderate","cancer_type_alternatives":[["UVM",0.95]],
+        "purity":0.9862,"purity_lo":0.0,"purity_hi":0.9862,"purity_confidence":"low",
+    }},
+    "therapy_assessments": ["unrelated"],
+}}))
+(out_dir / f"{{sample}}-decomposition-components.tsv").write_text("component\\tmix_within_tme\\tfraction\\nmelanocyte\\t0.992\\t0.0137\\n")
 (out_dir / f"{{sample}}-purity-evidence.json").write_text(json.dumps({{
     "schema": "openvax2.purity_evidence.v1",
     "schema_version": 1,
@@ -925,6 +932,14 @@ out.mkdir(parents=True, exist_ok=True)
     assert res1.assembled is not None
     assert (out_dir / "gene_expression.tsv").is_file()
     assert (out_dir / "trufflepig" / "E2E_01-purity-evidence.json").is_file()
+    summary = json.loads((out_dir / "sleuth" / "E2E_01.sleuth.json").read_text())
+    tp = summary["rna_sleuthing"]["trufflepig"]
+    assert tp["deconvolution_fractions"]["melanocyte"] == 0.0137
+    assert tp["top_cancer_type_candidates"] == [{"cancer_type": "UVM", "score": 0.95}]
+    assert tp["rna_purity"]["confidence"] == "low"
+    assert tp["cancer_type_confidence"] == "moderate"
+    assert "with low confidence" in (out_dir / "sleuth" / "E2E_01.sleuth.md").read_text()
+    assert "therapy_assessments" not in (out_dir / "trufflepig" / "E2E_01-report.json").read_text()
 
     vr_argv = json.loads(vaxrank_args_file.read_text(encoding="utf-8"))
     assert "--vcf" in vr_argv and str(somatic_vcf) in vr_argv

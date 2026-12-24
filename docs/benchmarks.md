@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.37` (updated 2026-12-24)**
+> **Living Technical Report — `magnetar v0.2.38` (updated 2026-12-24)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -32,6 +32,15 @@ runplz and reject changes. A local test uses the COLO829 fixture generator
 to create synthetic plain and compressed reads, then runs minimap2 and
 samtools on both tumor and normal DNA. It checks sample headers and indexed
 read retrieval for the HiFi and ONT presets. These checks test data flow.
+
+Version 0.2.38 checks aligned sample headers and reference lengths. An optional
+paired DNA panel triggers joint genotyping before somatic calling. The test
+uses ten simulated sites to distinguish a matched pair from a deliberately
+discordant pair. It measures failure handling, not sensitivity to contamination.
+A separate local Trufflepig 1.33.5 check used 19,449 rows of aggregate SKCM
+expression with the diagnosis withheld. The reported lineage was SKCM with
+moderate confidence and RNA purity confidence was low. This aggregate test
+checks the report contract and cannot establish accuracy on patient samples.
 
 Local regression tests cover read retention using samtools, allele disagreement,
 mixed-platform planning, and receipt validation. The compiled workflow now

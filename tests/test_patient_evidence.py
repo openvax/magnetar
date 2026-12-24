@@ -235,3 +235,75 @@ def test_unprovisioned_remote_worker_fails_before_submission(tmp_path):
     assert rendered.index("missing_commands =") < rendered.index("inputs = prepare_libraries(")
     assert rendered.index("starphase_future = starphase_pool.submit") < rendered.index('if "deepsomatic" in stages and')
     compile(rendered, "worker.py", "exec")
+
+
+def test_fingerprint_ignores_missing_filtered_and_non_diploid_calls(tmp_path):
+    from magnetar.read_inputs import fingerprint_status, panel_concordance
+
+    panel = tmp_path / "panel.vcf"
+    calls = [
+        (".", "0|1", "1/0"), ("PASS", "1/1", "0/0"), ("LowQual", "1/1", "1/1"),
+        (".", "1", "1"), (".", "./.", "./."), (".", "0/1", "0/."),
+    ]
+    panel.write_text("".join(
+        f"chr1\t{i}\t.\tA\tC\t.\t{filt}\t.\tDP:GT\t12:{a}\t13:{b}\n"
+        for i, (filt, a, b) in enumerate(calls, 1)
+    ))
+    assert panel_concordance(panel) == {
+        "shared_snps": 2, "matching_snps": 1, "concordance": 0.5, "status": "LOW_OVERLAP",
+    }
+    assert fingerprint_status(10, 9) == "MATCH"
+    assert fingerprint_status(10, 8) == "BORDERLINE"
+    assert fingerprint_status(10, 7) == "POSSIBLE_SAMPLE_SWAP"
+
+
+@pytest.mark.skipif(not (shutil.which("samtools") and shutil.which("bcftools")), reason="needs samtools and bcftools")
+def test_pre_call_alignment_checks_reject_swaps_and_reference_mismatch(tmp_path):
+    from magnetar.read_inputs import check_alignments
+
+    ref = tmp_path / "ref.fa"
+    ref.write_text(">chr1\n" + "A" * 2000 + "\n")
+    subprocess.run(["samtools", "faidx", ref], check=True)
+    positions = range(101, 1601, 150)
+    panel = tmp_path / "panel.vcf"
+    panel.write_text(
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=2000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        + "".join(f"chr1\t{i}\t.\tA\tC\t.\tPASS\t.\n" for i in positions)
+    )
+
+    def bam(name, base, size=2000):
+        path = tmp_path / (name + ".bam")
+        seq = "A" * 40 + base + "A" * 39
+        sam = f"@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:chr1\tLN:{size}\n@RG\tID:g\tSM:{name}\n"
+        sam += "".join(
+            f"r{i}_{j}\t0\tchr1\t{i - 40}\t60\t80M\t*\t0\t0\t{seq}\t{'I' * 80}\tRG:Z:g\n"
+            for i in positions for j in range(12)
+        )
+        subprocess.run(["samtools", "view", "-bo", path, "-"], input=sam, text=True, check=True)
+        subprocess.run(["samtools", "index", path], check=True)
+        return path
+
+    normal = bam("normal", "C")
+    report = tmp_path / "alignment_qc.json"
+    good = check_alignments({"normal": normal, "tumor": bam("tumor", "C")}, report, panel, ref)
+    assert good["dna_pair"]["matching_snps"] == 10
+    from magnetar import PipelineInputs
+
+    inputs = PipelineInputs(
+        sample="Test", reference_fasta=str(ref), normal_dna_bam=str(normal),
+        tumor_dna_bam=str(tmp_path / "tumor.bam"), fingerprint_panel_vcf=str(panel),
+    )
+    with pytest.raises(ValueError, match="both normal and tumor"):
+        build_plan(replace(inputs, normal_dna_bam=None), tools=("cramino",), backend="local")
+    assert good["alignments"]["normal"]["mapped_segments"] == 120
+    run = tmp_path / "run"
+    swapped = replace(inputs, tumor_dna_bam=str(bam("other", "A")))
+    plan = build_plan(swapped, tools=("cramino",), backend="local", output=str(run))
+    with pytest.raises(RuntimeError, match="Pipeline exited"):
+        run_pipeline(plan, fail_fast=True)
+    failed = json.loads((run / "alignment_qc.json").read_text())
+    assert failed["status"] == "failed" and failed["dna_pair"]["matching_snps"] == 0
+    assert failed["dna_pair"]["status"] == "POSSIBLE_SAMPLE_SWAP"
+    assert list(json.loads((run / "magnetar_manifest.json").read_text())["stages"]) == ["alignment_qc"]
+    with pytest.raises(ValueError, match="Incompatible alignment references"):
+        check_alignments({"normal": normal, "tumor": bam("other_build", "C", 2200)}, report)

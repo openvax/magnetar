@@ -64,7 +64,7 @@ from .hmf import (
 from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
 from .preflight import AlignmentHeaderSummary, resolve_manifest_patterns
-from .registry import TOOL_CONTAINER_IMAGES, TOOL_RESOURCE_URLS, VALID_BACKENDS, tool_target
+from .registry import TOOL_CONTAINER_IMAGES, TOOL_RESOURCE_URLS, TRUFFLEPIG_REQUIREMENT, VALID_BACKENDS, tool_target
 from .tcrsift_bridge import normalize_tcrsift_context
 from .yaml_io import dumps_yaml, loads_yaml
 
@@ -2565,10 +2565,19 @@ def compile_manifest_to_workflow(
                         resources=ResourceProfile(min_cpu=4, min_memory_gb=8, timeout_seconds=1800),
                         depends_on=(piscem_id,),
                         inputs={"gene_expression": f"{mod_slug}/gene_expression.tsv"},
-                        outputs={"report": f"{mod_slug}/trufflepig-report.json"},
+                        outputs={
+                            "report": f"{mod_slug}/trufflepig-report.json",
+                            "purity": f"{mod_slug}/trufflepig-purity-evidence.json",
+                        },
+                        params={"context": json.dumps({
+                            "schema_version": 1, "specimen_id": rna.specimen_id or manifest.patient_id,
+                        })},
                         shell=(
-                            'trufflepig run --sample {gene_expression} --workspace "$MAGNETAR_STAGE_TMP/context" --no-figures\n'
-                            'cp "$MAGNETAR_STAGE_TMP/context/analyze/"*-report.json {report}'
+                            'printf %s {context} > "$MAGNETAR_STAGE_TMP/context.json"\n'
+                            'trufflepig run --sample {gene_expression} --workspace "$MAGNETAR_STAGE_TMP/context" '
+                            '--clinical-context "$MAGNETAR_STAGE_TMP/context.json" --no-figures\n'
+                            'cp "$MAGNETAR_STAGE_TMP/context/analyze/"*-report.json {report}\n'
+                            'cp "$MAGNETAR_STAGE_TMP/context/analyze/"*-purity-evidence.json {purity}'
                         ),
                         notes="Trufflepig bulk RNA sample context. Keep inferred RNA composition separate from DNA purity.",
                     )
@@ -3069,10 +3078,10 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
                 rendered_opts.append(f"workload=Workload({wl_parts})")
         else:
             rendered_opts = [f"{key}={value!r}" for key, value in st.resources.runplz_options().items()]
-        dec_args = [
-            f"image=Image.from_registry({st.container_image!r})",
-            *rendered_opts,
-        ]
+        image = f"Image.from_registry({st.container_image!r})"
+        if st.tool == "trufflepig" and st.container_image == TOOL_CONTAINER_IMAGES["trufflepig"]:
+            image += f".pip_install({TRUFFLEPIG_REQUIREMENT!r})"
+        dec_args = [f"image={image}", *rendered_opts]
         if st.retries > 0:
             dec_args.append(f"retries=Retries({st.retries!r}, memory_multiplier=2.0, timeout_multiplier=1.5)")
         if rt.backend == "slurm" and st.resources.uses_accelerator and rt.slurm_gpu_partition:
