@@ -17,7 +17,6 @@ input/output locations), available backends/sites/machines, a target wall-clock 
 from __future__ import annotations
 
 import json
-import math
 import os
 import platform
 import shutil
@@ -808,7 +807,24 @@ def plan_autonomous_schedule(
         else (eff_policy.host_hardware.backend if eff_policy.host_hardware else (eff_policy.preferred_backends[0] if eff_policy.preferred_backends else workflow.runtime.backend))
     )
 
-    waves = [[st.stage_id for st in wave] for wave in workflow.execution_waves()]
+    # A wave is a barrier. Pack long jobs together, then serialize overflow.
+    waves: list[list[str]] = []
+    cap = eff_policy.max_concurrent_machines
+    for ready in workflow.execution_waves():
+        ordered = sorted(ready, key=lambda st: -max(i.estimated_duration_s for i in stage_implementations(st)))
+        batch: list[str] = []
+        used = 0
+        for stage in ordered:
+            width = len(stage.scatter_items) if stage.is_scattered else 1
+            if width > cap:
+                raise ValueError(f"{stage.stage_id} needs {width} explicit partitions but machine limit is {cap}")
+            if used + width > cap:
+                waves.append(batch)
+                batch, used = [], 0
+            batch.append(stage.stage_id)
+            used += width
+        if batch:
+            waves.append(batch)
     wave_budgets = _compute_wave_budgets(workflow, waves, eff_policy)
     by_id = workflow.stage_map()
 
@@ -828,19 +844,11 @@ def plan_autonomous_schedule(
     peak_machines = 0
 
     for wave_idx, (wave_stage_ids, wave_budget_s) in enumerate(zip(waves, wave_budgets, strict=True), start=1):
-        remaining_slots = eff_policy.max_concurrent_machines
         wave_machines = 0
         wave_max_s = 0.0
         wave_cost_usd = 0.0
 
-        # Prioritize heavier stages first when distributing dynamic shard slots across the wave.
-        ordered_sids = sorted(
-            wave_stage_ids,
-            key=lambda sid: max(impl.estimated_duration_s for impl in stage_implementations(by_id[sid])),
-            reverse=True,
-        )
-
-        for pos, sid in enumerate(ordered_sids):
+        for sid in wave_stage_ids:
             stage = by_id[sid]
             override = resolve_stage_acceleration_policy(sid, eff_policy.stage_acceleration, tool=stage.tool)
             effective_policy = override if override != "auto" else stage.acceleration_policy
@@ -894,11 +902,9 @@ def plan_autonomous_schedule(
                 wave_max_s += decision.estimated_duration_s
                 total_compute_s += decision.estimated_duration_s
                 wave_cost_usd += decision.estimated_cost_usd
+                total_usd += decision.estimated_cost_usd
                 continue
 
-            # Reserve at least 1 slot for each remaining stage in this wave so we never starve siblings.
-            siblings_left = len(ordered_sids) - pos - 1
-            max_slots_here = max(1, remaining_slots - siblings_left)
             impls = stage_implementations(stage)
             candidates: list[tuple[tuple[Any, ...], StageImplementation, MachineOfferingSpec, str, str, str, int, float, float, str]] = []
             rejected: list[dict[str, Any]] = []
@@ -922,11 +928,8 @@ def plan_autonomous_schedule(
 
                 for offering, region, zone, prov in offerings:
                     single_s = _estimate_impl_duration_s(impl, offering, data_gb)
-                    # Determine shard count needed to meet this wave's share of <1hr target!
-                    existing_shards = len(stage.scatter_items) if stage.is_scattered else 1
-                    max_allowed_shards = max(existing_shards, impl.max_shards)
-                    needed_shards = max(existing_shards, math.ceil(single_s / max(wave_budget_s, 60.0)))
-                    shards = max(1, min(max_allowed_shards, max_slots_here, needed_shards))
+                    # Only the workflow knows how to bind partitions, own outputs and gather results.
+                    shards = len(stage.scatter_items) if stage.is_scattered else 1
                     eff_wall_s = (single_s / shards) + eff_policy.boot_and_staging_overhead_s
                     hourly = offering.hourly_usd if offering.hourly_usd is not None else _GCP_HOURLY_USD.get(offering.name, 4.0)
                     est_usd = shards * hourly * (eff_wall_s / 3600.0)
@@ -979,15 +982,8 @@ def plan_autonomous_schedule(
                 })
 
             mat_stage = replace(stage.with_implementation(chosen_impl), acceleration_policy=effective_policy)
-            if shards > 1 and not mat_stage.is_scattered:
-                mat_stage = replace(
-                    mat_stage,
-                    scatter_by="shard",
-                    scatter_items=tuple(f"shard_{i:02d}" for i in range(shards)),
-                )
             resolved_stages[sid] = mat_stage
 
-            remaining_slots = max(0, remaining_slots - shards)
             wave_machines += shards
             wave_max_s = max(wave_max_s, wall_s)
             total_compute_s += wall_s * shards
@@ -1068,6 +1064,8 @@ def plan_autonomous_schedule(
 
     meets_sla = cumulative_wall_s <= eff_policy.target_wall_clock_s
     meets_budget = total_usd <= eff_policy.budget_limit_usd
+    if "assemble_vaxrank" in by_id:
+        warnings.append("Estimate covers planned stages only. Assembly excludes vaccine design and verified delivery.")
     if not meets_sla:
         warnings.append(
             f"Estimated makespan {cumulative_wall_s / 60.0:.1f} min exceeds target "

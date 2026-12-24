@@ -200,6 +200,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated chromosome intervals for parallel chromosome-scattered Mutect2 (e.g. chr1,chr2,...,chrX).",
     )
+    p_run.add_argument("--suspected-purity", type=float, help="Compare an expected tumor fraction with measured purity in QC.")
+    p_run.add_argument("--suspected-cancer-type", help="Compare a suspected lineage with independent RNA inference.")
     p_run.add_argument("--tumor-purity", type=float, default=None, help="Tumor purity in [0, 1].")
     p_run.add_argument("--tumor-dna-fastq-1", default=None)
     p_run.add_argument("--tumor-dna-fastq-2", default=None)
@@ -1191,7 +1193,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             s = payload["summary"]
             print(
                 f"Magnetar Autonomous Schedule ({plan.run_id}): "
-                f"est={s['estimated_wall_clock_s'] / 60.0:.1f}m / {s['target_wall_clock_s'] / 60.0:.0f}m target "
+                f"planned stages only, est={s['estimated_wall_clock_s'] / 60.0:.1f}m / {s['target_wall_clock_s'] / 60.0:.0f}m target "
                 f"({'MET' if s['meets_target_wall_clock'] else 'EXCEEDED'}), "
                 f"peak={s['peak_concurrent_machines']} machines, "
                 f"cost=${s['estimated_total_usd']:.2f} / ${s['budget_limit_usd']:.2f} budget"
@@ -1447,7 +1449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "existing_rna_bam", "existing_fusions", "existing_mhc_status",
             "existing_gene_expression", "existing_clonality_input",
             "existing_cn_segments", "existing_purity_evidence",
-            "tumor_purity", "purity_aliquot_id",
+            "tumor_purity", "purity_aliquot_id", "suspected_purity", "suspected_cancer_type",
             "scrna_chemistry", "barcode_whitelist", "kinnex_adapters", "isoseq_primers",
             "vdj_fastq_1", "vdj_fastq_2", "vdj_dir", "gex_dir", "vdj_reference", "tcrsift_context",
         )

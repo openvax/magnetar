@@ -56,6 +56,7 @@ _TOOL_BINARIES: dict[str, tuple[tuple[str, bool], ...]] = {
     "purple": (("java", False), ("samtools", False)),
     "lilac": (("java", False), ("samtools", False)),
     "t1k-dna": (("samtools", False), ("git", False), ("make", False)),
+    "pbstarphase": (("samtools", False), ("pbstarphase", True)),
     "mhc-baf": (("bcftools", False), ("tabix", False), ("samtools", False)),
     "star": (("STAR", True), ("samtools", False)),
     "arriba": (("arriba", True), ("samtools", False)),

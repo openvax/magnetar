@@ -15,7 +15,7 @@ See the **[Living Benchmark Report (`docs/benchmarks.md`)](docs/benchmarks.md)**
 
 ## Entry Points: Planning, Inspection, Local Fixtures, and Cloud Execution
 
-Magnetar exposes five distinct workflows. Use the non-spending commands first before authorizing paid cloud compute:
+Start with a dry run to inspect the selected assays and callers before allocating compute.
 
 | Workflow | Command / API | Spends cloud? | What it does |
 |---|---|---|---|
@@ -50,6 +50,17 @@ magnetar tools --workflow ./pacbio_wf/workflow_spec.json
 ```
 
 Replace the placeholder `gs://my-bucket/...` URIs in [`examples/pacbio_wgs_kinnex.yaml`](examples/pacbio_wgs_kinnex.yaml) with reachable inputs before omitting `--dry-run`. To reproduce the COLO829 benchmark on real public inputs instead, use [`examples/colo829/colo829-gdc-v49.yaml`](examples/colo829/colo829-gdc-v49.yaml) and follow [`docs/colo829-recipe.md`](docs/colo829-recipe.md).
+
+For an expected tumor fraction or diagnosis, add `--suspected-purity 0.4`
+or `--suspected-cancer-type melanoma` to `magnetar run`. These are QC
+comparisons. Use `--tumor-purity` to supply a measured fraction. Select a
+single biopsy and visit when several match. The preset chooses DNA and RNA
+tools separately, so HiFi DNA can accompany Illumina bulk RNA.
+
+For paired HiFi WGS the preset runs T1K and pb-StarPhase on normal DNA.
+Review both calls if they disagree. Tumor allele dropout alone cannot
+establish HLA loss. Install `magnetar[vaxrank]` on the driver for ranking.
+A successful dry run does not verify the worker image or predict delivery time.
 
 ### 2. Inspect Typed Stages in Python (No Submission)
 

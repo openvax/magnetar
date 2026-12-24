@@ -819,8 +819,9 @@ import json, sys
 from pathlib import Path
 with open({str(call_log)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tool": "trufflepig", "argv": sys.argv[1:]}}) + "\\n")
-out_dir = Path(sys.argv[sys.argv.index("--output-dir") + 1])
-sample = sys.argv[sys.argv.index("--sample-id") + 1]
+out_dir = Path(sys.argv[sys.argv.index("--workspace") + 1])
+assert Path(sys.argv[sys.argv.index("--sample") + 1]).name == "gene_expression.tsv"
+sample = "E2E_01"
 out_dir.mkdir(parents=True, exist_ok=True)
 (out_dir / f"{{sample}}-purity-evidence.json").write_text(json.dumps({{
     "schema": "openvax2.purity_evidence.v1",
@@ -861,6 +862,11 @@ out_dir.mkdir(parents=True, exist_ok=True)
 import json, sys
 from pathlib import Path
 Path({str(vaxrank_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+out = Path(sys.argv[sys.argv.index("--output-dir") + 1])
+out.mkdir(parents=True, exist_ok=True)
+(out / "manifest.json").write_text(json.dumps(dict(mode="peptide")))
+(out / "vaccine.fasta").write_text(">test\\nTEST\\n")
+(out / "order_form.csv").write_text("name\\ntest\\n")
 """,
         encoding="utf-8",
     )
@@ -908,7 +914,7 @@ Path({str(vaxrank_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="
         execute_vaxrank=True,
         vaxrank_bin=str(vaxrank_shim),
         vaxrank_output_dir=vr_out,
-        vaxrank_extra_args=("--mhc-predictor", "random"),
+        vaxrank_extra_args=("--mhc-predictor", "random", "--vaccine-type", "peptide"),
     )
     assert res1.executed is True
     assert res1.returncode == 0

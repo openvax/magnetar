@@ -48,14 +48,13 @@ from .assemble import (
     AssembledVaxrankInputs,
     assemble_vaxrank_inputs,
     build_vaxrank_command,
-    discover_outputs,
     run_vaxrank,
 )
 from .compare import benchmark_against_truth
 from .consensus import _open_vcf_text, canonical_chrom
 from .manifest import PatientManifest, load_patient_manifest
 from .planner import PipelineInputs
-from .sleuth import run_holistic_sleuth
+from .sleuth import HolisticSleuthReport, run_holistic_sleuth
 
 POSTPROCESS_SUMMARY_SCHEMA = "magnetar.postprocess_summary.v1"
 
@@ -828,6 +827,73 @@ class PostprocessResult:
         }
 
 
+def evaluate_sample(
+    assembled: AssembledVaxrankInputs,
+    inputs: PipelineInputs,
+    *,
+    specimen_type: str = "tissue",
+    for_ranking: bool = False,
+) -> HolisticSleuthReport:
+    """Review one specimen using the same inputs as downstream ranking.
+
+    Parameters
+    ----------
+    assembled, inputs
+        Current artifacts and their selected patient inputs.
+    specimen_type
+        Tissue or other recorded specimen type.
+    for_ranking
+        Stop on a QC alert or inconclusive assessment after writing diagnostics.
+
+    Returns
+    -------
+    HolisticSleuthReport
+        Findings, coverage of individual checks and inferred lineage.
+    """
+    root = Path(assembled.output_dir)
+    selected = assembled.discovered_outputs
+    # Phasing transforms an existing call set. It does not add a fingerprint.
+    germline = [root / path for path in selected.get("germline_vcf", [])]
+    originals = [p for p in germline if not any(
+        tag in str(p.relative_to(root)).lower() for tag in ("phased", "hiphase", "longphase")
+    )]
+    fingerprints = originals or germline[:1]
+    somatic = [root / p for p in selected.get("somatic_vcf", []) if "consensus" not in Path(p).parts]
+    context = selected.get("trufflepig", [])
+    if len(context) > 1:
+        raise ValueError("Multiple Trufflepig reports. Select one specimen and visit for QC.")
+    dest = root / "sleuth"
+    report = run_holistic_sleuth(
+        sample=assembled.sample,
+        annotated_cancer_type=inputs.cancer_type,
+        specimen_type=specimen_type,
+        germline_vcfs={str(p.relative_to(root)): p for p in fingerprints} or None,
+        assay_somatic_vcfs={str(p.relative_to(root)): p for p in somatic} or None,
+        gene_expression_tsv=assembled.gene_expression_table_path,
+        trufflepig_path=root / context[0] if context else None,
+        output_dir=dest,
+    )
+    measured = assembled.measured_purity
+    prior = inputs.suspected_purity
+    evidence = {
+        "specimen": inputs.specimen_id, "site": inputs.site, "timepoint": inputs.timepoint,
+        "purity": {"fixed": inputs.tumor_purity, "suspected": prior, "measured": measured,
+                   "selected": assembled.tumor_purity, "sources": assembled.purity_evidence_paths,
+                   "difference_from_prior": measured - prior if measured is not None and prior is not None else None},
+        "cancer_type": {"annotated": inputs.cancer_type, "suspected": inputs.suspected_cancer_type,
+                        "inferred": report.inferred_cancer_type},
+        "unresolved_hla": assembled.unresolved_hla_loci,
+    }
+    dest.mkdir(exist_ok=True, parents=True)
+    (dest / f"{assembled.sample}.sleuth.json").write_text(
+        json.dumps({**report.to_dict(), "sample_evidence": evidence}, indent=2), encoding="utf-8"
+    )
+    (dest / f"{assembled.sample}.sleuth.md").write_text(report.render_markdown(), encoding="utf-8")
+    if for_ranking and report.verdict in ("ALERT", "INCONCLUSIVE"):
+        raise ValueError(f"Cannot rank with QC verdict {report.verdict}. See {dest}.")
+    return report
+
+
 def run_postprocess_pipeline(
     output_dir: str | Path,
     *,
@@ -872,6 +938,9 @@ def run_postprocess_pipeline(
     # Preserve full manifest-declared existing inputs & genome_build instead of dropping them (#141).
     if pm is not None:
         base_inputs = pm.to_pipeline_inputs()
+        if tumor_purity is None:
+            eff_purity = base_inputs.tumor_purity
+        eff_cancer = cancer_type or base_inputs.cancer_type
         existing = PipelineInputs(
             sample=eff_sample,
             species=base_inputs.species,
@@ -879,6 +948,8 @@ def run_postprocess_pipeline(
             cancer_type=eff_cancer,
             tumor_purity=eff_purity,
             purity_aliquot_id=base_inputs.purity_aliquot_id,
+            suspected_purity=base_inputs.suspected_purity,
+            suspected_cancer_type=base_inputs.suspected_cancer_type,
             allow_rna_purity_proxy=base_inputs.allow_rna_purity_proxy,
             reference_fasta=base_inputs.reference_fasta,
             annotation_gtf=base_inputs.annotation_gtf,
@@ -917,39 +988,18 @@ def run_postprocess_pipeline(
     )
     warnings_list.extend(assembled.warnings)
 
-    discovered = discover_outputs(root)
-
-    # 2. Holistic sleuth QC (lineage confirmation, coding drivers/immune escape, bulk TME deconvolution)
     sleuth_verdict: str | None = None
     sleuth_json_path: str | None = None
     sleuth_md_path: str | None = None
-    if run_sleuth:
-        assay_somatic = {
-            f"{p.parent.name}_{i}": p for i, p in enumerate(discovered["somatic_vcf"], start=1)
-        }
-        germline_map = {
-            f"{p.parent.name}_{i}": p for i, p in enumerate(discovered["germline_vcf"], start=1)
-        }
+    if run_sleuth or execute_vaxrank:
         try:
-            sleuth_dir = root / "sleuth"
-            report = run_holistic_sleuth(
-                sample=eff_sample,
-                annotated_cancer_type=eff_cancer,
-                specimen_type=eff_specimen or "tissue",
-                germline_vcfs=germline_map or None,
-                assay_somatic_vcfs=assay_somatic or None,
-                gene_expression_tsv=assembled.gene_expression_table_path,
-                output_dir=sleuth_dir,
-            )
-            sleuth_dir.mkdir(parents=True, exist_ok=True)
-            s_json = sleuth_dir / f"{eff_sample}.sleuth.json"
-            s_md = sleuth_dir / f"{eff_sample}.sleuth.md"
-            s_json.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
-            s_md.write_text(report.render_markdown(), encoding="utf-8")
+            report = evaluate_sample(assembled, existing, specimen_type=eff_specimen or "tissue", for_ranking=execute_vaxrank)
             sleuth_verdict = report.verdict
-            sleuth_json_path = str(s_json)
-            sleuth_md_path = str(s_md)
+            sleuth_json_path = str(root / "sleuth" / f"{eff_sample}.sleuth.json")
+            sleuth_md_path = str(root / "sleuth" / f"{eff_sample}.sleuth.md")
         except (OSError, ValueError) as exc:
+            if execute_vaxrank:
+                raise
             warnings_list.append(f"Holistic sleuth QC skipped: {exc}")
 
     # 3. Truth-set benchmarking (exact effective callset, honoring requested BED/truth scopes)
@@ -1036,15 +1086,8 @@ def run_postprocess_pipeline(
     topiary_neoepitopes = root / "topiary" / f"{eff_sample}.neoepitopes.csv"
 
     extra_list = [str(tok) for tok in vaxrank_extra_args if str(tok)]
-    if mhc_predictor and "--mhc-predictor" not in extra_list:
+    if mhc_predictor and not any(a.split("=")[0] in ("--predictor", "--mhc-predictor") for a in extra_list):
         extra_list.extend(["--mhc-predictor", mhc_predictor])
-    elif (
-        assembled.mhc_alleles
-        or assembled.mhc_allele_status_path
-        or assembled.fusions_paths
-        or assembled.vaxrank_input_manifest_path
-    ) and "--mhc-predictor" not in extra_list:
-        extra_list.extend(["--mhc-predictor", "mhcflurry"])
 
     if preserve_isovar_topiary:
         if "--output-isovar-csv" not in extra_list:
