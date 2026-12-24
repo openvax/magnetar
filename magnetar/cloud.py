@@ -567,6 +567,346 @@ def check_gcs_soft_delete(bucket_uri: str) -> int:
     return int(raw) if raw.isdigit() else 0
 
 
+PREFLIGHT_PLACEMENT_SCHEMA = "magnetar.gcp_placement_preflight.v1"
+
+
+def compute_stage_waves(stages: Mapping[str, Mapping[str, Any]]) -> list[list[str]]:
+    """Group DAG stage IDs into topological execution waves (wave 0 has no dependencies)."""
+    remaining = {
+        str(sid): {str(dep) for dep in (st.get("depends_on") or ()) if str(dep) in stages}
+        for sid, st in stages.items()
+    }
+    waves: list[list[str]] = []
+    completed: set[str] = set()
+    while remaining:
+        ready = sorted(sid for sid, deps in remaining.items() if deps <= completed)
+        if not ready:
+            # Break cycles defensively without looping forever; downstream validator catches cycles.
+            ready = sorted(remaining)
+        waves.append(ready)
+        completed.update(ready)
+        for sid in ready:
+            remaining.pop(sid, None)
+    return waves
+
+
+def _extract_stage_gcp_plans(fn_or_pool: Any) -> list[dict[str, Any]]:
+    """Return compiled GCP plans from a PlacementPool or single bound runplz Function."""
+    from .placement import PlacementPool
+
+    if isinstance(fn_or_pool, PlacementPool):
+        return [plan for _, plan in fn_or_pool.remaining if isinstance(plan, dict)]
+    plan_fn = getattr(fn_or_pool, "plan", None)
+    if callable(plan_fn):
+        try:
+            plan = plan_fn("gcp")
+        except (TypeError, ValueError, RuntimeError):
+            return []
+        if isinstance(plan, dict) and plan.get("candidates"):
+            return [plan]
+    return []
+
+
+def preflight_gcp_placements(
+    stages: Mapping[str, Mapping[str, Any]],
+    functions: Mapping[str, Any],
+    *,
+    check_forecasts: bool = True,
+    stockout_ledger: Any | None = None,
+    snapshot_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    assess_fn: Callable[..., dict[str, Any]] | None = None,
+    order_zones_fn: Callable[..., list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Verify GCP regional quota and Flex-Start availability across all DAG waves before Wave 1 (#202).
+
+    Parameters
+    ----------
+    stages : Mapping[str, Mapping[str, Any]]
+        Stage dictionary keyed by ``stage_id`` (with ``depends_on`` metadata).
+    functions : Mapping[str, Any]
+        Mapping of ``stage_id`` to compiled :class:`PlacementPool` or ``runplz`` function.
+    check_forecasts : bool, optional
+        When True, probes live Flex-Start zone wait forecasts once per unique
+        ``(project, region, machine, provisioning, zones)`` tuple.
+    stockout_ledger : StockoutLedger | None, optional
+        When provided, dry/slow Flex-Start primaries (forecast ``over 30 min`` or unlisted in
+        all zones) are seeded into the ledger whenever every stage using them has at least one
+        other quota-viable non-slow candidate, avoiding wasted Flex-Start waits in Wave 2.
+    snapshot_fn, assess_fn, order_zones_fn : Callable | None, optional
+        Optional overrides for offline unit testing (defaults to ``runplz.quota`` and
+        ``magnetar.providers.order_zones``).
+
+    Returns
+    -------
+    dict[str, Any]
+        Structured preflight report (schema ``magnetar.gcp_placement_preflight.v1``) containing
+        ``ok``, ``waves``, ``stages``, ``forecasts``, ``seeded_stockouts``, ``advisories``,
+        and ``errors``.
+    """
+    from .placement import only_unreported_cloud_quota_metrics
+
+    if snapshot_fn is None or assess_fn is None:
+        from runplz import quota as rp_quota
+
+        if snapshot_fn is None:
+            snapshot_fn = rp_quota.snapshot
+        if assess_fn is None:
+            assess_fn = rp_quota.assess
+    if check_forecasts and order_zones_fn is None:
+        from .providers import order_zones as default_order_zones
+
+        order_zones_fn = default_order_zones
+
+    snapshots: dict[tuple[str, str], dict[str, Any]] = {}
+    forecasts: dict[str, dict[str, Any]] = {}
+    stage_reports: dict[str, dict[str, Any]] = {}
+    advisories: list[str] = []
+    errors: list[str] = []
+    seeded_stockouts: list[dict[str, Any]] = []
+
+    # Cache unique Flex-Start zone forecasts across sibling shards (1 probe per shape instead of 6).
+    forecast_cache: dict[tuple[str, str, str, str, tuple[str, ...]], dict[str, Any]] = {}
+
+    def _probe_flex_start(group: list[dict[str, Any]]) -> dict[str, Any]:
+        first = group[0]
+        zones = tuple(str(c["zone"]) for c in group)
+        key = (
+            str(first.get("project") or ""),
+            str(first.get("region") or ""),
+            str(first.get("machine") or ""),
+            str(first.get("provisioning") or ""),
+            zones,
+        )
+        if key in forecast_cache:
+            return forecast_cache[key]
+        fast_zones: list[str] = []
+        slow_zones: list[str] = []
+        listed_zones: list[str] = []
+        unlisted_zones: list[str] = []
+
+        def _capture(event: str, **fields: Any) -> None:
+            ev = str(event)
+            z = fields.get("zone")
+            if not isinstance(z, str) or not z:
+                return
+            if ev.startswith("catalog listed,"):
+                listed_zones.append(z)
+            elif ev.startswith(("catalog unlisted,", "catalog attachment unsupported,")):
+                unlisted_zones.append(z)
+            if "within 30 min" in ev:
+                fast_zones.append(z)
+            elif "over 30 min" in ev:
+                slow_zones.append(z)
+
+        probe_error: str | None = None
+        try:
+            from runplz import inventory
+
+            scope = inventory.Scope("gcp", key[0], key[1], zones)
+            assert order_zones_fn is not None
+            order_zones_fn(scope, group, record=_capture)
+        except (OSError, RuntimeError, ValueError, ImportError) as exc:
+            probe_error = f"{type(exc).__name__}: {exc}"
+
+        all_unlisted = bool(not listed_zones and unlisted_zones and len(unlisted_zones) >= len(group))
+        all_slow = bool(slow_zones and not fast_zones)
+        info = {
+            "project": key[0],
+            "region": key[1],
+            "machine": key[2],
+            "provisioning": key[3],
+            "zones": list(zones),
+            "listed_zones": sorted(set(listed_zones)),
+            "unlisted_zones": sorted(set(unlisted_zones)),
+            "fast_zones": sorted(set(fast_zones)),
+            "slow_zones": sorted(set(slow_zones)),
+            "all_unlisted": all_unlisted,
+            "all_slow": all_slow,
+            "dry": bool(all_unlisted or all_slow),
+            **({"error": probe_error} if probe_error else {}),
+        }
+        forecast_cache[key] = info
+        forecasts[f"{key[1]}/{key[2]}:{key[3]}"] = info
+        return info
+
+    # Map candidate tuple -> list of stage IDs where it is quota-viable, and per-stage viable list.
+    candidate_stages: dict[tuple[str, str, str, str], list[str]] = {}
+    candidate_proto: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    stage_non_dry_viable: dict[str, int] = {}
+
+    for sid in stages:
+        fn_or_pool = functions.get(sid)
+        plans = _extract_stage_gcp_plans(fn_or_pool)
+        if not plans:
+            stage_reports[sid] = {"ok": False, "viable_count": 0, "candidates": [], "error": "no GCP placement plans"}
+            errors.append(f"{sid}: no GCP placement plans available")
+            continue
+        cand_rows: list[dict[str, Any]] = []
+        viable_count = 0
+        non_dry_viable = 0
+        for plan in plans:
+            group = [c for c in (plan.get("candidates") or ()) if c.get("provider") == "gcp"]
+            if not group:
+                continue
+            cand = group[0]
+            scope_key = (str(cand.get("project") or ""), str(cand.get("region") or ""))
+            if scope_key not in snapshots:
+                snapshots[scope_key] = snapshot_fn(cand)
+            snap = snapshots[scope_key]
+            assessment = assess_fn(cand, snap, max_age=60)
+            unreported_v2 = only_unreported_cloud_quota_metrics(assessment, snap)
+            fits = assessment.get("status") == "fits" or bool(unreported_v2)
+            checks = assessment.get("checks") or []
+            shortfalls = [
+                {
+                    "metric": str(ch.get("metric") or ""),
+                    "requested": ch.get("requested"),
+                    "headroom": ch.get("headroom"),
+                }
+                for ch in checks
+                if ch.get("headroom") is not None
+                and ch.get("requested") is not None
+                and ch["headroom"] < ch["requested"]
+            ]
+            finfo: dict[str, Any] | None = None
+            if check_forecasts and fits and cand.get("provisioning") == "flex_start":
+                finfo = _probe_flex_start(group)
+            is_dry = bool(finfo and finfo.get("dry"))
+            if fits:
+                viable_count += 1
+                if not is_dry:
+                    non_dry_viable += 1
+                ckey = (
+                    str(cand.get("provider") or "gcp"),
+                    str(cand.get("region") or ""),
+                    str(cand.get("machine") or ""),
+                    str(cand.get("provisioning") or ""),
+                )
+                candidate_stages.setdefault(ckey, []).append(sid)
+                candidate_proto.setdefault(ckey, cand)
+            cand_rows.append(
+                {
+                    "machine": cand.get("machine"),
+                    "region": cand.get("region"),
+                    "zones": [c.get("zone") for c in group],
+                    "provisioning": cand.get("provisioning"),
+                    "gpu": cand.get("gpu"),
+                    "gpu_count": int(cand.get("gpu_count") or 0),
+                    "quota_status": "fits_v2_unreported" if unreported_v2 else str(assessment.get("status") or "unknown"),
+                    "fits_quota": fits,
+                    "shortfalls": shortfalls,
+                    "dry_forecast": is_dry,
+                    "checks": checks,
+                }
+            )
+        stage_non_dry_viable[sid] = non_dry_viable
+        stage_ok = viable_count > 0
+        stage_reports[sid] = {
+            "ok": stage_ok,
+            "viable_count": viable_count,
+            "non_dry_viable_count": non_dry_viable,
+            "candidates": [
+                {k: v for k, v in row.items() if k != "checks"}
+                for row in cand_rows
+            ],
+            "_raw_candidates": cand_rows,
+        }
+        if not stage_ok:
+            errors.append(f"{sid}: 0 of {len(cand_rows)} GCP candidates fit regional quota")
+
+    # Seed StockoutLedger for dry Flex-Start candidates when every stage using them has a viable non-dry fallback.
+    for info in forecast_cache.values():
+        if not info.get("dry"):
+            continue
+        ckey = ("gcp", info["region"], info["machine"], info["provisioning"])
+        users = candidate_stages.get(ckey, [])
+        if not users:
+            continue
+        all_have_fallback = all(stage_non_dry_viable.get(sid, 0) > 0 for sid in users)
+        reason = "all zones unlisted" if info["all_unlisted"] else "all zones forecast over 30 min"
+        if stockout_ledger is not None and all_have_fallback:
+            stockout_ledger.mark_stockout(candidate_proto[ckey])
+            seeded_stockouts.append(
+                {
+                    "region": info["region"],
+                    "machine": info["machine"],
+                    "provisioning": info["provisioning"],
+                    "reason": reason,
+                    "stages": sorted(set(users)),
+                }
+            )
+            advisories.append(
+                f"{info['machine']} in {info['region']} ({info['provisioning']}): {reason}; "
+                "seeded StockoutLedger so scheduler and prewarm prefer available fallback shapes immediately"
+            )
+        else:
+            advisories.append(
+                f"{info['machine']} in {info['region']} ({info['provisioning']}): {reason} "
+                "(no non-dry fallback available; will still attempt placement)"
+            )
+
+    # Wave-level aggregate concurrency check: verify whether concurrent siblings in each wave fit a single family.
+    waves = compute_stage_waves(stages)
+    wave_reports: list[dict[str, Any]] = []
+    for wave_idx, wave_stages in enumerate(waves):
+        wave_ok = all(stage_reports.get(sid, {}).get("ok", False) for sid in wave_stages)
+        # Check whether identical-candidate concurrent siblings (e.g. 6 shards) fit one non-dry family simultaneously.
+        concurrent_count = len(wave_stages)
+        concurrent_fit_families: list[str] = []
+        if concurrent_count > 1 and wave_ok:
+            # Intersect viable (region, machine, provisioning) options across all stages in the wave.
+            first_cands = stage_reports[wave_stages[0]].get("_raw_candidates") or []
+            for row in first_cands:
+                if not row["fits_quota"]:
+                    continue
+                key_rmp = (row["region"], row["machine"], row["provisioning"])
+                if not all(
+                    any(
+                        r["fits_quota"] and (r["region"], r["machine"], r["provisioning"]) == key_rmp
+                        for r in (stage_reports[s].get("_raw_candidates") or ())
+                    )
+                    for s in wave_stages[1:]
+                ):
+                    continue
+                fits_all = True
+                for ch in row["checks"]:
+                    free, need = ch.get("headroom"), ch.get("requested")
+                    if free is not None and need is not None and need * concurrent_count > free:
+                        fits_all = False
+                        break
+                if fits_all:
+                    concurrent_fit_families.append(f"{row['region']}/{row['machine']}:{row['provisioning']}")
+            if not concurrent_fit_families:
+                advisories.append(
+                    f"Wave {wave_idx} ({concurrent_count} concurrent stages: {', '.join(wave_stages)}): "
+                    "no single machine family fits all stages simultaneously under regional quota; "
+                    "expect multi-family spillover or brief quota backpressure"
+                )
+        wave_reports.append(
+            {
+                "wave": wave_idx,
+                "stages": wave_stages,
+                "ok": wave_ok,
+                "concurrent_single_family_fits": concurrent_fit_families,
+            }
+        )
+
+    for rep in stage_reports.values():
+        rep.pop("_raw_candidates", None)
+
+    return {
+        "schema": PREFLIGHT_PLACEMENT_SCHEMA,
+        "observed_at": datetime.now(UTC).isoformat(),
+        "ok": len(errors) == 0,
+        "waves": wave_reports,
+        "stages": stage_reports,
+        "forecasts": forecasts,
+        "seeded_stockouts": seeded_stockouts,
+        "advisories": advisories,
+        "errors": errors,
+    }
+
+
 _DISALLOWED_CONTROLLER_MACHINE_PREFIXES: tuple[str, ...] = ("a2-", "a3-", "a4-", "g2-", "g4-")
 _MIN_CONTROLLER_LIFETIME_S = 300
 _MAX_CONTROLLER_LIFETIME_S = 24 * 3600

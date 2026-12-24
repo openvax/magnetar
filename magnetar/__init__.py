@@ -66,6 +66,7 @@ from .assemble import (
 )
 from .cloud import (
     DEFAULT_FLEX_START_WAIT_SECONDS,
+    PREFLIGHT_PLACEMENT_SCHEMA,
     GcpSite,
     MachineOfferingSpec,
     RemoteControllerHandle,
@@ -75,10 +76,12 @@ from .cloud import (
     build_remote_controller_command,
     build_remote_controller_startup_script,
     check_gcs_soft_delete,
+    compute_stage_waves,
     gcp_machine_catalog,
     gpu_vram_gb,
     launch_remote_controller,
     load_baked_environment,
+    preflight_gcp_placements,
     resolve_gcp_candidates,
 )
 from .compare import (
@@ -357,6 +360,7 @@ from .placement import (
     StockoutLedger,
     build_prewarm_triggers,
     is_capacity_stockout_error,
+    only_unreported_cloud_quota_metrics,
     open_prewarm_scopes,
 )
 from .planner import (
@@ -926,6 +930,7 @@ __all__ = [
     "PHASE_SPLITTABLE_GPU_TOOLS",
     "POSTPROCESS_SUMMARY_SCHEMA",
     "PREBAKE_PROGRESS_SCHEMA",
+    "PREFLIGHT_PLACEMENT_SCHEMA",
     "PREFLIGHT_REPORT_SCHEMA",
     "PRESETS",
     "PUBLIC_MATCHED_VALIDATION_DATASETS",
@@ -1372,6 +1377,7 @@ __all__ = [
     "compute_global_alignment_stats",
     "compute_hrd_scar_scores",
     "compute_matrix_sensitivity",
+    "compute_stage_waves",
     "compute_variant_qc_and_tmb",
     "cosine_similarity",
     "count_alleles_in_records",
@@ -1489,6 +1495,7 @@ __all__ = [
     "normalize_specimen_type",
     "normalize_target_id",
     "normalize_tcrsift_context",
+    "only_unreported_cloud_quota_metrics",
     "open_prewarm_scopes",
     "open_streamed_fifo",
     "open_streamed_multi_fifo",
@@ -1512,6 +1519,7 @@ __all__ = [
     "plan_tool_requirements",
     "prefilter_germline_near_somatic",
     "prefilter_vcf_to_bed",
+    "preflight_gcp_placements",
     "profile_copy_number_and_loh",
     "profile_hla_and_apm",
     "publish_dashboard_snapshot",

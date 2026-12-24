@@ -1707,6 +1707,27 @@ def demux_fastq_stream(
     return count
 
 
+def align_sort_memory(role: str, cpus: int, *, tiny: bool) -> str:
+    """Choose per-thread ``samtools sort -m`` budget matched to host RAM without spilling (#204).
+
+    On 224-vCPU / 896 GiB hosts, RNA runs ~22 partitions x 2 sorts x 2 threads = 88 sort threads,
+    so ``3G`` uses at most ~264 GiB worst-case RAM while eliminating unnecessary temp-block spills.
+    """
+    if tiny:
+        return "2G"
+    if role == "rna":
+        if cpus >= 192:
+            return "3G"
+        if cpus >= 128:
+            return "2G"
+        return "1G"
+    if cpus >= 192:
+        return "8G"
+    if cpus >= 128:
+        return "4G"
+    return "2G"
+
+
 def align(
     role,
     out,
@@ -1741,7 +1762,7 @@ def align(
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
     pieces = 2 if tiny else min(24 if rna else 16, max(1, cpus // 10))
     threads = max(1, cpus // pieces - (2 if rna else 1))
-    sort_mem = "1G" if (rna and not tiny) else ("8G" if (not tiny and cpus >= 192) else ("4G" if (not tiny and cpus >= 128) else "2G"))
+    sort_mem = align_sort_memory(role, cpus, tiny=tiny)
     preset = "splice:hq" if rna else "map-hifi"
     minimap2_bin = os.environ.get("MAGNETAR_MINIMAP2_BIN", "minimap2")
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
@@ -2191,9 +2212,23 @@ def build_rna_quant_command(
     reads_fq: Path | None = None,
     gtf: Path = Path("genes.gtf"),
     ref_fa: Path = Path("ref.fa"),
+    threads: int | None = None,
 ) -> list[str]:
     """Build RNA expression quantification argv (``oarfish`` aligned or ``oarfish-reads`` direct)."""
-    threads = str(min(128, max(8, cpus - 32)) if cpus >= 128 else min(64, max(4, cpus // 2)))
+    if threads is None:
+        env_threads = os.environ.get("MAGNETAR_OARFISH_THREADS", "").strip()
+        if env_threads:
+            parsed = int(env_threads)
+            if parsed < 1:
+                raise ValueError(f"MAGNETAR_OARFISH_THREADS must be >= 1 (got {env_threads!r})")
+            eff_threads = min(parsed, max(1, cpus))
+        else:
+            eff_threads = min(128, max(8, cpus - 32)) if cpus >= 128 else min(64, max(4, cpus // 2))
+    else:
+        if threads < 1:
+            raise ValueError(f"oarfish threads must be >= 1 (got {threads!r})")
+        eff_threads = min(int(threads), max(1, cpus))
+    threads_arg = str(eff_threads)
     if quant_mode == "oarfish-reads":
         if reads_fq is None:
             raise ValueError("oarfish-reads mode requires reads_fq")
@@ -2211,7 +2246,7 @@ def build_rna_quant_command(
             str(out / "oarfish"),
             "--model-coverage",
             "--threads",
-            threads,
+            threads_arg,
         ]
     if quant_mode == "oarfish":
         return [
@@ -2226,9 +2261,130 @@ def build_rna_quant_command(
             str(out / "oarfish"),
             "--model-coverage",
             "--threads",
-            threads,
+            threads_arg,
         ]
     raise ValueError(f"Unsupported RNA quant mode {quant_mode!r}; expected 'oarfish' or 'oarfish-reads'")
+
+
+PROBE_CANARY_SCHEMA = "magnetar.colo829_probe_canary.v1"
+PROBE_REQUIRED_TOOLS = ("samtools", "minimap2", "bcftools", "tabix", "hiphase", "severus", "pbfusion", "oarfish")
+PROBE_NATIVE_HTSLIB_TOOLS = ("sa_stream_fix", "bam_reset_fastq", "align_profile_scan")
+
+
+def run_worker_probe_canary(
+    out: Path,
+    inputs: dict,
+    config: dict,
+    *,
+    prebaked_dir: Path | str | None = None,
+    check_storage: bool = True,
+    required_tools: tuple[str, ...] = PROBE_REQUIRED_TOOLS,
+    installed_versions: dict[str, str] | None = None,
+) -> dict:
+    """Verify remote input readability, CLI binaries, native htslib stack, prebaked bundle, and pins (#202)."""
+    errors: list[str] = []
+    verified_inputs: dict[str, int] = {}
+    if check_storage and inputs:
+        from runplz import storage
+
+        for name, item in inputs.items():
+            if not isinstance(item, dict) or not item.get("uri"):
+                continue
+            info = storage.ref(item["uri"], version=item["version"], kind="file").stat()
+            if info.size != item["size"]:
+                errors.append(f"input {name!r}: size mismatch ({info.size} != {item['size']})")
+            else:
+                verified_inputs[name] = int(info.size)
+
+    tools_resolved: dict[str, str | None] = {}
+    for tool in required_tools:
+        found = shutil.which(tool)
+        tools_resolved[tool] = found
+        if found is None:
+            errors.append(f"missing required CLI tool on PATH: {tool}")
+
+    native_modes: dict[str, str | None] = {}
+    eff_prebaked = prebaked_dir if prebaked_dir is not None else os.environ.get("MAGNETAR_PREBAKED_DIR")
+    prebaked_checks: dict[str, object] = {}
+    if eff_prebaked:
+        base = Path(eff_prebaked)
+        bundle = load_prebaked_bundle_identity(base)
+        prebaked_checks["bundle_identity"] = bundle is not None
+        if bundle is None:
+            errors.append(f"missing or invalid bundle-identity.json in {base}")
+        else:
+            ref_item = inputs.get("ref")
+            if isinstance(ref_item, dict):
+                vref = verify_prebaked_reference(base, ref_item)
+                prebaked_checks["ref_verified"] = vref is not None
+                if vref is None:
+                    errors.append("prebaked ref.fa/ref.fa.fai failed bundle identity verification")
+                else:
+                    ref_sha = vref.get("sha256")
+                    for preset in ("map-hifi", "splice:hq"):
+                        mmi = verify_prebaked_mmi(base, preset, active_ref_sha256=ref_sha)
+                        prebaked_checks[f"mmi_{preset}"] = mmi is not None
+                        if mmi is None:
+                            errors.append(f"prebaked minimap2 index missing/mismatched for preset {preset}")
+            gtf_item = inputs.get("gtf")
+            if isinstance(gtf_item, dict):
+                vgtf = verify_prebaked_gtf(base, gtf_item)
+                prebaked_checks["gtf_verified"] = vgtf is not None
+                if vgtf is None:
+                    errors.append("prebaked genes.gtf failed bundle identity verification")
+                else:
+                    pbf = verify_prebaked_pbfusion_cache(base, active_gtf_sha256=vgtf.get("sha256"))
+                    prebaked_checks["pbfusion_cache_verified"] = pbf is not None
+                    if pbf is None:
+                        errors.append("prebaked pbfusion genes.bin cache missing/mismatched")
+            coding_meta = base / "coding-bed-identity.json"
+            coding_bed = base / "coding.bed"
+            if coding_meta.is_file():
+                try:
+                    cmeta = json.loads(coding_meta.read_text(encoding="utf-8"))
+                    c_ok = (
+                        coding_bed.is_file()
+                        and cmeta.get("schema") == "magnetar.coding_bed.v1"
+                        and _file_sha256(coding_bed) == cmeta.get("bed_sha256")
+                    )
+                except (OSError, json.JSONDecodeError):
+                    c_ok = False
+                prebaked_checks["coding_bed_verified"] = c_ok
+                if not c_ok:
+                    errors.append("prebaked coding.bed failed coding-bed-identity.json SHA-256 verification")
+        for ntool in PROBE_NATIVE_HTSLIB_TOOLS:
+            npath = shutil.which(ntool)
+            mode = None
+            if npath:
+                proc = subprocess.run([npath, "--print-mode"], capture_output=True, text=True, check=False)
+                if proc.returncode == 0:
+                    mode = proc.stdout.strip()
+            native_modes[ntool] = mode
+            if mode != "htslib":
+                errors.append(f"native binary {ntool} mode={mode!r} (expected 'htslib')")
+
+    pins_verified: dict[str, str] = {}
+    expected_pins = config.get("pins")
+    if isinstance(expected_pins, dict) and expected_pins:
+        try:
+            pins_verified = verify_installed_ranking_pins(expected_pins, installed_versions=installed_versions)
+        except ValueError as exc:
+            errors.append(str(exc))
+
+    report = {
+        "schema": PROBE_CANARY_SCHEMA,
+        "ok": len(errors) == 0,
+        "verified_inputs": verified_inputs,
+        "tools": tools_resolved,
+        "native_modes": native_modes,
+        "prebaked_checks": prebaked_checks,
+        "pins_verified": pins_verified,
+        "errors": errors,
+    }
+    (out / "probe-report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    if errors:
+        raise ValueError("Worker probe canary failed: " + "; ".join(errors))
+    return report
 
 
 def quantify(out, genes, cpus, *, quant_mode: str | None = None):
@@ -5210,13 +5366,9 @@ def execute(config, bindings):
                 if summary_path.is_file():
                     record["shard_summary"] = json.loads(summary_path.read_text())
             elif role == "probe":
-                from runplz import storage
-
-                for item in inputs.values():
-                    info = storage.ref(item["uri"], version=item["version"], kind="file").stat()
-                    if info.size != item["size"]:
-                        raise ValueError("Read access or metadata mismatch")
-                count = n
+                probe_report = run_worker_probe_canary(out, inputs, config, prebaked_dir=prebaked)
+                record["probe"] = probe_report
+                count = max(1, n)
             elif role == "verify":
                 count = verify(out)
             elif role == "phase":

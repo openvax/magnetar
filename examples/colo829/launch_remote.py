@@ -37,6 +37,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--project", required=True, help="GCP project ID.")
     parser.add_argument("--subnet", required=True, help="Private VPC subnet for controller and workers.")
     parser.add_argument("--storage", required=True, help="GCS output & scratch prefix (gs://bucket/prefix).")
+    parser.add_argument(
+        "--scratch-storage",
+        default=None,
+        help="Optional separate gs:// prefix (e.g. 0-day soft-delete bucket) for transient scratch handoffs (#204).",
+    )
     parser.add_argument("--zone", default="us-east1-b", help="GCE zone for controller & home workers (default: us-east1-b).")
     parser.add_argument(
         "--manifest",
@@ -241,6 +246,8 @@ def build_colo829_workflow_command(
         argv.append("--colocate-dna-region")
     if args.gcs_composite_parts:
         argv.extend(["--gcs-composite-parts", str(args.gcs_composite_parts)])
+    if getattr(args, "scratch_storage", None):
+        argv.extend(["--scratch-storage", str(args.scratch_storage)])
     baked_env_arg = staged.get("baked_env") or args.baked_env
     if baked_env_arg:
         argv.extend(["--baked-env", baked_env_arg])
