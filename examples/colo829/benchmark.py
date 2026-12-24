@@ -1028,7 +1028,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bam_reset_fastq.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.24.3"]
+    deps = ["runplz==5.25.10"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -1313,7 +1313,7 @@ def refresh_colo829_native_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.24.3`` + ``vaxrank==3.147.0`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.25.10`` + ``vaxrank==3.147.0`` + ``LATEST_PINS``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
     persists ``vaxrank 3.147.0`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
@@ -1342,9 +1342,9 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.24.3 + vaxrank==3.147.0 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.10 + vaxrank==3.147.0 stack..."
 PIP_PKGS=(
-  "runplz==5.24.3"
+  "runplz==5.25.10"
   "google-crc32c==1.9.1"
   "parakeet==1.55.5"
   "vaxrank==3.147.0"
