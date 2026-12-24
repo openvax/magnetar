@@ -372,8 +372,45 @@ class PlacementPool:
             fn.app.gcp_config = replace(config, zone=order[0]["zone"], fallback_zones=tuple(c["zone"] for c in order[1:]))
             try:
                 actual = fn.plan("gcp", worker_lifetime_seconds=first["worker_lifetime_seconds"])
-                if not actual["ok"] or actual["candidates"] != order or actual["worker"]["lifetime"] != plan["worker"]["lifetime"]:
+                id_keys = (
+                    "project",
+                    "region",
+                    "zone",
+                    "machine",
+                    "gpu",
+                    "gpu_count",
+                    "provisioning",
+                    "subnet",
+                    "boot_type",
+                    "native_image_id",
+                    "local_ssd_gb",
+                    "bundled_ssd",
+                )
+                actual_ids = [{k: c.get(k) for k in id_keys} for c in actual.get("candidates") or ()]
+                expected_ids = [{k: c.get(k) for k in id_keys} for c in order]
+                actual_lt = (actual.get("worker") or {}).get("lifetime")
+                orig_lt = (plan.get("worker") or {}).get("lifetime")
+                reuse_active = bool((actual.get("worker") or {}).get("reuse"))
+                if actual_lt == orig_lt:
+                    lt_ok = True
+                elif isinstance(actual_lt, dict) and isinstance(orig_lt, dict):
+                    act_sec = actual_lt.get("worker_lifetime_seconds")
+                    orig_sec = orig_lt.get("worker_lifetime_seconds")
+                    sec_ok = act_sec == orig_sec or (
+                        isinstance(act_sec, (int, float))
+                        and isinstance(orig_sec, (int, float))
+                        and act_sec >= orig_sec
+                    )
+                    surv_ok = actual_lt.get("survives_launcher_loss") == orig_lt.get("survives_launcher_loss")
+                    term_ok = actual_lt.get("termination_action") == orig_lt.get("termination_action") or (
+                        reuse_active and actual_lt.get("termination_action") in ("DELETE", "STOP")
+                    )
+                    lt_ok = bool(sec_ok and surv_ok and term_ok)
+                else:
+                    lt_ok = False
+                if not actual["ok"] or actual_ids != expected_ids or not lt_ok:
                     raise ValueError("Reordered placement no longer matches the approved plan")
+                order = list(actual["candidates"])
             except BaseException:
                 fn.app.gcp_config = config
                 raise
@@ -962,8 +999,11 @@ def open_prewarm_scopes(
                 continue
             bound_kw = getattr(app, "_backend_kwargs", None)
             bound_lt = bound_kw.get("worker_lifetime_seconds") if isinstance(bound_kw, dict) else None
-            base_lt = int(lifetime_seconds) if lifetime_seconds is not None else 3600
-            eff_lt = max(base_lt, int(bound_lt)) if isinstance(bound_lt, (int, float)) and bound_lt > 0 else base_lt
+            has_bound_lt = isinstance(bound_lt, (int, float)) and bound_lt > 0
+            if lifetime_seconds is None:
+                eff_lt = int(bound_lt) if has_bound_lt else 3600
+            else:
+                eff_lt = max(int(lifetime_seconds), int(bound_lt)) if has_bound_lt else int(lifetime_seconds)
             eff_idle = min(int(idle_seconds), eff_lt)
             try:
                 ctx = reuse_fn(

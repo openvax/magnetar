@@ -1036,3 +1036,108 @@ def test_align_normal_completion_does_not_kill_slow_sorting_partitions(tmp_path:
     cnt = worker.align("normal", out, cpus=4, tiny=True, out_format="bam")
     assert cnt == 2
     assert killed_pids == []
+
+
+def test_placement_pool_arrange_survives_reuse_workers_plan_drift(tmp_path: Path, monkeypatch):
+    from runplz import App, FlexStart, GcpConfig
+    from runplz.readiness import NativeEnvironment
+
+    import magnetar.providers as mprov
+    from magnetar.placement import PlacementPool, open_prewarm_scopes
+
+    cfg = GcpConfig(
+        project="demo-gcp-project",
+        zone="us-central1-b",
+        fallback_zones=("us-central1-c", "us-central1-f"),
+        subnet="demo-subnet",
+        no_address=True,
+        iap_tunnel=False,
+        scopes="storage-rw",
+        machine_type="g4-standard-96",
+        boot_disk_type="hyperdisk-balanced",
+        boot_disk_gb=1000,
+        flex_start=FlexStart(180, 2700),
+        use_docker=False,
+        native_environment=NativeEnvironment("demo-img", "7831319731348042682", "/opt/magnetar-venv/bin/python"),
+        image_project="demo-gcp-project",
+    )
+    app = App("test-arrange-reuse", gcp_config=cfg)
+
+    @app.function(image="ubuntu:24.04")
+    def shard_fn():
+        return 1
+
+    fn = shard_fn.for_backend("gcp", worker_lifetime_seconds=2700)
+    orig_plan = fn.plan("gcp", worker_lifetime_seconds=2700)
+    assert orig_plan["ok"] is True
+    assert orig_plan["worker"]["lifetime"]["termination_action"] == "DELETE"
+    assert orig_plan["worker"]["lifetime"]["worker_lifetime_seconds"] == 2700
+
+    # 1. open_prewarm_scopes(lifetime_seconds=None) preserves exact 2700s bound lifetime.
+    stack, statuses = open_prewarm_scopes({"shard": fn}, idle_seconds=300)
+    with stack:
+        assert statuses == {"shard": "active"}
+        during_plan = fn.plan("gcp", worker_lifetime_seconds=2700)
+        assert during_plan["worker"]["lifetime"]["worker_lifetime_seconds"] == 2700
+        assert during_plan["worker"]["lifetime"]["termination_action"] == "STOP"
+
+        # 2. Trimming slow Flex-Start zones inside PlacementPool.arrange() while reuse_workers is
+        # active succeeds cleanly despite termination_action DELETE->STOP and reuse metadata drift (#r14-v029).
+        def _fake_order_zones(scope, group, *, locality=None, flows=(), record=None):
+            if record:
+                record("catalog listed, Flex-start within 30 min", zone="us-central1-b", provisioning="flex_start")
+                record("catalog listed, Flex-start over 30 min or unknown", zone="us-central1-c", provisioning="flex_start")
+                record("catalog listed, Flex-start over 30 min or unknown", zone="us-central1-f", provisioning="flex_start")
+            return list(group)
+
+        monkeypatch.setattr(mprov, "order_zones", _fake_order_zones)
+        pool = PlacementPool([(fn, orig_plan)], tmp_path / "placement.jsonl", demote_slow_flex_start=True)
+        arranged = pool.arrange(fn, orig_plan, ())
+        assert [c["zone"] for c in arranged["candidates"]] == ["us-central1-b"]
+        assert fn.app.gcp_config.zone == "us-central1-b"
+        assert fn.app.gcp_config.fallback_zones == ()
+
+
+def test_ultra_shard_and_rank_profiles_include_high_availability_gpu_failover_shapes():
+    from types import SimpleNamespace
+
+    args = SimpleNamespace(
+        project="demo-gcp-project",
+        zone="us-east1-b",
+        subnet="demo-subnet",
+        h100_subnet="demo-us-central1-subnet",
+        pipeline_profile="ultra",
+        preferred_gpu="G4",
+        accelerator="auto",
+        gpu_align=False,
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+        internal_ssh=True,
+        colocate_dna_region=False,
+    )
+    shard_prof = benchmark.fast_stage_profile("call_phase_shard_00", preferred_gpu="G4", pipeline_profile="ultra")
+    shard_cands, _ = benchmark.resolve_gcp_candidates(
+        shard_prof,
+        benchmark.gcp_sites_for_stage("call_phase_shard_00", args),
+        max_per_family=benchmark.stage_max_per_family("call_phase_shard_00", "ultra"),
+    )
+    shard_machines = {c.offering.name for c in shard_cands}
+    assert {"g4-standard-96", "g2-standard-96", "g2-standard-48", "a2-highgpu-4g"} <= shard_machines
+    assert "g4-standard-192" not in shard_machines
+    assert worker.caller_memory_gib("deepsomatic", 192, sharded=True) == 160
+    assert worker.caller_memory_gib("deepvariant", 192, sharded=True) == 160
+
+    rank_prof = benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile="ultra")
+    rank_cands, _ = benchmark.resolve_gcp_candidates(
+        rank_prof,
+        benchmark.gcp_sites_for_stage("rank_unified", args),
+        max_per_family=benchmark.stage_max_per_family("rank_unified", "ultra"),
+    )
+    rank_machines = {c.offering.name for c in rank_cands}
+    assert {"g2-standard-48", "g2-standard-24", "g4-standard-96", "a2-highgpu-2g"} <= rank_machines
+
+    cap = benchmark.budget(
+        benchmark.ultra_roles(6), "auto", 0.0, 200.0,
+        allow_remote=True, pipeline_profile="ultra", preferred_gpu="G4",
+    )
+    assert cap["planned_upper_usd"] < 150.0

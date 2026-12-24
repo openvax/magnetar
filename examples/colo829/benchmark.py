@@ -382,13 +382,15 @@ def fast_stage_profile(
             else (45 if is_ultra_shard else (60 if pkey == "call_phase_shard" else (45 if is_shard else 210)))
         )
         # Ultra sub-1hr profile requires Gen3+ Tensor Core GPUs (G4/H100/A100/L4) unless T4 is explicitly pinned,
-        # preventing slow 4xT4 Haswell fallbacks (~51m straggler in r13).
+        # preventing slow 4xT4 Haswell fallbacks (~51m straggler in r13). For 1/6 balanced ultra shards (~508 Mb,
+        # measured r13 DeepSomatic peak 99.6-112.2 GiB), 48+ vCPUs and 192+ GiB RAM comfortably fit
+        # DeepVariant/DeepSomatic||HiPhase/Severus while unlocking high-availability 4xL4 (g2-standard-48, 192 GiB).
         min_tc_gen = 3 if (is_ultra_shard and pinned_gpu != "T4") else 2
         return ResourceProfile(
             min_cpu=48,
-            desired_cpu=96 if is_shard else 192,
-            min_memory_gb=340,
-            desired_memory_gb=360 if is_shard else 720,
+            desired_cpu=48 if is_ultra_shard else (96 if is_shard else 192),
+            min_memory_gb=192 if is_ultra_shard else 340,
+            desired_memory_gb=192 if is_ultra_shard else (360 if is_shard else 720),
             min_gpus=2,
             desired_gpus=2 if is_shard else 4,
             min_gpu_memory_gb=16,
@@ -398,7 +400,7 @@ def fast_stage_profile(
             min_tensor_core_gen=min_tc_gen,
             min_gpu_tflops=250.0,
             min_vcpu_per_gpu=12.0,
-            max_hourly_usd=18.0 if is_shard else 20.0,
+            max_hourly_usd=15.0 if is_ultra_shard else (18.0 if is_shard else 20.0),
             gpu=pinned_gpu,
             preferred_gpu=None if pinned_gpu else preferred_gpu,
             bottleneck="cpu_bound",
@@ -476,6 +478,17 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     return [home_site]
 
 
+def stage_max_per_family(role: str, pipeline_profile: str) -> int:
+    """Allow multiple right-sized offerings per GPU family (e.g., 8xL4 + 4xL4 + 2xL4, 4xA100 + 2xA100) in ultra mode."""
+    if pipeline_profile == "ultra":
+        pkey = _profile_key(role)
+        if pkey == "call_phase_shard":
+            return 2
+        if pkey == "rank_unified":
+            return 3
+    return 1
+
+
 def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_remote=False, pipeline_profile="legacy", preferred_gpu="G4", gpu_align=False):
     if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
         raise ValueError("Invalid spending limit")
@@ -514,7 +527,7 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_
             )
             if pinned == "H100" and pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
                 sites = [remote_site]
-            cands, _ = resolve_gcp_candidates(prof, sites)
+            cands, _ = resolve_gcp_candidates(prof, sites, max_per_family=stage_max_per_family(role, pipeline_profile))
             if not cands:
                 raise ValueError(f"No eligible GCP offering satisfies {role} resource requirements")
             max_cost = max(c.upper_usd(prof.timeout_seconds) for c in cands)
@@ -925,7 +938,7 @@ def build(root, roles, args, metadata):
             ):
                 raise ValueError("A remote H100 needs an approved private subnet")
             sites = gcp_sites_for_stage(role, args)
-            resolved, _ = resolve_gcp_candidates(resources, sites)
+            resolved, _ = resolve_gcp_candidates(resources, sites, max_per_family=stage_max_per_family(role, profile))
             if not resolved:
                 raise ValueError(f"No GCP offering satisfies {role} property profile")
             primary = resolved[0]
@@ -1653,7 +1666,7 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
     fast_profile = profile in ("fast", "ultra") and spec.runtime.backend != "local"
     if fast_profile:
         sites = gcp_sites_for_stage(role, args)
-        resolved, _ = resolve_gcp_candidates(stage.resources, sites)
+        resolved, _ = resolve_gcp_candidates(stage.resources, sites, max_per_family=stage_max_per_family(role, profile))
         if not resolved:
             raise ValueError(f"No GCP offering satisfies {role} property requirements")
         # When --gpu-align is active in auto mode on Wave 1 (normal/tumor/rna), append the
@@ -2603,7 +2616,11 @@ def main():
     if not local and args.pipeline_profile in ("fast", "ultra") and args.mode in ("plan", "full"):
         equiv_report = {}
         for st in spec.stages:
-            cands, excl = resolve_gcp_candidates(st.resources, gcp_sites_for_stage(st.stage_id, args))
+            cands, excl = resolve_gcp_candidates(
+                st.resources,
+                gcp_sites_for_stage(st.stage_id, args),
+                max_per_family=stage_max_per_family(st.stage_id, args.pipeline_profile),
+            )
             equiv_report[st.stage_id] = {
                 "demand": st.resources.to_dict(),
                 "candidates": [c.to_metadata() for c in cands],
