@@ -77,6 +77,10 @@ class PipelineInputs:
     rna_fastq_2_lanes: tuple[str, ...] = field(default_factory=tuple)
     dna_platform: str | None = None  # "illumina" | "pacbio_hifi" | "ont"
     dna_assay_type: str | None = None
+    dna_assay_id: str | None = None
+    normal_assay_id: str | None = None
+    rna_assay_id: str | None = None
+    specimen_type: str = "tissue"
     rna_assay_type: str | None = None
     tumor_dna_bams: tuple[str, ...] = ()
     normal_dna_bams: tuple[str, ...] = ()
@@ -309,6 +313,7 @@ class PipelinePlan:
     preset: str = "auto"
     backend: str = "colab"
     runtime_profile: str = "cpu"
+    worker_image: str | None = None
     gpu_type: str | None = None
     high_mem: bool = True
     max_runtime_seconds: int = 5400
@@ -329,6 +334,7 @@ class PipelinePlan:
             "preset": self.preset,
             "backend": self.backend,
             "runtime_profile": self.runtime_profile,
+            "worker_image": self.worker_image,
             "gpu_type": self.gpu_type,
             "high_mem": self.high_mem,
             "max_runtime_seconds": self.max_runtime_seconds,
@@ -379,6 +385,7 @@ def build_plan(
     max_runtime_seconds: int = 5400,
     local_staging_dir: str | None = None,
     run_name: str | None = None,
+    worker_image: str | None = None,
 ) -> PipelinePlan:
     """Resolve raw local/cloud inputs + preset/tools into a validated :class:`PipelinePlan`."""
     backend_norm = str(backend or "colab").strip().lower()
@@ -702,7 +709,7 @@ def build_plan(
                 f"Streaming remote cloud inputs via POSIX FIFOs (zero download wait) into: {', '.join(streamed_tools)}."
             )
     if out_loc.is_cloud:
-        notes.append(f"Outputs will sync directly from worker to {out_loc.raw} ({out_loc.scheme.upper()}).")
+        notes.append(f"Driver will verify final delivery under {out_loc.raw} ({out_loc.scheme.upper()}).")
     if backend_norm != "local":
         if needs_gpu:
             notes.append(
@@ -723,6 +730,7 @@ def build_plan(
         preset=preset_norm if use_preset else "custom",
         backend=backend_norm,
         runtime_profile=runtime_profile,
+        worker_image=worker_image,
         gpu_type=effective_gpu_type,
         high_mem=bool(high_mem),
         max_runtime_seconds=int(max_runtime_seconds),

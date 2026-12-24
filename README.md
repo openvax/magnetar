@@ -53,14 +53,20 @@ Replace the placeholder `gs://my-bucket/...` URIs in [`examples/pacbio_wgs_kinne
 
 For an expected tumor fraction or diagnosis, add `--suspected-purity 0.4`
 or `--suspected-cancer-type melanoma` to `magnetar run`. These are QC
-comparisons. Use `--tumor-purity` to supply a measured fraction. Select a
-single biopsy and visit when several match. The preset chooses DNA and RNA
+comparisons. Use `--tumor-purity` to supply a measured fraction. Use `--specimen-id`, `--site` or
+`--timepoint` with `run` or `finalize` to select a unique tumor collection.
+For example, `magnetar run --manifest examples/multisite_multimodal.yaml --timepoint baseline --dry-run -o ./baseline`
+shows the selected primary biopsy and lists the assays excluded by the preset. The preset chooses DNA and RNA
 tools separately, so HiFi DNA can accompany Illumina bulk RNA.
 
 For paired HiFi WGS the preset runs T1K and pb-StarPhase on normal DNA.
 Review both calls if they disagree. Tumor allele dropout alone cannot
 establish HLA loss. Install `magnetar[vaxrank]` on the driver for ranking.
-A successful dry run does not verify the worker image or predict delivery time.
+Supply a complete `--worker-image` when the preset needs external binaries
+such as DeepSomatic, HiPhase and pbfusion on GCP. A dry run only builds the
+plan. Each worker checks required commands before transferring the libraries.
+The driver publishes verified results under an isolated run prefix after
+postprocessing. Read `publication_receipt.json` for the exact destination.
 
 ### 2. Inspect Typed Stages in Python (No Submission)
 

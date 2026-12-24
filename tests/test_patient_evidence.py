@@ -10,11 +10,13 @@ from pathlib import Path
 import pytest
 
 from magnetar.assemble import assemble_vaxrank_inputs, build_vaxrank_command, discover_outputs, run_vaxrank
+from magnetar.cli import main
 from magnetar.consensus import classify_assay_platform, reconcile_somatic_vcfs
 from magnetar.hla import parse_t1k_alleles, reconcile_hla, typing_reads
 from magnetar.manifest import load_patient_manifest
 from magnetar.planner import build_plan
 from magnetar.read_inputs import prepare_libraries, receipt_files
+from magnetar.runner import publication_snapshot, publish_curated_outputs_to_cloud, render_runplz_script, run_pipeline
 from magnetar.scheduler import SchedulerPolicy, plan_autonomous_schedule
 from magnetar.workflow import BackendRuntimeConfig, compile_manifest_to_workflow
 
@@ -151,3 +153,85 @@ def test_scheduler_never_creates_unbound_partitions():
     )
     fast = plan_autonomous_schedule(wf, SchedulerPolicy(max_concurrent_machines=24, target_wall_clock_s=600))
     assert all(a.count == 1 for a in fast.machine_allocations)
+
+
+def test_select_a_visit_without_borrowing_rna(tmp_path):
+    manifest = EXAMPLES / "multisite_multimodal.yaml"
+    patient = load_patient_manifest(manifest)
+    assert len(patient.specimens()) == 2
+    with pytest.raises(ValueError, match="Matched 2"):
+        patient.select_specimen()
+    baseline = patient.select_specimen(timepoint="baseline")
+    assert len(baseline.dna_pairs()) == 2
+    assert baseline.to_pipeline_inputs().rna_assay_id == "primary_t0_rna"
+    assert not baseline.has_til_vdj_data()
+    assert (
+        main(
+            [
+                "run",
+                "--manifest",
+                str(manifest),
+                "--timepoint",
+                "progression",
+                "--dry-run",
+                "--suspected-purity",
+                "0.44",
+                "--suspected-cancer-type",
+                "SKCM",
+                "-o",
+                str(tmp_path),
+            ]
+        )
+        == 0
+    )
+    inputs = json.loads((tmp_path / "magnetar_plan.json").read_text())["inputs"]
+    assert inputs["site"] == "lung_met" and inputs["normal_assay_id"] is None
+    assert inputs["dna_assay_id"] == "lung_met_t1_ont" and inputs["rna_assay_id"] == "lung_met_t1_scrna"
+    assert inputs["suspected_purity"] == 0.44 and inputs["tumor_purity"] is None
+    assert inputs["suspected_cancer_type"] == "SKCM"
+    wrong = {
+        "sample": "PT42",
+        "status": "ok",
+        "stages": {},
+        "collection": {"timepoint": "progression", "site": "lung_met"},
+    }
+    (tmp_path / "magnetar_manifest.json").write_text(json.dumps(wrong))
+    with pytest.raises(ValueError, match="different collection"):
+        assemble_vaxrank_inputs(tmp_path, sample="PT42", existing_inputs=baseline.to_pipeline_inputs())
+
+
+def test_current_delivery_inventory_and_verified_files(tmp_path):
+    pytest.importorskip("runplz")
+    staging, sink = tmp_path / "source", tmp_path / "destination"
+    staging.mkdir()
+    (staging / "prior-design.csv").write_text("old")
+    (staging / "evidence.tsv").write_text("current")
+    (staging / "magnetar_pipeline.py").write_text("worker script")
+    (staging / "magnetar_plan.json").write_text("input uris")
+    manifest = {"status": "ok", "stages": {"evidence": {"status": "ok", "outputs": ["evidence.tsv"]}}}
+    (staging / "magnetar_manifest.json").write_text(json.dumps(manifest))
+    before = publication_snapshot(staging)
+    (staging / "ranked.csv").write_text("current design")
+    (staging / "external").symlink_to(staging / "prior-design.csv")
+    receipt = publish_curated_outputs_to_cloud(staging, {}, sink_dir=sink, before_postprocessing=before)
+    assert receipt["published_files"] == ["evidence.tsv", "magnetar_manifest.json", "ranked.csv"]
+    assert receipt["publication"]["destinations"][0]["manifest_sha256"]
+    assert (sink / "ranked.csv").read_text() == "current design"
+    assert not (sink / "prior-design.csv").exists()
+    assert not (sink / "external").exists()
+    (staging / "evidence.tsv").unlink()
+    with pytest.raises(ValueError, match="Missing"):
+        publish_curated_outputs_to_cloud(staging, {}, sink_dir=sink)
+
+
+def test_unprovisioned_remote_worker_fails_before_submission(tmp_path):
+    patient = load_patient_manifest(EXAMPLES / "pacbio_wgs_kinnex.yaml")
+    inputs = replace(patient.to_pipeline_inputs(), use_gpu=True)
+    plan = build_plan(inputs, output=str(tmp_path), backend="gcp")
+    with pytest.raises(ValueError, match="worker-image.*pbfusion"):
+        run_pipeline(plan, runplz_bin="/usr/bin/false")
+    rendered = render_runplz_script(replace(plan, worker_image="registry.example/validated:1"))
+    assert "Image.from_registry('registry.example/validated:1')" in rendered
+    assert rendered.index("missing_commands =") < rendered.index("inputs = prepare_libraries(")
+    assert rendered.index("starphase_future = starphase_pool.submit") < rendered.index('if "deepsomatic" in stages and')
+    compile(rendered, "worker.py", "exec")

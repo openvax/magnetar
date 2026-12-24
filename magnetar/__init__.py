@@ -114,6 +114,7 @@ from .doctor import (
     CheckItem,
     DoctorReport,
     run_doctor,
+    worker_binaries,
 )
 from .dossier import (
     SAMPLE_DOSSIER_SCHEMA,
@@ -1625,6 +1626,7 @@ __all__ = [
     "verify_rna_subset_equivalence",
     "verify_vaxrank_pyclone_vi_tsv",
     "wilson_score_interval",
+    "worker_binaries",
     "workflow",
     "write_run_report",
     "write_sample_dossier",

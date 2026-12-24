@@ -30,7 +30,7 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -611,6 +611,69 @@ class PatientManifest:
                 pairs.append((mod_key, tum, matched_norm))
         return tuple(pairs)
 
+    def specimens(self) -> tuple[PatientManifest, ...]:
+        """Group assays by biopsy, site and collection time.
+
+        Returns
+        -------
+        tuple of PatientManifest
+            Each manifest contains one tumor collection and the applicable
+            matched normals. An assay with incomplete identifiers must match
+            a unique collection. Repeated modalities need specimen identifiers.
+        """
+        pairs = self.dna_pairs()
+        anchors = [t for _, t, _ in pairs] or [a for a in self.assays if a.role == "tumor"]
+        if not anchors:
+            return (self,)
+        collections: dict[tuple, list[AssayInput]] = {}
+        for assay in anchors:
+            key = (assay.specimen_id, assay.site, assay.timepoint)
+            group = collections.setdefault(key, [])
+            if not assay.specimen_id and any(a.modality_key == assay.modality_key for a in group):
+                raise ValueError(f"Specify specimen_id to distinguish repeated {assay.modality_key} biopsies")
+            group.append(assay)
+        for assay in self.assays:
+            if assay in anchors or assay.role == "normal":
+                continue
+            matches = [group for group in collections.values() if assay.compatible_with(group[0])]
+            if len(matches) != 1:
+                raise ValueError(f"Cannot assign {assay.assay_id} to one biopsy. Specify specimen_id, site and timepoint.")
+            matches[0].append(assay)
+        results = []
+        for group in collections.values():
+            normals = {n.assay_id for _, t, n in pairs if n and t in group}
+            assays = tuple(a for a in self.assays if a in group or a.assay_id in normals)
+            results.append(replace(self, assays=assays, specimen_type=group[0].specimen_type or self.specimen_type))
+        return tuple(results)
+
+    def select_specimen(
+        self, *, specimen_id: str | None = None, site: str | None = None, timepoint: str | None = None,
+    ) -> PatientManifest:
+        """Select a unique collection before projecting or finalizing samples.
+
+        Parameters
+        ----------
+        specimen_id, site, timepoint
+            Optional exact matches on tumor collection metadata.
+
+        Returns
+        -------
+        PatientManifest
+            The selected biopsy, compatible RNA and matched normal DNA.
+        """
+        matches = []
+        for collection in self.specimens():
+            tumor = next((a for a in collection.assays if a.role == "tumor" and a.is_dna), None)
+            if tumor is None:
+                tumor = next((a for a in collection.assays if a.role == "tumor"), None)
+            if all(value is None or (tumor and getattr(tumor, key) == value) for key, value in (
+                ("specimen_id", specimen_id), ("site", site), ("timepoint", timepoint)
+            )):
+                matches.append(collection)
+        if len(matches) != 1:
+            raise ValueError(f"Matched {len(matches)} collections. Select one with --specimen-id, --site or --timepoint.")
+        return matches[0]
+
     def rna_assays(self) -> tuple[AssayInput, ...]:
         return tuple(a for a in self.assays if a.is_rna)
 
@@ -922,6 +985,10 @@ class PatientManifest:
             rna_ubam=chosen_rna.all_ubams[0] if (chosen_rna and chosen_rna.all_ubams) else (chosen_rna.ubam if chosen_rna else None),
             dna_platform=dna_platform,
             dna_assay_type=dna.assay_type if dna else None,
+            dna_assay_id=chosen_tum_dna.assay_id if chosen_tum_dna else None,
+            normal_assay_id=chosen_norm_dna.assay_id if chosen_norm_dna else None,
+            rna_assay_id=chosen_rna.assay_id if chosen_rna else None,
+            specimen_type=(chosen_tum_dna.specimen_type if chosen_tum_dna else None) or src.specimen_type,
             rna_assay_type=chosen_rna.assay_type if chosen_rna else None,
             rna_platform=rna_platform,
             realign_tumor_dna=bool(chosen_tum_dna.realign) if chosen_tum_dna else False,

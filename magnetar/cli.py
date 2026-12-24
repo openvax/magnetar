@@ -169,7 +169,11 @@ def build_parser() -> argparse.ArgumentParser:
         "run",
         help="Plan, render, and optionally execute an magnetar pipeline via runplz or locally.",
     )
+    p_run.add_argument("--specimen-id", help="Select one biopsy from the patient manifest.")
+    p_run.add_argument("--site", help="Select one anatomic site from the patient manifest.")
+    p_run.add_argument("--timepoint", help="Select one collection time from the patient manifest.")
     p_run.add_argument("--manifest", default=None, help="Multi-modality PatientManifest JSON/YAML file.")
+    p_run.add_argument("--worker-image", help="Complete runplz container image with the selected callers and dependencies.")
     p_run.add_argument("--mirror", default=None, help="Named storage mirror defined in --manifest (e.g. 'r2' or 'gcp') to rewrite input URIs.")
     p_run.add_argument("--dna-modality", default=None, help="Select DNA modality from --manifest (e.g. illumina_wgs, pacbio_hifi_wgs, ont_wgs).")
     p_run.add_argument("--rna-modality", default=None, help="Select RNA modality from --manifest (e.g. illumina_bulk_rna, pacbio_hifi_scrna).")
@@ -301,6 +305,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Single unified post-NGS command: reconcile VCFs, run sleuth QC + truth benchmark, assemble, and run Vaxrank preserving standalone Isovar/Topiary outputs.",
     )
     p_fin.add_argument("output_dir", help="Directory containing completed NGS outputs.")
+    p_fin.add_argument("--specimen-id", help="Select one biopsy from the patient manifest.")
+    p_fin.add_argument("--site", help="Select one anatomic site from the patient manifest.")
+    p_fin.add_argument("--timepoint", help="Select one collection time from the patient manifest.")
     p_fin.add_argument("--manifest", default=None, help="Optional PatientManifest YAML/JSON providing patient HLA, cancer type, and truth VCFs.")
     p_fin.add_argument("--sample", default=None, help="Sample/patient ID override.")
     p_fin.add_argument("--cancer-type", default=None, help="Annotated cancer type (e.g. SKCM, LUAD).")
@@ -1376,10 +1383,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command in ("finalize", "postprocess"):
         alleles_t = tuple(tok.strip() for tok in (args.mhc_alleles or "").split(",") if tok.strip())
         try:
+            if (args.specimen_id or args.site or args.timepoint) and not args.manifest:
+                raise ValueError("Specimen selection requires --manifest")
+            selected_manifest = load_patient_manifest(args.manifest).select_specimen(
+                specimen_id=args.specimen_id, site=args.site, timepoint=args.timepoint,
+            ) if args.manifest else None
             res = run_postprocess_pipeline(
                 args.output_dir,
                 sample=args.sample,
-                manifest=args.manifest,
+                manifest=selected_manifest,
                 cancer_type=args.cancer_type,
                 specimen_type=args.specimen_type,
                 mhc_alleles=alleles_t,
@@ -1409,12 +1421,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.command == "run":
+        if (args.specimen_id or args.site or args.timepoint) and not args.manifest:
+            parser.error("Specimen selection requires --manifest")
         merged_kwargs: dict = {}
         if args.manifest:
             try:
                 patient_manifest = load_patient_manifest(args.manifest)
                 if args.mirror:
                     patient_manifest = patient_manifest.with_mirror(args.mirror)
+                patient_manifest = patient_manifest.select_specimen(
+                    specimen_id=args.specimen_id, site=args.site, timepoint=args.timepoint,
+                )
+                if not args.dry_run:
+                    checks = run_preflight_checks(patient_manifest, allow_realign=True)
+                    if checks.errors:
+                        raise ValueError(checks.render_markdown())
                 projected = patient_manifest.to_pipeline_inputs(
                     dna_modality=args.dna_modality,
                     rna_modality=args.rna_modality,
@@ -1496,6 +1517,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_runtime_seconds=args.max_runtime_seconds,
                 local_staging_dir=args.staging_dir,
                 run_name=args.run_name,
+                worker_image=args.worker_image,
             )
             result = run_pipeline(
                 plan,
@@ -1519,6 +1541,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"magnetar ({plan.preset}) for {plan.inputs.sample} -> {plan.output.raw} [{plan.backend}, {rt_label}, ~{plan.recommended_ram_gb}G]:")
             if plan.run_id:
                 print(f"  Run ID:  {plan.run_id}")
+            for note in plan.notes:
+                print(f"  {note}")
             for st in plan.stages:
                 print(f"  - {st.tool:<18s} ({st.display_name}): {st.reason}")
             print(f"  Plan:    {result.plan_path}")

@@ -234,6 +234,7 @@ out_d = Path(sys.argv[sys.argv.index("--output_dir") + 1])
 """,
         encoding="utf-8",
     )
+    (bin_dir / "bcftools").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     (bin_dir / "tabix").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     (bin_dir / "samtools").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
     for exe in bin_dir.iterdir():

@@ -906,6 +906,7 @@ def assemble_vaxrank_inputs(
     reference_fallback: str | None = None,
     cancer_type: str | None = None,
     reconcile_multi_assay: bool = False,
+    assay_platforms: Mapping[str, str] | None = None,
     existing_inputs: PipelineInputs | None = None,
     genome=None,
 ) -> AssembledVaxrankInputs:
@@ -930,6 +931,11 @@ def assemble_vaxrank_inputs(
         run = json.loads(receipt.read_text())
         if run.get("status") != "ok" or run.get("sample", sample) != sample:
             raise ValueError("Cannot assemble an incomplete, failed or mismatched patient run")
+        if existing_inputs and "collection" in run:
+            for key in ("specimen_id", "site", "timepoint"):
+                selected = getattr(existing_inputs, key)
+                if selected is not None and run["collection"].get(key) != selected:
+                    raise ValueError(f"Worker output belongs to a different collection ({key})")
     discovered = discover_outputs(root)
     for key in ("rna_bam", "gene_expression"):
         if len(discovered[key]) > 1:
@@ -1129,7 +1135,7 @@ def assemble_vaxrank_inputs(
             assay_map[label] = vp
         cons_vcf = root / "consensus" / f"{sample}.consensus.somatic_snv_indel.vcf"
         try:
-            reconcile_somatic_vcfs(assay_map, cons_vcf, sample=sample)
+            reconcile_somatic_vcfs(assay_map, cons_vcf, sample=sample, assay_platforms=assay_platforms)
             vcf_list = [str(cons_vcf)]
         except (OSError, ValueError) as exc:
             warnings_list.append(f"Could not reconcile multi-assay somatic VCFs: {exc}")
@@ -1150,7 +1156,7 @@ def assemble_vaxrank_inputs(
             sv_map[label] = vp
         cons_sv_vcf = root / "consensus" / f"{sample}.consensus.somatic_sv.vcf"
         try:
-            reconcile_sv_vcfs(sv_map, cons_sv_vcf)
+            reconcile_sv_vcfs(sv_map, cons_sv_vcf, assay_platforms=assay_platforms)
             sv_vcf_list = [str(cons_sv_vcf)]
         except (OSError, ValueError) as exc:
             warnings_list.append(f"Could not reconcile multi-assay SV VCFs: {exc}")
