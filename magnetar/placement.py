@@ -35,7 +35,7 @@ def _is_gce_cloud_quotas_v2_only_metric(metric: str) -> bool:
     return metric in _GCE_CLOUD_QUOTAS_V2_ONLY_METRICS or metric.startswith(_GCE_CLOUD_QUOTAS_V2_ONLY_PREFIXES)
 
 
-def _only_unreported_cloud_quota_metrics(assessment: dict, snapshot: object) -> list[str]:
+def only_unreported_cloud_quota_metrics(assessment: dict, snapshot: object) -> list[str]:
     """Return unreported Cloud-Quotas-v2-only metric names if all other GCE quotas fit cleanly.
 
     ``gcloud compute regions describe`` omits newer Cloud Quotas v2 metrics (such as
@@ -63,6 +63,9 @@ def _only_unreported_cloud_quota_metrics(assessment: dict, snapshot: object) -> 
             return []
         unreported.append(metric)
     return unreported
+
+
+_only_unreported_cloud_quota_metrics = only_unreported_cloud_quota_metrics
 
 
 class QuotaBackpressureError(RuntimeError):

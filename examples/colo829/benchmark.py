@@ -30,6 +30,7 @@ from magnetar.cloud import (
     check_gcs_soft_delete,
     gpu_vram_gb,
     load_baked_environment,
+    preflight_gcp_placements,
     resolve_gcp_candidates,
 )
 from magnetar.dispatch import dispatch_ready, observe_run
@@ -719,7 +720,7 @@ def source(uri):
     }
 
 
-def verify_sources(path, dest):
+def verify_sources(path, dest, *, scratch_dest: str | None = None):
     manifest = load_patient_manifest(path)
     if manifest.patient_id != "COLO829" or len(manifest.assays) != 3:
         raise ValueError("This benchmark only supports the three COLO829 v7 inputs")
@@ -729,7 +730,8 @@ def verify_sources(path, dest):
     data = {**reads, "ref": manifest.reference_fasta, "gtf": manifest.annotation_gtf}
     if getattr(manifest, "transcriptome_fasta", None):
         data["transcriptome"] = manifest.transcriptome_fasta
-    for bucket in {s.split("/")[2] for s in [*data.values(), dest]}:
+    dest_uris = [dest, *( [scratch_dest] if scratch_dest else [] )]
+    for bucket in {s.split("/")[2] for s in [*data.values(), *dest_uris]}:
         location = (
             subprocess.check_output(
                 ["gcloud", "storage", "buckets", "describe", "gs://" + bucket, "--format=value(location)"],
@@ -821,7 +823,8 @@ def build(root, roles, args, metadata):
     if call_phase_roles:
         chr_shards = sharding.whole_chromosome_shards(len(call_phase_roles))
         call_phase_map = dict(zip(call_phase_roles, chr_shards, strict=True))
-    prefix = "/workspace/published" if local else args.storage.rstrip("/") + "/scratch"
+    scratch_base = getattr(args, "scratch_storage", None) or args.storage
+    prefix = "/workspace/published" if local else scratch_base.rstrip("/") + "/scratch"
     max_workers = max(4, max(len(shard_roles), len(call_phase_roles)) + 3) if fast else 4
     rt = BackendRuntimeConfig(
         backend="local" if local else "gcp",
@@ -1632,7 +1635,9 @@ def handoffs(stages, spec, args):
             "attempt_id": uuid.uuid4().hex,
             "consumer": phase_consumer,
         }
-    # Publish verified small-variant shard checkpoints after HiPhase+DeepSomatic while Severus/CN continues (#158).
+    # Only emit small-variant shard checkpoints when the checkpoint file set actually satisfies
+    # rank_unified's full required input set from that shard (otherwise Delivery.try_early_handoff
+    # cannot release rank_unified early and the extra GCS upload is pure duplicate overhead; #204).
     if (
         spec.runtime.backend == "gcp"
         and spec.runtime.max_workers > 1
@@ -1646,7 +1651,8 @@ def handoffs(stages, spec, args):
             if not sid:
                 continue
             sv_files = list(worker.shard_small_variant_files(sid))
-            if role in plans and set(sv_files).issubset(set(plans[role].get("files", {}).get("rank_unified", {}).get("None", ()))):
+            needed_from_shard = set(plans.get(role, {}).get("files", {}).get("rank_unified", {}).get("None", ()))
+            if role in plans and needed_from_shard and needed_from_shard <= set(sv_files):
                 plans[role]["checkpoint"] = {
                     "prefix": checkpoint_prefix(spec.runtime.handoff_root, role),
                     "run_id": spec.metadata["run_id"],
@@ -2006,7 +2012,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         config["emit_chr_shards"] = json.loads(stage.params["emit_chr_shards_json"])
     if "shard_chrom_map_json" in stage.params:
         config["shard_chrom_map"] = json.loads(stage.params["shard_chrom_map_json"])
-    if role in ("rank", "evidence", "rank_unified"):
+    if role in ("rank", "evidence", "rank_unified") or (role == "probe" and has_native):
         use_latest = getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
         config["pins"] = evidence.LATEST_PINS if use_latest else evidence.PINS
         baked_pkgs = None
@@ -2416,6 +2422,14 @@ def main():
     parser.add_argument("--image", default="magnetar-smoke:local")
     parser.add_argument("--project")
     parser.add_argument("--storage")
+    parser.add_argument(
+        "--scratch-storage",
+        default=None,
+        help=(
+            "Optional separate gs:// prefix for transient Wave 1/2 scratch handoffs (defaults to --storage). "
+            "Pointing this at a 0-day soft-delete bucket unlocks --gcs-composite-parts while keeping retained results protected (#204)."
+        ),
+    )
     parser.add_argument("--subnet")
     parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
     parser.add_argument("--accelerator", choices=("auto", "G4", "L4", "A100", "T4", "H100"), default="auto")
@@ -2588,13 +2602,16 @@ def main():
     else:
         if not (args.project and args.subnet and args.storage and args.storage.startswith("gs://") and args.manifest):
             parser.error("GCP requires --project, --subnet, --storage and --manifest")
+        if args.scratch_storage and not args.scratch_storage.startswith("gs://"):
+            parser.error("--scratch-storage must be a gs:// URI")
         if args.accelerator == "A100" and args.zone != "us-east1-b":
             parser.error("A100 requires us-east1-b")
         if args.gcs_composite_parts and args.mode != "plan":
-            retention_s = check_gcs_soft_delete(args.storage)
+            scratch_uri = args.scratch_storage or args.storage
+            retention_s = check_gcs_soft_delete(scratch_uri)
             if retention_s > 0:
                 parser.error(
-                    f"--gcs-composite-parts requires 0-second soft-delete retention on scratch bucket (found {retention_s}s)"
+                    f"--gcs-composite-parts requires 0-second soft-delete retention on scratch bucket {scratch_uri} (found {retention_s}s)"
                 )
         cap = budget(
             roles, args.accelerator, args.prior_usd, args.limit_usd, deepvariant_t4_cpus=args.deepvariant_t4_cpus,
@@ -2603,7 +2620,7 @@ def main():
         )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))
-        data = verify_sources(args.manifest, args.storage)
+        data = verify_sources(args.manifest, args.storage, scratch_dest=args.scratch_storage)
         if args.stream_reads and any(not data[role]["crc32c"] for role in ALIGN):
             raise ValueError("Streaming requires CRC32C on every BAM")
         if args.mode != "plan":
@@ -2651,6 +2668,18 @@ def main():
     }
     if args.mode == "plan":
         return
+    if not local and args.pipeline_profile in ("fast", "ultra") and args.mode == "full":
+        preflight = preflight_gcp_placements(
+            stages,
+            functions,
+            check_forecasts=True,
+            stockout_ledger=stockout_ledger,
+        )
+        (root / "preflight-placement.json").write_text(json.dumps(preflight, indent=2) + "\n", encoding="utf-8")
+        for advisory in preflight.get("advisories", ()):
+            print(f"PREFLIGHT ADVISORY: {advisory}", flush=True)
+        if not preflight["ok"]:
+            raise RuntimeError("Pre-flight GCP placement check failed: " + "; ".join(preflight["errors"]))
     delivery = Delivery(root, links, stages, local)
     invocation = uuid.uuid4().hex
     progress = {"invocation": invocation, "started_at": datetime.now(UTC).isoformat(), "state": "running"}
