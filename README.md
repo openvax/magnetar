@@ -59,6 +59,13 @@ For example, `magnetar run --manifest examples/multisite_multimodal.yaml --timep
 shows the selected primary biopsy and lists the assays excluded by the preset. The preset chooses DNA and RNA
 tools separately, so HiFi DNA can accompany Illumina bulk RNA.
 
+For paired 10x libraries, give the GEX and V(D)J assays the same
+`aliquot_id` and mount the `simpleaf_index` and `vdj_reference` directories on
+the workers. The [progression sample](examples/multisite_multimodal.yaml)
+shows the fields. Use a simpleaf index with a two-column transcript-to-gene
+map. TCRsift prioritization needs expression from the same cell population.
+Use `workflow build` to plan multiple libraries together.
+
 To screen the tumor and normal before somatic calling, supply a small
 common-SNP panel matching the reference with `--fingerprint-panel-vcf`.
 The preset writes `alignment_qc.json` and stops if fewer than five sites

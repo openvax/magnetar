@@ -360,6 +360,8 @@ def resolve_manifest_patterns(
         star_index=manifest.star_index,
         snp_panel_vcf=manifest.snp_panel_vcf,
         fingerprint_panel_vcf=manifest.fingerprint_panel_vcf,
+        simpleaf_index=manifest.simpleaf_index,
+        vdj_reference=manifest.vdj_reference,
         truth_somatic_vcf=manifest.truth_somatic_vcf,
         truth_sv_vcf=manifest.truth_sv_vcf,
         truth_regions_bed=manifest.truth_regions_bed,

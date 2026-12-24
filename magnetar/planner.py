@@ -137,6 +137,11 @@ class PipelineInputs:
     vdj_fastq_2: str | None = None
     vdj_dir: str | None = None
     gex_dir: str | None = None
+    vdj_assay_id: str | None = None
+    vdj_gex_assay_id: str | None = None
+    vdj_fastq_1_lanes: tuple[str, ...] = ()
+    vdj_fastq_2_lanes: tuple[str, ...] = ()
+    simpleaf_index: str | None = None
     vdj_reference: str | None = None
     tcrsift_context: str = "solid-tumor"
 
@@ -328,6 +333,8 @@ class PipelinePlan:
     def missing_resources(self) -> tuple[str, ...]:
         """Report absent assay-specific resources before a remote job is started."""
         requirements = {
+            "simpleaf": ("simpleaf_index",),
+            "cellranger-vdj": ("vdj_reference", "vdj_fastq_2"),
             "skera": ("kinnex_adapters",),
             "isoseq": ("isoseq_primers", "barcode_whitelist"),
         }
@@ -514,6 +521,8 @@ def build_plan(
         ):
             preset_tool_list.append("trufflepig")
 
+        if preset_norm == "auto" and (inputs.vdj_fastq_1 or inputs.vdj_dir):
+            preset_tool_list.extend(("cellranger-vdj", "tcrsift"))
         selected_names: list[str] = []
         simulated = set(available)
         for tool_name in preset_tool_list:
@@ -604,6 +613,12 @@ def build_plan(
         if not selected_names:
             raise ValueError("All selected tools were excluded by skip_tools")
 
+    if "tcrsift" in selected_names and inputs.tcrsift_context != "stimulated":
+        paired_gex = not inputs.vdj_assay_id or (
+            inputs.vdj_gex_assay_id and inputs.vdj_gex_assay_id == inputs.rna_assay_id
+        )
+        if not inputs.gex_dir and not (paired_gex and {"simpleaf", "starsolo"}.intersection(selected_names)):
+            raise ValueError("TCRsift prioritize requires paired GEX. Select the matched scRNA assay or supply --gex-dir.")
     if "pbstarphase" in selected_names and (
         inputs.genome_build != "GRCh38" or inputs.dna_platform != "pacbio_hifi" or inputs.dna_assay_type != "wgs"
     ):

@@ -16,9 +16,13 @@ and the 10x V(D)J + GEX TIL / T-cell repertoire pipeline feeding pirl-unc/tcrsif
 from __future__ import annotations
 
 import ast
+import gzip
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from magnetar import (
     AssayInput,
@@ -38,6 +42,7 @@ from magnetar import (
     write_tcrsift_sample_sheet,
 )
 from magnetar.cli import main as cli_main
+from magnetar.tcrsift_bridge import simpleaf_expression
 
 
 def _make_shim(bin_dir: Path, name: str, body: str) -> Path:
@@ -45,6 +50,60 @@ def _make_shim(bin_dir: Path, name: str, body: str) -> Path:
     path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
     path.chmod(0o755)
     return path
+
+
+def test_simpleaf_preserves_cell_gene_pairs_and_rejects_mismatched_labels(tmp_path):
+    matrix, cells, genes = (tmp_path / name for name in ("counts.mtx", "cells", "genes"))
+    cells.write_text("CTAA\nCTAG\n")
+    genes.write_text("CD3D\nCD3E\nCD8A\n")
+    matrix.write_text("%%MatrixMarket matrix coordinate integer general\n% counts\n2 3 2\n1 3 4\n2 1 10\n")
+    result = simpleaf_expression(matrix, cells, genes, tmp_path / "tenx")
+    with gzip.open(result / "matrix.mtx.gz", "rt") as f:
+        assert f.read().splitlines()[1:] == ["3 2 2", "3 1 4", "1 2 10"]
+    with gzip.open(result / "features.tsv.gz", "rt") as f:
+        assert f.read().splitlines()[2] == "CD8A\tCD8A\tGene Expression"
+    with gzip.open(result / "barcodes.tsv.gz", "rt") as f:
+        assert f.read() == cells.read_text()
+    genes.write_text("CD3D\n")
+    with pytest.raises(ValueError, match="dimensions"):
+        simpleaf_expression(matrix, cells, genes, tmp_path / "bad")
+
+
+def test_vdj_cannot_borrow_other_cells_or_pick_an_ambiguous_library(tmp_path):
+    vdj = AssayInput(assay_id="v", role="til", platform="illumina", assay_type="scrna_vdj",
+                     vdj_dir="/data/vdj", aliquot_id="A")
+    gex = AssayInput(assay_id="g", role="tumor", platform="illumina", assay_type="scrna",
+                     gex_dir="/data/gex", aliquot_id="B")
+    pt = PatientManifest(patient_id="P", assays=(vdj, gex))
+    assert pt.til_vdj_gex_pairs() == ((vdj, None),)
+    projected = pt.to_pipeline_inputs()
+    assert projected.gex_dir is None
+    with pytest.raises(ValueError, match="paired GEX"):
+        build_plan(projected, output=str(tmp_path), tools=("tcrsift",))
+    with pytest.raises(ValueError, match="paired GEX"):
+        compile_manifest_to_workflow(pt)
+    matched = replace(gex, role="til", aliquot_id="A")
+    assert replace(pt, assays=(vdj, matched)).to_pipeline_inputs().gex_dir == "/data/gex"
+    with pytest.raises(ValueError, match="Ambiguous GEX"):
+        replace(pt, assays=(vdj, matched, replace(matched, assay_id="g2", gex_dir="/data/gex2"))).til_vdj_gex_pairs()
+
+
+def test_all_10x_lanes_are_individually_staged():
+    gex = AssayInput(assay_id="g", role="tumor", platform="illumina", assay_type="scrna",
+                     fastq_1="gs://b/g_L001_R1.fq.gz", fastq_2="gs://b/g_L001_R2.fq.gz", additional_fastq_1=("gs://b/g_L002_R1.fq.gz",),
+                     additional_fastq_2=("gs://b/g_L002_R2.fq.gz",))
+    vdj = replace(gex, assay_id="v", assay_type="scrna_vdj", fastq_1="gs://b/v_L001_R1.fq.gz", fastq_2="gs://b/v_L001_R2.fq.gz",
+                  additional_fastq_1=("gs://b/v_L002_R1.fq.gz",), additional_fastq_2=("gs://b/v_L002_R2.fq.gz",))
+    pt = PatientManifest(patient_id="P", assays=(gex, vdj), simpleaf_index="/idx", vdj_reference="/vdj")
+    projection = pt.to_pipeline_inputs()
+    assert projection.vdj_fastq_2_lanes == ("gs://b/v_L001_R2.fq.gz", "gs://b/v_L002_R2.fq.gz")
+    assert projection.vdj_gex_assay_id == "g"
+    wf = compile_manifest_to_workflow(pt)
+    stages = {stage.tool: stage for stage in wf.stages}
+    for name, assay in (("simpleaf", gex), ("cellranger-vdj", vdj)):
+        stage = stages[name]
+        assert set(assay.all_fastq_1 + assay.all_fastq_2) <= set(stage.inputs.values())
+        assert set(stage.outputs.values()) <= set(stages["tcrsift"].inputs.values())
 
 
 def test_tcrsift_bridge_yaml_and_commands(tmp_path):
@@ -219,7 +278,8 @@ def test_prebuilt_til_vdj_gex_skips_assembly_and_runs_tcrsift():
     stage_ids = set(wf.stage_map())
     assert stage_ids == {"tcrsift_til_repertoire", "assemble_vaxrank"}
     tcr = wf.stage_map()["tcrsift_til_repertoire"]
-    assert tcr.command_template[:3] == ("tcrsift", "run", "--sample-sheet")
+    assert tcr.params["context"] == "stimulated"
+    assert "{vdj_dir_1}" in tcr.shell and "{gex_dir_1}" in tcr.shell
     assert tcr.inputs["vdj_dir_1"] == "/data/cellranger/vdj/outs"
     assert tcr.inputs["gex_dir_1"] == "/data/cellranger/gex/filtered_feature_bc_matrix"
 

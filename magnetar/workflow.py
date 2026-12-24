@@ -37,7 +37,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from . import contracts, expression, handoff, hla, stage_store
+from . import contracts, expression, handoff, hla, stage_store, tcrsift_bridge
 from .dispatch import (
     GcpQuota,
     PlacementTrace,
@@ -2665,6 +2665,12 @@ def compile_manifest_to_workflow(
             else:
                 sc_id = f"simpleaf_{mod_slug}"
                 sc_out_dir = f"{mod_slug}/simpleaf_quant"
+                pairs = zip(rna.all_fastq_1, rna.all_fastq_2, strict=True)
+                reads = {f"lane_{idx}_r{n}": mate for idx, pair in enumerate(pairs, 1)
+                         for n, mate in enumerate(pair, 1)}
+                if not reads:
+                    raise ValueError(f"Missing paired GEX reads for {rna.assay_id}")
+
                 stages.append(
                     StageSpec(
                         stage_id=sc_id,
@@ -2672,9 +2678,21 @@ def compile_manifest_to_workflow(
                         modality=rna.modality_key,
                         container_image=_container_for("simpleaf"),
                         resources=ResourceProfile(min_cpu=8, min_memory_gb=8, timeout_seconds=3600),
-                        inputs={"rna_r1": rna.fastq_1 or "", "rna_r2": rna.fastq_2 or ""},
-                        outputs={"counts_dir": sc_out_dir},
-                        command_template=("simpleaf", "quant", "-c", rna.chemistry or "10xv3"),
+                        inputs={
+                            **reads, "index": manifest.simpleaf_index or "",
+                            **({"whitelist": rna.barcode_whitelist} if rna.barcode_whitelist else {}),
+                        },
+                        outputs={
+                            "matrix": f"{sc_out_dir}/matrix.mtx.gz", "genes": f"{sc_out_dir}/features.tsv.gz",
+                            "barcodes": f"{sc_out_dir}/barcodes.tsv.gz",
+                        },
+                        params={"chemistry": rna.chemistry or "10xv3"},
+                        shell=(
+                            'python3 "$MAGNETAR_SCRATCH_DIR/single_cell.py" simpleaf "$MAGNETAR_SCRATCH_DIR" '
+                            '{matrix} {barcodes} {genes} {index} {chemistry} {cpus} '
+                            + ("{whitelist} " if rna.barcode_whitelist else "'' ")
+                            + " ".join("{" + key + "}" for key in reads)
+                        ),
                         notes="Rust piscem + alevin-fry 10x scRNA quantification (~4-8 GB RAM).",
                     )
                 )
@@ -2877,13 +2895,18 @@ def compile_manifest_to_workflow(
     if til_pairs:
         tcrsift_deps: list[str] = []
         tcrsift_inputs: dict[str, str] = {}
+        records = []
+        identifiers = {}
         tcrsift_ctx: str | None = None
         for idx, (vdj_assay, matched_gex) in enumerate(til_pairs, start=1):
             vdj_slug = _slug_id(vdj_assay.assay_id)
-            if vdj_assay.tcr_context and tcrsift_ctx is None:
-                tcrsift_ctx = normalize_tcrsift_context(vdj_assay.tcr_context)
-            elif tcrsift_ctx is None and vdj_assay.role == "pbmc":
-                tcrsift_ctx = "blood"
+            context = normalize_tcrsift_context(vdj_assay.tcr_context or (
+                "blood" if vdj_assay.role == "pbmc" else "solid-tumor"
+            ))
+            if tcrsift_ctx and context != tcrsift_ctx:
+                raise ValueError("Separate V(D)J samples with different TCRsift contexts before analysis")
+            tcrsift_ctx = context
+            identifiers[f"sample_{idx}"] = vdj_assay.assay_id
 
             if vdj_assay.vdj_dir:
                 vdj_out_dir = vdj_assay.vdj_dir
@@ -2891,6 +2914,11 @@ def compile_manifest_to_workflow(
                 vdj_stage_id = f"{_slug_id(vdj_tool)}_{vdj_slug}"
                 vdj_out_dir = f"{vdj_slug}/vdj_out"
                 if vdj_tool == "cellranger-vdj":
+                    pairs = zip(vdj_assay.all_fastq_1, vdj_assay.all_fastq_2, strict=True)
+                    mates = {f"lane_{lane}_r{mate}": source for lane, pair in enumerate(pairs)
+                             for mate, source in enumerate(pair, 1)}
+                    if not mates:
+                        raise ValueError(f"Missing paired V(D)J reads for {vdj_assay.assay_id}")
                     stages.append(
                         StageSpec(
                             stage_id=vdj_stage_id,
@@ -2898,9 +2926,16 @@ def compile_manifest_to_workflow(
                             modality=vdj_assay.modality_key,
                             container_image=_container_for("cellranger-vdj"),
                             resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=10800),
-                            inputs={"vdj_r1": vdj_assay.fastq_1 or "", "vdj_r2": vdj_assay.fastq_2 or ""},
-                            outputs={"vdj_dir": vdj_out_dir, "contigs_csv": f"{vdj_out_dir}/filtered_contig_annotations.csv"},
-                            command_template=("cellranger", "vdj", f"--id={vdj_slug}", "--localcores={cpus}"),
+                            inputs={"vdj_reference": manifest.vdj_reference or "", **mates},
+                            outputs={
+                                "contigs_csv": f"{vdj_out_dir}/filtered_contig_annotations.csv",
+                                "contigs_fasta": f"{vdj_out_dir}/filtered_contig.fasta",
+                            },
+                            shell=(
+                                'python3 "$MAGNETAR_SCRATCH_DIR/single_cell.py" cellranger-vdj "$MAGNETAR_SCRATCH_DIR" '
+                                '{vdj_reference} {cpus} {contigs_csv} {contigs_fasta} '
+                                + " ".join("{" + k + "}" for k in mates)
+                            ),
                             notes="10x 5' V(D)J TCR repertoire assembly feeding tcrsift.",
                         )
                     )
@@ -2920,7 +2955,11 @@ def compile_manifest_to_workflow(
                     )
                 tcrsift_deps.append(vdj_stage_id)
 
-            tcrsift_inputs[f"vdj_dir_{idx}"] = vdj_out_dir
+            if not vdj_assay.vdj_dir and vdj_tool == "cellranger-vdj":
+                tcrsift_inputs[f"vdj_dir_{idx}"] = f"{vdj_out_dir}/filtered_contig_annotations.csv"
+                tcrsift_inputs[f"vdj_seq_{idx}"] = f"{vdj_out_dir}/filtered_contig.fasta"
+            else:
+                tcrsift_inputs[f"vdj_dir_{idx}"] = vdj_out_dir
             if vdj_assay.gex_dir:
                 tcrsift_inputs[f"gex_dir_{idx}"] = vdj_assay.gex_dir
             elif matched_gex is not None:
@@ -2928,20 +2967,22 @@ def compile_manifest_to_workflow(
                     gex_stage_id, gex_out_dir = gex_stage_by_assay_id[matched_gex.assay_id]
                     if gex_stage_id:
                         tcrsift_deps.append(gex_stage_id)
-                    tcrsift_inputs[f"gex_dir_{idx}"] = gex_out_dir
+                    if gex_stage_id and sc_quant != "starsolo":
+                        tcrsift_inputs[f"gex_dir_{idx}"] = f"{gex_out_dir}/matrix.mtx.gz"
+                        tcrsift_inputs[f"gex_genes_{idx}"] = f"{gex_out_dir}/features.tsv.gz"
+                        tcrsift_inputs[f"gex_barcodes_{idx}"] = f"{gex_out_dir}/barcodes.tsv.gz"
+                    else:
+                        tcrsift_inputs[f"gex_dir_{idx}"] = gex_out_dir
                 elif matched_gex.gex_dir:
                     tcrsift_inputs[f"gex_dir_{idx}"] = matched_gex.gex_dir
 
+            if context != "stimulated" and f"gex_dir_{idx}" not in tcrsift_inputs:
+                raise ValueError(f"TCRsift prioritize requires paired GEX for {vdj_assay.assay_id}")
+            gex = f"{{gex_dir_{idx}}}" if f"gex_dir_{idx}" in tcrsift_inputs else "''"
+            records.append(f"{{sample_{idx}}} {{vdj_dir_{idx}}} {gex}")
+
         resolved_ctx = tcrsift_ctx or "solid-tumor"
         sp_flag = "mouse" if manifest.species in ("mouse", "mus_musculus", "mm10", "mm39") else "human"
-        tcr_cmd = (
-            ("tcrsift", "run", "--sample-sheet", "{sample_sheet}", "--output-dir", "tcrsift")
-            if resolved_ctx == "stimulated"
-            else (
-                "tcrsift", "prioritize", "{sample_sheet}", "-o", "tcrsift",
-                "--context", resolved_ctx, "--species", sp_flag, "--assemble",
-            )
-        )
         tcr_id = "tcrsift_til_repertoire"
         stages.append(
             StageSpec(
@@ -2951,12 +2992,18 @@ def compile_manifest_to_workflow(
                 container_image=_container_for("tcrsift"),
                 resources=ResourceProfile(min_cpu=4, min_memory_gb=8, timeout_seconds=3600),
                 depends_on=tuple(dict.fromkeys(tcrsift_deps)),
-                inputs={"sample_sheet": "tcrsift/tcrsift_samples.yaml", **tcrsift_inputs},
+                inputs=tcrsift_inputs,
                 outputs={
-                    "candidates": "tcrsift/candidate_clones.csv",
-                    "full_sequences": "tcrsift/data/full_sequences.csv",
+                    "candidates": "tcrsift/data/clonotypes.csv" if resolved_ctx == "stimulated"
+                    else "tcrsift/candidate_clones.csv",
+                    "full_sequences": "tcrsift/data/full_sequences.csv" if resolved_ctx == "stimulated"
+                    else "tcrsift/candidate_constructs.csv",
                 },
-                command_template=tcr_cmd,
+                params={"context": resolved_ctx, "species": sp_flag, **identifiers},
+                shell=(
+                    'python3 "$MAGNETAR_SCRATCH_DIR/single_cell.py" tcrsift "$MAGNETAR_SCRATCH_DIR" '
+                    '{context} {species} {candidates} {full_sequences} ' + " ".join(records)
+                ),
                 notes=f"pirl-unc/tcrsift TIL/T-cell candidate TCR prioritization & full-length assembly (context={resolved_ctx}).",
             )
         )
@@ -3057,6 +3104,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     if links and spec.output_uri.startswith(("gs://", "r2://", "s3://")):
         raise ValueError("Use a local plan directory when handoff_root is configured")
     worker_code = "\n".join(inspect.getsource(part) for part in (stage_store, contracts, thread_budget, native_environment))
+    sc_source = inspect.getsource(tcrsift_bridge) + "\nimport sys\nsingle_cell_worker(*sys.argv[1:])\n"
+    worker_code += f"\nSINGLE_CELL_SOURCE = {sc_source!r}\n"
     hla_source = inspect.getsource(hla) + "\nimport sys\ntype_matched_normal(*sys.argv[1:])\n"
     worker_code += f"\nHLA_SOURCE = {hla_source!r}\n"
     expression_source = inspect.getsource(expression) + "\nimport sys\nquantified_expression(*sys.argv[1:])\n"
@@ -3147,6 +3196,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         else:
             rendered_opts = [f"{key}={value!r}" for key, value in st.resources.runplz_options().items()]
         image = f"Image.from_registry({st.container_image!r})"
+        if st.tool == "tcrsift" and st.container_image == TOOL_CONTAINER_IMAGES["tcrsift"]:
+            image += ".pip_install('tcrsift>=3.46.9,<4')"
         if st.tool == "t1k-dna" and st.container_image == TOOL_CONTAINER_IMAGES["t1k-dna"]:
             image += ".apt_install('git', 'ca-certificates', 'samtools', 'build-essential', 'zlib1g-dev', 'perl')"
             image += ".pip_install('datacache>=2,<3', 'mhcgnomes>=3.107,<4')"
@@ -3514,6 +3565,8 @@ def execute_stage_command(
                 "MAGNETAR_OUT_DIR": str(out_dir),
                 "TMPDIR": str(stage_scratch),
             }}
+            if meta["tool"] in ("simpleaf", "cellranger-vdj", "tcrsift"):
+                (stage_scratch / "single_cell.py").write_text(SINGLE_CELL_SOURCE)
             if meta["tool"] == "t1k-dna":
                 (stage_scratch / "hla.py").write_text(HLA_SOURCE)
             if meta["tool"] in ("piscem", "oarfish"):

@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import expression, hla, read_inputs
+from . import expression, hla, read_inputs, tcrsift_bridge
 from .assemble import (
     AssembledVaxrankInputs,
     assemble_vaxrank_inputs,
@@ -189,7 +189,7 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
     if "trufflepig" in tools:
         pip.append(TRUFFLEPIG_REQUIREMENT)
     if "tcrsift" in tools:
-        pip.append("tcrsift")
+        pip.append("tcrsift>=3.46.9,<4")
     if "arcashla" in tools:
         apt.extend(["git", "bedtools", "pigz"])
     if tools & {"star", "starsolo"}:
@@ -2459,32 +2459,21 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
     if "simpleaf" in tools:
         blocks.append('''
     # --- Stage: simpleaf (COMBINE-lab Rust piscem + alevin-fry 10x scRNA quantification) ---
-    if "simpleaf" in stages and not stage_already_done("simpleaf"):
+    if stage_already_done("simpleaf"):
+        scrna_gex_dir = out_dir / "simpleaf_quant"
+    elif "simpleaf" in stages:
         st_t0 = time.time()
         try:
-            saf_bin = shutil.which("simpleaf")
-            if saf_bin is None:
-                raise RuntimeError("simpleaf not found on PATH; run inside quay.io/biocontainers/simpleaf:0.17.3--ha6fb395_0.")
             if rna_r1 is None or rna_r2 is None:
-                raise RuntimeError("simpleaf requires paired 10x scRNA FASTQs (--rna-fastq-1 and --rna-fastq-2).")
-            saf_out = out_dir / "simpleaf_quant"
-            saf_out.mkdir(exist_ok=True)
-            chem = inputs.get("scrna_chemistry") or "10xv3"
-            cmd = [
-                saf_bin, "quant",
-                "-c", str(chem),
-                "-t", str(ncpu),
-                "-1", str(rna_r1),
-                "-2", str(rna_r2),
-                "-r", "cr-like",
-                "-o", str(saf_out),
-            ]
-            if inputs.get("transcriptome_fasta"):
-                cmd.extend(["-i", str(fetch_local(inputs["transcriptome_fasta"], work_dir))])
-            run_cmd(cmd)
-            scrna_gex_dir = saf_out
-            produced = [str(p.relative_to(out_dir)) for p in sorted(saf_out.rglob("*")) if p.is_file()]
-            manifest["stages"]["simpleaf"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+                raise RuntimeError("simpleaf requires paired 10x scRNA FASTQs")
+            whitelist = str(fetch_local(inputs["barcode_whitelist"], work_dir)) if inputs.get("barcode_whitelist") else ""
+            scrna_gex_dir = out_dir / "simpleaf_quant"
+            scrna_gex_dir.mkdir(exist_ok=True)
+            outputs = [scrna_gex_dir / name for name in ("matrix.mtx.gz", "barcodes.tsv.gz", "features.tsv.gz")]
+            single_cell_worker("simpleaf", str(work_dir), *map(str, outputs), inputs["simpleaf_index"],
+                               inputs.get("scrna_chemistry") or "10xv3", str(ncpu), whitelist, str(rna_r1), str(rna_r2))
+            manifest["stages"]["simpleaf"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1),
+                                              "outputs": [str(p.relative_to(out_dir)) for p in outputs]}
         except Exception as exc:
             record_stage_error("simpleaf", exc)
 ''')
@@ -2593,32 +2582,21 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
     if "cellranger-vdj" in tools:
         blocks.append('''
     # --- Stage: Cell Ranger V(D)J (10x 5' TCR repertoire assembly -> tcrsift) ---
-    if "cellranger-vdj" in stages and not stage_already_done("cellranger-vdj"):
+    if stage_already_done("cellranger-vdj"):
+        vdj_out_dir = out_dir / "cellranger_vdj"
+    elif "cellranger-vdj" in stages:
         st_t0 = time.time()
         try:
-            cr_bin = shutil.which("cellranger")
-            if cr_bin is None:
-                raise RuntimeError("cellranger not found on PATH; run inside cumulusprod/cellranger:8.0.1 or use trust4.")
-            vdj_r1 = fetch_local(inputs["vdj_fastq_1"], work_dir) if inputs.get("vdj_fastq_1") else None
-            if vdj_r1 is None:
-                raise RuntimeError("cellranger-vdj requires --vdj-fastq-1.")
-            vdj_ref = fetch_local(inputs["vdj_reference"], work_dir) if inputs.get("vdj_reference") else (work_dir / "vdj_ref")
-            cr_root = out_dir / "cellranger_vdj"
-            cr_root.mkdir(exist_ok=True)
-            run_cmd(
-                [
-                    cr_bin, "vdj",
-                    f"--id={sample}_vdj",
-                    f"--reference={vdj_ref}",
-                    f"--fastqs={vdj_r1.parent}",
-                    f"--localcores={ncpu}",
-                ],
-                cwd=cr_root,
-            )
-            outs_cand = cr_root / f"{sample}_vdj" / "outs"
-            vdj_out_dir = outs_cand if outs_cand.is_dir() else cr_root
-            produced = [str(p.relative_to(out_dir)) for p in sorted(cr_root.rglob("*")) if p.is_file()]
-            manifest["stages"]["cellranger-vdj"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+            r1 = inputs.get("vdj_fastq_1_lanes") or (inputs["vdj_fastq_1"],)
+            r2 = inputs.get("vdj_fastq_2_lanes") or (inputs["vdj_fastq_2"],)
+            reads = [str(fetch_local(src, work_dir)) for pair in zip(r1, r2, strict=True) for src in pair]
+            vdj_out_dir = out_dir / "cellranger_vdj"
+            vdj_out_dir.mkdir(exist_ok=True)
+            files = [vdj_out_dir / name for name in ("filtered_contig_annotations.csv", "filtered_contig.fasta")]
+            single_cell_worker("cellranger-vdj", str(work_dir / "vdj"), inputs["vdj_reference"], str(ncpu),
+                               *map(str, files), *reads)
+            manifest["stages"]["cellranger-vdj"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1),
+                                                    "outputs": [str(p.relative_to(out_dir)) for p in files]}
         except Exception as exc:
             record_stage_error("cellranger-vdj", exc)
 ''')
@@ -2666,23 +2644,21 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             tcr_dir = out_dir / "tcrsift"
             tcr_dir.mkdir(exist_ok=True)
             sheet_path = tcr_dir / "tcrsift_samples.yaml"
-            yaml_lines = [
-                "samples:",
-                f"  - sample: {json.dumps(sample)}",
-                f"    vdj_dir: {json.dumps(str(vdj_out_dir))}",
-            ]
-            if scrna_gex_dir is not None:
-                yaml_lines.append(f"    gex_dir: {json.dumps(str(scrna_gex_dir))}")
-            sheet_path.write_text("\\n".join(yaml_lines) + "\\n", encoding="utf-8")
-            tcr_bin = shutil.which("tcrsift")
-            tcr_cmd = [tcr_bin] if tcr_bin else [sys.executable, "-m", "tcrsift"]
-            ctx = str(inputs.get("tcrsift_context") or "solid-tumor")
-            if ctx == "stimulated":
-                tcr_cmd.extend(["run", "--sample-sheet", str(sheet_path), "--output-dir", str(tcr_dir)])
-            else:
-                sp_arg = "mouse" if str(inputs.get("species") or "human").strip().lower() in ("mouse", "mus_musculus", "mm10", "mm39") else "human"
-                tcr_cmd.extend(["prioritize", str(sheet_path), "-o", str(tcr_dir), "--context", ctx, "--species", sp_arg, "--assemble"])
-            run_cmd(tcr_cmd)
+            gex = scrna_gex_dir
+            if inputs.get("vdj_assay_id"):
+                if inputs.get("gex_dir"):
+                    gex = fetch_local(inputs["gex_dir"], work_dir)
+                elif inputs.get("vdj_gex_assay_id") != inputs.get("rna_assay_id"):
+                    gex = None
+            if gex is None and inputs.get("tcrsift_context") != "stimulated":
+                raise ValueError("TCRsift prioritize requires paired GEX")
+            entry = TcrSiftSampleEntry(sample=inputs.get("vdj_assay_id") or sample, vdj_dir=str(vdj_out_dir),
+                                       gex_dir=str(gex) if gex else None)
+            write_tcrsift_sample_sheet([entry], sheet_path)
+            run_cmd(list(build_tcrsift_command(
+                sheet_path, tcr_dir, context=inputs.get("tcrsift_context") or "solid-tumor",
+                species=inputs.get("species") or "human",
+            )))
             produced = [str(p.relative_to(out_dir)) for p in sorted(tcr_dir.rglob("*")) if p.is_file()]
             manifest["stages"]["tcrsift"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
         except Exception as exc:
@@ -3471,6 +3447,7 @@ def parse_lilac_alleles(lilac_tsv: Path) -> list[str]:
     return alleles
 
 
+{inspect.getsource(tcrsift_bridge).replace("from __future__ import annotations", "") if tools & {"simpleaf", "cellranger-vdj", "tcrsift"} else ""}
 {inspect.getsource(hla)}
 {inspect.getsource(read_inputs)}
 
@@ -3567,6 +3544,7 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
         "sample": sample,
         "collection": {{key: inputs.get(key) for key in (
             "specimen_id", "specimen_type", "site", "timepoint", "dna_assay_id", "normal_assay_id", "rna_assay_id",
+            "vdj_assay_id", "vdj_gex_assay_id",
             "dna_platform", "rna_platform", "dna_assay_type", "rna_assay_type", "purity_aliquot_id",
         )}},
         "preset": PLAN["preset"],

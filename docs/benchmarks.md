@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.40` (updated 2026-12-24)**
+> **Living Technical Report — `magnetar v0.2.41` (updated 2026-12-24)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -11,6 +11,13 @@ Machine-readable sanitized timing and SV-benchmark summary: [`docs/benchmarks/co
 ---
 
 ## December 24 validation scope
+
+For 10x data the preset and compiled workflow share the same worker for
+selected V(D)J lanes and simpleaf quantification. Gene-level alevin-fry
+matrices are transposed to feature-by-cell orientation and checked against
+their row and column identifiers. Tests cover the conversion and library
+matching. An end-to-end Cell Ranger and TCRsift run on a known paired
+library is still pending.
 
 The preset checks assay compatibility before execution. It collects matched-normal
 HLA calls separately from tumor DNA and RNA. For paired HiFi DNA the second

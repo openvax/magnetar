@@ -501,6 +501,8 @@ class PatientManifest:
     star_index: str | None = None
     snp_panel_vcf: str | None = None
     fingerprint_panel_vcf: str | None = None
+    simpleaf_index: str | None = None
+    vdj_reference: str | None = None
     truth_somatic_vcf: str | None = None
     truth_sv_vcf: str | None = None
     truth_regions_bed: str | None = None
@@ -692,8 +694,8 @@ class PatientManifest:
         Matching priority:
         1. Same ``aliquot_id`` (when set on VDJ assay)
         2. Same biological ``role`` (e.g. ``til`` / ``tcell`` / ``pbmc`` / ``tumor``)
-        3. Single available short-read ``scrna`` assay (when VDJ has no pre-built ``gex_dir``)
-        VDJ-only entries are also preserved with ``gex=None`` since ``tcrsift`` supports VDJ-only.
+        Do not infer a shared library from a shared visit alone.
+        Unmatched entries are retained for V(D)J assembly. Prioritization requires paired GEX.
         """
         vdj_assays = [a for a in self.assays if a.is_vdj or bool(a.vdj_dir)]
         if not vdj_assays:
@@ -706,14 +708,18 @@ class PatientManifest:
                 pairs.append((vdj, vdj))
                 continue
             gex_pool = [a for a in gex_assays if vdj.compatible_with(a)]
-            matched_gex: AssayInput | None = None
-            if vdj.aliquot_id:
-                matched_gex = next((g for g in gex_pool if g.aliquot_id == vdj.aliquot_id), None)
-            if matched_gex is None:
-                matched_gex = next((g for g in gex_pool if g.role == vdj.role), None)
-            if matched_gex is None and not vdj.gex_dir and len(gex_pool) == 1:
-                matched_gex = gex_pool[0]
-            pairs.append((vdj, matched_gex))
+            matches = []
+            if not vdj.gex_dir:
+                if vdj.aliquot_id:
+                    matches = [g for g in gex_pool if g.aliquot_id == vdj.aliquot_id]
+                if not matches:
+                    matches = [
+                        g for g in gex_pool if g.role == vdj.role
+                        and not (g.aliquot_id and vdj.aliquot_id and g.aliquot_id != vdj.aliquot_id)
+                    ]
+            if len(matches) > 1:
+                raise ValueError(f"Ambiguous GEX match for {vdj.assay_id}. Specify a unique matching aliquot_id.")
+            pairs.append((vdj, matches[0] if matches else None))
         return tuple(pairs)
 
     def has_long_read_dna(self) -> bool:
@@ -819,6 +825,8 @@ class PatientManifest:
             star_index=_rw(self.star_index),
             snp_panel_vcf=_rw(self.snp_panel_vcf),
             fingerprint_panel_vcf=_rw(self.fingerprint_panel_vcf),
+            simpleaf_index=_rw(self.simpleaf_index),
+            vdj_reference=_rw(self.vdj_reference),
             truth_somatic_vcf=_rw(self.truth_somatic_vcf),
             truth_sv_vcf=_rw(self.truth_sv_vcf),
             truth_regions_bed=_rw(self.truth_regions_bed),
@@ -948,6 +956,8 @@ class PatientManifest:
                 f"Excluded V(D)J assay(s) from different site(s) ({', '.join(p[0].assay_id for p in til_pairs)}) "
                 f"to avoid cross-lesion sample join with site={chosen_site!r}."
             )
+        if len(compatible_til) > 1:
+            raise ValueError("Multiple V(D)J libraries match the selected specimen. Use workflow build for all libraries.")
         chosen_vdj: AssayInput | None = compatible_til[0][0] if compatible_til else None
         chosen_til_gex: AssayInput | None = compatible_til[0][1] if compatible_til else None
 
@@ -1006,6 +1016,8 @@ class PatientManifest:
             star_index=src.star_index,
             snp_panel_vcf=src.snp_panel_vcf,
             fingerprint_panel_vcf=src.fingerprint_panel_vcf,
+            simpleaf_index=src.simpleaf_index,
+            vdj_reference=src.vdj_reference,
             long_reads=long_reads,
             minimap2_preset=mm_preset,
             existing_vcf=src.existing_vcf,
@@ -1026,13 +1038,17 @@ class PatientManifest:
             cancer_type=(chosen_tum_dna.cancer_type if chosen_tum_dna else None) or src.cancer_type,
             scrna_chemistry=chosen_rna.chemistry if chosen_rna else None,
             barcode_whitelist=chosen_rna.barcode_whitelist if chosen_rna else None,
+            vdj_assay_id=chosen_vdj.assay_id if chosen_vdj else None,
+            vdj_gex_assay_id=chosen_til_gex.assay_id if chosen_til_gex else None,
+            vdj_fastq_1_lanes=chosen_vdj.all_fastq_1 if chosen_vdj and chosen_vdj.is_vdj else (),
+            vdj_fastq_2_lanes=chosen_vdj.all_fastq_2 if chosen_vdj and chosen_vdj.is_vdj else (),
             vdj_fastq_1=chosen_vdj.fastq_1 if (chosen_vdj and chosen_vdj.is_vdj) else None,
             vdj_fastq_2=chosen_vdj.fastq_2 if (chosen_vdj and chosen_vdj.is_vdj) else None,
             vdj_dir=chosen_vdj.vdj_dir if chosen_vdj else None,
             gex_dir=(
                 chosen_vdj.gex_dir
                 if (chosen_vdj and chosen_vdj.gex_dir)
-                else (chosen_til_gex.gex_dir if chosen_til_gex else (chosen_rna.gex_dir if chosen_rna else None))
+                else (chosen_til_gex.gex_dir if chosen_til_gex else (chosen_rna.gex_dir if chosen_rna and not chosen_vdj else None))
             ),
             tcrsift_context=(
                 chosen_vdj.tcr_context
@@ -1060,6 +1076,8 @@ class PatientManifest:
             "star_index": self.star_index,
             "snp_panel_vcf": self.snp_panel_vcf,
             "fingerprint_panel_vcf": self.fingerprint_panel_vcf,
+            "simpleaf_index": self.simpleaf_index,
+            "vdj_reference": self.vdj_reference,
             "truth_somatic_vcf": self.truth_somatic_vcf,
             "truth_sv_vcf": self.truth_sv_vcf,
             "truth_regions_bed": self.truth_regions_bed,
@@ -1123,6 +1141,8 @@ class PatientManifest:
             star_index=payload.get("star_index"),
             snp_panel_vcf=payload.get("snp_panel_vcf"),
             fingerprint_panel_vcf=payload.get("fingerprint_panel_vcf"),
+            simpleaf_index=payload.get("simpleaf_index"),
+            vdj_reference=payload.get("vdj_reference"),
             truth_somatic_vcf=payload.get("truth_somatic_vcf"),
             truth_sv_vcf=payload.get("truth_sv_vcf"),
             truth_regions_bed=payload.get("truth_regions_bed"),
@@ -1383,6 +1403,8 @@ class PatientManifest:
             star_index=ref.get("star_index"),
             snp_panel_vcf=ref.get("snp_panel_vcf") or ref.get("dbsnp"),
             fingerprint_panel_vcf=ref.get("fingerprint_panel_vcf"),
+            simpleaf_index=ref.get("simpleaf_index"),
+            vdj_reference=ref.get("vdj_reference"),
             truth_somatic_vcf=truth.get("somatic_vcf") or truth.get("somatic"),
             truth_sv_vcf=truth.get("sv_vcf") or truth.get("sv"),
             truth_regions_bed=truth.get("regions_bed") or truth.get("highconf_bed"),
@@ -1521,6 +1543,10 @@ class PatientManifest:
             ref_sec["transcriptome"] = self.transcriptome_fasta
         if self.star_index:
             ref_sec["star_index"] = self.star_index
+        if self.simpleaf_index:
+            ref_sec["simpleaf_index"] = self.simpleaf_index
+        if self.vdj_reference:
+            ref_sec["vdj_reference"] = self.vdj_reference
         if self.fingerprint_panel_vcf:
             ref_sec["fingerprint_panel_vcf"] = self.fingerprint_panel_vcf
         if self.snp_panel_vcf:
