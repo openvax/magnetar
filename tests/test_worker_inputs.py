@@ -87,3 +87,23 @@ def test_changed_object_is_rejected_before_running_a_worker(tmp_path, monkeypatc
     with pytest.raises((RuntimeError, ValueError, OSError)):
         worker["stage_copy"].local()
     assert not (tmp_path / "out/copy.txt").exists()
+
+
+@pytest.mark.skipif(not shutil.which("samtools"), reason="samtools unavailable")
+def test_rerun_hla_slice_uses_current_unprefixed_bam(tmp_path):
+    from magnetar import PipelineInputs, build_plan, render_runplz_script
+
+    bam = tmp_path / "normal.bam"
+    spec = build_plan(PipelineInputs(normal_dna_bam=str(bam)), tools=("t1k-dna",), backend="local")
+    script = tmp_path / "preset.py"
+    script.write_text(render_runplz_script(spec))
+    worker = runpy.run_path(str(script))
+    for name in ("before", "after"):
+        sam = "@HD\tVN:1.6\tSO:coordinate\n@SQ\tSN:6\tLN:170805979\n@SQ\tSN:15\tLN:101991189\n"
+        sam += f"{name}\t0\t6\t30000000\t60\t4M\t*\t0\t0\tACGT\tIIII\n"
+        subprocess.run(["samtools", "view", "-bo", bam, "-"], input=sam, text=True, check=True)
+        subprocess.run(["samtools", "index", bam], check=True)
+        sliced = worker["slice_dna_alignment"](str(bam), "sample", "GRCh38", tmp_path, 1)
+        assert (
+            subprocess.check_output(["samtools", "view", sliced, "6:30000000-30000004"], text=True).split()[0] == name
+        )

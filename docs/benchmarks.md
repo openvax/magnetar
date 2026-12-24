@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.36` (updated 2026-12-24)**
+> **Living Technical Report — `magnetar v0.2.37` (updated 2026-12-24)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -25,6 +25,13 @@ before somatic calling, and measures time inside the typing task. The driver
 uses runplz to verify a selected file inventory after postprocessing. A local
 storage test covers the destination manifest and exclusion of prior designs.
 Cloud provider performance and failure recovery remain unmeasured.
+
+In v0.2.37, submitting a compiled workflow records external object
+identities before worker allocation. Workers fetch individual files with
+runplz and reject changes. A local test uses the COLO829 fixture generator
+to create synthetic plain and compressed reads, then runs minimap2 and
+samtools on both tumor and normal DNA. It checks sample headers and indexed
+read retrieval for the HiFi and ONT presets. These checks test data flow.
 
 Local regression tests cover read retention using samtools, allele disagreement,
 mixed-platform planning, and receipt validation. The compiled workflow now
