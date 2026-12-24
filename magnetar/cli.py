@@ -224,6 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--fingerprint-panel-vcf", help="Small common-SNP panel for pre-call tumor/normal concordance QC.")
     p_run.add_argument("--snp-panel-vcf", default=None, help="Common-SNP VCF for FACETS snp-pileup.")
     p_run.add_argument("--scrna-chemistry", default=None, help="10x scRNA chemistry (e.g. 10xv3, 10xv2, 5prime).")
+    p_run.add_argument("--simpleaf-index", help="Worker-visible simpleaf index directory with a two-column gene map.")
     p_run.add_argument("--barcode-whitelist", default=None, help="10x cell barcode whitelist for STARsolo / PacBio isoseq.")
     p_run.add_argument("--kinnex-adapters", default=None, help="PacBio Kinnex MAS-Seq adapter FASTA for skera split.")
     p_run.add_argument("--isoseq-primers", default=None, help="PacBio Iso-Seq 5'/3' primer FASTA for lima / isoseq refine.")
@@ -1472,7 +1473,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "existing_gene_expression", "existing_clonality_input",
             "existing_cn_segments", "existing_purity_evidence",
             "tumor_purity", "purity_aliquot_id", "suspected_purity", "suspected_cancer_type",
-            "scrna_chemistry", "barcode_whitelist", "kinnex_adapters", "isoseq_primers",
+            "scrna_chemistry", "simpleaf_index", "barcode_whitelist", "kinnex_adapters", "isoseq_primers",
             "vdj_fastq_1", "vdj_fastq_2", "vdj_dir", "gex_dir", "vdj_reference", "tcrsift_context",
         )
         for field_name in explicit_fields:

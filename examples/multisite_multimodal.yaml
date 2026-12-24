@@ -1,13 +1,7 @@
-# Minimal Standard Pipeline Example 3: Multi-Site, Longitudinal, Multi-Modality + Multiple Normals + scRNA & TIL VDJ
-# Magnetar's exact same default fast pipeline automatically:
-#   - Verifies relatedness / zero sample swaps across multiple normals (blood + skin) and all tumor sites
-#   - Reconciles short-read (Illumina) + long-read (PacBio/ONT) somatic SNVs & SVs with provenance
-#   - Splits mutations into truncal (shared across primary + met + progression) vs branch vs private
-#   - Confirms cancer-type lineage priors & TME deconvolution (pirlygenes + Trufflepig)
-#   - Quantifies 10x scRNA (simpleaf) and ranks TIL TCRs (tcrsift) alongside Isovar/Topiary/Vaxrank
-#
-# Run with ONE command:
-#   openvax run --manifest examples/multisite_multimodal.yaml --gpu -o gs://my-bucket/PT42
+# Multi-site planning example with multiple normals, single-cell GEX and TIL V(D)J.
+# Inspect one visit before replacing example files and reference mounts.
+# magnetar run --manifest examples/multisite_multimodal.yaml --timepoint progression --dry-run -o ./progression
+# A shared site and timepoint alone do not establish a common cell library.
 
 patient:
   id: PT42
@@ -17,6 +11,9 @@ reference:
   build: GRCh38
   genome: gs://my-bucket/ref/GRCh38.fa
   gtf: gs://my-bucket/ref/gencode.v46.gtf
+  # Mount these directories on each worker that uses them.
+  simpleaf_index: /refs/simpleaf/gencode-v46/index
+  vdj_reference: /refs/cellranger-vdj/GRCh38
 
 samples:
   # Multiple matched normals (Magnetar verifies concordance and flags tumor-in-normal contamination)
@@ -75,9 +72,10 @@ samples:
 
   - id: lung_met_t1_scrna
     role: tumor
+    aliquot_id: lung_tcell_1
     site: lung_met
     timepoint: progression
-    specimen_type: fresh_frozen
+    specimen_type: sorted_til
     platform: illumina
     assay: scrna
     chemistry: 10xv3
@@ -88,6 +86,7 @@ samples:
     role: tumor
     site: lung_met
     timepoint: progression
+    aliquot_id: lung_tcell_1
     specimen_type: sorted_til
     platform: illumina
     assay: scrna_vdj

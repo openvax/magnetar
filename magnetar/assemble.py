@@ -669,7 +669,7 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
             )
         ):
             found["fusions"].append(path)
-        elif name_l in ("candidate_clones.csv", "full_sequences.csv") and "tcrsift" in rel_l:
+        elif name_l in ("candidate_clones.csv", "candidate_constructs.csv", "full_sequences.csv", "clonotypes.csv") and "tcrsift" in rel_l:
             found["tcrsift"].append(path)
         elif name_l in ("filtered_contig_annotations.csv", "all_contig_annotations.csv", "trust_airr.tsv"):
             found["vdj_contigs"].append(path)
@@ -1306,7 +1306,7 @@ def assemble_vaxrank_inputs(
     manifest_path = root / "vaxrank_inputs.json"
     tcrsift_cand = next(
         (str(p) for p in discovered["tcrsift"] if p.name.lower() == "candidate_clones.csv"),
-        str(discovered["tcrsift"][0]) if discovered["tcrsift"] else None,
+        None,
     )
     scrna_out_summary = {
         key: [str(p.relative_to(root)) for p in discovered[key]]
