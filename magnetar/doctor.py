@@ -79,6 +79,33 @@ _TOOL_BINARIES: dict[str, tuple[tuple[str, bool], ...]] = {
     "trufflepig": (("trufflepig", False),),
 }
 
+def worker_binaries(tools: Sequence[str], *, use_gpu: bool = False) -> dict[str, list[str]]:
+    """List commands that a preset worker must supply before it transfers inputs.
+
+    Parameters
+    ----------
+    tools
+        Planned stage names.
+    use_gpu
+        Whether Parabricks can supply DeepSomatic.
+
+    Returns
+    -------
+    dict
+        Requirements per tool. Alternatives are separated by a vertical bar.
+    """
+    required = {}
+    for tool in tools:
+        commands = [name for name, fetched in _TOOL_BINARIES.get(tool, ()) if not fetched]
+        if tool == "deepsomatic" and use_gpu:
+            commands[commands.index("run_deepsomatic")] = "pbrun|run_deepsomatic"
+        if tool == "longcallr":
+            commands = ["longcallR|longcallr"]
+        if commands:
+            required[tool] = commands
+    return required
+
+
 _OPTIONAL_PYTHON_PACKAGES: tuple[tuple[str, str], ...] = (
     ("runplz", "Remote execution on colab, brev, gcp, aws, modal, ssh"),
     ("parakeet", "GPU/multicore JIT compiler for fast clonal deconvolution (parakeet_clonality)"),

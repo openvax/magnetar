@@ -268,7 +268,7 @@ def test_planner_cram_cloud_outputs_and_dag_chaining():
         "piscem",
     )
     assert plan.output.is_cloud is True
-    assert any("sync directly from worker to s3://out-bucket/patient_01" in n for n in plan.notes)
+    assert any("verify final delivery under s3://out-bucket/patient_01" in n for n in plan.notes)
     assert any("Arriba (-d)" in n for n in plan.notes)
 
     # Auto preset with use_gpu=True on short-read FASTQs promotes directly to openvax-gpu
@@ -365,11 +365,11 @@ def test_render_runplz_script_valid_python_with_cram_cloud_sync_and_modern_tools
     assert '"quant", "-i", str(map_stem), "-l", "auto"' in script
     assert 'id_col="target_name", tpm_col="tpm"' in script
     assert "oarfish" in script
-    assert "aws\", \"s3\", \"sync\"" in script
+    assert "sync_outputs_to_cloud" not in script
     assert "awscli" in script and "gsutil" in script
     assert '"-T", str(ref_fa)' in script  # CRAM decoding support
     assert "--wildcards" not in script  # portable tarfile extraction for LILAC
-    assert script.index("manifest_path.write_text(") < script.index('manifest["cloud_sync"] = sync_outputs_to_cloud(')
+    assert 'manifest["status"] = "ok"' in script
     assert script.index('if "minibwa" in stages') < script.index("Prepare MHC + APM BAM slices")
 
     cmd = build_command("/tmp/magnetar_pipeline.py", staging_dir="/tmp/stage", backend="colab", runplz_bin="/bin/runplz")

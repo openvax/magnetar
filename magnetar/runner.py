@@ -10,14 +10,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Modular CPU-only ``runplz`` and local script renderer/executor for ``magnetar``.
-
-Supports BAM and CRAM inputs across local, HTTP/HTTPS, S3, GCS, and SRA URIs,
-and direct cloud output synchronization (``s3://`` and ``gs://``) from remote workers.
-"""
+"""Render a preset worker and verify selected results after driver-side QC and ranking."""
 
 from __future__ import annotations
 
+import importlib
 import inspect
 import json
 import logging
@@ -27,6 +24,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -40,6 +38,7 @@ from .assemble import (
     run_vaxrank,
     validate_vaxrank_installation,
 )
+from .doctor import worker_binaries
 from .hmf import (
     HMF_OUTPUT_MANIFEST_SCHEMA,
     HMF_RUN_RECEIPT_SCHEMA,
@@ -57,6 +56,7 @@ from .hmf import (
     build_lilac_command,
     build_purple_command,
 )
+from .io import resolve_s3_endpoint_url
 from .planner import PipelinePlan
 from .postprocess import evaluate_sample
 from .registry import TOOL_RESOURCE_URLS, VALID_BACKENDS
@@ -125,30 +125,11 @@ def build_command(
 
 
 def _needs_cloud_cli(plan: PipelinePlan) -> tuple[bool, bool]:
-    """Return ``(needs_aws_cli, needs_gcloud_cli)`` across inputs and output target."""
+    """Include every selected URI, even when a second lane uses a different storage provider."""
     all_uris = [
-        plan.output.raw,
-        plan.inputs.tumor_dna_fastq_1,
-        plan.inputs.tumor_dna_fastq_2,
-        plan.inputs.normal_dna_fastq_1,
-        plan.inputs.normal_dna_fastq_2,
-        plan.inputs.tumor_dna_bam,
-        plan.inputs.normal_dna_bam,
-        plan.inputs.tumor_dna_ubam,
-        plan.inputs.normal_dna_ubam,
-        plan.inputs.rna_fastq_1,
-        plan.inputs.rna_fastq_2,
-        plan.inputs.rna_sra_url,
-        plan.inputs.rna_bam,
-        plan.inputs.rna_ubam,
-        plan.inputs.existing_rna_bam,
-        plan.inputs.existing_vcf,
-        plan.inputs.existing_sv_vcf,
-        plan.inputs.existing_gene_expression,
-        plan.inputs.snp_panel_vcf,
-        plan.inputs.reference_fasta,
-        plan.inputs.transcriptome_fasta,
-        plan.inputs.annotation_gtf,
+        uri for value in plan.inputs.to_dict().values()
+        for uri in (value if isinstance(value, (list, tuple)) else (value,))
+        if isinstance(uri, str)
     ]
     needs_s3 = any(bool(u and str(u).lower().startswith(("s3://", "r2://"))) for u in all_uris)
     needs_gs = any(bool(u and str(u).lower().startswith("gs://")) for u in all_uris)
@@ -175,7 +156,7 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
     } or plan.inputs.rna_bam or plan.inputs.existing_rna_bam:
         apt.append("samtools")
     if tools & {
-        "bcftools-germline", "mhc-baf", "delly", "strelka2", "manta", "mutect2",
+        "bcftools-germline", "mhc-baf", "delly", "strelka2", "manta", "mutect2", "clairs", "deepsomatic",
         "hiphase", "longphase", "severus", "minisv", "savana", "nanomonsv", "sniffles2",
     }:
         apt.extend(["bcftools", "tabix"])
@@ -547,6 +528,28 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             except Exception as exc:
                 record_stage_error("minimap2", exc)
 ''')
+
+    if "pbstarphase" in tools:
+        blocks.append("""
+    # Overlap normal HLA typing with independent DNA callers, using the indexed BAM directly.
+    starphase_future = None
+    if not stage_already_done("pbstarphase"):
+        if norm_full_bam is None:
+            raise ValueError("Missing matched normal for pb-StarPhase")
+        starphase_output = out_dir / "normal.pbstarphase.json"
+        starphase_output.unlink(missing_ok=True)
+        starphase_ref = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
+        starphase_bam = norm_full_bam
+        if norm_full_bam.suffix.lower() == ".cram":
+            norm_slice = slice_dna_alignment(
+                str(norm_full_bam), f"{sample}_normal", genome_build, work_dir, ncpu, ref_fa=starphase_ref,
+            )
+            starphase_bam = norm_slice
+        starphase_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        starphase_future = starphase_pool.submit(
+            run_starphase, starphase_bam, starphase_ref, starphase_output, work_dir / "pbstarphase", download_file
+        )
+""")
 
     if "cramino" in tools:
         blocks.append('''
@@ -1692,7 +1695,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
     slice_ref: Path | None = None
     if any(str(s or "").lower().split("?", 1)[0].endswith(".cram") for s in (norm_src, tum_src)):
         slice_ref = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
-    if norm_src:
+    if norm_src and norm_slice is None:
         norm_slice = slice_dna_alignment(norm_src, f"{sample}_normal", genome_build, work_dir, ncpu, ref_fa=slice_ref)
     if tum_src:
         tum_slice = slice_dna_alignment(tum_src, f"{sample}_tumor", genome_build, work_dir, ncpu, ref_fa=slice_ref)
@@ -1757,22 +1760,6 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             record_stage_error("lilac", exc)
 ''')
 
-    if "pbstarphase" in tools:
-        blocks.append("""
-    starphase_future = None
-    if not stage_already_done("pbstarphase"):
-        if norm_slice is None:
-            raise ValueError("Missing matched normal for pb-StarPhase")
-        starphase_start = time.monotonic()
-        starphase_output = out_dir / "normal.pbstarphase.json"
-        starphase_ref = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
-        starphase_bam = norm_full_bam if norm_full_bam and norm_full_bam.suffix == ".bam" else norm_slice
-        starphase_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        starphase_future = starphase_pool.submit(
-            run_starphase, starphase_bam, starphase_ref, starphase_output, work_dir / "pbstarphase", download_file
-        )
-""")
-
     if "t1k-dna" in tools:
         blocks.append('''
     # --- Stage: T1K DNA cross-species MHC genotyping ---
@@ -1811,12 +1798,12 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         blocks.append("""
     if starphase_future is not None:
         try:
-            starphase_future.result()
+            starphase_elapsed = starphase_future.result()
             if not json.loads(starphase_output.read_text()).get("gene_details"):
                 raise ValueError("No pb-StarPhase genotype results")
             manifest["stages"]["pbstarphase"] = {
                 "status": "ok", "outputs": [starphase_output.name], "version": "2.3.0", "database": "20261030",
-                "elapsed_s": round(time.monotonic() - starphase_start, 1),
+                "elapsed_s": round(starphase_elapsed, 1),
             }
         except Exception as exc:
             record_stage_error("pbstarphase", exc)
@@ -2719,6 +2706,11 @@ def render_runplz_script(
     urls_json = json.dumps(TOOL_RESOURCE_URLS, indent=2, sort_keys=True)
     app_slug = re.sub(r"[^a-z0-9-]+", "-", f"magnetar-{plan.inputs.sample.lower()}").strip("-") or "magnetar"
     pip_chain = f"\n        .pip_install({', '.join(repr(p) for p in pip_pkgs)})" if pip_pkgs else ""
+    image_code = (
+        f"Image.from_registry({plan.worker_image!r})" if plan.worker_image else
+        'Image.from_registry("ubuntu:22.04")\n        .apt_install(' + ", ".join(map(repr, apt_pkgs)) + ")" + pip_chain
+    )
+    binaries = worker_binaries(plan.tool_names, use_gpu=plan.inputs.use_gpu)
     stage_code = _stage_blocks_for_plan(tools)
     hmf_helper_code = ""
     if tools & {"purple", "lilac"}:
@@ -2897,8 +2889,7 @@ if HAS_RUNPLZ:
     )
     app.repo_root = Path(__file__).resolve().parent
     image = (
-        Image.from_registry("ubuntu:22.04")
-        .apt_install({", ".join(repr(p) for p in apt_pkgs)}){pip_chain}
+        {image_code}
     )
 
 
@@ -3126,32 +3117,6 @@ def open_streamed_input(src: str, work: Path, *, allow_stream: bool = True, tee_
                     tee_tmp.unlink(missing_ok=True)
                 if consumer_exc is None and rc != 0:
                     raise RuntimeError(f"Streaming download failed (exit {{rc}}) for {{src}}: {{stderr_msg}}")
-
-
-def sync_outputs_to_cloud(out_dir: Path, output_meta: dict) -> dict:
-    # Exclude scratch/work/staging directories from cloud publication (#128).
-    scheme = output_meta.get("scheme")
-    target_uri = output_meta.get("raw")
-    if scheme == "r2" and target_uri:
-        ep = _s3_endpoint_for(target_uri)
-        if not ep:
-            raise RuntimeError(f"Cloudflare R2 output {{target_uri}} requires MAGNETAR_R2_ENDPOINT_URL, AWS_ENDPOINT_URL, or CLOUDFLARE_ACCOUNT_ID.")
-        run_cmd(["aws", "--endpoint-url", ep, "s3", "sync", "--exclude", "_work/*", "--exclude", "_staging/*", str(out_dir), "s3://" + target_uri[5:]])
-        return {{"synced": True, "destination": target_uri, "excluded": ["_work/*", "_staging/*"]}}
-    if scheme == "s3" and target_uri:
-        ep = _s3_endpoint_for(target_uri)
-        if ep:
-            run_cmd(["aws", "--endpoint-url", ep, "s3", "sync", "--exclude", "_work/*", "--exclude", "_staging/*", str(out_dir), target_uri])
-        else:
-            run_cmd(["aws", "s3", "sync", "--exclude", "_work/*", "--exclude", "_staging/*", str(out_dir), target_uri])
-        return {{"synced": True, "destination": target_uri, "excluded": ["_work/*", "_staging/*"]}}
-    if scheme == "gs" and target_uri:
-        if shutil.which("gcloud"):
-            run_cmd(["gcloud", "storage", "rsync", "--recursive", "--exclude=(^|/)_(work|staging)/.*", str(out_dir), target_uri])
-        else:
-            run_cmd(["gsutil", "-m", "rsync", "-r", "-x", "(^|/)_(work|staging)/.*", str(out_dir), target_uri])
-        return {{"synced": True, "destination": target_uri, "excluded": ["_work/*", "_staging/*"]}}
-    return {{"synced": False, "destination": str(out_dir)}}
 
 
 def read_bam_sample_name(bam_path: Path) -> str:
@@ -3627,6 +3592,15 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         except (OSError, json.JSONDecodeError):
             prior_stages = {{}}
 
+    missing_commands = [
+        f"{{stage}} ({{binary}})" for stage, commands in {binaries!r}.items()
+        for binary in commands if not any(shutil.which(name) for name in binary.split("|"))
+    ]
+    if missing_commands:
+        error = "Missing worker commands before input transfer: " + ", ".join(missing_commands)
+        manifest_path.write_text(json.dumps({{"status": "failed", "sample": sample, "stages": {{}}, "error": error}}))
+        raise RuntimeError(error)
+
     # Cache one identity per original input, before rewriting any paths.
     originals = dict(inputs)
     local_ids = {{}}
@@ -3651,6 +3625,7 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
             "inputs": originals,
             "input_content": local_ids,
             "tools": stages,
+            "worker_image": PLAN.get("worker_image"),
             "resources": RESOURCE_URLS,
             "version": {__version__!r},
         }}
@@ -3660,6 +3635,10 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         "schema": "magnetar.pipeline_manifest.v1",
         "status": "running",
         "sample": sample,
+        "collection": {{key: inputs.get(key) for key in (
+            "specimen_id", "specimen_type", "site", "timepoint", "dna_assay_id", "normal_assay_id", "rna_assay_id",
+            "dna_platform", "rna_platform", "dna_assay_type", "rna_assay_type", "purity_aliquot_id",
+        )}},
         "preset": PLAN["preset"],
         "genome_build": genome_build,
         "ncpu": ncpu,
@@ -3730,7 +3709,7 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         inputs, work_dir, ncpu, fetch_local,
         lambda: ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir),
     )
-    need_full_dna = any(t in stages for t in ("cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
+    need_full_dna = any(t in stages for t in ("pbstarphase", "cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
     norm_full_bam: Path | None = fetch_local(inputs["normal_dna_bam"], work_dir) if (need_full_dna and inputs.get("normal_dna_bam")) else None
     tum_full_bam: Path | None = fetch_local(inputs["tumor_dna_bam"], work_dir) if (need_full_dna and inputs.get("tumor_dna_bam")) else None
     somatic_vcf_path: Path | None = fetch_local(inputs["existing_vcf"], work_dir) if inputs.get("existing_vcf") else None
@@ -3810,8 +3789,6 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
     manifest["artifact_manifest"] = _write_artifact_manifest(out_dir, sample)
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     _log_event("pipeline_complete", f"Completed magnetar pipeline in {{manifest['elapsed_s']}}s (peak_rss_mb={{manifest['peak_rss_mb']}})", details={{"stages": {{k: v.get("status") for k, v in manifest["stages"].items()}}}})
-    manifest["cloud_sync"] = sync_outputs_to_cloud(out_dir, PLAN["output"])
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
 
 
@@ -3851,7 +3828,7 @@ if __name__ == "__main__":
 '''
 
 
-_EXCLUDED_PUBLISH_DIRS = frozenset({"_work", "_staging", "_tmp", ".tmp"})
+_EXCLUDED_PUBLISH_DIRS = frozenset({"_work", "_staging", "_tmp", ".tmp", ".runplz", "__pycache__"})
 
 
 def collect_curated_publication_inventory(staging_dir: str | Path) -> list[str]:
@@ -3861,7 +3838,9 @@ def collect_curated_publication_inventory(staging_dir: str | Path) -> list[str]:
     if not root.is_dir():
         return items
     for p in sorted(root.rglob("*")):
-        if not p.is_file():
+        if not p.is_file() or p.is_symlink() or not p.resolve().is_relative_to(root):
+            continue
+        if p.name in {"magnetar_plan.json", "magnetar_pipeline.py", "publication_receipt.json", "artifact_manifest.json"}:
             continue
         parts = p.relative_to(root).parts
         if any(tok in _EXCLUDED_PUBLISH_DIRS or tok.startswith(("_staging", "failed_")) for tok in parts):
@@ -3870,61 +3849,81 @@ def collect_curated_publication_inventory(staging_dir: str | Path) -> list[str]:
     return items
 
 
+def publication_snapshot(root: Path) -> dict[str, tuple[int, int, int]]:
+    """Track which postprocessing outputs were written during this invocation."""
+    snapshot = {}
+    for name in collect_curated_publication_inventory(root):
+        stat = (root / name).stat()
+        snapshot[name] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    return snapshot
+
+
 def publish_curated_outputs_to_cloud(
     staging_dir: str | Path,
     output_meta: Mapping[str, Any],
     *,
     sink_dir: str | Path | None = None,
+    before_postprocessing: Mapping[str, tuple[int, int, int]] | None = None,
 ) -> dict[str, Any]:
-    """Publish final curated outputs (including Vaxrank/Isovar/Topiary) excluding scratch directories (#128)."""
+    """Publish one verified runplz inventory after QC, including resumed stage outputs."""
     root = Path(staging_dir).expanduser().resolve()
-    inventory = collect_curated_publication_inventory(root)
+    receipt_path = root / "publication_receipt.json"
+    receipt_path.unlink(missing_ok=True)
+    current = publication_snapshot(root)
+    inventory = sorted(current)
+    manifest = root / "magnetar_manifest.json"
+    if manifest.exists():
+        run = json.loads(manifest.read_text())
+        if run.get("status") != "ok":
+            raise ValueError("Cannot publish an incomplete run")
+        declared = {"magnetar_manifest.json"}
+        for stage in run["stages"].values():
+            if stage.get("status") != "ok":
+                raise ValueError("Cannot publish unsuccessful stages")
+            for name in stage["outputs"]:
+                path = root / name
+                if path.is_dir():
+                    declared.update(n for n in current if n.startswith(name.rstrip("/") + "/"))
+                elif name not in current:
+                    raise ValueError(f"Missing or unsafe stage output {name}")
+                else:
+                    declared.add(name)
+                    if name.endswith((".bam", ".cram", ".vcf.gz")):
+                        declared.update(name + ext for ext in (".bai", ".crai", ".tbi", ".csi") if name + ext in current)
+        inventory = sorted(name for name in current if name in declared or (
+            before_postprocessing is not None and before_postprocessing.get(name) != current[name]
+        ))
     scheme = str(output_meta.get("scheme") or "").lower()
-    target_uri = str(output_meta.get("raw") or "")
-
-    if sink_dir is not None:
-        sink = Path(sink_dir).expanduser().resolve()
-        sink.mkdir(parents=True, exist_ok=True)
-        for rel in inventory:
-            dst = sink / rel
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(root / rel, dst)
-        receipt = {
-            "schema": "magnetar.publication_receipt.v1",
-            "synced": True,
-            "destination": str(sink),
-            "published_files": inventory,
-            "excluded_dirs": sorted(_EXCLUDED_PUBLISH_DIRS),
-        }
-        (root / "publication_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
-        return receipt
-
-    if scheme in ("s3", "r2") and target_uri:
-        dst_uri = ("s3://" + target_uri[5:]) if scheme == "r2" else target_uri
-        cmd = ["aws", "s3", "sync", "--exclude", "_work/*", "--exclude", "_staging/*", str(root), dst_uri]
-        proc = subprocess.run(cmd, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Final curated cloud publication failed (rc={proc.returncode}): {shlex.join(cmd)}")
-    elif scheme == "gs" and target_uri:
-        cmd = (
-            ["gcloud", "storage", "rsync", "--recursive", "--exclude=(^|/)_(work|staging)/.*", str(root), target_uri]
-            if shutil.which("gcloud")
-            else ["gsutil", "-m", "rsync", "-r", "-x", "(^|/)_(work|staging)/.*", str(root), target_uri]
-        )
-        proc = subprocess.run(cmd, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Final curated cloud publication failed (rc={proc.returncode}): {shlex.join(cmd)}")
-    else:
-        return {"schema": "magnetar.publication_receipt.v1", "synced": False, "destination": str(root), "published_files": inventory}
-
+    target = str(Path(sink_dir).resolve()) if sink_dir is not None else str(output_meta.get("raw") or "")
+    if sink_dir is None and scheme not in ("gs", "r2", "s3"):
+        return {"synced": False, "destination": str(root), "published_files": inventory}
+    if not inventory or not target:
+        raise ValueError("Publication requires current artifacts and a destination")
+    storage = importlib.import_module("runplz.storage")
+    publication = importlib.import_module("runplz.storage.publication")
+    endpoint = resolve_s3_endpoint_url(target) if scheme in ("s3", "r2") and sink_dir is None else None
+    destination = storage.output(target, isolate_runs=sink_dir is None, endpoint_url=endpoint)
+    # Hard links keep the exact allowlist, including nested paths, without copying large BAMs.
+    with tempfile.TemporaryDirectory(dir=root, prefix="_staging_publish_") as tmp:
+        for name in inventory:
+            entry = Path(tmp) / name
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            os.link(root / name, entry)
+        result = publication.publish_outputs(Path(tmp), [destination], ephemeral_worker=False)
+    status = result.destination("default")
+    verified = sorted(item.path for item in status.files if item.verified)
+    ok = result.delivery_ok and verified == inventory and bool(status.manifest_sha256)
     receipt = {
         "schema": "magnetar.publication_receipt.v1",
-        "synced": True,
-        "destination": target_uri,
-        "published_files": inventory,
+        "synced": ok,
+        "destination": status.target_uri,
+        "published_files": verified,
         "excluded_dirs": sorted(_EXCLUDED_PUBLISH_DIRS),
+        "publication": result.to_dict(),
     }
-    (root / "publication_receipt.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+    if not ok:
+        raise RuntimeError(f"Delivery verification failed. See {receipt_path}")
     return receipt
 
 
@@ -3975,6 +3974,14 @@ def run_pipeline(
             executed=False,
         )
 
+    if plan.output.cloud_uri:
+        if vaxrank_output_dir and not Path(vaxrank_output_dir).resolve().is_relative_to(staging):
+            raise ValueError("Place the vaccine output inside the staging directory for cloud delivery")
+        try:
+            importlib.import_module("runplz.storage.publication")
+        except ImportError as exc:
+            raise RuntimeError("Install magnetar[runplz] for verified cloud publication") from exc
+        (staging / "publication_receipt.json").unlink(missing_ok=True)
     if execute_vaxrank:
         validate_vaxrank_installation(vaxrank_bin)
     if plan.backend != "local":
@@ -3986,10 +3993,23 @@ def run_pipeline(
                 f"run `{shlex.join(cmd)}` from an environment with runplz."
             )
 
+    if plan.backend in ("gcp", "aws", "modal", "brev") and not plan.worker_image:
+        unbundled = set(plan.tool_names).intersection({
+            "parabricks", "deepsomatic", "clairs", "hiphase", "longphase", "modkit", "trgt",
+            "pbfusion", "skera", "isoseq", "simpleaf", "cellsnp-lite", "longcallr", "cellranger-vdj", "trust4",
+        })
+        if unbundled:
+            raise ValueError(
+                "Supply --worker-image with the required tools before submitting: " + ", ".join(sorted(unbundled))
+            )
+
     proc = subprocess.run(list(cmd), check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"Pipeline exited with code {proc.returncode}: {shlex.join(cmd)}")
 
+    if not (staging / "magnetar_manifest.json").is_file():
+        raise RuntimeError("Worker returned without a pipeline manifest")
+    before_postprocessing = publication_snapshot(staging) if plan.output.cloud_uri else None
     assembled = assemble_vaxrank_inputs(
         staging,
         sample=plan.inputs.sample,
@@ -4002,7 +4022,7 @@ def run_pipeline(
         genome=genome,
     )
 
-    evaluate_sample(assembled, plan.inputs, for_ranking=execute_vaxrank)
+    evaluate_sample(assembled, plan.inputs, specimen_type=plan.inputs.specimen_type, for_ranking=execute_vaxrank)
     vaxrank_cmd: tuple[str, ...] | None = None
     vaxrank_rc: int | None = None
     if execute_vaxrank:
@@ -4024,7 +4044,9 @@ def run_pipeline(
 
     # Publish final curated outputs (including vaxrank_inputs.json & optional Vaxrank outputs) excluding _work/_staging (#128).
     if plan.output.cloud_uri:
-        publish_curated_outputs_to_cloud(staging, plan.output.to_dict())
+        publish_curated_outputs_to_cloud(
+            staging, plan.output.to_dict(), before_postprocessing=before_postprocessing
+        )
 
     return PipelineRunResult(
         plan=plan,
