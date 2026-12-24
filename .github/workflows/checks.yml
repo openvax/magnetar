@@ -23,4 +23,6 @@ jobs:
       - run: python -m pip install -e ".[dev,runplz]" "runplz==5.25.10" "google-crc32c==1.9.1"
       - run: ruff check magnetar tests examples/colo829
       - run: ty check --error-on-warning magnetar
+      - name: Install alignment tools for worker integration tests
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends minimap2 samtools
       - run: pytest -v tests/

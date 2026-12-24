@@ -790,6 +790,7 @@ from .streaming import (
     plan_streaming_for_stage,
     resolve_staged_fallback_policy,
 )
+from .submission import bind_external_inputs
 from .tcrsift_bridge import (
     VALID_TCRSIFT_CONTEXTS,
     TcrSiftSampleEntry,
@@ -1314,6 +1315,7 @@ __all__ = [
     "benchmark_partitioned_vs_serial_export",
     "benchmark_sv_vcf_against_truth",
     "bgzf_block_size",
+    "bind_external_inputs",
     "bounded_native_thread_env",
     "build_amber_command",
     "build_antigen_locus_rna_subset",
