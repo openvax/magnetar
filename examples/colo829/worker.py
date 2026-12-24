@@ -1741,7 +1741,7 @@ def align(
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
     pieces = 2 if tiny else min(24 if rna else 16, max(1, cpus // 10))
     threads = max(1, cpus // pieces - (2 if rna else 1))
-    sort_mem = "1G" if (rna and not tiny) else ("4G" if (not tiny and cpus >= 128) else "2G")
+    sort_mem = "1G" if (rna and not tiny) else ("8G" if (not tiny and cpus >= 192) else ("4G" if (not tiny and cpus >= 128) else "2G"))
     preset = "splice:hq" if rna else "map-hifi"
     minimap2_bin = os.environ.get("MAGNETAR_MINIMAP2_BIN", "minimap2")
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
