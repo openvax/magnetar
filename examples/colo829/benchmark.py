@@ -782,6 +782,13 @@ def validate_colo829_options(args, *, roles: tuple[str, ...] | list[str] | None 
             "--use-gds requires --gpu-align: Parabricks 4.8 documents --use-gds only for pbrun minimap2 "
             "(with --gpuwrite), not deepvariant or deepsomatic (#144)"
         )
+    if getattr(args, "include_sv_fusion_candidates", False):
+        profile = getattr(args, "pipeline_profile", "legacy")
+        if profile == "legacy":
+            raise ValueError(
+                "--include-sv-fusion-candidates is not supported with --pipeline-profile legacy "
+                "(use --pipeline-profile fast or ultra; #221)"
+            )
     if getattr(args, "coding_first_shard", False):
         profile = getattr(args, "pipeline_profile", "legacy")
         shard_roles = [r for r in (roles or ()) if is_somatic_shard(r)]
@@ -926,8 +933,12 @@ def build(root, roles, args, metadata):
             ]
         else:
             for parent in deps:
-                if role in ("evidence", "rank_unified") and parent == "phase":
+                if role == "evidence" and parent == "phase":
                     inputs.extend(worker.PHASE_INPUTS)
+                elif role == "rank_unified" and parent == "phase":
+                    inputs.extend(worker.PHASE_INPUTS)
+                    if getattr(args, "include_sv_fusion_candidates", False):
+                        inputs.extend(("sv.vcf.gz", "sv.vcf.gz.tbi"))
                 else:
                     inputs.extend(READS[parent] if local else outputs_by_role[parent])
         if fast:

@@ -1011,13 +1011,9 @@ def test_partitioned_bounded_merge_equivalence_throughput_and_peak_memory(tmp_pa
 
 
 def _find_offline_vaxrank_runtime() -> tuple[str, str | None] | None:
-    """Locate an offline Vaxrank >= 3.140.1 runtime for round-trip verification."""
+    """Locate Vaxrank in the active Python environment without machine-specific paths (#217)."""
     if importlib.util.find_spec("vaxrank") is not None:
         return (sys.executable, None)
-    candidate_py = Path("/Users/iskander/code/vaxrank/.venv/bin/python")
-    candidate_src = Path("/Users/iskander/code/vaxrank-perf-wt")
-    if candidate_py.is_file() and (candidate_src / "vaxrank" / "longitudinal_observations.py").is_file():
-        return (str(candidate_py), str(candidate_src))
     return None
 
 

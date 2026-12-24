@@ -3948,11 +3948,14 @@ def build_colo829_ranking_contract(
     include_sv_fusion_candidates: bool = False,
     sv_vcf: str | Path | None = None,
     sanitized_sv_vcf: str | Path | None = None,
+    sv_passed_to_vaxrank: bool | None = None,
+    sv_record_count: int | None = None,
+    sv_rewritten_count: int | None = None,
     fusions_bed: str | Path | None = None,
     fusions_ranked: bool = False,
     cn_measured: bool = False,
 ) -> dict:
-    """Emit the explicit versioned ranking candidate & evidence contract for COLO829 (#129)."""
+    """Emit the explicit versioned ranking candidate & evidence contract for COLO829 (#129, #221)."""
     candidate_sources: list[dict] = [
         {"kind": "coding_small_variants", "path": str(coding_vcf), "ranked": True},
         {"kind": "phased_germline_context", "path": str(germline_context_vcf), "ranked": True},
@@ -3960,16 +3963,46 @@ def build_colo829_ranking_contract(
         {"kind": "gene_expression", "path": str(expression_tsv), "ranked": True},
     ]
     unranked: list[dict] = []
-    sv_included = bool(include_sv_fusion_candidates and sanitized_sv_vcf and Path(sanitized_sv_vcf).is_file())
+    sanitized_exists = bool(sanitized_sv_vcf and Path(sanitized_sv_vcf).is_file())
+    if sv_passed_to_vaxrank is None:
+        sv_included = bool(
+            include_sv_fusion_candidates
+            and sanitized_exists
+            and (sv_record_count is None or sv_record_count > 0)
+        )
+    else:
+        sv_included = bool(include_sv_fusion_candidates and sanitized_exists and sv_passed_to_vaxrank)
     if sv_included:
-        candidate_sources.append({"kind": "somatic_sv", "path": str(sanitized_sv_vcf), "ranked": True})
+        sv_entry: dict = {
+            "kind": "somatic_sv",
+            "path": str(sanitized_sv_vcf),
+            "ranked": True,
+            "passed_to_vaxrank": True,
+        }
+        if sv_record_count is not None:
+            sv_entry["delivered_record_count"] = int(sv_record_count)
+        if sv_rewritten_count is not None:
+            sv_entry["rewritten_record_count"] = int(sv_rewritten_count)
+        candidate_sources.append(sv_entry)
     elif sv_vcf and Path(sv_vcf).is_file():
-        unranked.append({
+        if not include_sv_fusion_candidates:
+            reason = "coding_small_variants_baseline_scope"
+        elif sv_record_count == 0:
+            reason = "zero_sv_records_omitted_from_vaxrank_argv"
+        elif sv_passed_to_vaxrank is False:
+            reason = "sv_not_passed_to_vaxrank_argv"
+        else:
+            reason = "sv_sanitization_unavailable"
+        unranked_entry: dict = {
             "kind": "somatic_sv",
             "path": str(sv_vcf),
             "ranked": False,
-            "reason": "coding_small_variants_baseline_scope" if not include_sv_fusion_candidates else "sv_sanitization_unavailable",
-        })
+            "passed_to_vaxrank": False,
+            "reason": reason,
+        }
+        if sv_record_count is not None:
+            unranked_entry["delivered_record_count"] = int(sv_record_count)
+        unranked.append(unranked_entry)
     if fusions_bed and Path(fusions_bed).is_file():
         if include_sv_fusion_candidates and fusions_ranked:
             candidate_sources.append({
@@ -4655,10 +4688,16 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
 
         extra_vcfs: tuple[str | Path, ...] = ()
         sanitized_sv_path: Path | None = None
-        if include_sv_fusion and sv_path is not None:
+        sv_tot: int | None = None
+        sv_rw: int | None = None
+        if include_sv_fusion:
+            if sv_path is None:
+                raise FileNotFoundError(
+                    "--include-sv-fusion-candidates was requested for rank_unified, but sv.vcf.gz was not delivered (#221)"
+                )
             from magnetar.postprocess import sanitize_sv_vcf_for_varcode
 
-            sanitized_sv_path, _rw_n, sv_tot = sanitize_sv_vcf_for_varcode(
+            sanitized_sv_path, sv_rw, sv_tot = sanitize_sv_vcf_for_varcode(
                 sv_path, Path.cwd() / "sv_sanitized.vcf.gz",
             )
             if sv_tot > 0:
@@ -4735,6 +4774,9 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         include_sv_fusion_candidates=include_sv_fusion,
         sv_vcf=sv_path,
         sanitized_sv_vcf=sanitized_sv_path,
+        sv_passed_to_vaxrank=bool(extra_vcfs),
+        sv_record_count=sv_tot,
+        sv_rewritten_count=sv_rw,
         fusions_bed=fus_path,
         cn_measured=cn_result is not None,
     )

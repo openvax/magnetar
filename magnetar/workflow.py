@@ -38,7 +38,15 @@ from pathlib import Path
 from typing import Any
 
 from . import contracts, handoff, stage_store
-from .dispatch import GcpQuota, PlacementTrace, dispatch_ready, next_ready, observe_run
+from .dispatch import (
+    GcpQuota,
+    PlacementTrace,
+    dispatch_ready,
+    next_ready,
+    observe_run,
+    quota_release_confirmed,
+    stage_resource_request,
+)
 from .execution import native_environment, thread_budget
 from .hmf import (
     HmfBundleManifest,
@@ -3385,6 +3393,7 @@ def execute_stage_command(
     stage_scratch.mkdir(parents=True, exist_ok=False)
 
     run_cmd = list(logical_cmd)
+    staged_expected: set[str] = set()
     if not source and (shell_template or (logical_ctx is not None and meta.get("command_template"))):
         exec_ctx = {{**dict(logical_ctx or {{}}), "scratch": str(stage_scratch)}}
 
@@ -3395,6 +3404,7 @@ def execute_stage_command(
                 staged_dest = _local_file(stage_tmp, v)
                 staged_dest.parent.mkdir(parents=True, exist_ok=True)
                 exec_ctx[k] = str(staged_dest)
+                staged_expected.add(Path(v).as_posix())
             else:
                 exec_ctx[k] = v
         exec_raw = {{
@@ -3427,7 +3437,7 @@ def execute_stage_command(
             rc = proc.returncode
             if rc != 0:
                 raise RuntimeError(f"Stage {{stage_id}} (shard={{shard}}) exited with code {{rc}}")
-            # Validate the FULL staged output set BEFORE promoting any file into out_dir (#127).
+            # Validate the FULL staged output set BEFORE promoting any file into out_dir (#127, #214).
             staged_pairs: list[tuple[Path, Path]] = []
             staged_rels: set[str] = set()
             for staged in sorted(stage_tmp.rglob("*")):
@@ -3439,13 +3449,23 @@ def execute_stage_command(
                 dest_p = _local_file(out_dir, str(rel_p))
                 staged_pairs.append((staged, dest_p))
                 staged_rels.add(rel_p.as_posix())
-            if staged_pairs:
+            uses_staging_dir = bool(staged_pairs) or (
+                bool(staged_expected) and any(str(stage_tmp) in tok for tok in run_cmd)
+            )
+            if uses_staging_dir:
                 for rel in exp:
                     if "://" in rel:
                         continue
                     rel_norm = Path(rel).as_posix()
-                    if rel_norm not in staged_rels and not (out_dir / rel).exists():
-                        raise RuntimeError(f"Stage {{stage_id}} did not stage declared output {{rel}}")
+                    staged_dir = stage_tmp / rel_norm
+                    has_staged_file = rel_norm in staged_rels
+                    has_staged_dir = staged_dir.is_dir() and any(
+                        r.startswith(rel_norm + "/") for r in staged_rels
+                    )
+                    if not (has_staged_file or has_staged_dir):
+                        raise RuntimeError(
+                            f"Stage {{stage_id}} did not stage declared output {{rel}} in the current attempt"
+                        )
                 # Never replace an alignment or VCF without also staging its companion index when an older index exists at dest.
                 for staged, dest_p in staged_pairs:
                     for ext, idx_ext in ((".bam", ".bai"), (".cram", ".crai"), (".vcf.gz", ".tbi")):
@@ -3457,9 +3477,31 @@ def execute_stage_command(
                                     f"Stage {{stage_id}} staged new {{staged.name}} without companion {{idx_ext}} "
                                     f"while an older index exists at destination"
                                 )
-            for staged, dest_p in staged_pairs:
-                dest_p.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(staged, dest_p)
+            # Promote atomically with rollback so a partial promotion never leaves a mixed generation (#214).
+            backup_dir = out_dir / "_staging" / (store.attempt + "_backup")
+            backed_up: list[tuple[Path, Path]] = []
+            promoted: list[Path] = []
+            try:
+                for staged, dest_p in staged_pairs:
+                    dest_p.parent.mkdir(parents=True, exist_ok=True)
+                    if dest_p.exists() or dest_p.is_symlink():
+                        bkp = backup_dir / dest_p.relative_to(out_dir)
+                        bkp.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(dest_p, bkp)
+                        backed_up.append((dest_p, bkp))
+                    os.replace(staged, dest_p)
+                    promoted.append(dest_p)
+            except BaseException:
+                for dest_p in reversed(promoted):
+                    if dest_p.exists() or dest_p.is_symlink():
+                        dest_p.unlink(missing_ok=True)
+                for dest_p, bkp in reversed(backed_up):
+                    if bkp.exists() or bkp.is_symlink():
+                        dest_p.parent.mkdir(parents=True, exist_ok=True)
+                        os.replace(bkp, dest_p)
+                raise
+            finally:
+                shutil.rmtree(backup_dir, ignore_errors=True)
             for rel in exp:
                 if "://" not in rel and not (out_dir / rel).exists():
                     raise RuntimeError(f"Stage {{stage_id}} did not create a declared output")
@@ -3507,6 +3549,8 @@ def execute_stage_command(
 {"".join(fn_blocks)}
 
 {inspect.getsource(GcpQuota)}
+{inspect.getsource(quota_release_confirmed)}
+{inspect.getsource(stage_resource_request)}
 {inspect.getsource(next_ready)}
 {inspect.getsource(PlacementTrace)}
 {inspect.getsource(dispatch_ready)}
