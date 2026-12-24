@@ -716,6 +716,15 @@ class BackendRuntimeConfig:
     handoff_root: str | None = None
     shared_cache_stages: tuple[str, ...] = ()
     gcp_boot_disk_type: str | None = None
+    gcp_network: str | None = None
+    gcp_subnet: str | None = None
+    gcp_no_address: bool = False
+    gcp_iap_tunnel: bool | None = None
+    gcp_service_account: str | None = None
+    gcp_scopes: str | None = None
+    gcp_spot: bool = False
+    gcp_fallback_zones: tuple[str, ...] = ()
+    gcp_spot_fallback_to_on_demand: bool = False
     gcp_quota_db: str | None = None
     gcp_quota_wait_seconds: int = 300
     handoff_grace_seconds: int | None = None
@@ -745,6 +754,23 @@ class BackendRuntimeConfig:
             not isinstance(self.gcp_boot_disk_type, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", self.gcp_boot_disk_type)
         ):
             raise ValueError("Invalid gcp_boot_disk_type")
+        for flag in ("gcp_no_address", "gcp_spot", "gcp_spot_fallback_to_on_demand"):
+            if type(getattr(self, flag)) is not bool:
+                raise ValueError(f"{flag} must be true or false")
+        if self.gcp_iap_tunnel is not None and type(self.gcp_iap_tunnel) is not bool:
+            raise ValueError("gcp_iap_tunnel must be true, false, or null")
+        if self.gcp_spot_fallback_to_on_demand and not self.gcp_spot:
+            raise ValueError("gcp_spot_fallback_to_on_demand requires gcp_spot=True")
+        for attr in ("gcp_network", "gcp_subnet", "gcp_service_account", "gcp_scopes"):
+            val = getattr(self, attr)
+            if val is not None:
+                cleaned = str(val).strip()
+                object.__setattr__(self, attr, cleaned or None)
+        if not isinstance(self.gcp_fallback_zones, (list, tuple)) or not all(
+            isinstance(z, str) and z.strip() for z in self.gcp_fallback_zones
+        ):
+            raise ValueError("gcp_fallback_zones must be a sequence of non-empty GCP zone names")
+        object.__setattr__(self, "gcp_fallback_zones", tuple(z.strip() for z in self.gcp_fallback_zones))
         if type(self.use_gpu) is not bool:
             raise ValueError("use_gpu must be true or false")
         if self.max_cpus is not None and (type(self.max_cpus) is not int or self.max_cpus < 1):
@@ -799,9 +825,28 @@ class BackendRuntimeConfig:
         ep = str(self.s3_endpoint_url).strip() if self.s3_endpoint_url else None
         object.__setattr__(self, "s3_endpoint_url", ep or None)
 
-    def gcp_options(self) -> dict[str, str]:
-        fields = {"project": self.gcp_project, "zone": self.gcp_zone, "boot_disk_type": self.gcp_boot_disk_type}
-        return {name: value for name, value in fields.items() if value}
+    def gcp_options(self) -> dict[str, Any]:
+        raw: dict[str, Any] = {
+            "project": self.gcp_project,
+            "zone": self.gcp_zone,
+            "boot_disk_type": self.gcp_boot_disk_type,
+            "network": self.gcp_network,
+            "subnet": self.gcp_subnet,
+            "service_account": self.gcp_service_account,
+            "scopes": self.gcp_scopes,
+        }
+        out: dict[str, Any] = {name: value for name, value in raw.items() if value}
+        if self.gcp_no_address:
+            out["no_address"] = True
+        if self.gcp_iap_tunnel is not None:
+            out["iap_tunnel"] = self.gcp_iap_tunnel
+        if self.gcp_spot:
+            out["spot"] = True
+        if self.gcp_spot_fallback_to_on_demand:
+            out["spot_fallback_to_on_demand"] = True
+        if self.gcp_fallback_zones:
+            out["fallback_zones"] = self.gcp_fallback_zones
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
