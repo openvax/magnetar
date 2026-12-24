@@ -2392,17 +2392,18 @@ DEFAULT_DV_PARTITIONS = 2
 
 def caller_memory_gib(tool, host_gib, *, sharded=False):
     """Reserve host RAM outside the shared container for this benchmark."""
-    available = host_gib - HOST_RESERVE_GIB
+    reserve = 32 if (sharded and host_gib < 256) else HOST_RESERVE_GIB
+    available = host_gib - reserve
     if tool == "deepvariant":
-        minimum = 200 if sharded else DEEPVARIANT_BUDGET_GIB[2]
+        # Measured peak on r13 largest shard (1,139 Mb) was 82.99 GiB; 192 GiB g2-standard-48 gives 160 GiB container + 32 GiB host reserve.
+        minimum = 128 if sharded else DEEPVARIANT_BUDGET_GIB[2]
     elif tool == "deepsomatic":
-        # The smallest supported worker is the 340 GiB A2. On T4 the
-        # single process peaked at 236.13 GiB including charged file cache.
-        minimum = 276
+        # Measured peak on r13 shards (320-1,139 Mb) was 99.6-122.6 GiB; whole-genome peaked at 236.13 GiB.
+        minimum = 148 if sharded else 276
     else:
         raise ValueError(tool)
     if available < minimum:
-        raise ValueError(f"{tool} requires at least {minimum + HOST_RESERVE_GIB} GiB of host RAM")
+        raise ValueError(f"{tool} requires at least {minimum + reserve} GiB of host RAM")
     return available if (tool == "deepvariant" and not sharded) else min(310, available)
 
 

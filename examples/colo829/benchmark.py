@@ -382,14 +382,14 @@ def fast_stage_profile(
             else (45 if is_ultra_shard else (60 if pkey == "call_phase_shard" else (45 if is_shard else 210)))
         )
         # Ultra sub-1hr profile requires Gen3+ Tensor Core GPUs (G4/H100/A100/L4) unless T4 is explicitly pinned,
-        # preventing slow 4xT4 Haswell fallbacks (~51m straggler in r13). For 1/6 balanced ultra shards (~508 Mb),
-        # 24+ vCPUs and 160+ GiB RAM comfortably fit DeepVariant/DeepSomatic||HiPhase/Severus while unlocking
-        # high-availability 4xL4 (g2-standard-48, 192 GiB) and 2xA100 (a2-highgpu-2g, 170 GiB) failover shapes.
+        # preventing slow 4xT4 Haswell fallbacks (~51m straggler in r13). For 1/6 balanced ultra shards (~508 Mb,
+        # measured r13 DeepSomatic peak 99.6-112.2 GiB), 48+ vCPUs and 192+ GiB RAM comfortably fit
+        # DeepVariant/DeepSomatic||HiPhase/Severus while unlocking high-availability 4xL4 (g2-standard-48, 192 GiB).
         min_tc_gen = 3 if (is_ultra_shard and pinned_gpu != "T4") else 2
         return ResourceProfile(
-            min_cpu=24 if is_ultra_shard else 48,
+            min_cpu=48,
             desired_cpu=48 if is_ultra_shard else (96 if is_shard else 192),
-            min_memory_gb=160 if is_ultra_shard else 340,
+            min_memory_gb=192 if is_ultra_shard else 340,
             desired_memory_gb=192 if is_ultra_shard else (360 if is_shard else 720),
             min_gpus=2,
             desired_gpus=2 if is_shard else 4,

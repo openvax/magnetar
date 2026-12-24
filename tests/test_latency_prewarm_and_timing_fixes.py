@@ -1122,8 +1122,10 @@ def test_ultra_shard_and_rank_profiles_include_high_availability_gpu_failover_sh
         max_per_family=benchmark.stage_max_per_family("call_phase_shard_00", "ultra"),
     )
     shard_machines = {c.offering.name for c in shard_cands}
-    assert {"g4-standard-96", "g2-standard-96", "g2-standard-48", "a2-highgpu-4g", "a2-highgpu-2g"} <= shard_machines
+    assert {"g4-standard-96", "g2-standard-96", "g2-standard-48", "a2-highgpu-4g"} <= shard_machines
     assert "g4-standard-192" not in shard_machines
+    assert worker.caller_memory_gib("deepsomatic", 192, sharded=True) == 160
+    assert worker.caller_memory_gib("deepvariant", 192, sharded=True) == 160
 
     rank_prof = benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile="ultra")
     rank_cands, _ = benchmark.resolve_gcp_candidates(
