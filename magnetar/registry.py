@@ -28,6 +28,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+TRUFFLEPIG_REQUIREMENT = "pirl-trufflepig==1.33.5"
+
 VALID_BACKENDS = ("colab", "brev", "gcp", "aws", "modal", "slurm", "ssh", "local")
 VALID_GENOME_BUILDS = ("GRCh37", "GRCh38")
 

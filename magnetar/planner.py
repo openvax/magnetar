@@ -101,6 +101,7 @@ class PipelineInputs:
     annotation_gtf: str | None = None
     star_index: str | None = None
     snp_panel_vcf: str | None = None
+    fingerprint_panel_vcf: str | None = None
     long_reads: bool = False
     minimap2_preset: str | None = None
     stream_inputs: bool = True
@@ -612,6 +613,12 @@ def build_plan(
         available_slots |= _derive_slots(spec, available_slots, rna_is_long_read=rna_is_long)
         peak_ram_gb = max(peak_ram_gb, spec.recommended_ram_gb)
 
+    if inputs.fingerprint_panel_vcf:
+        if not {"normal_dna_bam", "tumor_dna_bam"} <= available_slots:
+            raise ValueError("Fingerprint QC requires both normal and tumor DNA alignments.")
+        if not inputs.is_human and not inputs.reference_fasta:
+            raise ValueError("Fingerprint QC requires --reference-fasta for non-human samples.")
+        notes.append("Check paired DNA concordance at fingerprint panel sites before somatic calling.")
     stage_set = {s.tool for s in stages}
     if not inputs.is_human and inputs.transcriptome_fasta is None and (stage_set & {"piscem", "oarfish", "kallisto", "salmon"}):
         raise ValueError(f"Non-human species {inputs.species!r} requires --transcriptome-fasta for RNA quantification.")
@@ -644,7 +651,7 @@ def build_plan(
     elif "trufflepig" in stage_set:
         notes.append("Trufflepig will emit RNA-derived purity evidence (*-purity-evidence.json, openvax2.purity_evidence.v1).")
     if "t1k-rna" in stage_set and (bool(stage_set & {"lilac", "t1k-dna"}) or bool(inputs.existing_mhc_alleles)):
-        notes.append("t1k-rna will restrict its RNA HLA reference to DNA-typed/supplied patient alleles for CPU speed.")
+        notes.append("T1K will type RNA independently of DNA calls using the full HLA reference.")
     req_report = plan_tool_requirements(stages, use_gpu=inputs.use_gpu)
     gpu_required_tools = [s.tool for s in stages if get_tool_requirement(s.tool).requires_gpu]
     gpu_capable_tools = [s.tool for s in stages if get_tool_requirement(s.tool).supports_gpu]

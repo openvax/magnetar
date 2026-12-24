@@ -46,6 +46,7 @@ from .consensus import (
     canonical_chrom,
     normalize_allele,
 )
+from .read_inputs import fingerprint_status
 
 logger = logging.getLogger(__name__)
 _PIRLYGENES_LOOKUP_ERRORS = (AttributeError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError)
@@ -533,8 +534,8 @@ def check_sample_swaps(
             n_shared = len(shared)
             n_match = sum(1 for k in shared if ga[k] == gb[k])
             conc = (n_match / n_shared) if n_shared else None
-            if n_shared < 5:
-                status = "LOW_OVERLAP"
+            status = fingerprint_status(n_shared, n_match)
+            if status == "LOW_OVERLAP":
                 findings.append(
                     SleuthFinding(
                         severity="WARN",
@@ -544,8 +545,7 @@ def check_sample_swaps(
                         detail="Supply a broader germline SNP VCF to verify patient identity conclusively.",
                     )
                 )
-            elif conc is not None and conc < 0.75:
-                status = "POSSIBLE_SAMPLE_SWAP"
+            elif status == "POSSIBLE_SAMPLE_SWAP" and conc is not None:
                 findings.append(
                     SleuthFinding(
                         severity="ALERT",
@@ -555,8 +555,7 @@ def check_sample_swaps(
                         detail="STOP and audit sample labeling before running Vaxrank — likely sample swap or wrong donor.",
                     )
                 )
-            elif conc is not None and conc < 0.90:
-                status = "BORDERLINE"
+            elif status == "BORDERLINE" and conc is not None:
                 findings.append(
                     SleuthFinding(
                         severity="WARN",
@@ -566,8 +565,6 @@ def check_sample_swaps(
                         detail="Could reflect severe LOH, cross-sample contamination, or low-coverage RNA editing.",
                     )
                 )
-            else:
-                status = "MATCH"
             pairs.append(
                 {
                     "sample_a": a,
@@ -931,6 +928,7 @@ def load_trufflepig_sleuthing_summary(trufflepig_path: str | Path) -> dict[str, 
     inferred_type: str | None = None
     top_candidates: list[dict[str, Any]] = []
     deconvolution: dict[str, float] = {}
+    type_confidence = None
     rna_purity: dict[str, Any] = {}
     sources_read: list[str] = []
 
@@ -947,7 +945,7 @@ def load_trufflepig_sleuthing_summary(trufflepig_path: str | Path) -> dict[str, 
         # Purity evidence v1 schema (from trufflepig --purity-evidence)
         if cleaned.get("schema") == "openvax2.purity_evidence.v1" and isinstance(cleaned.get("estimates"), list):
             for est in cleaned["estimates"]:
-                if isinstance(est, dict) and est.get("assay") == "bulk_rna":
+                if isinstance(est, dict) and est.get("assay") in ("bulk_rna", "rna_bulk"):
                     rna_purity = {
                         "point_estimate": est.get("point_estimate"),
                         "uncertainty": est.get("uncertainty"),
@@ -957,6 +955,22 @@ def load_trufflepig_sleuthing_summary(trufflepig_path: str | Path) -> dict[str, 
                     if ct_meta and not inferred_type:
                         inferred_type = str(ct_meta).upper()
 
+        headline = cleaned.get("headline")
+        if isinstance(headline, dict):
+            cleaned.update(headline)
+            type_confidence = headline.get("cancer_type_confidence")
+            alternatives = headline.get("cancer_type_alternatives")
+            if isinstance(alternatives, list):
+                top_candidates = [
+                    {"cancer_type": pair[0], "score": pair[1]}
+                    for pair in alternatives if isinstance(pair, list) and len(pair) == 2
+                ][:5]
+            if isinstance(headline.get("purity"), (float, int)):
+                rna_purity = {
+                    "point_estimate": headline["purity"], "lower": headline.get("purity_lo"),
+                    "confidence_reasons": headline.get("purity_confidence_reasons", []),
+                    "upper": headline.get("purity_hi"), "confidence": headline.get("purity_confidence"),
+                }
         # General Trufflepig JSON fields for cancer type & deconvolution
         for ct_key in ("inferred_cancer_type", "predicted_cancer_type", "top_cancer_type", "cancer_type"):
             val = cleaned.get(ct_key)
@@ -983,6 +997,7 @@ def load_trufflepig_sleuthing_summary(trufflepig_path: str | Path) -> dict[str, 
         "sources_read": sources_read,
         "therapy_recommendations_excluded": True,
         "inferred_cancer_type": inferred_type,
+        "cancer_type_confidence": type_confidence,
         "top_cancer_type_candidates": top_candidates,
         "deconvolution_fractions": deconvolution,
         "rna_purity": rna_purity,
@@ -1257,9 +1272,11 @@ class HolisticSleuthReport:
     multisite_clonality: dict[str, Any] = field(default_factory=dict)
     rna_sleuthing: dict[str, Any] = field(default_factory=dict)
     check_statuses: dict[str, dict[str, Any]] = field(default_factory=dict)
+    sample_evidence: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "sample_evidence": self.sample_evidence,
             "schema": SLEUTH_REPORT_SCHEMA,
             "sample": self.sample,
             "verdict": self.verdict,
@@ -1297,6 +1314,28 @@ class HolisticSleuthReport:
             lines.append("- No issues detected.")
         lines.append("")
 
+        if self.sample_evidence:
+            evidence = self.sample_evidence
+            qc = evidence["alignment_qc"]
+            pair = qc.get("dna_pair", {})
+            lines.extend(["## Collection and evidence", "",
+                          "| Specimen | Site | Timepoint | DNA fingerprint |",
+                          "|---|---|---|---|",
+                          "| " + " | ".join(str(evidence.get(k) or "unknown") for k in ("specimen", "site", "timepoint"))
+                          + f" | {pair.get('status', 'not_assessed')} |", ""])
+            if pair.get("concordance") is not None:
+                lines.extend([f"DNA fingerprints agree at {pair['matching_snps']} of {pair['shared_snps']} sites.", ""])
+            lines.extend(["| Evidence | Suspected | Fixed or annotated | Measured or inferred |",
+                          "|---|---|---|---|"])
+            for label, key, fixed, measured in (
+                ("Tumor purity", "purity", "fixed", "measured"),
+                ("Cancer type", "cancer_type", "annotated", "inferred"),
+            ):
+                values = evidence[key]
+                cells = [str(values[k]) if values.get(k) is not None else "unknown"
+                         for k in ("suspected", fixed, measured)]
+                lines.append(f"| {label} | " + " | ".join(cells) + " |")
+            lines.append("")
         if self.sample_swap_checks:
             lines.extend(["## Sample Swap & Identity Fingerprinting", "| Sample A | Sample B | Shared SNPs | Concordance | Status |", "|---|---|---:|---:|---|"])
             for row in self.sample_swap_checks:
@@ -1347,8 +1386,18 @@ class HolisticSleuthReport:
             lines.append("## Bulk RNA Lineage, Microenvironment & Deconvolution")
             tp = self.rna_sleuthing.get("trufflepig")
             if tp:
-                if tp.get("rna_purity", {}).get("point_estimate") is not None:
-                    lines.append(f"- Trufflepig RNA purity: **{tp['rna_purity']['point_estimate']:.3f}** *(therapy recs excluded)*")
+                lines.append("- Trufflepig sample composition (therapy recs excluded)")
+                if tp.get("inferred_cancer_type"):
+                    confidence = tp.get("cancer_type_confidence") or "unreported"
+                    lines.append(f"- Trufflepig inferred {tp['inferred_cancer_type']} (confidence {confidence}).")
+                purity = tp.get("rna_purity", {})
+                if purity.get("point_estimate") is not None:
+                    text = f"- Trufflepig RNA purity **{purity['point_estimate']:.3f}**"
+                    if purity.get("lower") is not None and purity.get("upper") is not None:
+                        text += f" (range {purity['lower']:.3f} to {purity['upper']:.3f})"
+                    if purity.get("confidence"):
+                        text += f" with {purity['confidence']} confidence"
+                    lines.append(text)
                 if tp.get("deconvolution_fractions"):
                     fracs = ", ".join(f"{k}={v:.2f}" for k, v in sorted(tp["deconvolution_fractions"].items()))
                     lines.append(f"- Trufflepig deconvolution: {fracs}")

@@ -221,6 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--transcriptome-fasta", default=None)
     p_run.add_argument("--annotation-gtf", default=None)
     p_run.add_argument("--star-index", default=None)
+    p_run.add_argument("--fingerprint-panel-vcf", help="Small common-SNP panel for pre-call tumor/normal concordance QC.")
     p_run.add_argument("--snp-panel-vcf", default=None, help="Common-SNP VCF for FACETS snp-pileup.")
     p_run.add_argument("--scrna-chemistry", default=None, help="10x scRNA chemistry (e.g. 10xv3, 10xv2, 5prime).")
     p_run.add_argument("--barcode-whitelist", default=None, help="10x cell barcode whitelist for STARsolo / PacBio isoseq.")
@@ -1465,7 +1466,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "sample", "tumor_dna_fastq_1", "tumor_dna_fastq_2",
             "normal_dna_fastq_1", "normal_dna_fastq_2", "tumor_dna_bam", "normal_dna_bam",
             "rna_fastq_1", "rna_fastq_2", "rna_sra_url", "rna_bam", "reference_fasta",
-            "transcriptome_fasta", "annotation_gtf", "star_index", "snp_panel_vcf",
+            "transcriptome_fasta", "annotation_gtf", "star_index", "snp_panel_vcf", "fingerprint_panel_vcf",
             "minimap2_preset", "gpu_type", "deepsomatic_model", "clairs_platform", "cancer_type", "existing_vcf", "existing_sv_vcf", "existing_germline_vcf",
             "existing_rna_bam", "existing_fusions", "existing_mhc_status",
             "existing_gene_expression", "existing_clonality_input",

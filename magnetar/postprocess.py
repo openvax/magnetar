@@ -871,11 +871,13 @@ def evaluate_sample(
         assay_somatic_vcfs={str(p.relative_to(root)): p for p in somatic} or None,
         gene_expression_tsv=assembled.gene_expression_table_path,
         trufflepig_path=root / context[0] if context else None,
-        output_dir=dest,
     )
     measured = assembled.measured_purity
     prior = inputs.suspected_purity
+    manifest = root / "magnetar_manifest.json"
+    worker = json.loads(manifest.read_text()) if manifest.exists() else {}
     evidence = {
+        "alignment_qc": worker.get("alignment_qc", {"status": "not_assessed"}),
         "specimen": inputs.specimen_id, "site": inputs.site, "timepoint": inputs.timepoint,
         "purity": {"fixed": inputs.tumor_purity, "suspected": prior, "measured": measured,
                    "selected": assembled.tumor_purity, "sources": assembled.purity_evidence_paths,
@@ -884,10 +886,15 @@ def evaluate_sample(
                         "inferred": report.inferred_cancer_type},
         "unresolved_hla": assembled.unresolved_hla_loci,
     }
+    panel_status = evidence["alignment_qc"].get("dna_pair", {}).get("status", "not_assessed")
+    verdict = report.verdict
+    if evidence["alignment_qc"]["status"] == "failed" or panel_status in ("POSSIBLE_SAMPLE_SWAP", "LOW_OVERLAP"):
+        verdict = "ALERT"
+    elif panel_status == "BORDERLINE" and verdict == "PASS":
+        verdict = "WARN"
+    report = replace(report, verdict=verdict, sample_evidence=evidence)
     dest.mkdir(exist_ok=True, parents=True)
-    (dest / f"{assembled.sample}.sleuth.json").write_text(
-        json.dumps({**report.to_dict(), "sample_evidence": evidence}, indent=2), encoding="utf-8"
-    )
+    (dest / f"{assembled.sample}.sleuth.json").write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
     (dest / f"{assembled.sample}.sleuth.md").write_text(report.render_markdown(), encoding="utf-8")
     if for_ranking and report.verdict in ("ALERT", "INCONCLUSIVE"):
         raise ValueError(f"Cannot rank with QC verdict {report.verdict}. See {dest}.")
