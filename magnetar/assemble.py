@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
+from .consensus import AssayCallsetProvenance, reconcile_somatic_vcfs, reconcile_sv_vcfs
 from .expression import (
     normalize_ensembl_id,
     rollup_gencode_quant_to_gene_tsv,
@@ -54,8 +54,8 @@ from .purity import (
 __all__ = [
     "AssembledVaxrankInputs", "assemble_vaxrank_inputs", "build_vaxrank_command", "discover_outputs",
     "inspect_fusion_file_translatability", "normalize_ensembl_id", "requested_design_files",
-    "rollup_gencode_quant_to_gene_tsv", "rollup_oarfish_gencode_to_gene_tsv", "rollup_oarfish_quant_to_gene_tsv",
-    "run_vaxrank", "validate_vaxrank_installation",
+    "resolve_callset_provenance", "rollup_gencode_quant_to_gene_tsv", "rollup_oarfish_gencode_to_gene_tsv",
+    "rollup_oarfish_quant_to_gene_tsv", "run_vaxrank", "validate_vaxrank_installation",
 ]
 
 if TYPE_CHECKING:
@@ -719,6 +719,94 @@ def _extract_alleles_from_lilac_fallback(lilac_path: Path) -> list[str]:
     return sorted(alleles)
 
 
+def resolve_callset_provenance(
+    root: Path,
+    vcf_paths: Sequence[Path],
+    *,
+    assay_platforms: Mapping[str, str] | None = None,
+    callset_provenance: Mapping[str, AssayCallsetProvenance] | None = None,
+) -> tuple[dict[str, Path], dict[str, AssayCallsetProvenance]]:
+    """Bind each discovered VCF to structured assay/library/platform provenance (#229).
+
+    Checks explicit ``callset_provenance`` (keyed by path, relative path, parent
+    directory, or stem), then stage receipt metadata in ``magnetar_manifest.json``,
+    then explicit ``assay_platforms``, leaving unknown origin explicitly ``unknown``
+    rather than inferring Illumina from arbitrary directory names.
+    """
+    receipt_meta_by_path: dict[Path, dict[str, Any]] = {}
+    manifest_file = root / "magnetar_manifest.json"
+    if manifest_file.is_file():
+        try:
+            doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            doc = {}
+        collection = doc.get("collection") if isinstance(doc, dict) else None
+        default_spec = str(collection.get("specimen_id") or "") if isinstance(collection, dict) else ""
+        stages = doc.get("stages") if isinstance(doc, dict) else None
+        if isinstance(stages, dict):
+            for stage_name, rec in stages.items():
+                if not isinstance(rec, dict):
+                    continue
+                for rel in rec.get("outputs") or ():
+                    resolved_out = (root / rel).resolve()
+                    receipt_meta_by_path[resolved_out] = {
+                        "assay_id": str(rec.get("assay_id") or stage_name),
+                        "platform": str(rec.get("platform") or ""),
+                        "library_id": str(rec.get("library_id") or ""),
+                        "specimen_id": str(rec.get("specimen_id") or default_spec),
+                        "caller": str(rec.get("caller") or stage_name),
+                        "aliquot_id": str(rec.get("aliquot_id") or ""),
+                    }
+
+    assay_map: dict[str, Path] = {}
+    prov_map: dict[str, AssayCallsetProvenance] = {}
+    for idx, vp in enumerate(vcf_paths, start=1):
+        resolved_vp = vp.resolve()
+        rel_str = str(resolved_vp.relative_to(root)) if resolved_vp.is_relative_to(root) else str(resolved_vp)
+        fallback_label = vp.parent.name if vp.parent != root else vp.stem.split(".")[0]
+        lookup_keys = (str(resolved_vp), str(vp), rel_str, fallback_label, vp.name, vp.stem.split(".")[0])
+
+        explicit_prov: AssayCallsetProvenance | None = None
+        if callset_provenance is not None:
+            for k in lookup_keys:
+                if k in callset_provenance:
+                    explicit_prov = callset_provenance[k]
+                    break
+        if explicit_prov is None:
+            rmeta = receipt_meta_by_path.get(resolved_vp)
+            if rmeta is not None:
+                plat = rmeta["platform"]
+                if not plat and assay_platforms:
+                    plat = assay_platforms.get(rmeta["assay_id"], "")
+                explicit_prov = AssayCallsetProvenance(
+                    assay_id=rmeta["assay_id"],
+                    platform=plat,
+                    library_id=rmeta["library_id"],
+                    specimen_id=rmeta["specimen_id"],
+                    caller=rmeta["caller"],
+                    aliquot_id=rmeta["aliquot_id"],
+                )
+            else:
+                plat = ""
+                matched_id = fallback_label
+                if assay_platforms is not None:
+                    for k in lookup_keys:
+                        if k in assay_platforms:
+                            plat = assay_platforms[k]
+                            matched_id = k if k in (fallback_label, vp.stem.split(".")[0]) else fallback_label
+                            break
+                explicit_prov = AssayCallsetProvenance(assay_id=matched_id, platform=plat)
+
+        key = explicit_prov.assay_id
+        if key in assay_map:
+            key = f"{explicit_prov.assay_id}:{explicit_prov.caller}" if explicit_prov.caller else f"{explicit_prov.assay_id}_{idx}"
+        if key in assay_map:
+            key = f"{key}_{idx}"
+        assay_map[key] = vp
+        prov_map[key] = explicit_prov
+    return assay_map, prov_map
+
+
 def assemble_vaxrank_inputs(
     output_dir: str | Path,
     *,
@@ -733,6 +821,7 @@ def assemble_vaxrank_inputs(
     cancer_type: str | None = None,
     reconcile_multi_assay: bool = False,
     assay_platforms: Mapping[str, str] | None = None,
+    callset_provenance: Mapping[str, AssayCallsetProvenance] | None = None,
     reference_fasta: str | Path | None = None,
     annotation_gtf: str | Path | None = None,
     specimen_id: str | None = None,
@@ -958,15 +1047,27 @@ def assemble_vaxrank_inputs(
 
     raw_somatic_vcfs = [p for p in discovered["somatic_vcf"] if "consensus" not in p.relative_to(root).parts]
     if reconcile_multi_assay and len(raw_somatic_vcfs) >= 2:
-        assay_map: dict[str, Path] = {}
-        for idx, vp in enumerate(raw_somatic_vcfs, start=1):
-            label = vp.parent.name if vp.parent != root else vp.stem.split(".")[0]
-            if label in assay_map:
-                label = f"{label}_{idx}"
-            assay_map[label] = vp
+        assay_map, somatic_prov = resolve_callset_provenance(
+            root,
+            raw_somatic_vcfs,
+            assay_platforms=assay_platforms,
+            callset_provenance=callset_provenance,
+        )
+        distinct_specs = {p.specimen_id for p in somatic_prov.values() if p.specimen_id}
+        if len(distinct_specs) > 1:
+            raise ValueError(
+                f"Refusing to reconcile somatic VCFs across distinct specimens {sorted(distinct_specs)} "
+                "inside assemble_vaxrank_inputs(); finalize each specimen separately and use reconcile_patient_specimens()."
+            )
         cons_vcf = root / "consensus" / f"{sample}.consensus.somatic_snv_indel.vcf"
         try:
-            reconcile_somatic_vcfs(assay_map, cons_vcf, sample=sample, assay_platforms=assay_platforms)
+            reconcile_somatic_vcfs(
+                assay_map,
+                cons_vcf,
+                sample=sample,
+                assay_platforms=assay_platforms,
+                callset_provenance=somatic_prov,
+            )
             vcf_list = [str(cons_vcf)]
         except (OSError, ValueError) as exc:
             warnings_list.append(f"Could not reconcile multi-assay somatic VCFs: {exc}")
@@ -979,15 +1080,26 @@ def assemble_vaxrank_inputs(
 
     raw_sv_vcfs = [p for p in discovered["sv_vcf"] if "consensus" not in p.relative_to(root).parts]
     if reconcile_multi_assay and len(raw_sv_vcfs) >= 2:
-        sv_map: dict[str, Path] = {}
-        for idx, vp in enumerate(raw_sv_vcfs, start=1):
-            label = vp.parent.name if vp.parent != root else vp.stem.split(".")[0]
-            if label in sv_map:
-                label = f"{label}_{idx}"
-            sv_map[label] = vp
+        sv_map, sv_prov = resolve_callset_provenance(
+            root,
+            raw_sv_vcfs,
+            assay_platforms=assay_platforms,
+            callset_provenance=callset_provenance,
+        )
+        distinct_sv_specs = {p.specimen_id for p in sv_prov.values() if p.specimen_id}
+        if len(distinct_sv_specs) > 1:
+            raise ValueError(
+                f"Refusing to reconcile somatic SV VCFs across distinct specimens {sorted(distinct_sv_specs)} "
+                "inside assemble_vaxrank_inputs(); finalize each specimen separately and use reconcile_patient_specimens()."
+            )
         cons_sv_vcf = root / "consensus" / f"{sample}.consensus.somatic_sv.vcf"
         try:
-            reconcile_sv_vcfs(sv_map, cons_sv_vcf, assay_platforms=assay_platforms)
+            reconcile_sv_vcfs(
+                sv_map,
+                cons_sv_vcf,
+                assay_platforms=assay_platforms,
+                callset_provenance=sv_prov,
+            )
             sv_vcf_list = [str(cons_sv_vcf)]
         except (OSError, ValueError) as exc:
             warnings_list.append(f"Could not reconcile multi-assay SV VCFs: {exc}")
