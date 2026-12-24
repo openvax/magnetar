@@ -3,23 +3,86 @@
 from __future__ import annotations
 
 
+def quota_release_confirmed(handle: object, exc: BaseException) -> bool:
+    """Return True iff provider state confirms no live VM remains after ``exc`` (#213).
+
+    Distinguishes confirmed teardown / pre-create rejection (safe to release quota token)
+    from uncertain provider state (must retain an explicit quota hold until reconciled).
+    """
+    if getattr(exc, "worker_created", None) is False or getattr(exc, "teardown_confirmed", False):
+        return True
+    events_fn = getattr(handle, "events", None)
+    if callable(events_fn):
+        try:
+            events = events_fn(redact=True)
+        except (OSError, RuntimeError, ValueError, TypeError):
+            return False
+        if isinstance(events, (list, tuple)):
+            saw_released = False
+            for row in events:
+                if not isinstance(row, dict):
+                    continue
+                teardown = row.get("teardown")
+                if teardown in ("failed", "retained", "unknown"):
+                    return False
+                if teardown == "released":
+                    saw_released = True
+            if saw_released:
+                return True
+    return False
+
+
+def stage_resource_request(
+    stage: dict,
+    *,
+    memory_limit: int | None = None,
+    selected_resources: tuple[int, int, int] | None = None,
+) -> tuple[int, int, int]:
+    """Compute unified ``(cpu, gpu, ram_gib)`` reservation for admission, running tracking, and traces (#212).
+
+    Accounts for capability-only GPU requests (e.g. ``accelerator_runtimes``, ``accelerator_kind="gpu"``,
+    ``min_total_vram_gb``, ``min_tensor_cores``, ``min_gpu_tflops``, ``preferred_gpu``) and applies
+    retry memory escalation (``ram << retries``) consistently for both ready and running stages.
+    """
+    spec = stage.get("resources") or {}
+    if selected_resources is not None:
+        cpu, gpu, ram = (int(selected_resources[0]), int(selected_resources[1]), int(selected_resources[2]))
+    else:
+        cpu = max(1, int(spec.get("min_cpu", 1)))
+        acc_kind = spec.get("accelerator_kind")
+        if acc_kind is not None:
+            uses_gpu = str(acc_kind).strip().lower() == "gpu"
+        else:
+            uses_gpu = bool(
+                spec.get("gpu")
+                or spec.get("min_gpu_memory_gb")
+                or spec.get("min_total_vram_gb")
+                or spec.get("min_tensor_cores")
+                or spec.get("min_tensor_core_gen")
+                or spec.get("min_gpu_tflops")
+                or spec.get("preferred_gpu")
+                or spec.get("accelerator_runtimes")
+                or spec.get("accelerator_features")
+                or spec.get("accelerator_vendor")
+                or spec.get("accelerator_min_cuda_cc")
+            )
+        gpu = max(1, int(spec.get("min_gpus", 1))) if uses_gpu else 0
+        ram = max(1, int(spec.get("min_memory_gb", 1)))
+    if memory_limit is not None:
+        retries = int(stage.get("retries") or 0)
+        if retries > 0:
+            ram = ram << retries if retries < memory_limit.bit_length() else memory_limit + 1
+    return cpu, gpu, ram
+
+
 def next_ready(ready, active_keys, resources, limits, *, depth=None, bypasses=None, explain=None, active_usage=None, planned_usage=None):
     """Prefer long dependent chains. Limit bypasses so a large job can drain the pool."""
     cpu_limit, gpu_limit, *memory = limits or (None, None, None)
     memory_limit = memory[0] if memory else None
 
     def request(key):
-        if planned_usage is not None and key in planned_usage:
-            return planned_usage[key]
-        stage = resources[key]
-        spec = stage.get("resources", {})
-        gpu = spec.get("min_gpus", 1) if spec.get("gpu") or spec.get("min_gpu_memory_gb") else 0
-        ram = spec.get("min_memory_gb", 1)
-        if memory_limit is not None:
-            # Runplz may double the host request on each memory retry.
-            retries = stage.get("retries", 0)
-            ram = ram << retries if retries < memory_limit.bit_length() else memory_limit + 1
-        return spec.get("min_cpu", 1), gpu, ram
+        override = planned_usage.get(key) if planned_usage is not None else None
+        return stage_resource_request(resources[key], memory_limit=memory_limit, selected_resources=override)
 
     used = list(active_usage) if active_usage is not None else [request(key) for key in active_keys]
     available = [
@@ -322,19 +385,10 @@ def dispatch_ready(
     blocked = {}
     trace = PlacementTrace(decide, stages, on_publication=on_publication, on_allocation=on_allocation)
 
+    memory_limit = limits[2] if limits and len(limits) > 2 else None
+
     def _active_resource_usage():
-        usage = []
-        for job_key, _, _, _ in active:
-            fn = functions.get(job_key)
-            sel = getattr(fn, "selected_resources", None)
-            chosen = sel() if callable(sel) else None
-            if chosen is not None:
-                usage.append(chosen)
-            else:
-                spec = stages[job_key].get("resources", {})
-                gpu = spec.get("min_gpus", 1) if spec.get("gpu") or spec.get("min_gpu_memory_gb") else 0
-                usage.append((spec.get("min_cpu", 1), gpu, spec.get("min_memory_gb", 1)))
-        return usage
+        return [admitted for _, _, _, _, admitted in active]
 
     def _planned_resource_usage():
         planned = {}
@@ -355,10 +409,9 @@ def dispatch_ready(
             blocked[key] = (reason, fields)
         else:
             blocked.pop(key, None)
-        spec = stages[key].get("resources", {})
+        cpu, gpus, ram_gib = stage_resource_request(stages[key], memory_limit=memory_limit)
         decide(
-            key, action, reason, cpu=spec.get("min_cpu", 1), ram_gib=spec.get("min_memory_gb", 1),
-            gpus=spec.get("min_gpus", 1) if spec.get("gpu") or spec.get("min_gpu_memory_gb") else 0,
+            key, action, reason, cpu=cpu, ram_gib=ram_gib, gpus=gpus,
             active=len(active), depth=depth[key], bypasses=bypasses.get(key, 0), **fields,
         )
 
@@ -366,7 +419,19 @@ def dispatch_ready(
 
     def collect(key, shard, handle, token, *, draining=False):
         # Only a typed pre-allocation failure may choose a different job.
-        # Keep delivery errors, quota reservations and failure drains outside it.
+        # Distinguish confirmed teardown from uncertain provider state so each claim has
+        # exactly one terminal release when teardown is confirmed, or an explicit hold otherwise (#213).
+        token_released = False
+
+        def _release_once(*, allow_quota_release: bool = True):
+            nonlocal token_released
+            release_res = getattr(functions[key], "release_reservation", None)
+            if callable(release_res):
+                release_res()
+            if allow_quota_release and not token_released and quota is not None and token is not None:
+                token_released = True
+                quota.release(token)
+
         try:
             try:
                 result = handle.result()
@@ -379,15 +444,12 @@ def dispatch_ready(
                 and not stages[key].get("retries") and retry and retry(exc)
             ):
                 return relocate
-            release_res = getattr(functions[key], "release_reservation", None)
-            if callable(release_res):
-                release_res()
+            confirmed = quota_release_confirmed(handle, exc)
+            _release_once(allow_quota_release=confirmed)
+            if not confirmed and quota is not None and token is not None:
+                explain(key, "quota_held", "uncertain provider teardown; reservation held for reconciliation")
             raise
-        release_res = getattr(functions[key], "release_reservation", None)
-        if callable(release_res):
-            release_res()
-        if quota is not None and token is not None:
-            quota.release(token)
+        _release_once(allow_quota_release=True)
         if handoff:
             handoff.commit(key, shard, handle)
         return result
@@ -437,8 +499,6 @@ def dispatch_ready(
                                 k, "placement" if data.pop("eligible", True) else "excluded", event, machine=machine, **data,
                             )
                         handle = functions[key].spawn(*args)
-                        if on_spawn is not None:
-                            on_spawn(key, shard)
                     except Exception as exc:
                         if quota is not None and token is not None:
                             quota.release(token)
@@ -458,15 +518,33 @@ def dispatch_ready(
                             on_failure(key, shard)
                     emit(key, shard, "failed", None)
                     raise
+                # Track the live handle immediately after spawn succeeds so a throwing
+                # on_spawn callback can never orphan a billable worker or leak quota (#213).
+                fn_obj = functions.get(key)
+                sel_fn = getattr(fn_obj, "selected_resources", None)
+                admitted = stage_resource_request(
+                    stages[key],
+                    memory_limit=memory_limit,
+                    selected_resources=sel_fn() if callable(sel_fn) else None,
+                )
                 for pending in ready:
                     bypasses[pending] = bypasses.get(pending, 0) + 1
                 bypasses.pop(key, None)
-                active.append((key, shard, handle, token))
+                active.append((key, shard, handle, token, admitted))
                 waiting.discard((key, shard))
                 shards[key].popleft()
                 if shards[key]:
                     ready.append(key)
                 emit(key, shard, "submitted", None)
+                if on_spawn is not None:
+                    try:
+                        on_spawn(key, shard)
+                    except BaseException:
+                        trace.disable_publication()
+                        if on_failure is not None:
+                            with suppress(Exception):
+                                on_failure(key, shard)
+                        raise
 
             if decide and len(active) >= max_workers:
                 for pending in ready:
@@ -481,7 +559,7 @@ def dispatch_ready(
                     raise TimeoutError(f"{key}: GCE quota exhausted, check usage and pending reservations")
             else:
                 stalled_since = None
-            for key, shard, handle, _ in active:
+            for key, shard, handle, _, _ in active:
                 trace.poll(key, shard, handle)
             finished = [item for item in active if item[2].done()]
             # Only consider a single, unsharded producer when all other inputs
@@ -489,7 +567,7 @@ def dispatch_ready(
             # and final delivery even if a child can already consume its files.
             if early and not finished and len(active) < max_workers and now >= next_poll:
                 next_poll = now + 5
-                for parent, shard, _, _ in active:
+                for parent, shard, _, _, _ in active:
                     if shard is not None or stages[parent].get("scatter_by"):
                         continue
                     for child in consumers[parent]:
@@ -501,7 +579,7 @@ def dispatch_ready(
                 time.sleep(0.05)
                 continue
             for item in finished:
-                key, shard, handle, token = item
+                key, shard, handle, token, _ = item
                 active.remove(item)
                 try:
                     receipt = collect(key, shard, handle, token)
@@ -546,7 +624,7 @@ def dispatch_ready(
             # Preserve verified deliveries in completion order, even if an earlier
             # submission takes hours. A broken status poll must not mask the first error.
             index = 0
-            for key, shard, handle, _ in active:
+            for key, shard, handle, _, _ in active:
                 trace.poll(key, shard, handle)
             if len(active) > 1 or decide:
                 with suppress(Exception):
@@ -554,7 +632,7 @@ def dispatch_ready(
                 if index is None:
                     time.sleep(0.05)
                     continue
-            key, shard, handle, token = active.pop(index)
+            key, shard, handle, token, _ = active.pop(index)
             receipt = None
             state = "failed"
             with suppress(Exception):

@@ -728,38 +728,73 @@ def sanitize_sv_vcf_for_varcode(
     sv_vcf_in: str | Path,
     sv_vcf_out: str | Path,
 ) -> tuple[Path, int, int]:
-    """Rewrite ``REF=N`` sequence-resolved SV insertions to symbolic ``ALT=<INS>``.
+    """Rewrite ``REF=N`` sequence-resolved ``SVTYPE=INS`` records to symbolic ``ALT=<INS>`` losslessly (#223).
 
     Long-read SV callers (Severus, Sniffles2, CuteSV) emit resolved insertions with
-    ``REF=N`` and an explicit DNA sequence in ``ALT`` alongside ``INFO/SVTYPE=INS``.
+    ``REF=N`` and an explicit nucleotide sequence in ``ALT`` alongside ``INFO/SVTYPE=INS``.
     ``varcode`` / ``vaxrank`` currently classify records as structural variants only
     from symbolic/breakend ``ALT`` syntax and raise ``Invalid character(s) in
-    nucleotide string: N`` on resolved ``REF=N`` insertions. Rewriting those records
-    to ``ALT=<INS>`` preserves ``SVTYPE=INS`` and ``SVLEN`` while letting ``vaxrank``
-    load the full SV VCF cleanly. Returns ``(sv_vcf_out, rewritten_count, total_count)``.
+    nucleotide string: N`` on resolved ``REF=N`` insertions.
+
+    Only records explicitly declaring ``SVTYPE=INS`` with a single literal nucleotide ``ALT``
+    are rewritten to ``ALT=<INS>``, and the exact original inserted sequence is preserved in
+    ``INFO/MAGNETAR_ORIG_ALT=<seq>`` so conversion is reversible and non-INS ``REF=N`` records
+    (e.g. ``REF=N ALT=C`` without ``SVTYPE=INS``) are never misclassified as insertions.
+    Returns ``(sv_vcf_out, rewritten_count, total_count)``.
     """
     src = Path(sv_vcf_in).expanduser().resolve()
     dst = Path(sv_vcf_out).expanduser().resolve()
     dst.parent.mkdir(parents=True, exist_ok=True)
     rewritten = 0
     total = 0
+    orig_alt_header = (
+        '##INFO=<ID=MAGNETAR_ORIG_ALT,Number=1,Type=String,'
+        'Description="Original sequence-resolved ALT preserved before varcode symbolic <INS> normalization">\n'
+    )
+    has_orig_alt_header = False
     out_open = gzip.open if dst.suffix == ".gz" else open
     with _open_vcf_text(src) as ih, out_open(dst, "wt", encoding="utf-8") as oh:
         for line in ih:
-            if not line or line.startswith("#"):
+            if not line:
+                continue
+            if line.startswith("##"):
+                if "ID=MAGNETAR_ORIG_ALT," in line:
+                    has_orig_alt_header = True
+                oh.write(line)
+                continue
+            if line.startswith("#CHROM"):
+                if not has_orig_alt_header:
+                    oh.write(orig_alt_header)
+                    has_orig_alt_header = True
+                oh.write(line)
+                continue
+            if line.startswith("#"):
                 oh.write(line)
                 continue
             total += 1
             parts = line.rstrip("\n").split("\t")
-            if (
-                len(parts) >= 5
-                and parts[3].upper() == "N"
-                and not parts[4].startswith("<")
-                and "[" not in parts[4]
-                and "]" not in parts[4]
-            ):
-                parts[4] = "<INS>"
-                rewritten += 1
+            if len(parts) >= 8 and parts[3].upper() == "N":
+                alt = parts[4].strip()
+                info_tokens = [tok for tok in parts[7].split(";") if tok and tok != "."]
+                svtype = ""
+                for tok in info_tokens:
+                    if tok.startswith("SVTYPE="):
+                        svtype = tok.split("=", 1)[1].strip().upper()
+                        break
+                is_literal_dna = bool(
+                    alt
+                    and "," not in alt
+                    and not alt.startswith("<")
+                    and "[" not in alt
+                    and "]" not in alt
+                    and set(alt.upper()) <= {"A", "C", "G", "T", "N"}
+                )
+                if svtype == "INS" and is_literal_dna:
+                    if not any(tok.startswith("MAGNETAR_ORIG_ALT=") for tok in info_tokens):
+                        info_tokens.append(f"MAGNETAR_ORIG_ALT={alt}")
+                    parts[4] = "<INS>"
+                    parts[7] = ";".join(info_tokens)
+                    rewritten += 1
             oh.write("\t".join(parts) + "\n")
     return dst, rewritten, total
 

@@ -109,6 +109,7 @@ from .dashboard import (
     publish_dashboard_snapshot,
     render_html,
 )
+from .dispatch import quota_release_confirmed, stage_resource_request
 from .doctor import (
     CheckItem,
     DoctorReport,
@@ -1526,6 +1527,7 @@ __all__ = [
     "purity_estimate_from_purple_tsv",
     "purity_estimate_from_trufflepig_result",
     "purple_outputs_to_purity_estimate",
+    "quota_release_confirmed",
     "read_alignment_header",
     "read_bam_header_text",
     "read_prebake_progress",
@@ -1591,6 +1593,7 @@ __all__ = [
     "solve_nnls",
     "split_stage_into_phases",
     "stage_implementations",
+    "stage_resource_request",
     "subtract_intervals",
     "summarize_bandwidth_and_stalls",
     "summarize_quota_events",

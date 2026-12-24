@@ -357,8 +357,14 @@ class UnifiedTumorProfile:
     total_wall_seconds: float
     summary_json: Path | None = None
 
-    def recommended_vaxrank_flags(self) -> tuple[str, ...]:
-        """Return Vaxrank CLI flags directly populated by this unified profile."""
+    def recommended_vaxrank_flags(self, *, prefer_scalar_purity: bool = False) -> tuple[str, ...]:
+        """Return Vaxrank CLI flags directly populated by this unified profile (#216).
+
+        Vaxrank treats ``--purity-evidence`` and scalar ``--tumor-purity`` as mutually
+        exclusive, so this method emits ``--purity-evidence`` when structured evidence is
+        available and falls back to scalar ``--tumor-purity`` otherwise (unless
+        ``prefer_scalar_purity=True`` is explicitly requested).
+        """
         flags: list[str] = []
         if self.hla_apm.typed_alleles:
             flags.extend(["--mhc-alleles", ",".join(self.hla_apm.typed_alleles)])
@@ -366,11 +372,12 @@ class UnifiedTumorProfile:
             flags.extend(["--mhc-loh-alleles", ",".join(self.hla_apm.loh_alleles)])
         if self.hla_apm.mhc_status_json:
             flags.extend(["--mhc-allele-status", str(self.hla_apm.mhc_status_json)])
-        flags.extend(["--tumor-purity", f"{self.copy_number.purity:.4f}"])
+        if self.copy_number.purity_evidence_json and not prefer_scalar_purity:
+            flags.extend(["--purity-evidence", str(self.copy_number.purity_evidence_json)])
+        else:
+            flags.extend(["--tumor-purity", f"{self.copy_number.purity:.4f}"])
         if self.copy_number.cn_segments_tsv:
             flags.extend(["--cn-segments", str(self.copy_number.cn_segments_tsv)])
-        if self.copy_number.purity_evidence_json:
-            flags.extend(["--purity-evidence", str(self.copy_number.purity_evidence_json)])
         if self.clonality and self.clonality.vaxrank_export is not None:
             flags.extend(["--clonality-input", str(self.clonality.vaxrank_export.results_tsv)])
         return tuple(flags)
@@ -1395,6 +1402,46 @@ def profile_hla_and_apm(
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
         status_json_path = out_root / f"{patient_id}.mhc_allele_status.json"
+        _vaxrank_status_map = {
+            "lost_dna": "lost",
+            "silenced_rna": "silenced",
+            "intact": "retained",
+            "low_expression": "retained",
+            "mutated": "retained",
+            "unassessed": "unknown",
+        }
+        purity_val = copy_number.purity if copy_number is not None else None
+        vaxrank_allele_rows: list[dict[str, Any]] = []
+        for obs in allele_obs:
+            vx_status = _vaxrank_status_map.get(obs.status, "unknown")
+            notes_parts: list[str] = []
+            if obs.status != vx_status:
+                notes_parts.append(f"magnetar_status={obs.status}")
+            if obs.somatic_mutations:
+                notes_parts.append(f"somatic_mutations={','.join(obs.somatic_mutations)}")
+            vx_row: dict[str, Any] = {
+                **obs.to_dict(),
+                "magnetar_status": obs.status,
+                "status": vx_status,
+                "dna_loh": obs.loh_lost,
+                "dna_somatic_variants": [{"variant": m, "gene": obs.gene} for m in obs.somatic_mutations],
+                "bulk_rna_tpm": obs.allele_estimated_tpm if obs.allele_estimated_tpm is not None else obs.gene_tpm,
+                "bulk_rna_allele_ratio": obs.rna_allele_fraction,
+                "tumor_purity": purity_val,
+                "assay_source": typing_source,
+                "notes": "; ".join(notes_parts),
+            }
+            vaxrank_allele_rows.append(vx_row)
+        b2m_somatic = [v for v in somatic_hits if v.gene == "B2M"]
+        b2m_status = "unknown"
+        if b2m_somatic and b2m_loh:
+            b2m_status = "biallelic_loss"
+        elif b2m_somatic:
+            b2m_status = "mutated"
+        elif b2m_loh is True:
+            b2m_status = "loh"
+        elif has_cn_evidence:
+            b2m_status = "intact"
         payload = {
             "schema": "magnetar.mhc_allele_status.v1",
             "patient_id": patient_id,
@@ -1409,7 +1456,11 @@ def profile_hla_and_apm(
             "chr6p_mhc_minor_baf": chr6p_baf,
             "b2m_loh": b2m_loh,
             "b2m_minor_baf": b2m_baf,
-            "alleles": [o.to_dict() for o in allele_obs],
+            "alleles": vaxrank_allele_rows,
+            "apm": {
+                "b2m_status": b2m_status,
+                "notes": f"magnetar tumor_profiler ({typing_source})",
+            },
             "somatic_variants": [v.to_dict() for v in somatic_hits],
             "apm_gene_tpm": apm_tpm,
         }
