@@ -121,6 +121,10 @@ class PlacementTrace:
             k: {s: i for i, s in enumerate(v.get("scatter_items") or (), 1)} for k, v in stages.items()
         }
 
+    def disable_publication(self):
+        """Stop forwarding publication callbacks once the run enters failure teardown."""
+        self.on_publication = None
+
     def poll(self, key, shard, handle, *, final=False):
         import time
         from contextlib import suppress
@@ -256,6 +260,7 @@ def dispatch_ready(
     *,
     on_publication=None,
     on_spawn=None,
+    on_failure=None,
     quota_wait_seconds=300,
 ):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
@@ -436,6 +441,10 @@ def dispatch_ready(
                             continue
                         raise
                 except BaseException:
+                    trace.disable_publication()
+                    if on_failure is not None:
+                        with suppress(Exception):
+                            on_failure(key, shard)
                     emit(key, shard, "failed", None)
                     raise
                 for pending in ready:
@@ -486,6 +495,10 @@ def dispatch_ready(
                 try:
                     receipt = collect(key, shard, handle, token)
                 except BaseException:
+                    trace.disable_publication()
+                    if on_failure is not None:
+                        with suppress(Exception):
+                            on_failure(key, shard)
                     emit(key, shard, "failed", None)
                     raise
                 if receipt is relocate:
@@ -515,7 +528,9 @@ def dispatch_ready(
         if len(completed) != len(stages):
             raise ValueError("Unresolved workflow dependencies")
     finally:
-        # A failed branch must not leave billable sibling calls unobserved.
+        # A failed branch must not leave billable sibling calls unobserved,
+        # and draining sibling stages must never trigger downstream prewarming.
+        trace.disable_publication()
         while active:
             # Preserve verified deliveries in completion order, even if an earlier
             # submission takes hours. A broken status poll must not mask the first error.
@@ -553,6 +568,7 @@ def observe_run(
     *,
     on_publication=None,
     on_spawn=None,
+    on_failure=None,
 ):
     """Keep a driver-local, append-only history without arguments or worker logs."""
     import inspect
@@ -625,13 +641,15 @@ def observe_run(
             stream.write("\n")
         emit(None, None, "started", None)
         extra_kw = {}
-        if on_publication is not None or on_spawn is not None:
+        if on_publication is not None or on_spawn is not None or on_failure is not None:
             sig = inspect.signature(dispatch)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
             if on_publication is not None and ("on_publication" in sig.parameters or has_var_kw):
                 extra_kw["on_publication"] = on_publication
             if on_spawn is not None and ("on_spawn" in sig.parameters or has_var_kw):
                 extra_kw["on_spawn"] = on_spawn
+            if on_failure is not None and ("on_failure" in sig.parameters or has_var_kw):
+                extra_kw["on_failure"] = on_failure
         try:
             if quota_db is not None:
                 guard = GcpQuota(functions, stages, quota_db, quota_wait)

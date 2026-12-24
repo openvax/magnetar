@@ -2380,12 +2380,14 @@ def build_colo829_prewarm_controller(
         for sid, st in stages.items()
         if st.get("depends_on")
     }
+    min_pub = {role: 1 << 20 for role in ("normal", "tumor", "rna") if role in stages}
     return PrewarmController(
         pool,
         triggers,
         record=record,
         required_parents=req_parents,
         unsupported=unsupported,
+        min_publication_bytes=min_pub,
     )
 
 
@@ -2636,6 +2638,7 @@ def main():
     start = time.monotonic()
     on_publication = None
     on_spawn = None
+    on_failure = None
     prewarm = None
     prewarm_stack = None
     if not local and args.pipeline_profile in ("fast", "ultra"):
@@ -2651,12 +2654,14 @@ def main():
         if prewarm is not None:
             on_publication = prewarm.on_publication
             on_spawn = lambda stage_key, _shard=None: prewarm.record_reuse(stage_key)
+            on_failure = prewarm.on_failure
     try:
         observe_run(
             dispatch_ready, stages, functions, None, spec.runtime.max_workers, root, meta["run_id"],
             delivery, (None, spec.runtime.max_gpus, None),
             on_publication=on_publication,
             on_spawn=on_spawn,
+            on_failure=on_failure,
         )
         delivery.save(root, invocation)
         progress.update(state="completed", metrics=delivery.metrics)

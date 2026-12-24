@@ -774,6 +774,7 @@ class PrewarmController:
         resolve_pool=None,
         budget_guard=None,
         unsupported: dict[str, str] | None = None,
+        min_publication_bytes: dict[str, int] | None = None,
     ):
         self.pool = pool
         self.triggers = {k: tuple(v) for k, v in triggers.items()}
@@ -785,8 +786,12 @@ class PrewarmController:
         }
         self.resolve_pool = resolve_pool
         self.budget_guard = budget_guard
+        self.min_publication_bytes: dict[str, int] = {
+            str(k): int(v) for k, v in (min_publication_bytes or {}).items() if int(v) > 0
+        }
         self.warmed: dict[str, object] = {}
         self.seen_parents: dict[str, set[str]] = {}
+        self.failed_parents: set[str] = set()
         self.attempted: list[dict[str, Any]] = []
         self.skipped: list[dict[str, Any]] = []
         self.reused: list[dict[str, Any]] = []
@@ -794,6 +799,11 @@ class PrewarmController:
         self.warm_started_at: dict[str, float] = {}
         self.idle_seconds: dict[str, float] = {}
         self._lock = threading.Lock()
+
+    def on_failure(self, stage: str, shard=None) -> None:
+        """Mark ``stage`` as failed so downstream targets are never prewarmed after failure."""
+        with self._lock:
+            self.failed_parents.add(str(stage))
 
     def _pool_for(self, fn):
         if self.resolve_pool is not None:
@@ -811,12 +821,28 @@ class PrewarmController:
         targets = self.triggers.get(upstream_stage)
         if not targets:
             return []
+        min_bytes = self.min_publication_bytes.get(upstream_stage)
+        if min_bytes and isinstance(fields, dict):
+            uploaded = fields.get("uploaded_bytes")
+            if isinstance(uploaded, (int, float)) and uploaded < min_bytes:
+                return []
         started = []
         for target_stage, fn in targets:
             with self._lock:
                 if target_stage in self.warmed:
                     continue
                 req = self.required_parents.get(target_stage)
+                failed_deps = (
+                    (req & self.failed_parents)
+                    if req
+                    else ({upstream_stage} & self.failed_parents)
+                )
+                if failed_deps:
+                    reason = f"upstream parent failed: {sorted(failed_deps)}"
+                    self.skipped.append({"stage": target_stage, "upstream": upstream_stage, "reason": reason})
+                    if self.record:
+                        self.record(target_stage, "prewarm skipped", reason)
+                    continue
                 if req and len(req) > 1:
                     seen = self.seen_parents.setdefault(target_stage, set())
                     seen.add(upstream_stage)
