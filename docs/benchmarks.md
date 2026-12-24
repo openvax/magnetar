@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.39` (updated 2026-12-24)**
+> **Living Technical Report — `magnetar v0.2.40` (updated 2026-12-24)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -48,6 +48,19 @@ by read name before [oarfish genome projection](https://github.com/COMBINE-lab/o
 A local test of the generated worker recovered 100 of 100 synthetic alignments
 for one annotated transcript. The single-cell path uses cell-barcode grouping
 and separate matrix, barcode and feature outputs. This test covers bulk RNA only.
+
+In v0.2.40, a generated workflow stage reads the normal alignment once
+per worker, starts pb-StarPhase alongside T1K and records both results.
+T1K uses [v1.0.10](https://github.com/mourisl/T1K/tree/v1.0.10) and
+[IPD-IMGT/HLA 3.65.0](https://github.com/ANHIG/IMGTHLA/tree/3650).
+A local T1K control used 25 exact copies of each HLA-A*01:01:01:01
+and HLA-A*02:01:01:01 genomic reference sequence. Of 50 unpaired
+reads (2,781 and 2,784 bases), T1K assigned 25 and returned a different
+allele at quality zero. Magnetar retained this as a no-call. For 900
+staggered fragments of 150 bases, T1K retained 893 for assignment and
+called both expected alleles at quality 60. This tests the software
+against its own reference. It does not measure performance on real HiFi
+data or establish that fragmenting molecules supports independent calls.
 
 Local regression tests cover read retention using samtools, allele disagreement,
 mixed-platform planning, and receipt validation. The compiled workflow now

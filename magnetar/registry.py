@@ -91,7 +91,7 @@ TOOL_TARGETS: dict[str, ToolTarget] = {
     "pyclone_vi": _release("quay.io/biocontainers/pyclone-vi", "0.1.6", suffix="--pyhdfd78af_0"),
     "lilac": _release("quay.io/biocontainers/hmftools-lilac", "2.0.1", suffix="--hdfd78af_0"),
     "pbstarphase": ToolTarget("ubuntu:22.04"),
-    "t1k-dna": ToolTarget("ubuntu:22.04"),
+    "t1k-dna": ToolTarget("python:3.12-slim", "1.0.10"),
     "mhc-baf": ToolTarget("ubuntu:22.04"),
     "star": _release("ajslee/star", "2.7.11b"),
     "arriba": _release("ajslee/arriba", "2.4.0"),
@@ -203,10 +203,6 @@ TOOL_RESOURCE_URLS: dict[str, str] = {
     # NCI GDC GRCh38.d1.vd1 (GRCh38 no-alt + hs38d1 decoys + human viruses; MD5 3ffbcfe2d05d43206f57f81ebb251dc9).
     "grch38_fasta": "https://api.gdc.cancer.gov/data/254f697d-310d-4d7d-a27b-27fbf767a834",
     "grch38_fasta_gcs": "gs://magnetar-refs-us-east1/GRCh38.d1.vd1_gencode.v49/GRCh38.d1.vd1.fa",
-    "t1k_repo": "https://github.com/mourisl/T1K.git",
-    "t1k_tag": "v1.0.10",
-    # Plain HTTP for EBI because cloud/Colab VMs often block port 443 to ftp.ebi.ac.uk.
-    "imgt_hla_dat_zip": "http://ftp.ebi.ac.uk/pub/databases/ipd/imgt/hla/hla.dat.zip",
     "star_tar": "https://github.com/alexdobin/STAR/archive/refs/tags/2.7.11b.tar.gz",
     "arriba_tar": "https://github.com/suhrig/arriba/releases/download/v2.4.0/arriba_v2.4.0.tar.gz",
     "piscem_repo": "https://github.com/COMBINE-lab/piscem.git",

@@ -37,7 +37,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from . import contracts, expression, handoff, stage_store
+from . import contracts, expression, handoff, hla, stage_store
 from .dispatch import (
     GcpQuota,
     PlacementTrace,
@@ -1540,6 +1540,37 @@ def dna_alignment_stage(
     )
 
 
+def normal_typing_stage(
+    normal: AssayInput, alignment: str, reference: str, build: str, dependencies: tuple[str, ...],
+) -> StageSpec:
+    """Bind normal DNA once for T1K and, on supported HiFi WGS, pb-StarPhase."""
+    slug = _slug_id(normal.assay_id)
+    directory = f"hla/{slug}"
+    outputs = {
+        "genotype": f"{directory}/{slug}_normal_dna_genotype.tsv",
+        "evidence": f"{directory}/normal.hla_evidence.json",
+    }
+    independent = normal.platform == "pacbio_hifi" and normal.assay_type == "wgs" and build == "GRCh38"
+    if independent:
+        outputs["independent"] = f"{directory}/normal.pbstarphase.json"
+    return StageSpec(
+        stage_id=f"hla_normal_{slug}",
+        tool="t1k-dna",
+        modality=normal.modality_key,
+        container_image=_container_for("t1k-dna"),
+        resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=3600),
+        depends_on=dependencies,
+        inputs={"normal_bam": alignment, "reference": reference},
+        params={"build": build},
+        outputs=outputs,
+        shell=(
+            'python3 "$MAGNETAR_SCRATCH_DIR/hla.py" {normal_bam} {reference} {build} {cpus} '
+            '"$MAGNETAR_SCRATCH_DIR" {genotype} {evidence}' + (" {independent}" if independent else "")
+        ),
+        notes="T1K and pb-StarPhase on the same normal." if independent else "Matched-normal T1K genotyping.",
+    )
+
+
 def compile_manifest_to_workflow(
     manifest: PatientManifest | str | Path,
     *,
@@ -1682,6 +1713,7 @@ def compile_manifest_to_workflow(
     for mod_key, _, _ in ordered_dna_pairs:
         mod_key_counts[mod_key] += 1
 
+    typed_normals: set[str] = set()
     for mod_key, tum, norm in ordered_dna_pairs:
         # Disambiguate multi-site / multi-timepoint / multi-replicate tumor assays of the same modality
         mod_slug = _slug_id(f"{mod_key}_{tum.assay_id}") if mod_key_counts[mod_key] > 1 else _slug_id(mod_key)
@@ -1705,6 +1737,12 @@ def compile_manifest_to_workflow(
         stages.extend(alignments)
         aln_deps = tuple(stage.stage_id for stage in alignments)
         tum_bam_ref, norm_bam_ref = paths["tumor"], paths.get("normal", "")
+        if manifest.species == "human" and norm and norm.assay_id not in typed_normals:
+            dependencies = tuple(s.stage_id for s in alignments if norm_bam_ref in s.outputs.values())
+            typing = normal_typing_stage(norm, norm_bam_ref, ref_fa, manifest.genome_build, dependencies)
+            stages.append(typing)
+            leaf_stage_ids.append(typing.stage_id)
+            typed_normals.add(norm.assay_id)
 
         if not tum.is_long_read:
             # Somatic SNVs/indels: GPU DeepSomatic vs multicore C++ Strelka2 (or CPU DeepSomatic tumor-only;
@@ -3019,6 +3057,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     if links and spec.output_uri.startswith(("gs://", "r2://", "s3://")):
         raise ValueError("Use a local plan directory when handoff_root is configured")
     worker_code = "\n".join(inspect.getsource(part) for part in (stage_store, contracts, thread_budget, native_environment))
+    hla_source = inspect.getsource(hla) + "\nimport sys\ntype_matched_normal(*sys.argv[1:])\n"
+    worker_code += f"\nHLA_SOURCE = {hla_source!r}\n"
     expression_source = inspect.getsource(expression) + "\nimport sys\nquantified_expression(*sys.argv[1:])\n"
     worker_code += f"\nEXPRESSION_SOURCE = {expression_source!r}\n"
     external = bool(spec.metadata.get("external_inputs"))
@@ -3107,6 +3147,9 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         else:
             rendered_opts = [f"{key}={value!r}" for key, value in st.resources.runplz_options().items()]
         image = f"Image.from_registry({st.container_image!r})"
+        if st.tool == "t1k-dna" and st.container_image == TOOL_CONTAINER_IMAGES["t1k-dna"]:
+            image += ".apt_install('git', 'ca-certificates', 'samtools', 'build-essential', 'zlib1g-dev', 'perl')"
+            image += ".pip_install('datacache>=2,<3', 'mhcgnomes>=3.107,<4')"
         if st.tool == "trufflepig" and st.container_image == TOOL_CONTAINER_IMAGES["trufflepig"]:
             image += f".pip_install({TRUFFLEPIG_REQUIREMENT!r})"
         if st.tool == "oarfish" and st.container_image == TOOL_CONTAINER_IMAGES["oarfish"]:
@@ -3471,6 +3514,8 @@ def execute_stage_command(
                 "MAGNETAR_OUT_DIR": str(out_dir),
                 "TMPDIR": str(stage_scratch),
             }}
+            if meta["tool"] == "t1k-dna":
+                (stage_scratch / "hla.py").write_text(HLA_SOURCE)
             if meta["tool"] in ("piscem", "oarfish"):
                 (stage_scratch / "expression.py").write_text(EXPRESSION_SOURCE)
             proc = subprocess.run(run_cmd, env=env, check=False)

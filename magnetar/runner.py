@@ -171,6 +171,8 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
         apt.append("default-jre-headless")
     if tools & {"minibwa", "hifiasm", "minisv", "t1k-dna", "t1k-rna"}:
         apt.extend(["git", "build-essential", "zlib1g-dev", "perl"])
+    if tools & {"t1k-dna", "t1k-rna"}:
+        pip.append("datacache>=2,<3")
     if tools & {"piscem", "oarfish", "chopper", "cramino"}:
         apt.extend(["git", "build-essential", "cmake", "pkg-config", "libssl-dev", "zlib1g-dev", "cargo", "rustc"])
     if tools & {"manta", "strelka2"}:
@@ -1788,30 +1790,25 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
     if "t1k-dna" in stages and (norm_slice is not None or tum_slice is not None) and not stage_already_done("t1k-dna"):
         st_t0 = time.time()
         try:
-            t1k_dir, hlaidx = ensure_t1k(work_dir, ncpu)
             t1k_dna_out = out_dir / "t1k_dna"
             t1k_dna_out.mkdir(exist_ok=True)
             produced = []
             read_counts = {}
+            typing_results = {}
             threads = max(1, ncpu - int("pbstarphase" in stages))
             for role, bam_p in (("normal", norm_slice), ("tumor", tum_slice)):
                 if bam_p is None:
                     continue
                 label = f"{sample}_{role}_dna"
-                read_args, count = typing_reads(bam_p, work_dir / label, threads)
-                read_counts[role] = count
+                result = type_dna_reads(bam_p, label, work_dir, t1k_dna_out, threads)
+                typing_results[role] = result
+                read_counts[role] = result["reads"]
                 gt = t1k_dna_out / f"{label}_genotype.tsv"
-                gt.unlink(missing_ok=True)
-                run_cmd([str(t1k_dir / "run-t1k"), *read_args, "--preset", "hla-wgs", "-f",
-                         str(hlaidx / "hlaidx_dna_seq.fa"), "-t", str(threads), "-o", label, "--od", str(t1k_dna_out)])
-                calls = parse_t1k_alleles(gt)
-                if not calls and (role == "normal" or norm_slice is None):
-                    raise ValueError(f"No supported T1K genotype from {role} DNA")
                 produced.append(str(gt.relative_to(out_dir)))
                 if role == "normal" or norm_slice is None:
-                    discovered_alleles.extend(a for a in calls if a not in discovered_alleles)
+                    discovered_alleles.extend(a for a in result["alleles"] if a not in discovered_alleles)
             manifest["stages"]["t1k-dna"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1),
-                                             "reads": read_counts, "outputs": produced}
+                                             "reads": read_counts, "typing": typing_results, "outputs": produced}
         except Exception as exc:
             record_stage_error("t1k-dna", exc)
 ''')
@@ -2155,8 +2152,11 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             if rna_r2 is not None:
                 cmd.extend(["-2", str(rna_r2)])
             cmd.extend(["--preset", "hla", "-f", str(ref_rna_fa), "-t", str(ncpu), "-o", f"{sample}_rna", "--od", str(t1k_rna_out)])
-            run_cmd(cmd)
             gt = t1k_rna_out / f"{sample}_rna_genotype.tsv"
+            gt.unlink(missing_ok=True)
+            run_cmd(cmd)
+            if not gt.is_file() or not gt.stat().st_size:
+                raise ValueError("T1K RNA produced no genotype table")
             manifest["stages"]["t1k-rna"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(gt.relative_to(out_dir))] if gt.exists() else []}
         except Exception as exc:
             record_stage_error("t1k-rna", exc)
@@ -3389,20 +3389,6 @@ def ensure_minimap2(work: Path) -> Path:
     mm_tar = download_file(RESOURCE_URLS["minimap2_tar"], work / "minimap2.tar.bz2")
     run_cmd(["tar", "-xjf", str(mm_tar), "-C", str(work)])
     return next(p for p in work.rglob("minimap2") if p.is_file())
-
-
-def ensure_t1k(work: Path, ncpu: int) -> tuple[Path, Path]:
-    t1k_dir = work / "T1K"
-    if not (t1k_dir / "run-t1k").exists():
-        run_cmd(["git", "clone", "--depth", "1", "--branch", RESOURCE_URLS["t1k_tag"], RESOURCE_URLS["t1k_repo"], str(t1k_dir)])
-        run_cmd(["make", f"-j{{ncpu}}"], cwd=t1k_dir)
-    hlaidx = work / "hlaidx"
-    if not (hlaidx / "hlaidx_dna_seq.fa").exists() or not (hlaidx / "hlaidx_rna_seq.fa").exists():
-        hlaidx.mkdir(parents=True, exist_ok=True)
-        dat_zip = download_file(RESOURCE_URLS["imgt_hla_dat_zip"], work / "hla.dat.zip")
-        run_cmd(["unzip", "-o", str(dat_zip), "-d", str(work)])
-        run_cmd(["perl", str(t1k_dir / "t1k-build.pl"), "-o", str(hlaidx), "--prefix", "hlaidx", "-d", str(work / "hla.dat")], cwd=work)
-    return t1k_dir, hlaidx
 
 
 def materialize_rna_fastqs(

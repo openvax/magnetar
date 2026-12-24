@@ -100,7 +100,7 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `starsolo` | 2.7.11b | `ajslee/star:2.7.11b` | — |
 | `strelka2` | 2.9.10 | `ajslee/strelka2:2.9.10` | — |
 | `t1k` | 1.0.5 | — | `quay.io/biocontainers/t1k:1.0.5--h43eeafb_0` |
-| `t1k-dna` | — | `ubuntu:22.04` | — |
+| `t1k-dna` | 1.0.10 | `python:3.12-slim` | — |
 | `t1k-rna` | — | `ubuntu:22.04` | — |
 | `tcrsift` | — | `python:3.12-slim` | Same |
 | `trgt` | 4.0.0 | `ajslee/trgt:4.0.0` | — |
