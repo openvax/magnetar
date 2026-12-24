@@ -971,6 +971,9 @@ def run_postprocess_pipeline(
         cancer_type=eff_cancer,
         reconcile_multi_assay=reconcile_vcfs,
         assay_platforms={a.assay_id: a.platform for a in pm.assays if a.is_dna and a.role == "tumor"} if pm else None,
+        reference_fasta=existing.reference_fasta,
+        annotation_gtf=existing.annotation_gtf,
+        specimen_id=existing.specimen_id,
     )
     warnings_list.extend(assembled.warnings)
 

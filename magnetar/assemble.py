@@ -36,6 +36,7 @@ from .expression import (
     rollup_oarfish_gencode_to_gene_tsv,
     rollup_oarfish_quant_to_gene_tsv,
 )
+from .fusion_reconcile import filter_sv_vcf_excluding_ids, reconcile_and_translate_fusions
 from .hla import parse_t1k_alleles, protein_allele, reconcile_hla
 from .hmf import HmfOutputManifest, purple_outputs_to_purity_estimate
 from .longitudinal import CrossPatientError
@@ -492,6 +493,8 @@ class AssembledVaxrankInputs:
     fusions_paths: tuple[str, ...] = field(default_factory=tuple)
     fusion_breakpoint_paths: tuple[str, ...] = field(default_factory=tuple)
     untranslatable_fusion_paths: tuple[str, ...] = field(default_factory=tuple)
+    fusion_reconciliation_path: str | None = None
+    deduplicated_sv_vcf_path: str | None = None
     vaxrank_input_manifest_path: str | None = None
     clonality_input_path: str | None = None
     clonality_input_paths: tuple[str, ...] = field(default_factory=tuple)
@@ -730,6 +733,11 @@ def assemble_vaxrank_inputs(
     cancer_type: str | None = None,
     reconcile_multi_assay: bool = False,
     assay_platforms: Mapping[str, str] | None = None,
+    reference_fasta: str | Path | None = None,
+    annotation_gtf: str | Path | None = None,
+    specimen_id: str | None = None,
+    dna_specimen_id: str | None = None,
+    rna_specimen_id: str | None = None,
     existing_inputs: PipelineInputs | None = None,
     genome=None,
 ) -> AssembledVaxrankInputs:
@@ -1033,6 +1041,65 @@ def assemble_vaxrank_inputs(
             untranslatable_fusions_list.append(ext_fus)
             warnings_list.append(ext_info["reason"])
 
+    eff_ref_fasta: Path | None = None
+    raw_ref = reference_fasta or (existing_inputs.reference_fasta if existing_inputs is not None else None)
+    if raw_ref:
+        cand_ref = Path(str(raw_ref)).expanduser()
+        if cand_ref.is_file():
+            eff_ref_fasta = cand_ref.resolve()
+    eff_gtf: Path | None = None
+    raw_gtf = annotation_gtf or (existing_inputs.annotation_gtf if existing_inputs is not None else None)
+    if raw_gtf:
+        cand_gtf = Path(str(raw_gtf)).expanduser()
+        if cand_gtf.is_file():
+            eff_gtf = cand_gtf.resolve()
+    eff_specimen_id = (
+        str(specimen_id).strip()
+        if specimen_id is not None and str(specimen_id).strip()
+        else (existing_inputs.specimen_id if existing_inputs is not None and existing_inputs.specimen_id else sample)
+    )
+
+    fusion_reconciliation_path: str | None = None
+    deduplicated_sv_vcf_path: str | None = None
+    vaxrank_sv_vcf_paths: tuple[str, ...] = sv_vcf_paths
+    existing_local_fusions = [fp for fp in fusions_list if Path(fp).is_file()]
+    local_bp_beds = [bp for bp in breakpoint_paths_list if Path(bp).is_file()]
+    local_sv_vcf = sv_vcf_path if (sv_vcf_path and Path(sv_vcf_path).is_file()) else None
+    should_reconcile_fusions = bool(
+        (local_bp_beds and eff_ref_fasta is not None and eff_gtf is not None)
+        or (local_sv_vcf is not None and (existing_local_fusions or local_bp_beds))
+    )
+    if should_reconcile_fusions:
+        reconcile_inputs = [*local_bp_beds, *existing_local_fusions]
+        try:
+            fus_rec = reconcile_and_translate_fusions(
+                reconcile_inputs,
+                dna_sv_vcf=local_sv_vcf,
+                reference_fasta=eff_ref_fasta,
+                annotation_gtf=eff_gtf,
+                out_dir=root / "fusions",
+                sample_id=sample,
+                specimen_id=eff_specimen_id,
+                dna_specimen_id=dna_specimen_id,
+                rna_specimen_id=rna_specimen_id,
+            )
+            fusion_reconciliation_path = fus_rec.report_json_path
+            warnings_list.extend(fus_rec.warnings)
+            if fus_rec.translated_tsv_path and not existing_local_fusions:
+                fusions_list.append(fus_rec.translated_tsv_path)
+            if local_sv_vcf is not None and fus_rec.deduplicated_dna_sv_ids:
+                dedup_dst = root / "fusions" / f"{sample}.sv.deduplicated.vcf"
+                _, _, retained_sv = filter_sv_vcf_excluding_ids(
+                    local_sv_vcf, fus_rec.deduplicated_dna_sv_ids, dedup_dst
+                )
+                deduplicated_sv_vcf_path = str(dedup_dst)
+                remaining_svs = [vp for vp in sv_vcf_paths if vp != local_sv_vcf]
+                if retained_sv > 0:
+                    remaining_svs.insert(0, deduplicated_sv_vcf_path)
+                vaxrank_sv_vcf_paths = tuple(remaining_svs)
+        except (OSError, ValueError) as exc:
+            warnings_list.append(f"Fusion reconciliation/translation skipped: {exc}")
+
     if breakpoint_paths_list and not fusions_list:
         warnings_list.append(
             f"Preserved {len(breakpoint_paths_list)} fusion breakpoint BED file(s) in fusion_breakpoint_paths "
@@ -1220,7 +1287,7 @@ def assemble_vaxrank_inputs(
 
     flags: list[str] = []
     emitted_vcfs: list[str] = []
-    for vp in (*vcf_paths, *sv_vcf_paths):
+    for vp in (*vcf_paths, *vaxrank_sv_vcf_paths):
         if vp not in emitted_vcfs:
             emitted_vcfs.append(vp)
             flags.extend(["--vcf", vp])
@@ -1327,6 +1394,8 @@ def assemble_vaxrank_inputs(
         fusions_paths=fusions_paths,
         fusion_breakpoint_paths=fusion_breakpoint_paths,
         untranslatable_fusion_paths=untranslatable_fusion_paths,
+        fusion_reconciliation_path=fusion_reconciliation_path,
+        deduplicated_sv_vcf_path=deduplicated_sv_vcf_path,
         vaxrank_input_manifest_path=str(vaxrank_input_manifest_path) if vaxrank_input_manifest_path else None,
         clonality_input_path=clonality_path,
         clonality_input_paths=clonality_paths,
