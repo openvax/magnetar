@@ -37,7 +37,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
 
-from . import contracts, handoff, stage_store
+from . import contracts, expression, handoff, stage_store
 from .dispatch import (
     GcpQuota,
     PlacementTrace,
@@ -64,7 +64,14 @@ from .hmf import (
 from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
 from .preflight import AlignmentHeaderSummary, resolve_manifest_patterns
-from .registry import TOOL_CONTAINER_IMAGES, TOOL_RESOURCE_URLS, TRUFFLEPIG_REQUIREMENT, VALID_BACKENDS, tool_target
+from .registry import (
+    OARFISH_INSTALL,
+    TOOL_CONTAINER_IMAGES,
+    TOOL_RESOURCE_URLS,
+    TRUFFLEPIG_REQUIREMENT,
+    VALID_BACKENDS,
+    tool_target,
+)
 from .tcrsift_bridge import normalize_tcrsift_context
 from .yaml_io import dumps_yaml, loads_yaml
 
@@ -1347,7 +1354,9 @@ def _long_read_alignment(assay: AssayInput, stage_id: str, prefix: str, output: 
         source, reads = "", "{" + key + "}"
     flags = (
         "-ax splice:hq -uf -G 500k --secondary=no -K 500M"
-        if rna else f"--secondary=no -r 500,500 -z 400,50 -K 1G -ax {assay.minimap2_preset}"
+        if rna and assay.platform == "pacbio_hifi"
+        else "-ax splice --secondary=no -K 500M" if rna
+        else f"--secondary=no -r 500,500 -z 400,50 -K 1G -ax {assay.minimap2_preset}"
     )
     name = re.sub(r"[^A-Za-z0-9_.-]", "-", assay.assay_id)
     group = rf"@RG\tID:{name}\tSM:{name}\tPL:{'PACBIO' if assay.platform == 'pacbio_hifi' else 'ONT'}"
@@ -2375,8 +2384,12 @@ def compile_manifest_to_workflow(
     # --- RNA Modalities (Illumina bulk, Illumina 10x scRNA, PacBio Kinnex scRNA / bulk) ---
     for rna in manifest.rna_assays():
         mod_slug = _slug_id(rna.assay_id)
+        transcriptome = manifest.transcriptome_fasta or (
+            TOOL_RESOURCE_URLS["gencode_human_transcripts_grch38"].replace("http://", "https://")
+            if manifest.species == "human" and manifest.genome_build == "GRCh38" else "reference/transcripts.fa"
+        )
         if not rna.is_long_read and not rna.is_single_cell:
-            # Illumina bulk RNA: STAR -> Arriba (-d wired to upstream SVs!) + piscem -> trufflepig + t1k-rna
+            # Short-read bulk RNA has separate alignment and quantification branches.
             star_id: str | None = None
             rna_bam_ref = rna.bam or f"{mod_slug}/star.Aligned.sortedByCoord.out.bam"
             if rna.fastq_1 and not rna.bam:
@@ -2517,10 +2530,6 @@ def compile_manifest_to_workflow(
             leaf_stage_ids.append(arriba_id)
 
             piscem_id = f"piscem_{mod_slug}"
-            transcriptome = manifest.transcriptome_fasta or (
-                TOOL_RESOURCE_URLS["gencode_human_transcripts_grch38"].replace("http://", "https://")
-                if manifest.species == "human" and manifest.genome_build == "GRCh38" else "reference/transcripts.fa"
-            )
             quant_inputs = {"transcripts": transcriptome}
             prep = ""
             if rna.fastq_1:
@@ -2530,8 +2539,8 @@ def compile_manifest_to_workflow(
                 reads = "-1 {rna_r1} -2 {rna_r2}" if rna.fastq_2 else "-r {rna_r1}"
             else:
                 quant_inputs["rna_bam"] = rna_bam_ref
-                prep = 'samtools collate -u -O {rna_bam} | samtools fastq -n - > "$MAGNETAR_STAGE_TMP/rna.fq"\n'
-                reads = '-r "$MAGNETAR_STAGE_TMP/rna.fq"'
+                prep = 'samtools collate -u -O {rna_bam} | samtools fastq -n - > "$MAGNETAR_SCRATCH_DIR/rna.fq"\n'
+                reads = '-r "$MAGNETAR_SCRATCH_DIR/rna.fq"'
             infer_opts = "" if rna.fastq_2 else " --fld-mean 200 --fld-sd 30"
 
             stages.append(
@@ -2544,47 +2553,16 @@ def compile_manifest_to_workflow(
                     inputs=quant_inputs,
                     outputs={"gene_expression": f"{mod_slug}/gene_expression.tsv"},
                     shell=(
-                        prep + 'cd "$MAGNETAR_STAGE_TMP"\n'
+                        prep + 'cd "$MAGNETAR_SCRATCH_DIR"\n'
                         'piscem build -s {transcripts} -k 31 -m 19 -t {cpus} -o index\n'
                         f'piscem map-bulk -i index -t {{cpus}} -o mapped {reads}\n'
                         f'piscem-infer quant -i mapped -l auto -t {{cpus}} -o expression{infer_opts}\n'
-                        'python3 -c "from magnetar.assemble import rollup_gencode_quant_to_gene_tsv as rollup; '
-                        "import sys; rollup('expression.quant',sys.argv[1],id_col='target_name',tpm_col='tpm')\" {gene_expression}"
+                        'python3 expression.py piscem expression.quant {transcripts} {gene_expression}'
                     ),
                     notes="Fast tiny-RAM Rust bulk gene TPM quantification.",
                 )
             )
-            if manifest.species == "human":
-                tp_id = f"trufflepig_{mod_slug}"
-                stages.append(
-                    StageSpec(
-                        stage_id=tp_id,
-                        tool="trufflepig",
-                        modality=rna.modality_key,
-                        container_image=_container_for("trufflepig"),
-                        resources=ResourceProfile(min_cpu=4, min_memory_gb=8, timeout_seconds=1800),
-                        depends_on=(piscem_id,),
-                        inputs={"gene_expression": f"{mod_slug}/gene_expression.tsv"},
-                        outputs={
-                            "report": f"{mod_slug}/trufflepig-report.json",
-                            "purity": f"{mod_slug}/trufflepig-purity-evidence.json",
-                        },
-                        params={"context": json.dumps({
-                            "schema_version": 1, "specimen_id": rna.specimen_id or manifest.patient_id,
-                        })},
-                        shell=(
-                            'printf %s {context} > "$MAGNETAR_STAGE_TMP/context.json"\n'
-                            'trufflepig run --sample {gene_expression} --workspace "$MAGNETAR_STAGE_TMP/context" '
-                            '--clinical-context "$MAGNETAR_STAGE_TMP/context.json" --no-figures\n'
-                            'cp "$MAGNETAR_STAGE_TMP/context/analyze/"*-report.json {report}\n'
-                            'cp "$MAGNETAR_STAGE_TMP/context/analyze/"*-purity-evidence.json {purity}'
-                        ),
-                        notes="Trufflepig bulk RNA sample context. Keep inferred RNA composition separate from DNA purity.",
-                    )
-                )
-                leaf_stage_ids.append(tp_id)
-            else:
-                leaf_stage_ids.append(piscem_id)
+            quantifier = stages[-1]
 
         elif not rna.is_long_read and rna.is_single_cell:
             # Illumina 10x scRNA: lightweight Rust simpleaf (~8 GB) or STARsolo + cellsnp-lite
@@ -2704,7 +2682,7 @@ def compile_manifest_to_workflow(
                 )
                 lr_deps = (iso_id,)
                 lr_quant_reads = f"{mod_slug}/isoseq.dedup.bam"
-            elif rna.platform == "pacbio_hifi" and (rna.ubam or rna.realign):
+            elif rna.ubam or rna.fastq_1 or rna.realign:
                 splice_id = f"align_rna_{mod_slug}"
                 lr_aligned_bam = f"{mod_slug}/rna.splice.bam"
                 stages.append(_long_read_alignment(rna, splice_id, "rna", lr_aligned_bam, ref_fa, rna=True))
@@ -2732,18 +2710,32 @@ def compile_manifest_to_workflow(
                 lr_quant_reads = lr_aligned_bam
 
             oar_id = f"oarfish_{mod_slug}"
-            oar_cmd: tuple[str, ...] = (
-                ("oarfish", "--single-cell", "--model-coverage")
-                if rna.is_single_cell
-                else ("oarfish", "--model-coverage")
-            )
-            oar_inputs = {"reads": lr_quant_reads, "gtf": gtf, "ref": ref_fa}
-            oar_sc_flag = " --single-cell" if rna.is_single_cell else ""
-            oar_shell = (
-                f"oarfish --genome-alignments {{reads}} --annotation {{gtf}} --genome-fasta {{ref}} "
-                f"--output \"$(dirname {{quant}})/oarfish\" --model-coverage --threads {{cpus}}{oar_sc_flag}\n"
-                "test -s {quant}"
-            )
+            if rna.is_single_cell:
+                oar_inputs = {"reads": lr_quant_reads, "transcripts": transcriptome}
+                oar_outputs = {
+                    "matrix": f"{mod_slug}/oarfish.count.mtx",
+                    "features": f"{mod_slug}/oarfish.features.txt",
+                    "barcodes": f"{mod_slug}/oarfish.barcodes.txt",
+                }
+                oar_shell = (
+                    'samtools fastq -T CB {reads} | minimap2 -y -ax map-hifi -N 100 -t {map_threads} '
+                    '{transcripts} - | samtools sort -n -t CB -@ {sort_extra} -o "$MAGNETAR_SCRATCH_DIR/cells.bam" -\n'
+                    'oarfish --alignments "$MAGNETAR_SCRATCH_DIR/cells.bam" --single-cell '
+                    '--model-coverage --threads {cpus} --output "$MAGNETAR_SCRATCH_DIR/cells"\n'
+                    'mv "$MAGNETAR_SCRATCH_DIR/cells.count.mtx" {matrix}\n'
+                    'mv "$MAGNETAR_SCRATCH_DIR/cells.features.txt" {features}\n'
+                    'mv "$MAGNETAR_SCRATCH_DIR/cells.barcodes.txt" {barcodes}'
+                )
+            else:
+                oar_inputs = {"reads": lr_quant_reads, "gtf": gtf, "ref": ref_fa}
+                oar_outputs = {"quant": f"{mod_slug}/oarfish.quant", "gene_expression": f"{mod_slug}/gene_expression.tsv"}
+                oar_shell = (
+                    'samtools collate -@ {extra_threads} -o "$MAGNETAR_SCRATCH_DIR/collated.bam" {reads}\n'
+                    'oarfish --genome-alignments "$MAGNETAR_SCRATCH_DIR/collated.bam" --annotation {gtf} '
+                    '--genome-fasta {ref} --output "$MAGNETAR_SCRATCH_DIR/abundance" --model-coverage --threads {cpus}\n'
+                    'mv "$MAGNETAR_SCRATCH_DIR/abundance.quant" {quant}\n'
+                    'python3 "$MAGNETAR_SCRATCH_DIR/expression.py" oarfish {quant} {gtf} {gene_expression}'
+                )
             stages.append(
                 StageSpec(
                     stage_id=oar_id,
@@ -2753,13 +2745,14 @@ def compile_manifest_to_workflow(
                     resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=7200),
                     depends_on=lr_deps,
                     inputs=oar_inputs,
-                    outputs={"quant": f"{mod_slug}/oarfish.quant"},
-                    command_template=oar_cmd,
+                    outputs=oar_outputs,
                     shell=oar_shell,
                     notes="Rust coverage-aware long-read RNA transcript quantification.",
                 )
             )
-            leaf_stage_ids.append(oar_id)
+            quantifier = stages[-1]
+            if rna.is_single_cell:
+                leaf_stage_ids.append(oar_id)
 
             if rna.platform == "pacbio_hifi":
                 pbf_id = f"pbfusion_{mod_slug}"
@@ -2807,6 +2800,39 @@ def compile_manifest_to_workflow(
                 )
             )
             leaf_stage_ids.append(lcr_id)
+
+        if not rna.is_single_cell:
+            if manifest.species == "human":
+                tp_id = f"trufflepig_{mod_slug}"
+                stages.append(
+                    StageSpec(
+                        stage_id=tp_id,
+                        tool="trufflepig",
+                        modality=rna.modality_key,
+                        container_image=_container_for("trufflepig"),
+                        resources=ResourceProfile(min_cpu=4, min_memory_gb=8, timeout_seconds=1800),
+                        depends_on=(quantifier.stage_id,),
+                        inputs={"gene_expression": quantifier.outputs["gene_expression"]},
+                        outputs={
+                            "report": f"{mod_slug}/trufflepig-report.json",
+                            "purity": f"{mod_slug}/trufflepig-purity-evidence.json",
+                        },
+                        params={"context": json.dumps({
+                            "schema_version": 1, "specimen_id": rna.specimen_id or manifest.patient_id,
+                        })},
+                        shell=(
+                            'printf %s {context} > "$MAGNETAR_SCRATCH_DIR/context.json"\n'
+                            'trufflepig run --sample {gene_expression} --workspace "$MAGNETAR_SCRATCH_DIR/context" '
+                            '--clinical-context "$MAGNETAR_SCRATCH_DIR/context.json" --no-figures\n'
+                            'cp "$MAGNETAR_SCRATCH_DIR/context/analyze/"*-report.json {report}\n'
+                            'cp "$MAGNETAR_SCRATCH_DIR/context/analyze/"*-purity-evidence.json {purity}'
+                        ),
+                        notes="Trufflepig bulk RNA sample context. Keep inferred RNA composition separate from DNA purity.",
+                    )
+                )
+                leaf_stage_ids.append(tp_id)
+            else:
+                leaf_stage_ids.append(quantifier.stage_id)
 
     # --- 10x V(D)J + GEX TIL / T-Cell Repertoire Pipeline -> tcrsift ---
     til_pairs = manifest.til_vdj_gex_pairs()
@@ -2993,6 +3019,8 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     if links and spec.output_uri.startswith(("gs://", "r2://", "s3://")):
         raise ValueError("Use a local plan directory when handoff_root is configured")
     worker_code = "\n".join(inspect.getsource(part) for part in (stage_store, contracts, thread_budget, native_environment))
+    expression_source = inspect.getsource(expression) + "\nimport sys\nquantified_expression(*sys.argv[1:])\n"
+    worker_code += f"\nEXPRESSION_SOURCE = {expression_source!r}\n"
     external = bool(spec.metadata.get("external_inputs"))
     if links or external:
         worker_code += "\n" + inspect.getsource(handoff)
@@ -3081,6 +3109,9 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         image = f"Image.from_registry({st.container_image!r})"
         if st.tool == "trufflepig" and st.container_image == TOOL_CONTAINER_IMAGES["trufflepig"]:
             image += f".pip_install({TRUFFLEPIG_REQUIREMENT!r})"
+        if st.tool == "oarfish" and st.container_image == TOOL_CONTAINER_IMAGES["oarfish"]:
+            image += ".apt_install('ca-certificates', 'curl', 'xz-utils', 'samtools', 'minimap2')"
+            image += f".run_commands({OARFISH_INSTALL!r})"
         dec_args = [f"image={image}", *rendered_opts]
         if st.retries > 0:
             dec_args.append(f"retries=Retries({st.retries!r}, memory_multiplier=2.0, timeout_multiplier=1.5)")
@@ -3440,6 +3471,8 @@ def execute_stage_command(
                 "MAGNETAR_OUT_DIR": str(out_dir),
                 "TMPDIR": str(stage_scratch),
             }}
+            if meta["tool"] in ("piscem", "oarfish"):
+                (stage_scratch / "expression.py").write_text(EXPRESSION_SOURCE)
             proc = subprocess.run(run_cmd, env=env, check=False)
             rc = proc.returncode
             if rc != 0:

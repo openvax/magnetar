@@ -75,12 +75,12 @@ The registry supplies workflow defaults. Some images are specific to typed stage
 | `mhc-baf` | — | `ubuntu:22.04` | — |
 | `minibwa` | — | `ubuntu:22.04` | — |
 | `minimap2` | 2.31 | `ajslee/minimap2:2.31` | Same |
-| `minimap2+oarfish` | — | — | `ajslee/oarfish:0.6.2` |
+| `minimap2+oarfish` | — | — | `python:3.12-slim` |
 | `minisv` | — | `ubuntu:22.04` | — |
 | `modkit` | — | `ubuntu:22.04` | Same |
 | `mutect2` | 4.4.0.0 | `ajslee/gatk4:4.4.0.0` | Same |
 | `nanomonsv` | 0.8.0 | `friend1ws/nanomonsv:v0.8.0` | — |
-| `oarfish` | 0.6.2 | `ajslee/oarfish:0.6.2` | — |
+| `oarfish` | 0.14.0 | `python:3.12-slim` | — |
 | `parabricks` | 4.8.0-1 | `nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1` | Same |
 | `parakeet_clonality` | — | `python:3.12-slim` | Same |
 | `parakeet_profiler` | — | `python:3.12-slim` | Same |
@@ -294,7 +294,7 @@ Rust streaming transcript quantification rolled up to PAR_Y-safe linear GENCODE 
 
 One GCS stream simultaneously aligns spliced full-length RNA to GRCh38 (minimap2 -ax splice:hq) and GENCODE transcripts for Rust oarfish coverage-aware EM gene TPM.
 
-- **Tool / Container**: `minimap2+oarfish` (`ajslee/oarfish:0.6.2`)
+- **Tool / Container**: `minimap2+oarfish` (`python:3.12-slim`)
 - **Modalities**: `pacbio_kinnex_rna, ont_rna`
 - **Compute defaults**: `12 vCPU`, `24 GB RAM` (CPU-only)
 - **I/O properties**: streaming=`stream_tee`, CRAM-native=`True`, preserves 5mC MM/ML=`False`

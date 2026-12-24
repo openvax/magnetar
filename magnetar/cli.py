@@ -1542,6 +1542,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"magnetar ({plan.preset}) for {plan.inputs.sample} -> {plan.output.raw} [{plan.backend}, {rt_label}, ~{plan.recommended_ram_gb}G]:")
             if plan.run_id:
                 print(f"  Run ID:  {plan.run_id}")
+            if plan.missing_resources:
+                print("  Required before running " + ", ".join(plan.missing_resources))
             for note in plan.notes:
                 print(f"  {note}")
             for st in plan.stages:

@@ -28,6 +28,15 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+OARFISH_INSTALL = (
+    "set -eu; arch=$(uname -m); case $arch in "
+    "x86_64) sha=35cb715d996b7a0cd4328386571fd4cda43fa1a46f7859c7b3ca7c51be1cbc46 ;; "
+    "aarch64) sha=4c7bd76e99ea494fdc005011ff3a3c9a0ddfd39f0586f370f90a4379229dc0a5 ;; "
+    "*) exit 1 ;; esac; pkg=oarfish-$arch-unknown-linux-gnu; "
+    "curl -fsSL https://github.com/COMBINE-lab/oarfish/releases/download/v0.14.0/$pkg.tar.xz -o /tmp/oar.tar.xz; "
+    "echo \"$sha  /tmp/oar.tar.xz\" | sha256sum -c -; "
+    "tar -xJf /tmp/oar.tar.xz --strip-components=1 -C /usr/local/bin $pkg/oarfish; oarfish --version"
+)
 TRUFFLEPIG_REQUIREMENT = "pirl-trufflepig==1.33.5"
 
 VALID_BACKENDS = ("colab", "brev", "gcp", "aws", "modal", "slurm", "ssh", "local")
@@ -93,7 +102,7 @@ TOOL_TARGETS: dict[str, ToolTarget] = {
     "starsolo": _release("ajslee/star", "2.7.11b"),
     "cellsnp-lite": _release("quay.io/biocontainers/cellsnp-lite", "1.2.3", suffix="--h919a2d8_2"),
     "skera": _release("quay.io/biocontainers/pbskera", "1.4.0", suffix="--h9ee0642_0"),
-    "oarfish": _release("ajslee/oarfish", "0.6.2"),
+    "oarfish": ToolTarget("python:3.12-slim", "0.14.0"),
     "pbfusion": _release("ajslee/pbfusion", "0.5.1"),
     "isoseq": _release("ajslee/isoseq", "4.0.0"),
     "longcallr": _release("ajslee/longcallr", "2.0.0"),
@@ -896,7 +905,7 @@ TOOLS: dict[str, ToolSpec] = {
     # --- 10. Bulk RNA Tumor Context & RNA Purity Evidence ---
     "trufflepig": ToolSpec(
         name="trufflepig",
-        display_name="Trufflepig (opt-in RNA tumor context & purity evidence)",
+        display_name="Trufflepig (bulk RNA composition and purity evidence)",
         category="rna_tumor_context",
         produces=("purity_evidence",),
         provides_slots=("purity_evidence",),
@@ -961,8 +970,8 @@ TOOLS: dict[str, ToolSpec] = {
         category="longread_scrna",
         produces=("kinnex_segmented_bam",),
         provides_slots=("kinnex_segmented_bam",),
-        requires_any=(("rna_bam",), ("rna_fastq_1",)),
-        preferred_inputs=("rna_bam", "rna_fastq_1"),
+        requires_any=(("rna_bam",), ("rna_ubam",)),
+        preferred_inputs=("rna_bam", "rna_ubam"),
         species_support="cross_species",
         default_in_auto=False,
         execution_order=31,

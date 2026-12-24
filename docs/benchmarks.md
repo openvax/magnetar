@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.38` (updated 2026-12-24)**
+> **Living Technical Report — `magnetar v0.2.39` (updated 2026-12-24)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -41,6 +41,13 @@ A separate local Trufflepig 1.33.5 check used 19,449 rows of aggregate SKCM
 expression with the diagnosis withheld. The reported lineage was SKCM with
 moderate confidence and RNA purity confidence was low. This aggregate test
 checks the report contract and cannot establish accuracy on patient samples.
+
+Version 0.2.39 uses one transcript-to-gene implementation in generated workers
+and assembly. The compiled bulk RNA stage uses samtools to group alignments
+by read name before [oarfish genome projection](https://github.com/COMBINE-lab/oarfish/tree/v0.14.0).
+A local test of the generated worker recovered 100 of 100 synthetic alignments
+for one annotated transcript. The single-cell path uses cell-barcode grouping
+and separate matrix, barcode and feature outputs. This test covers bulk RNA only.
 
 Local regression tests cover read retention using samtools, allele disagreement,
 mixed-platform planning, and receipt validation. The compiled workflow now

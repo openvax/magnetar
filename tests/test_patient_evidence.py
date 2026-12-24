@@ -54,6 +54,7 @@ def test_mixed_platforms_and_independent_typing():
     plan = build_plan(inputs)
     assert {"star", "arriba", "piscem", "pbstarphase", "t1k-dna"} <= set(plan.tool_names)
     assert "oarfish" not in plan.tool_names
+    assert "trufflepig" in plan.tool_names
     assert ilmn.to_pipeline_inputs().dna_assay_type == "wes"
 
 
@@ -184,7 +185,11 @@ def test_select_a_visit_without_borrowing_rna(tmp_path):
         )
         == 0
     )
-    inputs = json.loads((tmp_path / "magnetar_plan.json").read_text())["inputs"]
+    patient_plan = json.loads((tmp_path / "magnetar_plan.json").read_text())
+    tools = {stage["tool"] for stage in patient_plan["stages"]}
+    assert "simpleaf" in tools
+    assert not tools.intersection({"star", "arriba", "t1k-rna", "piscem", "trufflepig"})
+    inputs = patient_plan["inputs"]
     assert inputs["site"] == "lung_met" and inputs["normal_assay_id"] is None
     assert inputs["dna_assay_id"] == "lung_met_t1_ont" and inputs["rna_assay_id"] == "lung_met_t1_scrna"
     assert inputs["suspected_purity"] == 0.44 and inputs["tumor_purity"] is None
