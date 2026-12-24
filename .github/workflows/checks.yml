@@ -25,4 +25,10 @@ jobs:
       - run: ty check --error-on-warning magnetar
       - name: Install alignment tools for worker integration tests
         run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends minimap2 samtools libhts-dev bcftools
+      - name: Install oarfish for RNA projection
+        run: |
+          curl -fsSL https://github.com/COMBINE-lab/oarfish/releases/download/v0.14.0/oarfish-x86_64-unknown-linux-gnu.tar.xz -o "$RUNNER_TEMP/oar.tar.xz"
+          echo "35cb715d996b7a0cd4328386571fd4cda43fa1a46f7859c7b3ca7c51be1cbc46  $RUNNER_TEMP/oar.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/oar.tar.xz" -C "$RUNNER_TEMP" oarfish-x86_64-unknown-linux-gnu/oarfish
+          echo "$RUNNER_TEMP/oarfish-x86_64-unknown-linux-gnu" >> "$GITHUB_PATH"
       - run: pytest -v tests/

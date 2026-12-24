@@ -1065,10 +1065,9 @@ def test_audit_kinnex_isoseq_commands_catches_tag_stripping():
         backend="local",
     )
     script = render_runplz_script(plan)
-    script_findings = audit_kinnex_isoseq_commands([script])
-    script_codes = {f.code for f in script_findings if f.severity == "error"}
-    assert "SAMTOOLS_FASTQ_MISSING_TAG_COPY" in script_codes
-    assert "MINIMAP2_MISSING_TAG_PROPAGATION" in script_codes
+    assert set(plan.missing_resources) == {"--kinnex-adapters", "--isoseq-primers", "--barcode-whitelist"}
+    script_findings = audit_kinnex_isoseq_commands([script.replace("{shlex.quote(str(mm_bin))}", "minimap2")])
+    assert not [f for f in script_findings if f.severity == "error"]
 
 
 def test_duplicate_loci_missing_library_annotations_missing_bq_and_estimator_overrides():

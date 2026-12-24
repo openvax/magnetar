@@ -69,6 +69,17 @@ The specimen report in `sleuth/` shows the recorded and inferred values
 together. With Trufflepig it includes RNA purity confidence and available
 cell fractions. RNA purity requires explicit opt-in for use as a DNA proxy.
 
+For a human bulk RNA manifest, automatic planning includes Trufflepig.
+Use `--skip-tools trufflepig` to omit decomposition. Automatic planning
+keeps whole-genome or exome calls enabled for manifest DNA alignments in
+object storage. To work only on the HLA regions and RNA, select the
+`mhc-rna` preset explicitly.
+
+Single-cell RNA is handled separately. For raw Kinnex arrays, provide
+`--kinnex-adapters`, `--isoseq-primers` and `--barcode-whitelist`.
+The preset reports missing kit resources during planning. It keeps
+cell-level matrices separate from bulk gene expression.
+
 For paired HiFi WGS the preset runs T1K and pb-StarPhase on normal DNA.
 Review both calls if they disagree. Tumor allele dropout alone cannot
 establish HLA loss. Install `magnetar[vaxrank]` on the driver for ranking.

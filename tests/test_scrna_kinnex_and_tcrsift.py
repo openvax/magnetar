@@ -421,7 +421,8 @@ args = sys.argv[1:]
 assert "--single-cell" in args
 pref = pathlib.Path(args[args.index("--output") + 1])
 pref.parent.mkdir(parents=True, exist_ok=True)
-pathlib.Path(f"{pref}.quant").write_text("tname\\tlen\\tnum_reads\\nENST000001.1|ENSG000001.1|-|-|BRAF|BRAF\\t1000\\t40\\n")
+for suffix in (".count.mtx", ".features.txt", ".barcodes.txt"):
+    pathlib.Path(f"{pref}{suffix}").write_text("data\\n")
 """,
     )
     _make_shim(
@@ -449,10 +450,15 @@ pathlib.Path(f"{pref}.ase.tsv").write_text("gene\\thap1\\thap2\\nBRAF\\t25\\t12\
     kinnex_bam.write_bytes(b"KINNEX_HIFI_RAW")
 
     out_dir = tmp_path / "kinnex_out"
+    for name in ("primers.fa", "adapters.fa", "barcodes.txt"):
+        (tmp_path / name).write_text("test fixture\n")
     plan = build_plan(
         PipelineInputs(
             sample="PT_KINNEX",
             rna_bam=str(kinnex_bam),
+            isoseq_primers=str(tmp_path / "primers.fa"),
+            kinnex_adapters=str(tmp_path / "adapters.fa"),
+            barcode_whitelist=str(tmp_path / "barcodes.txt"),
             reference_fasta=str(ref_fa),
             annotation_gtf=str(gtf),
             transcriptome_fasta=str(cdna),
@@ -475,7 +481,8 @@ pathlib.Path(f"{pref}.ase.tsv").write_text("gene\\thap1\\thap2\\nBRAF\\t25\\t12\
     assert assembled.fusions_paths == ()
     assert "--fusions" not in assembled.recommended_vaxrank_flags
     assert any("breakpoint BED" in w for w in assembled.warnings)
-    assert assembled.gene_expression_table_path is not None
+    assert assembled.gene_expression_table_path is None
+    assert len(assembled.scrna_outputs["scrna_counts"]) == 3
     assert "longcallr" in assembled.scrna_outputs
 
     # Doctor recognizes new presets & optional packages

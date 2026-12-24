@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from . import hla, read_inputs
+from . import expression, hla, read_inputs
 from .assemble import (
     AssembledVaxrankInputs,
     assemble_vaxrank_inputs,
@@ -484,7 +484,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     or (inputs.get("long_reads") and not inputs.get("rna_platform"))
                 )
                 rna_src_raw = inputs.get("rna_ubam") or inputs.get("rna_fastq_1")
-                if rna_is_lr and rna_src_raw and rna_bam_path is None:
+                if rna_is_lr and rna_src_raw and rna_bam_path is None and "isoseq" not in stages:
                     rna_dir = out_dir / "rna_bam"
                     rna_dir.mkdir(exist_ok=True)
                     rna_out_bam = rna_dir / f"{sample}.rna.splice.bam"
@@ -2216,11 +2216,12 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             infer_cmd = [infer_bin, "quant", "-i", str(map_stem), "-l", "auto", "-t", str(ncpu), "-o", str(quant_prefix)]
             if rna_r2 is None:
                 infer_cmd.extend(["--fld-mean", "200", "--fld-sd", "30"])
+            Path(f"{quant_prefix}.quant").unlink(missing_ok=True)
             run_cmd(infer_cmd)
             quant_file = Path(f"{quant_prefix}.quant")
             gene_tsv = out_dir / "gene_expression.tsv"
-            if tx_to_gene and quant_file.is_file():
-                rollup_quant_to_gene_tsv(quant_file, tx_to_gene, gene_tsv, id_col="target_name", tpm_col="tpm")
+            rollup_gencode_quant_to_gene_tsv(quant_file, gene_tsv, transcript_to_gene=tx_to_gene,
+                                             id_col="target_name", tpm_col="tpm")
             manifest["stages"]["piscem"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (quant_file, gene_tsv) if p.is_file()]}
         except Exception as exc:
             record_stage_error("piscem", exc)
@@ -2229,20 +2230,19 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
     if "skera" in tools:
         blocks.append('''
     # --- Stage: PacBio skera (Kinnex / MAS-Iso-Seq S-read deconcatenation) ---
-    if "skera" in stages and not stage_already_done("skera"):
+    if stage_already_done("skera"):
+        kinnex_seg_bam = stage_resumed_output("skera", (".bam",))
+    elif "skera" in stages:
         st_t0 = time.time()
         try:
             skera_bin = shutil.which("skera")
             if skera_bin is None:
                 raise RuntimeError("skera not found on PATH; run inside quay.io/biocontainers/pbskera:1.4.0--h9ee0642_0.")
-            src_raw = inputs.get("rna_bam") or inputs.get("rna_fastq_1")
+            src_raw = inputs.get("rna_ubam") or inputs.get("rna_bam")
             if not src_raw:
-                raise RuntimeError("skera requires --rna-bam or --rna-fastq-1 (PacBio Kinnex HiFi reads).")
+                raise RuntimeError("skera requires raw Kinnex reads in BAM format")
             src_local = fetch_local(src_raw, work_dir)
-            adapters_raw = inputs.get("kinnex_adapters")
-            adapters_p = fetch_local(adapters_raw, work_dir) if adapters_raw else (work_dir / "mas_adapters.fasta")
-            if not adapters_p.exists():
-                adapters_p.write_text(">mas_adapter_stub\\nAAGCAGTGGTATCAACGCAGAGT\\n", encoding="utf-8")
+            adapters_p = fetch_local(inputs["kinnex_adapters"], work_dir)
             skera_dir = out_dir / "skera"
             skera_dir.mkdir(exist_ok=True)
             kinnex_seg_bam = skera_dir / f"{sample}.skera.segmented.bam"
@@ -2259,7 +2259,11 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
     if "isoseq" in tools:
         blocks.append('''
     # --- Stage: PacBio Iso-Seq (lima -> tag -> refine -> correct [isolated high-RAM] -> groupdedup -> splice:hq align) ---
-    if "isoseq" in stages and not stage_already_done("isoseq"):
+    if stage_already_done("isoseq"):
+        dedup_bam = stage_resumed_output("isoseq", (".dedup.bam",))
+        isoseq_bam = stage_resumed_output("isoseq", (".aligned.bam",))
+        rna_bam_path = isoseq_bam
+    elif "isoseq" in stages:
         st_t0 = time.time()
         try:
             lima_bin = shutil.which("lima")
@@ -2271,14 +2275,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 raise RuntimeError("isoseq requires Kinnex segmented BAM (from skera) or --rna-bam / --rna-fastq-1.")
             iso_dir = out_dir / "isoseq"
             iso_dir.mkdir(exist_ok=True)
-            primers_raw = inputs.get("isoseq_primers")
-            primers_p = fetch_local(primers_raw, work_dir) if primers_raw else (work_dir / "10x_primers.fasta")
-            if not primers_p.exists():
-                primers_p.write_text(">5p\\nAAGCAGTGGTATCAACGCAGAGTACATGGG\\n>3p\\nCTACACGACGCTCTTCCGATCT\\n", encoding="utf-8")
-            wl_raw = inputs.get("barcode_whitelist")
-            wl_p = fetch_local(wl_raw, work_dir) if wl_raw else (work_dir / "10x_whitelist.txt")
-            if not wl_p.exists():
-                wl_p.write_text("AAACCCAAGAAACACT\\n", encoding="utf-8")
+            primers_p = fetch_local(inputs["isoseq_primers"], work_dir)
+            wl_p = fetch_local(inputs["barcode_whitelist"], work_dir)
             fl_bam = work_dir / f"{sample}.fl.bam"
             flt_bam = work_dir / f"{sample}.flt.bam"
             fltnc_bam = work_dir / f"{sample}.fltnc.bam"
@@ -2293,8 +2291,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             mm_bin = ensure_minimap2(work_dir)
             isoseq_bam = iso_dir / f"{sample}.isoseq.aligned.bam"
             run_cmd(
-                f"samtools fastq -@ {ncpu} {shlex.quote(str(dedup_bam))} "
-                f"| {shlex.quote(str(mm_bin))} -ax splice:hq -uf --secondary=no -t {ncpu} {shlex.quote(str(ref_fa))} - "
+                f"samtools fastq -@ {ncpu} -T CB,XM,UB,XU {shlex.quote(str(dedup_bam))} "
+                f"| {shlex.quote(str(mm_bin))} -y -ax splice:hq -uf --secondary=no -t {ncpu} {shlex.quote(str(ref_fa))} - "
                 f"| samtools sort -@ {ncpu} -o {shlex.quote(str(isoseq_bam))} - "
                 f"&& samtools index -@ {ncpu} {shlex.quote(str(isoseq_bam))}"
             )
@@ -2341,7 +2339,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         try:
             oarfish_bin = shutil.which("oarfish")
             if oarfish_bin is None:
-                run_cmd(["cargo", "install", "--locked", "oarfish"])
+                run_cmd(["cargo", "install", "--locked", "oarfish", "--version", "0.14.0"])
                 oarfish_bin = str(Path.home() / ".cargo" / "bin" / "oarfish")
             mm_bin = ensure_minimap2(work_dir)
             tx_bam = work_dir / f"{sample}.longread_tx.bam"
@@ -2357,10 +2355,12 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 else "map-ont"
             )
             if isoseq_bam is not None:
+                if dedup_bam is None:
+                    raise ValueError("Missing deduplicated RNA with cell barcodes")
                 run_cmd(
-                    f"samtools fastq -@ {ncpu} {shlex.quote(str(isoseq_bam))} "
-                    f"| {shlex.quote(str(mm_bin))} -ax {tx_preset} -N 100 -t {ncpu} {shlex.quote(str(cdna_fa))} - "
-                    f"| samtools view -@ {ncpu} -b -o {shlex.quote(str(tx_bam))} -"
+                    f"samtools fastq -T CB,XM,UB,XU {shlex.quote(str(dedup_bam))} "
+                    f"| {shlex.quote(str(mm_bin))} -y -ax {tx_preset} -N 100 -t {ncpu} {shlex.quote(str(cdna_fa))} - "
+                    f"| samtools sort -n -t CB -o {shlex.quote(str(tx_bam))} -"
                 )
             elif inputs.get("rna_ubam") and rna_r1 is None:
                 ubam_p = fetch_local(inputs["rna_ubam"], work_dir)
@@ -2377,16 +2377,23 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 )
             oar_out = out_dir / "oarfish"
             oar_out.mkdir(exist_ok=True)
-            out_pref = oar_out / sample
+            out_pref = work_dir / sample
             oar_cmd = [oarfish_bin, "--alignments", str(tx_bam), "--threads", str(ncpu), "--output", str(out_pref), "--model-coverage"]
             if isoseq_bam is not None:
                 oar_cmd.append("--single-cell")
             run_cmd(oar_cmd)
-            quant_file = Path(f"{out_pref}.quant")
-            gene_tsv = out_dir / "gene_expression.tsv"
-            if tx_to_gene and quant_file.is_file() and not gene_tsv.is_file():
-                rollup_oarfish_to_gene_tpm(quant_file, tx_to_gene, gene_tsv)
-            manifest["stages"]["oarfish"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (quant_file, gene_tsv) if p.is_file()]}
+            produced = []
+            for suffix in ((".count.mtx", ".barcodes.txt", ".features.txt") if isoseq_bam else (".quant",)):
+                generated = Path(str(out_pref) + suffix)
+                if not generated.is_file() or not generated.stat().st_size:
+                    raise ValueError(f"Missing oarfish output {generated.name}")
+                produced.append(Path(shutil.copy2(generated, oar_out)))
+            if isoseq_bam is None:
+                gene_tsv = out_dir / "gene_expression.tsv"
+                rollup_oarfish_quant_to_gene_tsv(produced[0], gene_tsv, transcript_to_gene=tx_to_gene)
+                produced.append(gene_tsv)
+            manifest["stages"]["oarfish"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1),
+                                             "outputs": [str(p.relative_to(out_dir)) for p in produced]}
         except Exception as exc:
             record_stage_error("oarfish", exc)
 ''')
@@ -2406,14 +2413,15 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             run_cmd([kal_bin, "index", "-i", str(kal_idx), str(cdna_fa)])
             kal_out = out_dir / "kallisto"
             kal_out.mkdir(exist_ok=True)
+            (kal_out / "abundance.tsv").unlink(missing_ok=True)
             if rna_r2 is not None:
                 run_cmd([kal_bin, "quant", "-i", str(kal_idx), "-o", str(kal_out), "-t", str(ncpu), str(rna_r1), str(rna_r2)])
             else:
                 run_cmd([kal_bin, "quant", "--single", "-l", "200", "-s", "30", "-i", str(kal_idx), "-o", str(kal_out), "-t", str(ncpu), str(rna_r1)])
             abund = kal_out / "abundance.tsv"
             gene_tsv = out_dir / "gene_expression.tsv"
-            if tx_to_gene and abund.is_file() and not gene_tsv.is_file():
-                rollup_quant_to_gene_tsv(abund, tx_to_gene, gene_tsv, id_col="target_id", tpm_col="tpm")
+            rollup_gencode_quant_to_gene_tsv(abund, gene_tsv, transcript_to_gene=tx_to_gene,
+                                             id_col="target_id", tpm_col="tpm")
             manifest["stages"]["kallisto"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (abund, gene_tsv) if p.is_file()]}
         except Exception as exc:
             record_stage_error("kallisto", exc)
@@ -2434,14 +2442,15 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             run_cmd([sal_bin, "index", "-t", str(cdna_fa), "-i", str(sal_idx), "-p", str(ncpu)])
             sal_out = out_dir / "salmon"
             sal_out.mkdir(exist_ok=True)
+            (sal_out / "quant.sf").unlink(missing_ok=True)
             if rna_r2 is not None:
                 run_cmd([sal_bin, "quant", "-i", str(sal_idx), "-l", "A", "-1", str(rna_r1), "-2", str(rna_r2), "-p", str(ncpu), "-o", str(sal_out)])
             else:
                 run_cmd([sal_bin, "quant", "-i", str(sal_idx), "-l", "A", "-r", str(rna_r1), "-p", str(ncpu), "-o", str(sal_out)])
             quant_sf = sal_out / "quant.sf"
             gene_tsv = out_dir / "gene_expression.tsv"
-            if tx_to_gene and quant_sf.is_file() and not gene_tsv.is_file():
-                rollup_quant_to_gene_tsv(quant_sf, tx_to_gene, gene_tsv, id_col="Name", tpm_col="TPM")
+            rollup_gencode_quant_to_gene_tsv(quant_sf, gene_tsv, transcript_to_gene=tx_to_gene,
+                                             id_col="Name", tpm_col="TPM")
             manifest["stages"]["salmon"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": [str(p.relative_to(out_dir)) for p in (quant_sf, gene_tsv) if p.is_file()]}
         except Exception as exc:
             record_stage_error("salmon", exc)
@@ -2572,7 +2581,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
             lcr_dir = out_dir / "longcallr"
             lcr_dir.mkdir(exist_ok=True)
-            lcr_preset = "hifi-isoseq" if (isoseq_bam is not None or "pacbio" in str(bam_in).lower() or "hifi" in str(bam_in).lower()) else "ont-cdna"
+            lcr_preset = "hifi-isoseq" if (isoseq_bam is not None or inputs.get("rna_platform") == "pacbio_hifi") else "ont-cdna"
             out_pref = lcr_dir / sample
             run_cmd([lcr_bin, "-b", str(bam_in), "-f", str(ref_fa), "-o", str(out_pref), "-p", lcr_preset, "-t", str(ncpu)])
             produced = [str(p.relative_to(out_dir)) for p in sorted(lcr_dir.glob("*")) if p.is_file()]
@@ -2928,7 +2937,7 @@ except ImportError:
 
 PLAN = json.loads({plan_json!r})
 RESOURCE_URLS = json.loads({urls_json!r})
-ENSEMBL_NUM_VER_RE = re.compile(r"^(ENS[A-Z0-9]*?)\\.\\d+(?=$|_)", re.IGNORECASE)
+
 {hmf_helper_code}
 
 if HAS_RUNPLZ:
@@ -3012,13 +3021,6 @@ def run_cmd(cmd: list[str] | str, *, cwd: Path | None = None, check: bool = True
     if check and res.returncode != 0:
         raise RuntimeError(f"Command failed (rc={{res.returncode}}): {{cmd}}")
     return res
-
-
-def normalize_ensembl_id(identifier: str) -> str:
-    cleaned = str(identifier or "").strip().upper()
-    if cleaned.startswith("ENS"):
-        cleaned = ENSEMBL_NUM_VER_RE.sub(r"\\1", cleaned)
-    return cleaned
 
 
 def is_remote_uri(value: str | None) -> bool:
@@ -3487,86 +3489,7 @@ def parse_lilac_alleles(lilac_tsv: Path) -> list[str]:
 {inspect.getsource(read_inputs)}
 
 
-def parse_cdna_tx_to_gene(cdna_fa: Path) -> dict[str, tuple[str, str]]:
-    mapping: dict[str, tuple[str, str]] = {{}}
-    opener = gzip.open if str(cdna_fa).endswith(".gz") else open
-    with opener(cdna_fa, "rt", encoding="utf-8") as fh:
-        for line in fh:
-            if not line.startswith(">"):
-                continue
-            parts = line[1:].strip().split()
-            tx_id = parts[0]
-            gene_id, gene_sym = "", ""
-            if "|" in tx_id:
-                gparts = tx_id.split("|")
-                if len(gparts) >= 2:
-                    gene_id = normalize_ensembl_id(gparts[1])
-                if len(gparts) >= 6 and gparts[5] != "-":
-                    gene_sym = gparts[5].strip().upper()
-            for tok in parts[1:]:
-                if tok.startswith("gene:"):
-                    gene_id = normalize_ensembl_id(tok.split(":", 1)[1])
-                elif tok.startswith("gene_symbol:"):
-                    gene_sym = tok.split(":", 1)[1].strip().upper()
-            if gene_id or gene_sym:
-                mapping[tx_id] = (gene_id, gene_sym)
-                mapping[normalize_ensembl_id(tx_id)] = (gene_id, gene_sym)
-    return mapping
-
-
-def rollup_quant_to_gene_tsv(quant_path: Path, tx_to_gene: dict[str, tuple[str, str]], out_tsv: Path, *, id_col: str, tpm_col: str) -> Path:
-    gene_tpm: dict[tuple[str, str], float] = defaultdict(float)
-    with open(quant_path, encoding="utf-8") as fh:
-        for row in csv.DictReader(fh, delimiter="\\t"):
-            tx = (row.get(id_col) or "").strip()
-            raw_v = row.get(tpm_col)
-            if not tx or raw_v is None:
-                continue
-            try:
-                tpm = float(raw_v)
-            except ValueError:
-                continue
-            info = tx_to_gene.get(tx) or tx_to_gene.get(normalize_ensembl_id(tx))
-            if info:
-                gene_tpm[info] += tpm
-    out_tsv.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_tsv, "w", encoding="utf-8", newline="") as oh:
-        writer = csv.writer(oh, delimiter="\\t")
-        writer.writerow(["gene_id", "gene_symbol", "tpm"])
-        for (gid, sym), val in sorted(gene_tpm.items()):
-            writer.writerow([gid, sym, f"{{val:.6f}}"])
-    return out_tsv
-
-
-def rollup_oarfish_to_gene_tpm(quant_path: Path, tx_to_gene: dict[str, tuple[str, str]], out_tsv: Path) -> Path:
-    """Convert oarfish long-read transcript counts (tname, len, num_reads) to linear gene TPM
-    (for full-length long-read RNA, TPM is proportional to read counts per million)."""
-    gene_reads: dict[tuple[str, str], float] = defaultdict(float)
-    total_reads = 0.0
-    with open(quant_path, encoding="utf-8") as fh:
-        for row in csv.DictReader(fh, delimiter="\\t"):
-            tx = (row.get("tname") or "").strip()
-            raw_r = row.get("num_reads")
-            if not tx or raw_r is None:
-                continue
-            try:
-                reads = float(raw_r)
-            except ValueError:
-                continue
-            if reads < 0:
-                continue
-            total_reads += reads
-            info = tx_to_gene.get(tx) or tx_to_gene.get(normalize_ensembl_id(tx))
-            if info:
-                gene_reads[info] += reads
-    scale = (1_000_000.0 / total_reads) if total_reads > 0 else 0.0
-    out_tsv.parent.mkdir(parents=True, exist_ok=True)
-    with open(out_tsv, "w", encoding="utf-8", newline="") as oh:
-        writer = csv.writer(oh, delimiter="\\t")
-        writer.writerow(["gene_id", "gene_symbol", "tpm"])
-        for (gid, sym), r_val in sorted(gene_reads.items()):
-            writer.writerow([gid, sym, f"{{r_val * scale:.6f}}"])
-    return out_tsv
+{inspect.getsource(expression)}
 
 
 def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail_fast: bool = False) -> dict:
@@ -3741,6 +3664,7 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
     rna_aln_src = inputs.get("rna_bam") or inputs.get("existing_rna_bam")
     rna_bam_path: Path | None = fetch_local(rna_aln_src, work_dir) if rna_aln_src else None
     kinnex_seg_bam: Path | None = None
+    dedup_bam: Path | None = None
     isoseq_bam: Path | None = None
     scrna_bam_path: Path | None = None
     scrna_gex_dir: Path | None = fetch_local(inputs["gex_dir"], work_dir) if inputs.get("gex_dir") else None
@@ -3997,6 +3921,9 @@ def run_pipeline(
             command=cmd,
             executed=False,
         )
+
+    if plan.missing_resources:
+        raise ValueError("Missing required assay resources: " + ", ".join(plan.missing_resources))
 
     if plan.output.cloud_uri:
         if vaxrank_output_dir and not Path(vaxrank_output_dir).resolve().is_relative_to(staging):

@@ -325,12 +325,25 @@ class PipelinePlan:
     requirement_decisions: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
     @property
+    def missing_resources(self) -> tuple[str, ...]:
+        """Report absent assay-specific resources before a remote job is started."""
+        requirements = {
+            "skera": ("kinnex_adapters",),
+            "isoseq": ("isoseq_primers", "barcode_whitelist"),
+        }
+        return tuple(
+            "--" + field.replace("_", "-") for tool in self.tool_names
+            for field in requirements.get(tool, ()) if not getattr(self.inputs, field)
+        )
+
+    @property
     def tool_names(self) -> tuple[str, ...]:
         return tuple(stage.tool for stage in self.stages)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema": "magnetar.pipeline_plan.v1",
+            "missing_resources": list(self.missing_resources),
             **({"run_id": self.run_id, "run_created_at": self.run_created_at} if self.run_id else {}),
             "preset": self.preset,
             "backend": self.backend,
@@ -450,7 +463,10 @@ def build_plan(
 
         if preset_norm == "auto":
             need_dna_calls = "vcf" in missing_set or "sv_vcf" in missing_set
-            if has_dna_fq or (has_dna_aln and not inputs.has_remote_dna_alignment() and need_dna_calls):
+            # A manifest declares the assay. Moving the same library into a bucket must
+            # not silently switch a full patient analysis to regional HLA slicing.
+            full_alignment = bool(inputs.dna_assay_id) or not inputs.has_remote_dna_alignment()
+            if has_dna_fq or (has_dna_aln and full_alignment and need_dna_calls):
                 if dna_is_long:
                     effective_preset = "openvax-longread"
                 elif inputs.use_gpu:
@@ -483,6 +499,21 @@ def build_plan(
             preset_tool_list = [t for t in preset_tool_list if t not in ("pbfusion", "oarfish", "skera", "isoseq")]
             preset_tool_list.extend(["star", "arriba", "piscem"])
 
+        if inputs.rna_assay_type == "scrna":
+            preset_tool_list = [
+                tool for tool in preset_tool_list
+                if tool not in {"star", "arriba", "piscem", "salmon", "kallisto", "oarfish", "pbfusion", "t1k-rna", "trufflepig"}
+            ]
+            if rna_is_long:
+                preset_tool_list.extend(get_preset("scrna-kinnex").tools)
+            elif not {"simpleaf", "starsolo"} & set(preset_tool_list):
+                preset_tool_list.append("simpleaf")
+        if (
+            preset_norm == "auto" and inputs.is_human and inputs.rna_assay_type == "bulk_rna"
+            and "trufflepig" not in preset_tool_list
+        ):
+            preset_tool_list.append("trufflepig")
+
         selected_names: list[str] = []
         simulated = set(available)
         for tool_name in preset_tool_list:
@@ -508,7 +539,7 @@ def build_plan(
                 need_n = bool(({"normal_dna_fastq_1", "normal_dna_ubam"} & simulated) and "normal_dna_bam" not in simulated)
                 need_lr_rna = bool(
                     tool_name == "minimap2"
-                    and rna_is_long
+                    and rna_is_long and inputs.rna_assay_type != "scrna"
                     and ({"rna_fastq_1", "rna_ubam"} & simulated)
                     and "rna_bam" not in simulated
                 )
@@ -531,7 +562,7 @@ def build_plan(
                     and "gene_expression_table" not in missing_set
                 )
                 or (tool_name == "purple" and "clonality_input" not in missing_set and "purity_evidence" not in missing_set)
-                or (tool_name == "trufflepig" and bool(inputs.existing_purity_evidence))
+                or (tool_name == "trufflepig" and inputs.rna_assay_type == "scrna")
                 or (tool_name in ("simpleaf", "starsolo") and "gex_dir" in simulated)
                 or (tool_name in ("cellranger-vdj", "trust4") and "vdj_dir" in simulated)
                 or (tool_name == "skera" and "kinnex_segmented_bam" in simulated)
