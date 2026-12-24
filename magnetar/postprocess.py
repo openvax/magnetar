@@ -875,7 +875,10 @@ def evaluate_sample(
     )
     measured = assembled.measured_purity
     prior = inputs.suspected_purity
+    manifest = root / "magnetar_manifest.json"
+    worker = json.loads(manifest.read_text()) if manifest.exists() else {}
     evidence = {
+        "alignment_qc": worker.get("alignment_qc", {"status": "not_assessed"}),
         "specimen": inputs.specimen_id, "site": inputs.site, "timepoint": inputs.timepoint,
         "purity": {"fixed": inputs.tumor_purity, "suspected": prior, "measured": measured,
                    "selected": assembled.tumor_purity, "sources": assembled.purity_evidence_paths,

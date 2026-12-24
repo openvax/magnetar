@@ -821,8 +821,11 @@ with open({str(call_log)!r}, "a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"tool": "trufflepig", "argv": sys.argv[1:]}}) + "\\n")
 out_dir = Path(sys.argv[sys.argv.index("--workspace") + 1])
 assert Path(sys.argv[sys.argv.index("--sample") + 1]).name == "gene_expression.tsv"
-sample = "E2E_01"
+sample = json.loads(Path(sys.argv[sys.argv.index("--clinical-context") + 1]).read_text())["specimen_id"]
+assert "--cancer-type" not in sys.argv
+out_dir = out_dir / "analyze"
 out_dir.mkdir(parents=True, exist_ok=True)
+(out_dir / f"{{sample}}-report.json").write_text(json.dumps({{"schema_version":2, "headline":{{"cancer_type":"SKCM"}}}}))
 (out_dir / f"{{sample}}-purity-evidence.json").write_text(json.dumps({{
     "schema": "openvax2.purity_evidence.v1",
     "schema_version": 1,

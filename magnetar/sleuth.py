@@ -46,6 +46,7 @@ from .consensus import (
     canonical_chrom,
     normalize_allele,
 )
+from .read_inputs import fingerprint_status
 
 logger = logging.getLogger(__name__)
 _PIRLYGENES_LOOKUP_ERRORS = (AttributeError, KeyError, LookupError, OSError, RuntimeError, TypeError, ValueError)
@@ -533,8 +534,8 @@ def check_sample_swaps(
             n_shared = len(shared)
             n_match = sum(1 for k in shared if ga[k] == gb[k])
             conc = (n_match / n_shared) if n_shared else None
-            if n_shared < 5:
-                status = "LOW_OVERLAP"
+            status = fingerprint_status(n_shared, n_match)
+            if status == "LOW_OVERLAP":
                 findings.append(
                     SleuthFinding(
                         severity="WARN",
@@ -544,8 +545,7 @@ def check_sample_swaps(
                         detail="Supply a broader germline SNP VCF to verify patient identity conclusively.",
                     )
                 )
-            elif conc is not None and conc < 0.75:
-                status = "POSSIBLE_SAMPLE_SWAP"
+            elif status == "POSSIBLE_SAMPLE_SWAP" and conc is not None:
                 findings.append(
                     SleuthFinding(
                         severity="ALERT",
@@ -555,8 +555,7 @@ def check_sample_swaps(
                         detail="STOP and audit sample labeling before running Vaxrank — likely sample swap or wrong donor.",
                     )
                 )
-            elif conc is not None and conc < 0.90:
-                status = "BORDERLINE"
+            elif status == "BORDERLINE" and conc is not None:
                 findings.append(
                     SleuthFinding(
                         severity="WARN",
@@ -566,8 +565,6 @@ def check_sample_swaps(
                         detail="Could reflect severe LOH, cross-sample contamination, or low-coverage RNA editing.",
                     )
                 )
-            else:
-                status = "MATCH"
             pairs.append(
                 {
                     "sample_a": a,
@@ -947,7 +944,7 @@ def load_trufflepig_sleuthing_summary(trufflepig_path: str | Path) -> dict[str, 
         # Purity evidence v1 schema (from trufflepig --purity-evidence)
         if cleaned.get("schema") == "openvax2.purity_evidence.v1" and isinstance(cleaned.get("estimates"), list):
             for est in cleaned["estimates"]:
-                if isinstance(est, dict) and est.get("assay") == "bulk_rna":
+                if isinstance(est, dict) and est.get("assay") in ("bulk_rna", "rna_bulk"):
                     rna_purity = {
                         "point_estimate": est.get("point_estimate"),
                         "uncertainty": est.get("uncertainty"),
@@ -957,6 +954,19 @@ def load_trufflepig_sleuthing_summary(trufflepig_path: str | Path) -> dict[str, 
                     if ct_meta and not inferred_type:
                         inferred_type = str(ct_meta).upper()
 
+        headline = cleaned.get("headline")
+        if isinstance(headline, dict):
+            cleaned.update(headline)
+            alternatives = headline.get("cancer_type_alternatives") or []
+            top_candidates = [
+                {"cancer_type": label, "score": score}
+                for label, score in alternatives[:5]
+            ]
+            if isinstance(headline.get("purity"), (float, int)):
+                rna_purity = {
+                    "point_estimate": headline["purity"], "lower": headline.get("purity_lo"),
+                    "upper": headline.get("purity_hi"), "confidence": headline.get("purity_confidence"),
+                }
         # General Trufflepig JSON fields for cancer type & deconvolution
         for ct_key in ("inferred_cancer_type", "predicted_cancer_type", "top_cancer_type", "cancer_type"):
             val = cleaned.get(ct_key)

@@ -160,6 +160,8 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
         "hiphase", "longphase", "severus", "minisv", "savana", "nanomonsv", "sniffles2",
     }:
         apt.extend(["bcftools", "tabix"])
+    if plan.inputs.snp_panel_vcf:
+        apt.extend(["samtools", "bcftools"])
     if "mhc-baf" in tools:
         pip.append("pysam")
     if tools & {"t1k-dna", "t1k-rna", "lilac", "pbstarphase"}:
@@ -183,7 +185,7 @@ def _required_image_packages(plan: PipelinePlan) -> tuple[list[str], list[str]]:
     if "sniffles2" in tools:
         pip.append("sniffles")
     if "trufflepig" in tools:
-        pip.append("trufflepig")
+        pip.append("pirl-trufflepig==1.33.5")
     if "tcrsift" in tools:
         pip.append("tcrsift")
     if "arcashla" in tools:
@@ -529,6 +531,26 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 record_stage_error("minimap2", exc)
 ''')
 
+    blocks.append("""
+    # Use alignment metadata immediately, while an identity alert can still stop calling.
+    if inputs.get("dna_assay_id") or inputs.get("snp_panel_vcf"):
+        libraries = {role: path for role, path in (
+            ("normal", norm_full_bam), ("tumor", tum_full_bam), ("rna", rna_bam_path)
+        ) if path is not None}
+        panel = inputs.get("snp_panel_vcf")
+        if libraries or panel:
+            qc_path = out_dir / "alignment_qc.json"
+            try:
+                manifest["alignment_qc"] = check_alignments(
+                    libraries, qc_path, fetch_local(panel, work_dir) if panel else None,
+                    ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir) if panel else None,
+                )
+            except Exception as exc:
+                record_stage_error("alignment_qc", exc)
+                manifest["status"] = "failed"
+                manifest_path.write_text(json.dumps(manifest, indent=2))
+                raise
+""")
     if "pbstarphase" in tools:
         blocks.append("""
     # Overlap normal HLA typing with independent DNA callers, using the indexed BAM directly.
@@ -2670,7 +2692,9 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         try:
             gene_expr_src: Path | None = None
             candidate_expr = out_dir / "gene_expression.tsv"
-            if candidate_expr.is_file():
+            if candidate_expr.is_file() and any(
+                "gene_expression.tsv" in st.get("outputs", ()) for st in manifest["stages"].values()
+            ):
                 gene_expr_src = candidate_expr
             elif inputs.get("existing_gene_expression"):
                 gene_expr_src = fetch_local(inputs["existing_gene_expression"], work_dir)
@@ -2680,11 +2704,28 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             tp_out = out_dir / "trufflepig"
             tp_out.mkdir(exist_ok=True)
             tp_cmd = [tp_bin] if tp_bin else [sys.executable, "-m", "trufflepig"]
-            tp_cmd.extend(["run", "--sample", str(gene_expr_src), "--workspace", str(tp_out), "--no-figures"])
-            if inputs.get("cancer_type"):
-                tp_cmd.extend(["--cancer-type", str(inputs["cancer_type"])])
+            specimen = inputs.get("specimen_id") or sample
+            context = work_dir / "clinical_context.json"
+            context.write_text(json.dumps({"schema_version": 1, "specimen_id": specimen}))
+            tp_workspace = work_dir / "trufflepig"
+            tp_cmd.extend(["run", "--sample", str(gene_expr_src), "--workspace", str(tp_workspace),
+                           "--clinical-context", str(context), "--no-figures"])
+            # Keep the independent classifier blind to any annotated or suspected lineage.
             run_cmd(tp_cmd)
-            produced = [str(p.relative_to(out_dir)) for p in sorted(tp_out.rglob("*")) if p.is_file()]
+            produced = []
+            for suffix in ("-report.json", "-purity-evidence.json"):
+                matches = list(tp_workspace.rglob("*" + suffix))
+                if len(matches) != 1:
+                    raise ValueError(f"Trufflepig must produce a single {suffix} file")
+                source = matches[0]
+                content = json.loads(source.read_text())
+                if suffix == "-purity-evidence.json" and (
+                    content.get("schema") != "openvax2.purity_evidence.v1" or content.get("specimen_id") != specimen
+                ):
+                    raise ValueError("Unexpected Trufflepig purity record schema or specimen")
+                target = tp_out / (sample + suffix)
+                shutil.copy2(source, target)
+                produced.append(str(target.relative_to(out_dir)))
             manifest["stages"]["trufflepig"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
         except Exception as exc:
             record_stage_error("trufflepig", exc)
@@ -2711,6 +2752,8 @@ def render_runplz_script(
         'Image.from_registry("ubuntu:22.04")\n        .apt_install(' + ", ".join(map(repr, apt_pkgs)) + ")" + pip_chain
     )
     binaries = worker_binaries(plan.tool_names, use_gpu=plan.inputs.use_gpu)
+    if plan.inputs.snp_panel_vcf:
+        binaries["alignment_qc"] = ["samtools", "bcftools"]
     stage_code = _stage_blocks_for_plan(tools)
     hmf_helper_code = ""
     if tools & {"purple", "lilac"}:
@@ -3709,7 +3752,7 @@ def execute_pipeline(out_dir: Path, work_dir: Path, *, resume: bool = True, fail
         inputs, work_dir, ncpu, fetch_local,
         lambda: ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir),
     )
-    need_full_dna = any(t in stages for t in ("pbstarphase", "cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
+    need_full_dna = bool(inputs.get("snp_panel_vcf")) or any(t in stages for t in ("pbstarphase", "cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
     norm_full_bam: Path | None = fetch_local(inputs["normal_dna_bam"], work_dir) if (need_full_dna and inputs.get("normal_dna_bam")) else None
     tum_full_bam: Path | None = fetch_local(inputs["tumor_dna_bam"], work_dir) if (need_full_dna and inputs.get("tumor_dna_bam")) else None
     somatic_vcf_path: Path | None = fetch_local(inputs["existing_vcf"], work_dir) if inputs.get("existing_vcf") else None
@@ -3877,6 +3920,8 @@ def publish_curated_outputs_to_cloud(
         if run.get("status") != "ok":
             raise ValueError("Cannot publish an incomplete run")
         declared = {"magnetar_manifest.json"}
+        if "alignment_qc" in run:
+            declared.add("alignment_qc.json")
         for stage in run["stages"].values():
             if stage.get("status") != "ok":
                 raise ValueError("Cannot publish unsuccessful stages")
