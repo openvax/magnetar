@@ -3862,12 +3862,21 @@ def filter_for_evidence(out):
     return coding_bed_info
 
 
-def rna_args(coding, context, *, rna_bam: str | Path = "rna.bam", extra_vcfs: tuple[str | Path, ...] = ()):
+def rna_args(
+    coding,
+    context,
+    *,
+    rna_bam: str | Path = "rna.bam",
+    extra_vcfs: tuple[str | Path, ...] = (),
+    input_manifest: str | Path | None = None,
+):
     vcf_args: list[object] = ["--vcf", coding]
     for extra in extra_vcfs:
         vcf_args.extend(["--vcf", extra])
+    manifest_args: list[object] = ["--input-manifest", str(input_manifest)] if input_manifest is not None else []
     return [
         *vcf_args,
+        *manifest_args,
         "--germline-vcf",
         context,
         "--genome-fasta",
@@ -3952,6 +3961,11 @@ def build_colo829_ranking_contract(
     sv_record_count: int | None = None,
     sv_rewritten_count: int | None = None,
     fusions_bed: str | Path | None = None,
+    translated_fusions_tsv: str | Path | None = None,
+    fusion_reconciliation_path: str | Path | None = None,
+    translated_fusion_count: int | None = None,
+    dna_rna_concordant_count: int | None = None,
+    deduplicated_dna_sv_count: int | None = None,
     fusions_ranked: bool = False,
     cn_measured: bool = False,
 ) -> dict:
@@ -4004,27 +4018,54 @@ def build_colo829_ranking_contract(
             unranked_entry["delivered_record_count"] = int(sv_record_count)
         unranked.append(unranked_entry)
     if fusions_bed and Path(fusions_bed).is_file():
-        if include_sv_fusion_candidates and fusions_ranked:
+        if include_sv_fusion_candidates and fusions_ranked and translated_fusions_tsv and Path(translated_fusions_tsv).is_file():
+            fus_entry: dict = {
+                "kind": "rna_fusions",
+                "path": str(translated_fusions_tsv),
+                "breakpoint_source": str(fusions_bed),
+                "ranked": True,
+                "passed_to_vaxrank": True,
+            }
+            if fusion_reconciliation_path:
+                fus_entry["reconciliation_report"] = str(fusion_reconciliation_path)
+            if translated_fusion_count is not None:
+                fus_entry["translated_fusion_count"] = int(translated_fusion_count)
+            if dna_rna_concordant_count is not None:
+                fus_entry["dna_rna_concordant_count"] = int(dna_rna_concordant_count)
+            if deduplicated_dna_sv_count is not None:
+                fus_entry["deduplicated_dna_sv_count"] = int(deduplicated_dna_sv_count)
+            candidate_sources.append(fus_entry)
+        elif include_sv_fusion_candidates and fusions_ranked:
             candidate_sources.append({
                 "kind": "rna_fusions",
                 "path": str(fusions_bed),
                 "ranked": True,
             })
         else:
-            unranked.append({
+            if not include_sv_fusion_candidates:
+                fus_reason = "coding_small_variants_baseline_scope"
+            elif translated_fusion_count == 0:
+                fus_reason = "zero_translatable_fusions_from_pbfusion"
+            else:
+                fus_reason = "pbfusion_breakpoint_bed_lacks_translated_sequences"
+            unranked_fus: dict = {
                 "kind": "rna_fusions",
                 "path": str(fusions_bed),
                 "ranked": False,
-                "reason": (
-                    "pbfusion_breakpoint_bed_lacks_translated_sequences"
-                    if include_sv_fusion_candidates
-                    else "coding_small_variants_baseline_scope"
-                ),
-            })
+                "passed_to_vaxrank": False,
+                "reason": fus_reason,
+            }
+            if fusion_reconciliation_path:
+                unranked_fus["reconciliation_report"] = str(fusion_reconciliation_path)
+            if translated_fusion_count is not None:
+                unranked_fus["translated_fusion_count"] = int(translated_fusion_count)
+            unranked.append(unranked_fus)
     if sv_included and fusions_ranked:
         scope = "comprehensive_small_variant_sv_fusion"
     elif sv_included:
         scope = "small_variants_and_sv"
+    elif fusions_ranked:
+        scope = "small_variants_and_fusions"
     else:
         scope = "coding_small_variants_baseline"
     return {
@@ -4690,15 +4731,63 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         sanitized_sv_path: Path | None = None
         sv_tot: int | None = None
         sv_rw: int | None = None
+        translated_fusions_tsv: Path | None = None
+        fusion_reconciliation_path: Path | None = None
+        translated_fusion_count: int | None = None
+        dna_rna_concordant_count: int | None = None
+        deduplicated_dna_sv_count: int | None = None
+        fusion_input_manifest: Path | None = None
         if include_sv_fusion:
             if sv_path is None:
                 raise FileNotFoundError(
                     "--include-sv-fusion-candidates was requested for rank_unified, but sv.vcf.gz was not delivered (#221)"
                 )
+            from magnetar.fusion_reconcile import filter_sv_vcf_excluding_ids, reconcile_and_translate_fusions
             from magnetar.postprocess import sanitize_sv_vcf_for_varcode
 
+            sv_source_for_vaxrank: Path = sv_path
+            if fus_path is not None and gtf_path is not None and Path("ref.fa").is_file():
+                with tlog.step("fusion_reconcile_and_translate"):
+                    fus_res = reconcile_and_translate_fusions(
+                        (fus_path,),
+                        dna_sv_vcf=sv_path,
+                        reference_fasta="ref.fa",
+                        annotation_gtf=gtf_path,
+                        out_dir=out / "fusions",
+                        sample_id="COLO829",
+                        specimen_id="COLO829",
+                    )
+                fusion_reconciliation_path = Path(fus_res.report_json_path) if fus_res.report_json_path else None
+                translated_fusion_count = int(fus_res.counts.get("translatable_count", 0))
+                dna_rna_concordant_count = int(fus_res.counts.get("dna_rna_concordant", 0))
+                deduplicated_dna_sv_count = int(fus_res.counts.get("deduplicated_dna_sv_count", 0))
+                if fus_res.translated_tsv_path and translated_fusion_count > 0:
+                    translated_fusions_tsv = Path(fus_res.translated_tsv_path)
+                    fusion_input_manifest = out / "fusions" / "vaxrank_input_manifest.json"
+                    fusion_input_manifest.write_text(
+                        json.dumps(
+                            {
+                                "schema": "vaxrank.input_manifest.v1",
+                                "patient_id": "COLO829",
+                                "reference_assembly": "GRCh38",
+                                "mhc_alleles": [a.strip() for a in ALLELES.split(",") if a.strip()],
+                                "inputs": [{"format": "fusions", "path": str(translated_fusions_tsv)}],
+                                "direct": {},
+                            },
+                            indent=2,
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                    if fus_res.deduplicated_dna_sv_ids:
+                        sv_source_for_vaxrank, _, _ = filter_sv_vcf_excluding_ids(
+                            sv_path,
+                            fus_res.deduplicated_dna_sv_ids,
+                            Path.cwd() / "sv_dedup.vcf.gz",
+                        )
+
             sanitized_sv_path, sv_rw, sv_tot = sanitize_sv_vcf_for_varcode(
-                sv_path, Path.cwd() / "sv_sanitized.vcf.gz",
+                sv_source_for_vaxrank, Path.cwd() / "sv_sanitized.vcf.gz",
             )
             if sv_tot > 0:
                 extra_vcfs = (sanitized_sv_path,)
@@ -4708,7 +4797,13 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         all_five.mkdir()
         all_five_args = [
             *vaxrank_cmd,
-            *rna_args(coding, context, rna_bam=vaxrank_rna_bam, extra_vcfs=extra_vcfs),
+            *rna_args(
+                coding,
+                context,
+                rna_bam=vaxrank_rna_bam,
+                extra_vcfs=extra_vcfs,
+                input_manifest=fusion_input_manifest,
+            ),
             "--num-workers", str(isovar_workers),
             "--output-dir", all_five,
             "--output-patient-id", "COLO829",
@@ -4778,6 +4873,12 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         sv_record_count=sv_tot,
         sv_rewritten_count=sv_rw,
         fusions_bed=fus_path,
+        translated_fusions_tsv=translated_fusions_tsv,
+        fusion_reconciliation_path=fusion_reconciliation_path,
+        translated_fusion_count=translated_fusion_count,
+        dna_rna_concordant_count=dna_rna_concordant_count,
+        deduplicated_dna_sv_count=deduplicated_dna_sv_count,
+        fusions_ranked=fusion_input_manifest is not None,
         cn_measured=cn_result is not None,
     )
     for name in (
