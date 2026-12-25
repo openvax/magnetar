@@ -1309,9 +1309,9 @@ def refresh_colo829_native_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.25.18`` + ``vaxrank==3.156.0`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.25.18`` + ``vaxrank==3.160.2`` + ``LATEST_PINS``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 3.156.0`` mmap reference proteome caches, generates validated ``coding.bed``
+    persists ``vaxrank 3.160.2`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
     native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
@@ -1338,18 +1338,18 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.18 + vaxrank==3.156.0 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.18 + vaxrank==3.160.2 stack..."
 PIP_PKGS=(
   "runplz==5.25.18"
   "google-crc32c==1.9.1"
-  "parakeet==1.55.5"
-  "vaxrank==3.156.0"
-  "isovar==2.34.2"
-  "topiary==6.31.1"
+  "parakeet==1.55.13"
+  "vaxrank==3.160.2"
+  "isovar==2.34.4"
+  "topiary==6.37.0"
   "varcode==15.21.1"
   "pyensembl==2.48.0"
   "mhcflurry==2.5.45"
-  "mhctools==4.41.0"
+  "mhctools==4.43.0"
   "orfdata==0.79.0"
   "pirlygenes==6.5.3"
 )
@@ -1387,7 +1387,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 3.156.0 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank 3.160.2 persisted mmap reference proteome caches..."
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
 "$VENV_DIR/bin/python" -c "
@@ -2407,6 +2407,15 @@ def build_colo829_prewarm_controller(
         for sid, st in stages.items()
         if st.get("depends_on")
     }
+    lead_groups: dict[str, tuple[frozenset[str], ...]] = {}
+    for sid, parents in req_parents.items():
+        cp_parents = tuple(p for p in parents if is_call_phase_shard(p))
+        if len(cp_parents) >= 2:
+            # Wave 2 ultra shards launch together and finish within ~3m of each
+            # other while uploading ~1 GB in ~2s; start warming rank_unified as
+            # soon as RNA and the first Wave 2 shard enter publication so GPU VM
+            # boot hides behind the trailing shards (still gated on zero failed parents).
+            lead_groups[sid] = (frozenset(cp_parents),)
     min_pub = {role: 1 << 20 for role in ("normal", "tumor", "rna") if role in stages}
     placement_pools = {sid: fn for sid, fn in functions.items() if isinstance(fn, PlacementPool)}
     return PrewarmController(
@@ -2414,6 +2423,7 @@ def build_colo829_prewarm_controller(
         triggers,
         record=record,
         required_parents=req_parents,
+        lead_parent_groups=lead_groups,
         unsupported=unsupported,
         min_publication_bytes=min_pub,
         stockout_ledger=stockout_ledger,

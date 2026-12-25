@@ -6,7 +6,7 @@ import json
 import threading
 import time
 from collections.abc import Collection
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from typing import Any
 
@@ -905,6 +905,7 @@ class PrewarmController:
         *,
         record=None,
         required_parents: dict[str, tuple[str, ...]] | None = None,
+        lead_parent_groups: dict[str, tuple[Collection[str], ...]] | None = None,
         resolve_pool=None,
         budget_guard=None,
         unsupported: dict[str, str] | None = None,
@@ -920,6 +921,11 @@ class PrewarmController:
             for target, parents in (required_parents or {}).items()
             if parents
         }
+        self.lead_parent_groups: dict[str, tuple[frozenset[str], ...]] = {
+            str(target): tuple(frozenset(str(p) for p in grp) for grp in groups if grp)
+            for target, groups in (lead_parent_groups or {}).items()
+            if groups
+        }
         self.resolve_pool = resolve_pool
         self.budget_guard = budget_guard
         self.min_publication_bytes: dict[str, int] = {
@@ -928,6 +934,7 @@ class PrewarmController:
         self.stockout_ledger = stockout_ledger
         self.placement_pools: dict[str, PlacementPool] = dict(placement_pools or {})
         self.warmed: dict[str, object] = {}
+        self._warming: set[str] = set()
         self._warmed_fn: dict[str, object] = {}
         self._warmed_machine: dict[str, str | None] = {}
         self._warmed_candidate: dict[str, dict | None] = {}
@@ -1052,21 +1059,51 @@ class PrewarmController:
             return app_pool
         return self.pool
 
-    def on_publication(self, upstream_stage: str, shard=None, fields=None):
-        """Callback suitable for ``PlacementTrace(..., on_publication=ctrl.on_publication)``."""
-        targets = self.triggers.get(upstream_stage)
-        if not targets:
+    def _remaining_parent_requirements_locked(
+        self, target_stage: str, seen: set[str]
+    ) -> list[str]:
+        req = self.required_parents.get(target_stage)
+        if not req or len(req) <= 1:
             return []
-        min_bytes = self.min_publication_bytes.get(upstream_stage)
-        if min_bytes and isinstance(fields, dict):
-            uploaded = fields.get("uploaded_bytes")
-            if isinstance(uploaded, (int, float)) and uploaded < min_bytes:
-                return []
-        started = []
-        for target_stage, fn in targets:
+        groups = self.lead_parent_groups.get(target_stage, ())
+        if not groups:
+            return sorted(req - seen)
+        grouped = frozenset().union(*groups)
+        missing = sorted((req - grouped) - seen)
+        for grp in groups:
+            if not (grp & seen):
+                missing.append(f"any({', '.join(sorted(grp))})")
+        return missing
+
+    def _warm_one_target(
+        self, upstream_stage: str, target_stage: str, fn: object
+    ) -> tuple[str, object] | None:
+        try:
+            target_fn, cand_dict, pool_obj, skip_reason = self._resolve_warm_target(
+                target_stage, fn
+            )
+            if target_fn is None:
+                with self._lock:
+                    self._record_skip_locked(
+                        target_stage, upstream_stage, skip_reason or "no warm target"
+                    )
+                return None
+            if self.budget_guard is not None:
+                allowed, why = self.budget_guard(target_stage, target_fn)
+                if not allowed:
+                    with self._lock:
+                        self._record_skip_locked(target_stage, upstream_stage, why)
+                    return None
+            pool = self._pool_for(target_fn)
+            if pool is None or not callable(getattr(pool, "warm", None)):
+                reason = "no active runplz worker_pool on target app"
+                with self._lock:
+                    self.unsupported[target_stage] = reason
+                    self._record_skip_locked(
+                        target_stage, upstream_stage, reason, event_kind="prewarm unsupported"
+                    )
+                return None
             with self._lock:
-                if target_stage in self.warmed:
-                    continue
                 req = self.required_parents.get(target_stage)
                 failed_deps = (
                     (req & self.failed_parents)
@@ -1074,47 +1111,21 @@ class PrewarmController:
                     else ({upstream_stage} & self.failed_parents)
                 )
                 if failed_deps:
-                    reason = f"upstream parent failed: {sorted(failed_deps)}"
-                    self._record_skip_locked(target_stage, upstream_stage, reason)
-                    continue
-                if req and len(req) > 1:
-                    seen = self.seen_parents.setdefault(target_stage, set())
-                    seen.add(upstream_stage)
-                    remaining = req - seen
-                    if remaining:
-                        self._record_skip_locked(
-                            target_stage,
-                            upstream_stage,
-                            f"waiting for remaining parents: {sorted(remaining)}",
-                            event_kind=None,
-                        )
-                        continue
-                if target_stage in self.unsupported:
-                    reason = self.unsupported[target_stage]
-                    self._record_skip_locked(target_stage, upstream_stage, reason, event_kind="prewarm unsupported")
-                    continue
-                target_fn, cand_dict, pool_obj, skip_reason = self._resolve_warm_target(target_stage, fn)
-                if target_fn is None:
-                    self._record_skip_locked(target_stage, upstream_stage, skip_reason or "no warm target")
-                    continue
-                if self.budget_guard is not None:
-                    allowed, why = self.budget_guard(target_stage, target_fn)
-                    if not allowed:
-                        self._record_skip_locked(target_stage, upstream_stage, why)
-                        continue
-                pool = self._pool_for(target_fn)
-                if pool is None or not callable(getattr(pool, "warm", None)):
-                    reason = "no active runplz worker_pool on target app"
-                    self.unsupported[target_stage] = reason
-                    self._record_skip_locked(target_stage, upstream_stage, reason, event_kind="prewarm unsupported")
-                    continue
-                try:
-                    future = pool.warm(target_fn)
-                except (ValueError, RuntimeError) as exc:
+                    self._record_skip_locked(
+                        target_stage,
+                        upstream_stage,
+                        f"upstream parent failed: {sorted(failed_deps)}",
+                    )
+                    return None
+            try:
+                future = pool.warm(target_fn)
+            except (ValueError, RuntimeError) as exc:
+                with self._lock:
                     self._record_skip_locked(target_stage, upstream_stage, str(exc))
-                    continue
-                now = time.monotonic()
-                machine = cand_dict.get("machine") if isinstance(cand_dict, dict) else None
+                return None
+            now = time.monotonic()
+            machine = cand_dict.get("machine") if isinstance(cand_dict, dict) else None
+            with self._lock:
                 self.warmed[target_stage] = future
                 self._warmed_fn[target_stage] = target_fn
                 self._warmed_machine[target_stage] = machine
@@ -1130,10 +1141,76 @@ class PrewarmController:
                 if machine:
                     attempt_entry["machine"] = machine
                 self.attempted.append(attempt_entry)
-                started.append((target_stage, future))
                 if self.record:
                     self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
             self._attach_warm_callback(target_stage, cand_dict, future)
+            return (target_stage, future)
+        finally:
+            with self._lock:
+                self._warming.discard(target_stage)
+
+    def on_publication(self, upstream_stage: str, shard=None, fields=None):
+        """Callback suitable for ``PlacementTrace(..., on_publication=ctrl.on_publication)``."""
+        targets = self.triggers.get(upstream_stage)
+        if not targets:
+            return []
+        min_bytes = self.min_publication_bytes.get(upstream_stage)
+        if min_bytes and isinstance(fields, dict):
+            uploaded = fields.get("uploaded_bytes")
+            if isinstance(uploaded, (int, float)) and uploaded < min_bytes:
+                return []
+        eligible: list[tuple[str, object]] = []
+        with self._lock:
+            for target_stage, fn in targets:
+                if target_stage in self.warmed or target_stage in self._warming:
+                    continue
+                req = self.required_parents.get(target_stage)
+                failed_deps = (
+                    (req & self.failed_parents)
+                    if req
+                    else ({upstream_stage} & self.failed_parents)
+                )
+                if failed_deps:
+                    reason = f"upstream parent failed: {sorted(failed_deps)}"
+                    self._record_skip_locked(target_stage, upstream_stage, reason)
+                    continue
+                if req and len(req) > 1:
+                    seen = self.seen_parents.setdefault(target_stage, set())
+                    seen.add(upstream_stage)
+                    remaining = self._remaining_parent_requirements_locked(target_stage, seen)
+                    if remaining:
+                        self._record_skip_locked(
+                            target_stage,
+                            upstream_stage,
+                            f"waiting for remaining parents: {remaining}",
+                            event_kind=None,
+                        )
+                        continue
+                if target_stage in self.unsupported:
+                    reason = self.unsupported[target_stage]
+                    self._record_skip_locked(
+                        target_stage, upstream_stage, reason, event_kind="prewarm unsupported"
+                    )
+                    continue
+                self._warming.add(target_stage)
+                eligible.append((target_stage, fn))
+        if not eligible:
+            return []
+        started: list[tuple[str, object]] = []
+        if len(eligible) == 1:
+            res = self._warm_one_target(upstream_stage, eligible[0][0], eligible[0][1])
+            if res is not None:
+                started.append(res)
+            return started
+        with ThreadPoolExecutor(max_workers=len(eligible)) as executor:
+            futures = [
+                executor.submit(self._warm_one_target, upstream_stage, target_stage, fn)
+                for target_stage, fn in eligible
+            ]
+            for fut in futures:
+                res = fut.result()
+                if res is not None:
+                    started.append(res)
         return started
 
     def _record_miss_locked(

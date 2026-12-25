@@ -1474,3 +1474,94 @@ def test_ultra_rank_unified_honors_preferred_gpu_g4():
     assert ultra_prof.preferred_gpu == "G4"
     fast_prof = benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile="fast")
     assert fast_prof.preferred_gpu == "L4"
+
+
+
+def test_ultra_rank_unified_prewarms_on_rna_plus_first_shard_and_respects_failures():
+    """Lead-parent prewarm starts rank_unified once RNA + first call_phase_shard enter publication."""
+    warmed: list[str] = []
+
+    class _Pool:
+        def warm(self, fn):
+            warmed.append(fn.name)
+            return f"warm-{fn.name}"
+
+    class _App:
+        def __init__(self):
+            self.worker_pool = _Pool()
+
+    class _Fn:
+        def __init__(self, name: str):
+            self.name = name
+            self.app = _App()
+
+    stages = {
+        "rna": {"depends_on": [], "outputs": {}},
+        "call_phase_shard_00": {"depends_on": [], "outputs": {}},
+        "call_phase_shard_01": {"depends_on": [], "outputs": {}},
+        "rank_unified": {
+            "depends_on": ["rna", "call_phase_shard_00", "call_phase_shard_01"],
+            "outputs": {},
+        },
+    }
+    fns = {k: _Fn(k) for k in stages}
+
+    ctrl = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+    assert ctrl is not None
+    # RNA alone must wait for at least one DNA shard.
+    assert ctrl.on_publication("rna", fields={"uploaded_bytes": 50 << 20}) == []
+    assert warmed == []
+    # First DNA shard publication triggers rank_unified prewarm without waiting for shard_01.
+    started = ctrl.on_publication("call_phase_shard_00", fields={"uploaded_bytes": 50 << 20})
+    assert [s for s, _ in started] == ["rank_unified"]
+    assert warmed == ["rank_unified"]
+    # Second shard publication is a clean no-op (already warmed).
+    assert ctrl.on_publication("call_phase_shard_01", fields={"uploaded_bytes": 50 << 20}) == []
+    assert warmed == ["rank_unified"]
+
+    # If any sibling shard has already failed, prewarm must stay blocked.
+    warmed.clear()
+    ctrl_fail = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+    assert ctrl_fail is not None
+    ctrl_fail.on_failure("call_phase_shard_01")
+    assert ctrl_fail.on_publication("rna", fields={"uploaded_bytes": 50 << 20}) == []
+    assert ctrl_fail.on_publication("call_phase_shard_00", fields={"uploaded_bytes": 50 << 20}) == []
+    assert warmed == []
+
+
+def test_prewarm_on_publication_dispatches_multiple_shards_concurrently():
+    """Wave 1 -> Wave 2 multi-target prewarm executes concurrent warm() calls without serializing."""
+    import threading
+
+    from magnetar.placement import PrewarmController
+
+    barrier = threading.Barrier(3, timeout=5.0)
+    warmed: list[str] = []
+    lock = threading.Lock()
+
+    class _ConcurrentPool:
+        def warm(self, fn):
+            barrier.wait()
+            with lock:
+                warmed.append(fn.name)
+            return f"fut-{fn.name}"
+
+    class _App:
+        def __init__(self, pool):
+            self.worker_pool = pool
+
+    class _Fn:
+        def __init__(self, name: str, pool):
+            self.name = name
+            self.app = _App(pool)
+
+    pool = _ConcurrentPool()
+    targets = [(f"call_phase_shard_0{i}", _Fn(f"call_phase_shard_0{i}", pool)) for i in range(3)]
+    ctrl = PrewarmController(
+        None,
+        triggers={"normal": targets},
+        required_parents={name: ("normal",) for name, _ in targets},
+    )
+    started = ctrl.on_publication("normal")
+    assert [name for name, _ in started] == [f"call_phase_shard_0{i}" for i in range(3)]
+    assert sorted(warmed) == [f"call_phase_shard_0{i}" for i in range(3)]
