@@ -91,7 +91,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = pyproj["project"]["optional-dependencies"]
     assert "runplz>=5.25.18" in extras["runplz"]
-    assert "vaxrank>=3.160.2" in extras["vaxrank"]
+    assert "vaxrank>=3.160.3" in extras["vaxrank"]
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "checks.yml").read_text(encoding="utf-8")
     bm_py = (REPO_ROOT / "examples" / "colo829" / "benchmark.py").read_text(encoding="utf-8")
@@ -114,7 +114,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
 
     compat = (REPO_ROOT / "docs" / "compatibility.md").read_text(encoding="utf-8")
     assert "5.25.18" in compat
-    assert "3.160.2" in compat
+    assert "3.160.3" in compat
     assert worker_runplz in compat
     assert pb_img in compat
     assert ev_mod.PINS["vaxrank"] in compat
