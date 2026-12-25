@@ -665,7 +665,9 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
 
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
     links = benchmark.handoffs(stages, spec, args)
-    assert links["phase"]["checkpoint"]["consumer"] == "rank_unified"
+    # Fast profile includes sv.vcf.gz(.tbi) by default, so incomplete phased-only early checkpoint is omitted (#221).
+    assert "sv.vcf.gz" in spec.stage_map()["rank_unified"].inputs
+    assert "checkpoint" not in links["phase"]
     assert all(benchmark.is_temp_role(f"somatic_shard_{i:02d}") for i in range(6))
 
     data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
@@ -693,7 +695,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     assert normal_first["performance"]["workload"] == "colo829.normal.v2"
     assert normal_first["performance"]["kind"] == "cpu"
     phase_plan = json.loads((root / "phase.plan.json").read_text())
-    assert phase_plan["checkpoint"]["consumer"] == "rank_unified"
+    assert "checkpoint" not in phase_plan
 
     # Whole-DAG locality works on the 6-shard fast DAG too.
     loc = benchmark.plan_colo829_locality(
