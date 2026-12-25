@@ -46,16 +46,19 @@ from pathlib import Path
 from typing import Any
 
 from .read_router import (
+    _ALIGN_CIGAR_REF_RE,
     EmittedPartitionArtifact,
     GlobalAlignmentStats,
     ReadPartitionPolicy,
     ReadPartitionReceipt,
     SubsetContractViolation,
+    build_global_alignment_stats_from_counts,
     compute_file_sha256,
     load_bed_intervals,
     load_global_stats,
     load_vcf_site_intervals,
     merge_genomic_intervals,
+    save_global_stats,
     save_partition_receipt,
     validate_consumer_subset_input,
 )
@@ -505,7 +508,7 @@ def build_antigen_locus_rna_subset(
     out_align: str | Path,
     *,
     expression_tsv: str | Path,
-    global_stats: GlobalAlignmentStats | str | Path,
+    global_stats: GlobalAlignmentStats | str | Path | None = None,
     policy: RnaSubsetPolicy | None = None,
     somatic_vcf: str | Path | None = None,
     sv_vcf: str | Path | None = None,
@@ -519,22 +522,31 @@ def build_antigen_locus_rna_subset(
     regions_bed_out: str | Path | None = None,
     require_sv_targets: bool = False,
     require_fusion_targets: bool = False,
+    global_stats_out: str | Path | None = None,
+    sample_id: str | None = None,
 ) -> RnaSubsetResult:
-    """Emit an indexed, semantics-preserving antigen-locus RNA subset BAM or CRAM v3.1 (#106).
+    """Emit an indexed, semantics-preserving antigen-locus RNA subset BAM or CRAM v3.1 (#106, #264).
 
     Enforces the ``isovar_rna_subset`` contract via :func:`magnetar.read_router.validate_consumer_subset_input`,
-    streams the input RNA BAM/CRAM in one single pass, verifies the output with
-    ``samtools quickcheck -v``, and records a checksummed :class:`ReadPartitionReceipt`
-    linking the subset to the 100%-RNA ``expression.tsv`` and ``global_stats.json``.
+    streams the input RNA BAM/CRAM in one single pass (using optional binary ``pysam`` I/O when
+    available and falling back to ``samtools``), verifies the output with ``samtools quickcheck -v``,
+    and records a checksummed :class:`ReadPartitionReceipt` linking the subset to the 100%-RNA
+    ``expression.tsv`` and ``global_stats.json``.
+
+    When ``global_stats`` is omitted and ``global_stats_out`` is supplied, exact
+    :class:`GlobalAlignmentStats` are computed inline during the same single pass and saved to
+    ``global_stats_out`` before contract validation (#264).
     """
     pol = policy or RnaSubsetPolicy()
-    validate_consumer_subset_input(
-        "isovar_rna_subset",
-        input_kind="rna_antigen_subset",
-        includes_spanning_reads=True,
-        global_stats=global_stats,
-        global_tpm_path=expression_tsv,
-    )
+    compute_inline_stats = global_stats is None and global_stats_out is not None
+    if not compute_inline_stats:
+        validate_consumer_subset_input(
+            "isovar_rna_subset",
+            input_kind="rna_antigen_subset",
+            includes_spanning_reads=True,
+            global_stats=global_stats,
+            global_tpm_path=expression_tsv,
+        )
 
     in_p = Path(rna_align)
     if not in_p.is_file():
@@ -552,8 +564,51 @@ def build_antigen_locus_rna_subset(
     if in_p.suffix == ".cram" and not reference_fasta:
         raise ValueError("CRAM RNA input requires reference_fasta")
 
-    gstats_obj = load_global_stats(global_stats) if isinstance(global_stats, (str, Path)) else global_stats
-    gstats_path = str(global_stats) if isinstance(global_stats, (str, Path)) else None
+    try:
+        import importlib
+
+        pysam: Any = importlib.import_module("pysam")
+    except ImportError:
+        pysam = None
+
+    gstats_obj: GlobalAlignmentStats | None = None
+    gstats_path: str | None = None
+    contig_lengths_for_clamp: dict[str, int] | None = None
+    if compute_inline_stats:
+        gstats_path = str(global_stats_out)
+        if pysam is not None:
+            in_mode = "rc" if in_p.suffix == ".cram" else "rb"
+            open_kw: dict[str, Any] = {}
+            if reference_fasta and in_p.suffix == ".cram":
+                open_kw["reference_filename"] = str(reference_fasta)
+            with pysam.AlignmentFile(str(in_p), in_mode, **open_kw) as hdr_src:
+                contig_lengths_for_clamp = {
+                    cname: int(clen) for cname, clen in zip(hdr_src.references, hdr_src.lengths) if clen > 0
+                }
+        else:
+            hdr_cmd = ["samtools", "view", "-H"]
+            if reference_fasta and in_p.suffix == ".cram":
+                hdr_cmd.extend(["-T", str(reference_fasta)])
+            hdr_cmd.append(str(in_p))
+            hdr_txt = subprocess.check_output(hdr_cmd, text=True)
+            cl_map: dict[str, int] = {}
+            for line in hdr_txt.splitlines():
+                if not line.startswith("@SQ\t"):
+                    continue
+                sn = ln_val = None
+                for field in line.split("\t")[1:]:
+                    if field.startswith("SN:"):
+                        sn = field[3:]
+                    elif field.startswith("LN:"):
+                        ln_val = int(field[3:])
+                if sn and ln_val and ln_val > 0:
+                    cl_map[sn] = ln_val
+            contig_lengths_for_clamp = cl_map or None
+    else:
+        assert global_stats is not None
+        gstats_obj = load_global_stats(global_stats) if isinstance(global_stats, (str, Path)) else global_stats
+        gstats_path = str(global_stats) if isinstance(global_stats, (str, Path)) else None
+        contig_lengths_for_clamp = gstats_obj.contig_lengths or None
 
     missing_targets: list[str] = []
     sv_present = sv_vcf is not None and Path(sv_vcf).is_file()
@@ -574,7 +629,7 @@ def build_antigen_locus_rna_subset(
         fusions_path=fusions_path if fus_present else None,
         annotation_gtf=annotation_gtf,
         extra_regions_bed=extra_regions_bed,
-        contig_lengths=gstats_obj.contig_lengths or None,
+        contig_lengths=contig_lengths_for_clamp,
     )
     merged_intervals = intervals_by_cat["merged"]
     target_index = _build_chrom_interval_index(merged_intervals)
@@ -586,13 +641,10 @@ def build_antigen_locus_rna_subset(
         bed_p.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in merged_intervals), encoding="utf-8")
 
     idx_p = Path(f"{out_p}.{'crai' if is_cram else 'bai'}")
-    t_in = str(max(1, threads // 2))
-    t_out = str(max(1, threads - max(1, threads // 2)))
-
-    view_cmd = ["samtools", "view", "-h", "-@", t_in]
-    if reference_fasta:
-        view_cmd.extend(["-T", str(reference_fasta)])
-    view_cmd.append(str(in_p))
+    t_in_int = max(1, threads // 2)
+    t_out_int = max(1, threads - t_in_int)
+    t_in = str(t_in_int)
+    t_out = str(t_out_int)
 
     retained_by_class: dict[str, int] = {
         "unmapped": 0,
@@ -602,57 +654,226 @@ def build_antigen_locus_rna_subset(
     }
     total_input = 0
     total_retained = 0
-
     coord_sorted = is_coordinate_sorted_alignment(in_p, reference_fasta=reference_fasta)
-    with tempfile.TemporaryDirectory(prefix="magnetar-rna-subset-") as tmpdir:
-        if coord_sorted:
-            # Verified SO:coordinate input preserves exact sort order under linear streaming
-            # filtering, skipping redundant samtools sort and temp spill I/O (#162).
-            write_cmd = ["samtools", "view", "-@", t_out, "--write-index"]
-            if is_cram:
-                write_cmd.extend(["-C", "-O", "cram,version=3.1", "-T", str(reference_fasta)])
-            else:
-                write_cmd.extend(["-b", "-1"])
-            write_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
-        else:
-            write_cmd = ["samtools", "sort", "-@", t_out, "--write-index", "-T", str(Path(tmpdir) / "sort")]
-            if is_cram:
-                write_cmd.extend(["-O", "cram,version=3.1", "--reference", str(reference_fasta)])
-            else:
-                write_cmd.extend(["-O", "bam", "-l", "1"])
-            write_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
 
+    if pysam is not None and coord_sorted and not is_cram:
+        # Single-pass binary BAM/CRAM->BAM streaming with monotonic interval cursor (#264).
+        in_mode = "rc" if in_p.suffix == ".cram" else "rb"
+        src_kw: dict[str, Any] = {"threads": t_in_int}
+        if reference_fasta and in_p.suffix == ".cram":
+            src_kw["reference_filename"] = str(reference_fasta)
         with (
-            subprocess.Popen(view_cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as src_proc,
-            subprocess.Popen(write_cmd, stdin=subprocess.PIPE, text=True, bufsize=1 << 20) as dst_proc,
+            pysam.AlignmentFile(str(in_p), in_mode, **src_kw) as src,
+            pysam.AlignmentFile(str(out_p), "wb", template=src, threads=t_out_int) as dst,
         ):
-            assert src_proc.stdout is not None
-            assert dst_proc.stdin is not None
-            for line in src_proc.stdout:
-                if line.startswith("@"):
-                    dst_proc.stdin.write(line)
-                    continue
+            refs = tuple(src.references)
+            lengths = tuple(src.lengths)
+            n_refs = len(refs)
+            is_canonical_by_tid = [is_canonical_human_contig(cname) for cname in refs]
+            starts_by_tid: list[list[int] | None] = [
+                target_index[cname][0] if cname in target_index else None for cname in refs
+            ]
+            ends_by_tid: list[list[int] | None] = [
+                target_index[cname][1] if cname in target_index else None for cname in refs
+            ]
+            cursors = [0] * n_refs
+
+            primary_mapped_by_tid = [0] * n_refs
+            aligned_bases_by_tid = [0] * n_refs
+            primary_total = 0
+            primary_mapped_total = 0
+            primary_unmapped_total = 0
+            supp_total = 0
+            sec_total = 0
+            total_aligned_bases = 0
+
+            for aln in src.fetch(until_eof=True):
                 total_input += 1
-                parts = line.split("\t", 6)
-                if len(parts) < 6:
-                    continue
-                reason = classify_rna_read_retention(
-                    flag=int(parts[1]),
-                    chrom=parts[2],
-                    pos1=int(parts[3]),
-                    cigar=parts[5],
-                    has_sa_tag=("\tSA:Z:" in line),
-                    target_index=target_index,
-                )
-                if reason is not None:
-                    dst_proc.stdin.write(line)
-                    retained_by_class[reason] += 1
+                flag = aln.flag
+                tid = aln.reference_id
+                if compute_inline_stats:
+                    if flag & 0x100:
+                        sec_total += 1
+                    elif flag & 0x800:
+                        supp_total += 1
+                    else:
+                        primary_total += 1
+                        if flag & 0x4 or tid < 0:
+                            primary_unmapped_total += 1
+                        else:
+                            if aln.cigartuples:
+                                cs = aln.get_cigar_stats()[0]
+                                aln_bp = int(cs[0] + cs[2] + cs[7] + cs[8])
+                            else:
+                                aln_bp = 0
+                            primary_mapped_total += 1
+                            primary_mapped_by_tid[tid] += 1
+                            aligned_bases_by_tid[tid] += aln_bp
+                            total_aligned_bases += aln_bp
+
+                if flag & 0x4 or tid < 0:
+                    dst.write(aln)
+                    retained_by_class["unmapped"] += 1
                     total_retained += 1
-            dst_proc.stdin.close()
-            dst_rc = dst_proc.wait()
-            src_rc = src_proc.wait()
-            if src_rc != 0 or dst_rc != 0:
-                raise RuntimeError(f"RNA subset streaming failed (view rc={src_rc}, sort rc={dst_rc})")
+                elif not is_canonical_by_tid[tid]:
+                    dst.write(aln)
+                    retained_by_class["viral_or_nonhuman_contig"] += 1
+                    total_retained += 1
+                elif aln.has_tag("SA"):
+                    dst.write(aln)
+                    retained_by_class["sa_split_read"] += 1
+                    total_retained += 1
+                else:
+                    starts = starts_by_tid[tid]
+                    if starts is not None:
+                        ends = ends_by_tid[tid]
+                        assert ends is not None
+                        start0 = aln.reference_start
+                        start0 = max(start0, 0)
+                        ref_end = aln.reference_end
+                        end0 = ref_end if (ref_end is not None and ref_end > start0) else start0 + 1
+                        cur = cursors[tid]
+                        n_iv = len(ends)
+                        while cur < n_iv and ends[cur] <= start0:
+                            cur += 1
+                        cursors[tid] = cur
+                        if cur < n_iv and starts[cur] < end0:
+                            dst.write(aln)
+                            retained_by_class["target_locus_overlap"] += 1
+                            total_retained += 1
+
+        if compute_inline_stats:
+            gstats_obj = build_global_alignment_stats_from_counts(
+                in_p,
+                sample_id=sample_id or f"{patient_id}_rna",
+                contig_lengths={
+                    cname: int(clen) for cname, clen in zip(refs, lengths) if clen > 0
+                },
+                primary_mapped_by_contig={
+                    refs[i]: cnt for i, cnt in enumerate(primary_mapped_by_tid) if cnt > 0
+                },
+                aligned_bases_by_contig={
+                    refs[i]: bp for i, bp in enumerate(aligned_bases_by_tid) if bp > 0
+                },
+                primary_total=primary_total,
+                primary_mapped_total=primary_mapped_total,
+                primary_unmapped_total=primary_unmapped_total,
+                supp_total=supp_total,
+                sec_total=sec_total,
+                total_aligned_bases=total_aligned_bases,
+            )
+    else:
+        view_cmd = ["samtools", "view", "-h", "-@", t_in]
+        if reference_fasta:
+            view_cmd.extend(["-T", str(reference_fasta)])
+        view_cmd.append(str(in_p))
+
+        primary_mapped_by_contig: dict[str, int] = {}
+        aligned_bases_by_contig: dict[str, int] = {}
+        primary_total = 0
+        primary_mapped_total = 0
+        primary_unmapped_total = 0
+        supp_total = 0
+        sec_total = 0
+        total_aligned_bases = 0
+
+        with tempfile.TemporaryDirectory(prefix="magnetar-rna-subset-") as tmpdir:
+            if coord_sorted:
+                # Verified SO:coordinate input preserves exact sort order under linear streaming
+                # filtering, skipping redundant samtools sort and temp spill I/O (#162).
+                write_cmd = ["samtools", "view", "-@", t_out, "--write-index"]
+                if is_cram:
+                    write_cmd.extend(["-C", "-O", "cram,version=3.1", "-T", str(reference_fasta)])
+                else:
+                    write_cmd.extend(["-b", "-1"])
+                write_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
+            else:
+                write_cmd = ["samtools", "sort", "-@", t_out, "--write-index", "-T", str(Path(tmpdir) / "sort")]
+                if is_cram:
+                    write_cmd.extend(["-O", "cram,version=3.1", "--reference", str(reference_fasta)])
+                else:
+                    write_cmd.extend(["-O", "bam", "-l", "1"])
+                write_cmd.extend(["-o", f"{out_p}##idx##{idx_p}", "-"])
+
+            with (
+                subprocess.Popen(view_cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as src_proc,
+                subprocess.Popen(write_cmd, stdin=subprocess.PIPE, text=True, bufsize=1 << 20) as dst_proc,
+            ):
+                assert src_proc.stdout is not None
+                assert dst_proc.stdin is not None
+                for line in src_proc.stdout:
+                    if line.startswith("@"):
+                        dst_proc.stdin.write(line)
+                        continue
+                    total_input += 1
+                    parts = line.split("\t", 6)
+                    if len(parts) < 6:
+                        continue
+                    flag = int(parts[1])
+                    chrom = parts[2]
+                    cigar = parts[5]
+                    if compute_inline_stats:
+                        if flag & 0x100:
+                            sec_total += 1
+                        elif flag & 0x800:
+                            supp_total += 1
+                        else:
+                            primary_total += 1
+                            if flag & 0x4 or chrom == "*":
+                                primary_unmapped_total += 1
+                            else:
+                                aln_bp = (
+                                    sum(int(n) for n, _op in _ALIGN_CIGAR_REF_RE.findall(cigar))
+                                    if cigar and cigar != "*"
+                                    else 0
+                                )
+                                primary_mapped_total += 1
+                                primary_mapped_by_contig[chrom] = primary_mapped_by_contig.get(chrom, 0) + 1
+                                aligned_bases_by_contig[chrom] = aligned_bases_by_contig.get(chrom, 0) + aln_bp
+                                total_aligned_bases += aln_bp
+                    reason = classify_rna_read_retention(
+                        flag=flag,
+                        chrom=chrom,
+                        pos1=int(parts[3]),
+                        cigar=cigar,
+                        has_sa_tag=("\tSA:Z:" in line),
+                        target_index=target_index,
+                    )
+                    if reason is not None:
+                        dst_proc.stdin.write(line)
+                        retained_by_class[reason] += 1
+                        total_retained += 1
+                dst_proc.stdin.close()
+                dst_rc = dst_proc.wait()
+                src_rc = src_proc.wait()
+                if src_rc != 0 or dst_rc != 0:
+                    raise RuntimeError(f"RNA subset streaming failed (view rc={src_rc}, sort rc={dst_rc})")
+
+        if compute_inline_stats:
+            gstats_obj = build_global_alignment_stats_from_counts(
+                in_p,
+                sample_id=sample_id or f"{patient_id}_rna",
+                contig_lengths=contig_lengths_for_clamp or {},
+                primary_mapped_by_contig=primary_mapped_by_contig,
+                aligned_bases_by_contig=aligned_bases_by_contig,
+                primary_total=primary_total,
+                primary_mapped_total=primary_mapped_total,
+                primary_unmapped_total=primary_unmapped_total,
+                supp_total=supp_total,
+                sec_total=sec_total,
+                total_aligned_bases=total_aligned_bases,
+            )
+
+    if compute_inline_stats:
+        assert gstats_obj is not None and global_stats_out is not None
+        save_global_stats(gstats_obj, global_stats_out)
+        validate_consumer_subset_input(
+            "isovar_rna_subset",
+            input_kind="rna_antigen_subset",
+            includes_spanning_reads=True,
+            global_stats=gstats_obj,
+            global_tpm_path=expression_tsv,
+        )
 
     if not idx_p.is_file():
         subprocess.run(["samtools", "index", "-@", str(max(1, threads)), str(out_p)], check=True)

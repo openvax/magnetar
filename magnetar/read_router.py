@@ -484,6 +484,59 @@ def compute_file_sha256(path: str | Path) -> str:
 _ALIGN_CIGAR_REF_RE = re.compile(r"(\d+)([MD=X])")
 
 
+def build_global_alignment_stats_from_counts(
+    align_path: str | Path,
+    *,
+    sample_id: str,
+    contig_lengths: Mapping[str, int],
+    primary_mapped_by_contig: Mapping[str, int],
+    aligned_bases_by_contig: Mapping[str, int],
+    primary_total: int,
+    primary_mapped_total: int,
+    primary_unmapped_total: int,
+    supp_total: int,
+    sec_total: int,
+    total_aligned_bases: int,
+    include_sha256: bool = False,
+    scope: str = "whole_sample",
+) -> GlobalAlignmentStats:
+    """Assemble a ``GlobalAlignmentStats`` record from exact primary-read base counts (#156, #264)."""
+    p = Path(align_path)
+    per_contig_depth: dict[str, float] = {}
+    contigs_evaluated: list[str] = []
+    primary_depths: list[float] = []
+    measured_mean = round(total_aligned_bases / primary_mapped_total, 2) if primary_mapped_total > 0 else 0.0
+    for cname, clen in contig_lengths.items():
+        bp_c = aligned_bases_by_contig.get(cname, 0)
+        est_depth = round(bp_c / clen, 6) if clen > 0 else 0.0
+        per_contig_depth[cname] = est_depth
+        if primary_mapped_by_contig.get(cname, 0) > 0:
+            contigs_evaluated.append(cname)
+            primary_depths.append(est_depth)
+    med_depth = round(statistics.median(primary_depths), 6) if primary_depths else 0.0
+    return GlobalAlignmentStats(
+        schema=GLOBAL_STATS_SCHEMA,
+        sample_id=sample_id,
+        source_alignment=str(p),
+        total_reads=primary_total,
+        mapped_reads=primary_mapped_total,
+        unmapped_count=primary_unmapped_total,
+        median_depth=med_depth,
+        per_contig_depth=per_contig_depth,
+        contig_lengths=dict(contig_lengths),
+        source_sha256=compute_file_sha256(p) if include_sha256 else None,
+        primary_reads=primary_total,
+        mapped_primary_reads=primary_mapped_total,
+        supplementary_segments=supp_total,
+        secondary_segments=sec_total,
+        mapped_aligned_bases=total_aligned_bases,
+        measured_mean_read_length_bp=measured_mean,
+        depth_basis="aligned_bases_primary",
+        contigs_evaluated=tuple(contigs_evaluated),
+        scope=scope,
+    )
+
+
 def compute_global_alignment_stats(
     align_path: str | Path,
     *,
@@ -498,12 +551,81 @@ def compute_global_alignment_stats(
     """Compute sample-specific ``GlobalAlignmentStats`` distinguishing primary reads from segments (#156).
 
     Measures primary read counts, supplementary/secondary segment counts, and actual aligned
-    bases (via ``samtools stats`` / direct CIGAR pass when available) so short/spliced RNA reads
-    and split long reads are never miscounted with a hardcoded 15 kb segment multiplier.
+    bases (via optional binary ``pysam`` scan or ``samtools view`` CIGAR pass) so short/spliced
+    RNA reads and split long reads are never miscounted with a hardcoded 15 kb segment multiplier.
     """
     p = Path(align_path)
     if not p.is_file():
         raise FileNotFoundError(f"Alignment file not found: {p}")
+
+    if measure_exact_bases:
+        try:
+            import importlib
+
+            pysam: Any = importlib.import_module("pysam")
+        except ImportError:
+            pysam = None
+        if pysam is not None:
+            mode = "rc" if p.suffix == ".cram" else "rb"
+            open_kw: dict[str, Any] = {"threads": max(1, threads)}
+            if reference_fasta and p.suffix == ".cram":
+                open_kw["reference_filename"] = str(reference_fasta)
+            with pysam.AlignmentFile(str(p), mode, **open_kw) as src:
+                refs = tuple(src.references)
+                lengths = tuple(src.lengths)
+                contig_lengths_py = {
+                    cname: int(clen) for cname, clen in zip(refs, lengths) if clen > 0
+                }
+                n_refs = len(refs)
+                primary_mapped_by_tid = [0] * n_refs
+                aligned_bases_by_tid = [0] * n_refs
+                primary_total = 0
+                primary_mapped_total = 0
+                primary_unmapped_total = 0
+                supp_total = 0
+                sec_total = 0
+                total_aligned_bases = 0
+                for aln in src.fetch(until_eof=True):
+                    flag = aln.flag
+                    if flag & 0x100:
+                        sec_total += 1
+                        continue
+                    if flag & 0x800:
+                        supp_total += 1
+                        continue
+                    primary_total += 1
+                    tid = aln.reference_id
+                    if flag & 0x4 or tid < 0:
+                        primary_unmapped_total += 1
+                        continue
+                    if aln.cigartuples:
+                        cs = aln.get_cigar_stats()[0]
+                        aln_bp = int(cs[0] + cs[2] + cs[7] + cs[8])
+                    else:
+                        aln_bp = 0
+                    primary_mapped_total += 1
+                    primary_mapped_by_tid[tid] += 1
+                    aligned_bases_by_tid[tid] += aln_bp
+                    total_aligned_bases += aln_bp
+            return build_global_alignment_stats_from_counts(
+                p,
+                sample_id=sample_id,
+                contig_lengths=contig_lengths_py,
+                primary_mapped_by_contig={
+                    refs[i]: cnt for i, cnt in enumerate(primary_mapped_by_tid) if cnt > 0
+                },
+                aligned_bases_by_contig={
+                    refs[i]: bp for i, bp in enumerate(aligned_bases_by_tid) if bp > 0
+                },
+                primary_total=primary_total,
+                primary_mapped_total=primary_mapped_total,
+                primary_unmapped_total=primary_unmapped_total,
+                supp_total=supp_total,
+                sec_total=sec_total,
+                total_aligned_bases=total_aligned_bases,
+                include_sha256=include_sha256,
+                scope=scope,
+            )
 
     idx_cmd = ["samtools", "idxstats"]
     if reference_fasta and p.suffix == ".cram":
@@ -571,59 +693,53 @@ def compute_global_alignment_stats(
             if proc.wait() == 0:
                 measured_ok = True
 
+    if measured_ok:
+        return build_global_alignment_stats_from_counts(
+            p,
+            sample_id=sample_id,
+            contig_lengths=contig_lengths,
+            primary_mapped_by_contig=primary_mapped_by_contig,
+            aligned_bases_by_contig=aligned_bases_by_contig,
+            primary_total=primary_total,
+            primary_mapped_total=primary_mapped_total,
+            primary_unmapped_total=primary_unmapped_total,
+            supp_total=supp_total,
+            sec_total=sec_total,
+            total_aligned_bases=total_aligned_bases,
+            include_sha256=include_sha256,
+            scope=scope,
+        )
+
     per_contig_depth: dict[str, float] = {}
     contigs_evaluated: list[str] = []
     primary_depths: list[float] = []
-
-    if measured_ok:
-        depth_basis = "aligned_bases_primary"
-        measured_mean = round(total_aligned_bases / primary_mapped_total, 2) if primary_mapped_total > 0 else 0.0
-        for cname, clen in contig_lengths.items():
-            bp_c = aligned_bases_by_contig.get(cname, 0)
-            est_depth = round(bp_c / clen, 6) if clen > 0 else 0.0
-            per_contig_depth[cname] = est_depth
-            if primary_mapped_by_contig.get(cname, 0) > 0:
-                contigs_evaluated.append(cname)
-                primary_depths.append(est_depth)
-        total_out = primary_total
-        mapped_out = primary_mapped_total
-        unmapped_out = primary_unmapped_total
-        aligned_bases_out: int | None = total_aligned_bases
-    else:
-        depth_basis = "idxstats_estimated"
-        eff_len = mean_read_length_bp if mean_read_length_bp is not None else 15_000.0
-        measured_mean = None
-        for cname, clen in contig_lengths.items():
-            m_n = idx_mapped_segments.get(cname, 0)
-            est_depth = round((m_n * eff_len) / clen, 6) if clen > 0 else 0.0
-            per_contig_depth[cname] = est_depth
-            if m_n > 0:
-                contigs_evaluated.append(cname)
-                primary_depths.append(est_depth)
-        total_out = idx_mapped_total + idx_unmapped_total
-        mapped_out = idx_mapped_total
-        unmapped_out = idx_unmapped_total
-        aligned_bases_out = None
-
+    eff_len = mean_read_length_bp if mean_read_length_bp is not None else 15_000.0
+    for cname, clen in contig_lengths.items():
+        m_n = idx_mapped_segments.get(cname, 0)
+        est_depth = round((m_n * eff_len) / clen, 6) if clen > 0 else 0.0
+        per_contig_depth[cname] = est_depth
+        if m_n > 0:
+            contigs_evaluated.append(cname)
+            primary_depths.append(est_depth)
     med_depth = round(statistics.median(primary_depths), 6) if primary_depths else 0.0
     return GlobalAlignmentStats(
         schema=GLOBAL_STATS_SCHEMA,
         sample_id=sample_id,
         source_alignment=str(p),
-        total_reads=total_out,
-        mapped_reads=mapped_out,
-        unmapped_count=unmapped_out,
+        total_reads=idx_mapped_total + idx_unmapped_total,
+        mapped_reads=idx_mapped_total,
+        unmapped_count=idx_unmapped_total,
         median_depth=med_depth,
         per_contig_depth=per_contig_depth,
         contig_lengths=contig_lengths,
         source_sha256=compute_file_sha256(p) if include_sha256 else None,
-        primary_reads=primary_total if measured_ok else None,
-        mapped_primary_reads=primary_mapped_total if measured_ok else None,
+        primary_reads=None,
+        mapped_primary_reads=None,
         supplementary_segments=supp_total,
         secondary_segments=sec_total,
-        mapped_aligned_bases=aligned_bases_out,
-        measured_mean_read_length_bp=measured_mean,
-        depth_basis=depth_basis,
+        mapped_aligned_bases=None,
+        measured_mean_read_length_bp=None,
+        depth_basis="idxstats_estimated",
         contigs_evaluated=tuple(contigs_evaluated),
         scope=scope,
     )
