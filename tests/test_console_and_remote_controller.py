@@ -673,16 +673,16 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
     assert "PREBAKE_PROGRESS_GCS_URI" in text
     assert "PYENSEMBL_CACHE_GCS_URI" in text
     for pin in (
-        "runplz==5.25.10",
+        "runplz==5.25.18",
         "google-crc32c==1.9.1",
         "parakeet==1.55.5",
-        "vaxrank==3.147.0",
-        "isovar==2.28.1",
-        "topiary==6.29.2",
-        "varcode==15.14.4",
+        "vaxrank==3.156.0",
+        "isovar==2.32.0",
+        "topiary==6.31.1",
+        "varcode==15.17.0",
         "pyensembl==2.47.0",
         "mhcflurry==2.5.45",
-        "mhctools==4.38.4",
+        "mhctools==4.41.0",
         "orfdata==0.79.0",
         "pirlygenes==6.5.3",
         "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c",
