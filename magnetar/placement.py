@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from collections.abc import Collection
 from concurrent.futures import CancelledError
 from contextlib import ExitStack, suppress
 from typing import Any
@@ -90,10 +91,10 @@ class StockoutLedger:
     minutes re-probing the same dry pool.
     """
 
-    def __init__(self, ttl_seconds: float = 900.0):
+    def __init__(self, ttl_seconds: float = 1800.0):
         self.ttl_seconds = float(ttl_seconds)
         self._lock = threading.Lock()
-        self._entries: dict[tuple[str, str, str, str], float] = {}
+        self._entries: dict[tuple[str, str, str, str], tuple[float, float]] = {}
 
     @staticmethod
     def _key(candidate: dict) -> tuple[str, str, str, str]:
@@ -104,12 +105,19 @@ class StockoutLedger:
             str(candidate.get("provisioning") or ""),
         )
 
-    def mark_stockout(self, candidate: dict | None, *, now: float | None = None) -> None:
+    def mark_stockout(
+        self,
+        candidate: dict | None,
+        *,
+        now: float | None = None,
+        ttl_seconds: float | None = None,
+    ) -> None:
         if not isinstance(candidate, dict):
             return
         stamp = time.monotonic() if now is None else now
+        entry_ttl = self.ttl_seconds if ttl_seconds is None else float(ttl_seconds)
         with self._lock:
-            self._entries[self._key(candidate)] = stamp
+            self._entries[self._key(candidate)] = (stamp, entry_ttl)
 
     def is_stocked_out(self, candidate: dict | None, *, now: float | None = None) -> bool:
         if not isinstance(candidate, dict):
@@ -117,10 +125,11 @@ class StockoutLedger:
         stamp = time.monotonic() if now is None else now
         key = self._key(candidate)
         with self._lock:
-            seen = self._entries.get(key)
-            if seen is None:
+            entry = self._entries.get(key)
+            if entry is None:
                 return False
-            if stamp - seen > self.ttl_seconds:
+            seen, entry_ttl = entry
+            if stamp - seen > entry_ttl:
                 self._entries.pop(key, None)
                 return False
             return True
@@ -197,6 +206,8 @@ class PlacementPool:
         self.log = log
         self.remaining = list(choices)
         self._quota_blocked: list[tuple[Any, dict]] = []
+        self._quota_unknown: list[tuple[Any, dict]] = []
+        self._last_quota_status: str | None = None
         self.selected = None
         self._last_candidate = None
         self._active_candidate = None
@@ -365,7 +376,7 @@ class PlacementPool:
             self.record(event, **fields)
 
         order = order_zones(
-            scope, group, locality=self.locality, flows=tuple(self.flows(*args)) if self.flows else (),
+            scope, group, locality=self.locality, flows=tuple(self.flows(*args)) if (self.flows and args) else (),
             record=_record_and_capture,
         )
         # Drop zones confirmed by the live GCE catalog as not offering this machine/GPU so
@@ -575,6 +586,7 @@ class PlacementPool:
         status = assessment["status"]
         unreported_v2 = _only_unreported_cloud_quota_metrics(assessment, snapshot)
         if unreported_v2:
+            self._last_quota_status = "fits"
             self.record(
                 ("quota recheck " if recheck else "") + "fits (cloud-quotas v2 unreported)",
                 region=candidate["region"],
@@ -582,6 +594,7 @@ class PlacementPool:
                 unreported_metrics=unreported_v2,
             )
             return True
+        self._last_quota_status = status
         self.record(("quota recheck " if recheck else "") + status, region=candidate["region"], eligible=status == "fits")
         for check in assessment.get("checks", []):
             free, need = check.get("headroom"), check.get("requested")
@@ -600,15 +613,19 @@ class PlacementPool:
 
         if self.selected is not None:
             raise RuntimeError("Placement already submitted")
-        if self._quota_blocked:
-            # Re-admit previously sibling-blocked placements so if a sibling freed quota during a
-            # spillover stockout we reclaim the preferred shape, or pause cleanly in quota_wait.
+        # Reset per-pass unknown-quota priority gate so a transient quota API glitch on an
+        # earlier attempt never permanently blocks fallback regions on retry (#259).
+        self.unknown_priority = None
+        if self._quota_blocked or self._quota_unknown:
+            # Re-admit previously sibling-blocked or transient-unknown placements so if a
+            # sibling freed quota or the regional quota API recovered we can place cleanly (#259).
             existing_ids = {id(fn) for fn, _ in self.remaining}
-            for item in self._quota_blocked:
+            for item in (*self._quota_blocked, *self._quota_unknown):
                 if id(item[0]) not in existing_ids:
                     self.remaining.append(item)
                     existing_ids.add(id(item[0]))
             self._quota_blocked.clear()
+            self._quota_unknown.clear()
         if self.locality:
             self.prioritize(*args)
         elif self.rank_key is not None:
@@ -619,6 +636,7 @@ class PlacementPool:
         demoted_ids: set[int] = set()
         deferred_ids: set[int] = set()
         quota_blocked: list[tuple[Any, dict]] = []
+        quota_unknown: list[tuple[Any, dict]] = []
         spillover_from: dict | None = None
         while self.remaining:
             fn, plan = self.remaining.pop(0)
@@ -665,6 +683,7 @@ class PlacementPool:
             priority = self.priorities[id(plan)] if self.locality else (0, 0)
             if self.unknown_priority is not None and priority > self.unknown_priority:
                 self.record("cheaper placement quota unknown", region=region, eligible=False)
+                quota_unknown.append((fn, plan))
                 continue
             if not self._check_readiness(fn, plan):
                 continue
@@ -674,6 +693,8 @@ class PlacementPool:
                 self._last_candidate = candidate
                 self._active_candidate = candidate
                 self._active_fn = fn
+                self._quota_blocked = list(quota_blocked)
+                self._quota_unknown = list(quota_unknown)
                 return fn.spawn(*args, retries=0)
             if scope_key not in snapshots:
                 if provider == "aws":
@@ -717,7 +738,9 @@ class PlacementPool:
                     else:
                         snapshots[scope_key] = quota.snapshot(plan["candidates"][0])
                     if not self.check_quota(plan, snapshots[scope_key], priority, recheck=True):
-                        if self._is_transient_reservation_exhaustion(plan["candidates"][0], snapshots[scope_key]):
+                        if self._last_quota_status == "unknown":
+                            quota_unknown.append((fn, plan))
+                        elif self._is_transient_reservation_exhaustion(plan["candidates"][0], snapshots[scope_key]):
                             quota_blocked.append((fn, plan))
                             if spillover_from is None:
                                 spillover_from = plan["candidates"][0]
@@ -768,17 +791,26 @@ class PlacementPool:
                 self._active_candidate = chosen_cand
                 self._active_fn = fn
                 self._quota_blocked = list(quota_blocked)
+                self._quota_unknown = list(quota_unknown)
                 try:
                     return fn.spawn(*args, retries=0)
                 except BaseException:
                     self.release_reservation()
                     raise
+            elif self._last_quota_status == "unknown":
+                quota_unknown.append((fn, plan))
             elif self._is_transient_reservation_exhaustion(candidate, snapshots[scope_key]):
                 quota_blocked.append((fn, plan))
                 if spillover_from is None:
                     spillover_from = candidate
         if quota_blocked:
-            self.remaining = quota_blocked
+            preserved = list(quota_blocked)
+            seen_ids = {id(fn) for fn, _ in preserved}
+            for item in quota_unknown:
+                if id(item[0]) not in seen_ids:
+                    preserved.append(item)
+                    seen_ids.add(id(item[0]))
+            self.remaining = preserved
             self.selected = None
             blocked_cands = tuple(p["candidates"][0] for _, p in quota_blocked)
             first_blocked = blocked_cands[0]
@@ -814,7 +846,7 @@ class PlacementPool:
         self.release_reservation()
         self.selected = None
         self._last_candidate = None
-        return bool(self.remaining or self._quota_blocked)
+        return bool(self.remaining or self._quota_blocked or self._quota_unknown)
 
 
 def expand_accelerator_plans(
@@ -937,11 +969,39 @@ class PrewarmController:
         choices = list(pool_obj.remaining)
         if not choices:
             return None, None, pool_obj, "no remaining placement candidates"
-        for cand_fn, cand_plan in choices:
+        for idx, (cand_fn, cand_plan) in enumerate(choices):
             cands = cand_plan.get("candidates") or ()
             cand = cands[0] if cands else None
             if self.stockout_ledger is not None and self.stockout_ledger.is_stocked_out(cand):
                 continue
+            # When live Flex-Start discovery + slow-queue demotion are enabled, probe and
+            # trim zones BEFORE calling pool.warm() so we never prewarm a dry Flex-Start
+            # queue (causing double 180s timeouts when spawn() binds to it; #259).
+            if (
+                pool_obj.discover
+                and pool_obj.demote_slow_flex_start
+                and isinstance(cand, dict)
+                and cand.get("provider") == "gcp"
+                and cand.get("provisioning") == "flex_start"
+            ):
+                prev_selected = pool_obj.selected
+                arranged = cand_plan
+                try:
+                    pool_obj.selected = cand.get("machine")
+                    arranged = pool_obj.arrange(cand_fn, cand_plan, ())
+                except (OSError, RuntimeError, ValueError):
+                    arranged = cand_plan
+                finally:
+                    pool_obj.selected = prev_selected
+                if arranged.get("_all_zones_unlisted") or (
+                    arranged.get("_flex_start_slow") and idx < len(choices) - 1
+                ):
+                    if self.stockout_ledger is not None:
+                        self.stockout_ledger.mark_stockout(cand)
+                    continue
+                arranged_cands = arranged.get("candidates") or ()
+                if arranged_cands:
+                    cand = arranged_cands[0]
             return cand_fn, cand, pool_obj, None
         return None, None, pool_obj, "all candidates marked stocked out"
 
@@ -1230,19 +1290,26 @@ def open_prewarm_scopes(
     lifetime_seconds: int | None = None,
     idle_seconds: int = 300,
     max_concurrency: int = 1,
+    target_stages: Collection[str] | None = None,
 ) -> tuple[ExitStack, dict[str, str]]:
-    """Open live ``runplz`` ``App.reuse_workers(...)`` scopes for eligible target stages (#159).
+    """Open live ``runplz`` ``App.reuse_workers(...)`` scopes for eligible target stages (#159, #259).
 
     Returns ``(stack, status_by_stage)``. Callers must close ``stack`` (e.g. via ``with stack:``)
     so unused warmed workers are always expired cleanly when the run ends. Derives each app's
     lifetime from at least its bound ``worker_lifetime_seconds`` so long-running stages are never
-    silently truncated by a smaller global prewarm lifetime. Any stage whose backend or config
-    does not support worker reuse is recorded explicitly as ``"unsupported: <reason>"``.
+    silently truncated by a smaller global prewarm lifetime. When ``target_stages`` is provided,
+    only stages in that set open worker-reuse scopes so leaf-parent stages (such as Wave 1 CPU
+    aligners) tear down immediately on completion instead of idling for ``idle_seconds``. Any
+    targeted stage whose backend or config does not support worker reuse is recorded explicitly
+    as ``"unsupported: <reason>"``.
     """
     stack = ExitStack()
     status_by_stage: dict[str, str] = {}
     entered_apps: set[int] = set()
+    allowed_targets = {str(s) for s in target_stages} if target_stages is not None else None
     for stage_id, fn_or_pool in functions.items():
+        if allowed_targets is not None and str(stage_id) not in allowed_targets:
+            continue
         if isinstance(fn_or_pool, PlacementPool) and fn_or_pool.remaining:
             targets = [item[0] for item in fn_or_pool.remaining]
         else:

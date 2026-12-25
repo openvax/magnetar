@@ -1,7 +1,7 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.2.42",
-  "updated_date": "2026-12-24",
+  "report_version": "0.2.48",
+  "updated_date": "2026-12-25",
   "engineering_target_seconds": 3600,
   "runs": [
     {
@@ -81,6 +81,31 @@
       "rank_input_mib": 18833,
       "rank_rna_bam_bai_mib": 10613,
       "notes": "Pre-#121 unbalanced 4-shard trace prior to v0.2.17-v0.2.25 correctness and latency fixes; failed during ranking with no verified endpoint."
+    },
+    {
+      "run_id": "colo829_ultra_r14_6shard_v0247",
+      "date_utc": "2026-12-25",
+      "status": "failed",
+      "profile": "ultra",
+      "shard_count": 6,
+      "shard_size_mb_range": [508, 521],
+      "manifest": "examples/colo829/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.2.47",
+      "runplz_version": "5.25.18",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "vaxrank_version": "3.156.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "sv_and_reconciled_fusions_manifest",
+      "verified_endpoint": null,
+      "milestones_elapsed_seconds": {
+        "tumor_wgs_complete": 2209,
+        "normal_wgs_complete": 2292,
+        "rna_complete": 2675,
+        "shard_01_failed": 3335,
+        "blackwell_shard_wall_seconds_example": 744
+      },
+      "notes": "Wave 1 (normal/tumor/rna) and 5/6 balanced Blackwell g4-standard-96 shards (~12.4m each with overlapped HiPhase+DeepSomatic) succeeded cleanly; call_phase_shard_01 failed via #259 (transient us-central1 unknown quota + QuotaBackpressureError candidate drop), fixed in v0.2.48."
     }
   ],
   "sv_ablations_svtype_strict": {

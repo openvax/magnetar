@@ -825,7 +825,12 @@ def preflight_gcp_placements(
         all_have_fallback = all(stage_non_dry_viable.get(sid, 0) > 0 for sid in users)
         reason = "all zones unlisted" if info["all_unlisted"] else "all zones forecast over 30 min"
         if stockout_ledger is not None and all_have_fallback:
-            stockout_ledger.mark_stockout(candidate_proto[ckey])
+            # Seed dry Flex-Start pools with a 1-hour TTL so Wave 1 (~35-45 min) does not
+            # outlive preflight's stockout observation before Wave 2 prewarming/dispatch (#259).
+            try:
+                stockout_ledger.mark_stockout(candidate_proto[ckey], ttl_seconds=3600.0)
+            except TypeError:
+                stockout_ledger.mark_stockout(candidate_proto[ckey])
             seeded_stockouts.append(
                 {
                     "region": info["region"],
