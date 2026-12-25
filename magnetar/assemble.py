@@ -37,7 +37,7 @@ from .expression import (
     rollup_oarfish_quant_to_gene_tsv,
 )
 from .fusion_reconcile import filter_sv_vcf_excluding_ids, reconcile_and_translate_fusions
-from .hla import parse_t1k_alleles, protein_allele, reconcile_hla
+from .hla import build_hla_allele_status_bundle, parse_t1k_alleles, protein_allele, reconcile_hla
 from .hmf import HmfOutputManifest, purple_outputs_to_purity_estimate
 from .longitudinal import CrossPatientError
 from .purity import (
@@ -895,14 +895,46 @@ def assemble_vaxrank_inputs(
     mhc_alleles_path: Path | None = None
     alleles_out: list[str] = []
     dna_candidates = _prefer_t1k_genotype_files(discovered["t1k_dna"])
-    normals = [p for p in dna_candidates if p.name.endswith("_normal_dna_genotype.tsv")]
+
+    # Verify matched normal identity from manifest receipts first, then canonical filename suffix (#235).
+    receipt_normals: list[Path] = []
+    receipt_tumors: list[Path] = []
+    if receipt.is_file():
+        try:
+            _run_doc = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            _run_doc = {}
+        _stages = _run_doc.get("stages") if isinstance(_run_doc, dict) else None
+        if isinstance(_stages, dict):
+            _role_by_path: dict[Path, str] = {}
+            for _st_name, _st_rec in _stages.items():
+                if not isinstance(_st_rec, dict):
+                    continue
+                _role = str(_st_rec.get("role") or _st_rec.get("sample_role") or "").strip().lower()
+                if not _role:
+                    if "normal" in _st_name.lower():
+                        _role = "normal"
+                    elif "tumor" in _st_name.lower():
+                        _role = "tumor"
+                for _rel in _st_rec.get("outputs") or ():
+                    _role_by_path[(root / _rel).resolve()] = _role
+            for _cand in dna_candidates:
+                _r = _role_by_path.get(_cand.resolve(), "")
+                if _r == "normal":
+                    receipt_normals.append(_cand)
+                elif _r == "tumor":
+                    receipt_tumors.append(_cand)
+
+    normals = receipt_normals or [p for p in dna_candidates if p.name.endswith("_normal_dna_genotype.tsv")]
     if len(normals) > 1 or (not normals and len(dna_candidates) > 1):
         raise ValueError("Ambiguous T1K sample identity. Select one matched normal before assembly.")
     normal = normals[0] if normals else None
+    tumor_dna_t1k = [p for p in dna_candidates if normal is None or p.resolve() != normal.resolve()] if normal else receipt_tumors
     genotype = normal or next(iter(dna_candidates), None)
     inherited = set(parse_t1k_alleles(genotype)) if genotype else set()
     independent = discovered["pbstarphase"] or discovered["lilac"]
     unresolved: set[str] = set()
+    decisions: dict[str, dict] | None = None
     if normal and independent:
         if len(independent) != 1:
             raise ValueError("Multiple independent HLA results for this specimen")
@@ -919,49 +951,59 @@ def assemble_vaxrank_inputs(
     if genotype:
         alleles_out = sorted(inherited)
 
-    try:
-        mhc_status_mod = importlib.import_module("vaxrank.mhc_allele_status")
-        mhc_expr_mod = importlib.import_module("vaxrank.mhc_expression")
-        MHCAlleleStatusBundle = mhc_status_mod.MHCAlleleStatusBundle
-        merge_mhc_allele_status_bundles = mhc_status_mod.merge_mhc_allele_status_bundles
-        load_mhc_status_from_tool = mhc_expr_mod.load_mhc_status_from_tool
+    mhc_baf_cand = discovered["mhc_baf"][0] if discovered["mhc_baf"] else None
+    if alleles_out:
+        normal_src_label = (
+            "T1K_DNA+pb-StarPhase"
+            if (normal and discovered["pbstarphase"])
+            else ("T1K_DNA+LILAC" if (normal and discovered["lilac"]) else "T1K_DNA")
+        )
+        status_doc = build_hla_allele_status_bundle(
+            alleles_out,
+            normal_source=normal_src_label,
+            tumor_dna_t1k_paths=tumor_dna_t1k,
+            lilac_paths=discovered["lilac"],
+            lohhla_paths=discovered["lohhla"],
+            t1k_rna_paths=_prefer_t1k_genotype_files(discovered["t1k_rna"]),
+            mhc_baf_path=mhc_baf_cand,
+            tumor_purity=effective_purity_arg,
+            concordance=decisions,
+        )
+        mhc_status_path = root / "mhc_allele_status.json"
+        mhc_status_path.write_text(json.dumps(status_doc, indent=2) + "\n", encoding="utf-8")
+        mhc_alleles_path = root / "mhc_alleles.txt"
+        mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
+    elif not genotype and (discovered["lilac"] or discovered["lohhla"] or discovered["t1k_rna"] or discovered["arcashla"]):
+        try:
+            mhc_status_mod = importlib.import_module("vaxrank.mhc_allele_status")
+            mhc_expr_mod = importlib.import_module("vaxrank.mhc_expression")
+            merge_mhc_allele_status_bundles = mhc_status_mod.merge_mhc_allele_status_bundles
+            load_mhc_status_from_tool = mhc_expr_mod.load_mhc_status_from_tool
 
-        merged_bundle = None
-        for p in discovered["lilac"]:
-            merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "lilac", tumor_purity=effective_purity_arg))
-        for p in discovered["lohhla"]:
-            merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "lohhla", tumor_purity=effective_purity_arg))
-        if genotype:
-            t1k_dna = load_mhc_status_from_tool(genotype, "t1k")
-            dna_bundle = MHCAlleleStatusBundle(
-                alleles=tuple(
-                    replace(r, bulk_rna_tpm=None, bulk_rna_allele_ratio=None, assay_source="T1K_DNA", notes="T1K DNA genotyping")
-                    for r in t1k_dna.alleles
-                ),
-                source_path=t1k_dna.source_path,
-            )
-            merged_bundle = merge_mhc_allele_status_bundles(dna_bundle, merged_bundle) if merged_bundle else dna_bundle
-        for p in _prefer_t1k_genotype_files(discovered["t1k_rna"]):
-            merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "t1k", tumor_purity=effective_purity_arg))
-        for p in discovered["arcashla"]:
-            merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "arcashla", tumor_purity=effective_purity_arg))
+            merged_bundle = None
+            for p in discovered["lilac"]:
+                merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "lilac", tumor_purity=effective_purity_arg))
+            for p in discovered["lohhla"]:
+                merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "lohhla", tumor_purity=effective_purity_arg))
+            for p in _prefer_t1k_genotype_files(discovered["t1k_rna"]):
+                merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "t1k", tumor_purity=effective_purity_arg))
+            for p in discovered["arcashla"]:
+                merged_bundle = merge_mhc_allele_status_bundles(merged_bundle, load_mhc_status_from_tool(p, "arcashla", tumor_purity=effective_purity_arg))
 
-        if genotype and merged_bundle is not None:
-            merged_bundle = replace(merged_bundle, alleles=tuple(r for r in merged_bundle.alleles if r.allele in inherited))
-        if merged_bundle is not None and not merged_bundle.is_empty():
-            mhc_status_path = root / "mhc_allele_status.json"
-            mhc_status_path.write_text(json.dumps(merged_bundle.to_dict(), indent=2), encoding="utf-8")
-            alleles_out = sorted({rec.allele for rec in merged_bundle.alleles})
-            if alleles_out:
-                mhc_alleles_path = root / "mhc_alleles.txt"
-                mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
-    except ImportError:
-        if discovered["lilac"] and not genotype:
-            alleles_out = _extract_alleles_from_lilac_fallback(discovered["lilac"][0])
-            if alleles_out:
-                mhc_alleles_path = root / "mhc_alleles.txt"
-                mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
-            warnings_list.append("Install `vaxrank` to merge multi-assay LILAC/T1K/LOHHLA outputs into mhc_allele_status.json.")
+            if merged_bundle is not None and not merged_bundle.is_empty():
+                mhc_status_path = root / "mhc_allele_status.json"
+                mhc_status_path.write_text(json.dumps(merged_bundle.to_dict(), indent=2), encoding="utf-8")
+                alleles_out = sorted({rec.allele for rec in merged_bundle.alleles})
+                if alleles_out:
+                    mhc_alleles_path = root / "mhc_alleles.txt"
+                    mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
+        except ImportError:
+            if discovered["lilac"]:
+                alleles_out = _extract_alleles_from_lilac_fallback(discovered["lilac"][0])
+                if alleles_out:
+                    mhc_alleles_path = root / "mhc_alleles.txt"
+                    mhc_alleles_path.write_text("\n".join(alleles_out) + "\n", encoding="utf-8")
+                warnings_list.append("Install `vaxrank` to merge multi-assay LILAC/T1K/LOHHLA outputs into mhc_allele_status.json.")
 
     if alleles_out and mhc_alleles_path is None:
         mhc_alleles_path = root / "mhc_alleles.txt"
