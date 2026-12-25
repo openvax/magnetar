@@ -63,7 +63,7 @@ from .registry import PRESETS, TOOL_CONTAINER_IMAGES, VALID_BACKENDS, list_prese
 from .report import build_run_report, render_run_report_html, render_run_report_markdown, write_run_report
 from .rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
 from .runner import run_pipeline
-from .scheduler import SchedulerPolicy, detect_host_hardware, plan_autonomous_schedule
+from .scheduler import SchedulerPolicy, detect_host_hardware, emit_scheduled_workflow, plan_autonomous_schedule
 from .sleuth import run_holistic_sleuth
 from .smoke import run_smoke_validation
 from .version import __version__
@@ -496,7 +496,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_sched.add_argument("--local-host", action="store_true", help="Auto-probe and schedule against the current local machine.")
     p_sched.add_argument("--force-gpu", action="append", default=None, metavar="STAGE", help="Force stage ID/glob to GPU (repeatable).")
     p_sched.add_argument("--force-cpu", action="append", default=None, metavar="STAGE", help="Force stage ID/glob to CPU (repeatable).")
-    p_sched.add_argument("--out-dir", default=None, help="Optional directory to write schedule_plan.json and decisions.jsonl.")
+    p_sched.add_argument("--shard-verified", action="store_true", help="Enable verified disjoint genomic sharding + gather on supported stages.")
+    p_sched.add_argument("--emit-driver", action="store_true", help="Emit workflow_spec.json and runnable runplz driver directly from the resolved schedule into --out-dir.")
+    p_sched.add_argument("--out-dir", default=None, help="Optional directory to write schedule_plan.json, decisions.jsonl (and driver when --emit-driver is set).")
     p_sched.add_argument("--json", dest="output_json", action="store_true", help="Emit machine-readable schedule plan JSON.")
 
     # report (comprehensive end-of-run report covering machines, tool choices, timings, and data processed)
@@ -1188,11 +1190,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sites=sites,
                 host_hardware=host_hw,
                 stage_acceleration=accel_map,
+                auto_shard_verified_stages=bool(args.shard_verified),
             )
             plan = plan_autonomous_schedule(wf, policy)
-            if args.out_dir:
+            emitted: dict[str, Path] = {}
+            if args.emit_driver:
+                target_dir = args.out_dir or args.output
+                emitted = emit_scheduled_workflow(plan, target_dir)
+            elif args.out_dir:
                 plan.write_artifacts(args.out_dir)
             payload = plan.to_dict()
+            if emitted:
+                payload["emitted_artifacts"] = {k: str(v) for k, v in emitted.items()}
         except (OSError, ValueError, TypeError) as exc:
             print(f"magnetar schedule: error: {exc}", file=sys.stderr)
             return 2
@@ -1200,10 +1209,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             s = payload["summary"]
+            scope_lbl = "complete scope" if s["scope_complete"] else "planned stages only"
             print(
                 f"Magnetar Autonomous Schedule ({plan.run_id}): "
-                f"planned stages only, est={s['estimated_wall_clock_s'] / 60.0:.1f}m / {s['target_wall_clock_s'] / 60.0:.0f}m target "
-                f"({'MET' if s['meets_target_wall_clock'] else 'EXCEEDED'}), "
+                f"{scope_lbl}, est={s['estimated_wall_clock_s'] / 60.0:.1f}m / {s['target_wall_clock_s'] / 60.0:.0f}m target "
+                f"({s['verdict']}), "
                 f"peak={s['peak_concurrent_machines']} machines, "
                 f"cost=${s['estimated_total_usd']:.2f} / ${s['budget_limit_usd']:.2f} budget"
             )
