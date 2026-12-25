@@ -632,6 +632,15 @@ def test_translocation_severus_window_filters_phased_vcf_and_omits_output_loh(
     lines = win_bed.read_text(encoding="utf-8").splitlines()
     assert lines == ["chr1\t89999\t110049", "chr2\t239999\t260049"]
 
+    import sys
+    from unittest import mock
+
+    win_bed_fb = work / "windows_fb.bed"
+    with mock.patch.dict(sys.modules, {"pysam": None}):
+        n_win_fb = worker.build_sidecar_phasing_windows_bed(sidecar, win_bed_fb, pad_bp=10_000, threads=2)
+    assert n_win_fb == n_win
+    assert win_bed_fb.read_text(encoding="utf-8").splitlines() == lines
+
     # Verify gather_ultra_sv_and_translocations subsets phased.vcf.gz and calls severus WITHOUT --output-LOH!
     (work / "sv_shard_00.vcf.gz").write_bytes(b"sv0")
     (work / "tumor_transloc_shard_00.bam").write_bytes(b"t0")

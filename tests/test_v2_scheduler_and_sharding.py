@@ -361,7 +361,9 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
     assert evidence.LATEST_PINS["vaxrank"] == "3.156.0"
-    assert evidence.LATEST_PINS["isovar"] == "2.32.0"
+    assert evidence.LATEST_PINS["isovar"] == "2.34.2"
+    assert evidence.LATEST_PINS["varcode"] == "15.21.1"
+    assert evidence.LATEST_PINS["pyensembl"] == "2.48.0"
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")

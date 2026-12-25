@@ -301,3 +301,65 @@ def test_build_antigen_locus_rna_subset_real_bam_and_cram_v31(tmp_path: Path):
     cram_stats = compute_global_alignment_stats(sub_cram, sample_id="COLO829_cram", reference_fasta=ref_fa)
     assert cram_stats.total_reads == 7
     assert json.dumps(cram_stats.to_dict())
+
+    # 3. Regression (#264): single-pass inline GlobalAlignmentStats + binary pysam path
+    # matches two-pass samtools-only fallback bit-for-bit.
+    import sys
+    from unittest import mock
+
+    from magnetar.read_router import load_global_stats
+
+    inline_stats_p = tmp_path / "inline_global_stats.json"
+    inline_bam = tmp_path / "inline_subset.bam"
+    res_inline = build_antigen_locus_rna_subset(
+        rna_bam,
+        inline_bam,
+        expression_tsv=expr_tsv,
+        global_stats=None,
+        global_stats_out=inline_stats_p,
+        sample_id="COLO829_rna",
+        policy=RnaSubsetPolicy(somatic_pad_bp=500, sv_fusion_pad_bp=2000, out_format="bam"),
+        somatic_vcf=somatic_vcf,
+        sv_vcf=sv_vcf,
+        reference_fasta=ref_fa,
+        patient_id="COLO829",
+    )
+    inline_gstats = load_global_stats(inline_stats_p)
+    assert inline_gstats.to_dict() == gstats.to_dict()
+    assert res_inline.retained_by_class == res_bam.retained_by_class
+    assert res_inline.total_input_reads == res_bam.total_input_reads
+    assert res_inline.total_retained_reads == res_bam.total_retained_reads
+    inline_qnames = {
+        line.split("\t")[0]
+        for line in subprocess.check_output(["samtools", "view", str(inline_bam)], text=True).splitlines()
+    }
+    assert inline_qnames == kept_qnames
+
+    # Force samtools-only fallback (pysam=None) and assert identical global stats & subset reads.
+    fb_stats_p = tmp_path / "fallback_global_stats.json"
+    fb_bam = tmp_path / "fallback_subset.bam"
+    with mock.patch.dict(sys.modules, {"pysam": None}):
+        fb_gstats_direct = compute_global_alignment_stats(
+            rna_bam, sample_id="COLO829_rna", reference_fasta=ref_fa
+        )
+        res_fb = build_antigen_locus_rna_subset(
+            rna_bam,
+            fb_bam,
+            expression_tsv=expr_tsv,
+            global_stats=None,
+            global_stats_out=fb_stats_p,
+            sample_id="COLO829_rna",
+            policy=RnaSubsetPolicy(somatic_pad_bp=500, sv_fusion_pad_bp=2000, out_format="bam"),
+            somatic_vcf=somatic_vcf,
+            sv_vcf=sv_vcf,
+            reference_fasta=ref_fa,
+            patient_id="COLO829",
+        )
+    assert fb_gstats_direct.to_dict() == gstats.to_dict()
+    assert load_global_stats(fb_stats_p).to_dict() == gstats.to_dict()
+    assert res_fb.retained_by_class == res_bam.retained_by_class
+    fb_qnames = {
+        line.split("\t")[0]
+        for line in subprocess.check_output(["samtools", "view", str(fb_bam)], text=True).splitlines()
+    }
+    assert fb_qnames == kept_qnames

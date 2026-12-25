@@ -4314,25 +4314,44 @@ def build_sidecar_phasing_windows_bed(
     pad_bp: int = 10_000,
     threads: int = 4,
 ) -> int:
-    """Derive merged covered genomic intervals from a sparse translocation sidecar BAM (#178)."""
+    """Derive merged covered genomic intervals from a sparse translocation sidecar BAM (#178, #264)."""
     from magnetar.rna_subset import cigar_reference_span
 
     by_chrom: dict[str, list[tuple[int, int]]] = defaultdict(list)
-    cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0x4", str(sidecar_bam)]
-    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            fields = line.split("\t", 6)
-            if len(fields) < 6:
-                continue
-            chrom = fields[2]
-            if chrom == "*":
-                continue
-            pos0 = max(0, int(fields[3]) - 1)
-            span = max(1, cigar_reference_span(fields[5]))
-            by_chrom[chrom].append((max(0, pos0 - pad_bp), pos0 + span + pad_bp))
-        if proc.wait() != 0:
-            raise RuntimeError(f"samtools view failed extracting sidecar intervals from {sidecar_bam}")
+    try:
+        import pysam  # type: ignore[import-not-found]
+    except ImportError:
+        pysam = None
+    if pysam is not None:
+        with pysam.AlignmentFile(str(sidecar_bam), "rb", threads=max(1, threads)) as src:
+            refs = tuple(src.references)
+            by_tid: list[list[tuple[int, int]]] = [[] for _ in refs]
+            for aln in src.fetch(until_eof=True):
+                if aln.flag & 0x4 or aln.reference_id < 0:
+                    continue
+                pos0 = max(0, aln.reference_start)
+                ref_end = aln.reference_end
+                end0 = ref_end if (ref_end is not None and ref_end > pos0) else pos0 + 1
+                by_tid[aln.reference_id].append((max(0, pos0 - pad_bp), end0 + pad_bp))
+            for tid, spans in enumerate(by_tid):
+                if spans:
+                    by_chrom[refs[tid]] = spans
+    else:
+        cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0x4", str(sidecar_bam)]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                fields = line.split("\t", 6)
+                if len(fields) < 6:
+                    continue
+                chrom = fields[2]
+                if chrom == "*":
+                    continue
+                pos0 = max(0, int(fields[3]) - 1)
+                span = max(1, cigar_reference_span(fields[5]))
+                by_chrom[chrom].append((max(0, pos0 - pad_bp), pos0 + span + pad_bp))
+            if proc.wait() != 0:
+                raise RuntimeError(f"samtools view failed extracting sidecar intervals from {sidecar_bam}")
     merged_count = 0
     with Path(out_bed).open("w", encoding="utf-8") as fh:
         for chrom in sorted(by_chrom):
@@ -4386,7 +4405,7 @@ def gather_ultra_sv_and_translocations(
         # identical `tumor.ht` VCF sample column and strict merge validation passes (#262).
         transloc_dir = Path("transloc_sidecar")
         transloc_dir.mkdir(exist_ok=True)
-        m_threads = min(8, max(2, cpus // 4))
+        m_threads = min(16, max(2, cpus // 4))
         t_side, n_side = parallel(
             lambda: merge_translocation_sidecar_bams(
                 tumor_transloc_bams, transloc_dir / "tumor.ht.bam", threads=m_threads,
@@ -4424,7 +4443,7 @@ def gather_ultra_sv_and_translocations(
                 "--out-dir",
                 "severus_transloc",
                 "--threads",
-                max(2, min(16, cpus // 3)),
+                max(2, min(48, cpus // 2)),
                 "--phasing-vcf",
                 phasing_vcf,
             )
@@ -4671,8 +4690,9 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         fus_path = Path("pbfusion.breakpoints.groups.bed") if Path("pbfusion.breakpoints.groups.bed").is_file() else None
         gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
 
-        if want_rna_subset:
-            from magnetar.read_router import compute_global_alignment_stats, save_global_stats
+        def _run_rna_antigen_subset() -> tuple[str | Path, dict | None]:
+            if not want_rna_subset:
+                return "rna.bam", None
             from magnetar.rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
 
             missing_required_targets: list[str] = []
@@ -4686,67 +4706,69 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                     raise FileNotFoundError(
                         f"Missing required RNA subset partner target(s): {', '.join(missing_required_targets)}"
                     )
-                rna_subset_summary = {
+                return "rna.bam", {
                     "used_subset": False,
                     "fallback_to_full_rna_reason": f"missing_required_targets:{','.join(missing_required_targets)}",
                 }
-            else:
-                with tlog.step("rna_antigen_subset", input_bytes=Path("rna.bam").stat().st_size) as st:
-                    rna_gstats = compute_global_alignment_stats("rna.bam", sample_id="COLO829_rna", reference_fasta="ref.fa")
-                    rna_gstats_path = save_global_stats(rna_gstats, out / "rna_global_stats.json")
-                    # Keep transient RNA subset BAM in scoped scratch unless retention is explicitly requested (#174).
-                    if retain_rna_subset:
-                        subset_bam_dst = out / "rna_antigen_subset.bam"
-                    else:
-                        scratch_sub = Path.cwd() / "rna_subset_scratch"
-                        scratch_sub.mkdir(parents=True, exist_ok=True)
-                        subset_bam_dst = scratch_sub / "rna_antigen_subset.bam"
-                    sub_res = build_antigen_locus_rna_subset(
-                        "rna.bam",
-                        subset_bam_dst,
-                        expression_tsv="expression.tsv",
-                        global_stats=rna_gstats_path,
-                        policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
-                        somatic_vcf=coding if coding.is_file() else "somatic.vcf.gz",
-                        sv_vcf=sv_path,
-                        fusions_path=fus_path,
-                        annotation_gtf=gtf_path,
-                        reference_fasta="ref.fa",
-                        threads=min(16, max(2, cpus // 2)),
-                        patient_id="COLO829",
-                        receipt_out=out / "rna_partition_receipt.json",
-                        regions_bed_out=out / "rna_antigen_regions.bed",
-                        require_sv_targets=bool(has_ultra_shards),
-                        require_fusion_targets=bool("pbfusion.breakpoints.groups.bed" in (bindings or {})),
-                    )
-                    vaxrank_rna_bam = Path(sub_res.artifact.path)
-                    st["output_bytes"] = getattr(sub_res.artifact, "size_bytes", None) or (
-                        vaxrank_rna_bam.stat().st_size if vaxrank_rna_bam.is_file() else 0
-                    )
-                    rna_subset_summary = {
-                        "used_subset": True,
-                        "retained_in_publication": retain_rna_subset,
-                        "skipped_resort": bool(getattr(sub_res, "skipped_resort", False)),
-                        "total_input_reads": sub_res.total_input_reads,
-                        "total_retained_reads": sub_res.total_retained_reads,
-                        "retention_fraction": sub_res.retention_fraction,
-                        "retained_by_class": sub_res.retained_by_class,
-                        "sv_targets_included": sub_res.sv_targets_included,
-                        "fusion_targets_included": sub_res.fusion_targets_included,
-                        "expression_sha256": sub_res.expression_sha256,
-                    }
+            with tlog.step("rna_antigen_subset", input_bytes=Path("rna.bam").stat().st_size) as st:
+                # Keep transient RNA subset BAM in scoped scratch unless retention is explicitly requested (#174).
+                if retain_rna_subset:
+                    subset_bam_dst = out / "rna_antigen_subset.bam"
+                else:
+                    scratch_sub = Path.cwd() / "rna_subset_scratch"
+                    scratch_sub.mkdir(parents=True, exist_ok=True)
+                    subset_bam_dst = scratch_sub / "rna_antigen_subset.bam"
+                sub_res = build_antigen_locus_rna_subset(
+                    "rna.bam",
+                    subset_bam_dst,
+                    expression_tsv="expression.tsv",
+                    global_stats=None,
+                    global_stats_out=out / "rna_global_stats.json",
+                    sample_id="COLO829_rna",
+                    policy=RnaSubsetPolicy(genome_build="GRCh38", out_format="bam"),
+                    somatic_vcf=coding if coding.is_file() else "somatic.vcf.gz",
+                    sv_vcf=sv_path,
+                    fusions_path=fus_path,
+                    annotation_gtf=gtf_path,
+                    reference_fasta="ref.fa",
+                    threads=min(16, max(2, cpus // 2)),
+                    patient_id="COLO829",
+                    receipt_out=out / "rna_partition_receipt.json",
+                    regions_bed_out=out / "rna_antigen_regions.bed",
+                    require_sv_targets=bool(has_ultra_shards),
+                    require_fusion_targets=bool("pbfusion.breakpoints.groups.bed" in (bindings or {})),
+                )
+                sub_bam_path = Path(sub_res.artifact.path)
+                st["output_bytes"] = getattr(sub_res.artifact, "size_bytes", None) or (
+                    sub_bam_path.stat().st_size if sub_bam_path.is_file() else 0
+                )
+                return sub_bam_path, {
+                    "used_subset": True,
+                    "retained_in_publication": retain_rna_subset,
+                    "skipped_resort": bool(getattr(sub_res, "skipped_resort", False)),
+                    "total_input_reads": sub_res.total_input_reads,
+                    "total_retained_reads": sub_res.total_retained_reads,
+                    "retention_fraction": sub_res.retention_fraction,
+                    "retained_by_class": sub_res.retained_by_class,
+                    "sv_targets_included": sub_res.sv_targets_included,
+                    "fusion_targets_included": sub_res.fusion_targets_included,
+                    "expression_sha256": sub_res.expression_sha256,
+                }
 
-        extra_vcfs: tuple[str | Path, ...] = ()
-        sanitized_sv_path: Path | None = None
-        sv_tot: int | None = None
-        sv_rw: int | None = None
-        translated_fusions_tsv: Path | None = None
-        fusion_reconciliation_path: Path | None = None
-        translated_fusion_count: int | None = None
-        dna_rna_concordant_count: int | None = None
-        deduplicated_dna_sv_count: int | None = None
-        fusion_input_manifest: Path | None = None
-        if include_sv_fusion:
+        def _run_sv_and_fusion_prep() -> tuple[
+            tuple[str | Path, ...],
+            Path | None,
+            int | None,
+            int | None,
+            Path | None,
+            Path | None,
+            int | None,
+            int | None,
+            int | None,
+            Path | None,
+        ]:
+            if not include_sv_fusion:
+                return (), None, None, None, None, None, None, None, None, None
             if sv_path is None:
                 raise FileNotFoundError(
                     "--include-sv-fusion-candidates was requested for rank_unified, but sv.vcf.gz was not delivered (#221)"
@@ -4755,6 +4777,12 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             from magnetar.postprocess import sanitize_sv_vcf_for_varcode
 
             sv_source_for_vaxrank: Path = sv_path
+            fus_rep_path: Path | None = None
+            trans_fus_tsv: Path | None = None
+            trans_fus_cnt: int | None = None
+            concordant_cnt: int | None = None
+            dedup_sv_cnt: int | None = None
+            fus_manifest: Path | None = None
             if fus_path is not None and gtf_path is not None and Path("ref.fa").is_file():
                 with tlog.step("fusion_reconcile_and_translate"):
                     fus_res = reconcile_and_translate_fusions(
@@ -4766,21 +4794,21 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                         sample_id="COLO829",
                         specimen_id="COLO829",
                     )
-                fusion_reconciliation_path = Path(fus_res.report_json_path) if fus_res.report_json_path else None
-                translated_fusion_count = int(fus_res.counts.get("translatable_count", 0))
-                dna_rna_concordant_count = int(fus_res.counts.get("dna_rna_concordant", 0))
-                deduplicated_dna_sv_count = int(fus_res.counts.get("deduplicated_dna_sv_count", 0))
-                if fus_res.translated_tsv_path and translated_fusion_count > 0:
-                    translated_fusions_tsv = Path(fus_res.translated_tsv_path)
-                    fusion_input_manifest = out / "fusions" / "vaxrank_input_manifest.json"
-                    fusion_input_manifest.write_text(
+                fus_rep_path = Path(fus_res.report_json_path) if fus_res.report_json_path else None
+                trans_fus_cnt = int(fus_res.counts.get("translatable_count", 0))
+                concordant_cnt = int(fus_res.counts.get("dna_rna_concordant", 0))
+                dedup_sv_cnt = int(fus_res.counts.get("deduplicated_dna_sv_count", 0))
+                if fus_res.translated_tsv_path and trans_fus_cnt > 0:
+                    trans_fus_tsv = Path(fus_res.translated_tsv_path)
+                    fus_manifest = out / "fusions" / "vaxrank_input_manifest.json"
+                    fus_manifest.write_text(
                         json.dumps(
                             {
                                 "schema": "vaxrank.input_manifest.v1",
                                 "patient_id": "COLO829",
                                 "reference_assembly": "GRCh38",
                                 "mhc_alleles": [a.strip() for a in ALLELES.split(",") if a.strip()],
-                                "inputs": [{"format": "fusions", "path": str(translated_fusions_tsv)}],
+                                "inputs": [{"format": "fusions", "path": str(trans_fus_tsv)}],
                                 "direct": {},
                             },
                             indent=2,
@@ -4795,11 +4823,45 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                             Path.cwd() / "sv_dedup.vcf.gz",
                         )
 
-            sanitized_sv_path, sv_rw, sv_tot = sanitize_sv_vcf_for_varcode(
+            san_sv, rw_n, tot_n = sanitize_sv_vcf_for_varcode(
                 sv_source_for_vaxrank, Path.cwd() / "sv_sanitized.vcf.gz",
             )
-            if sv_tot > 0:
-                extra_vcfs = (sanitized_sv_path,)
+            ex_vcfs: tuple[str | Path, ...] = (san_sv,) if tot_n > 0 else ()
+            return (
+                ex_vcfs,
+                san_sv,
+                tot_n,
+                rw_n,
+                trans_fus_tsv,
+                fus_rep_path,
+                trans_fus_cnt,
+                concordant_cnt,
+                dedup_sv_cnt,
+                fus_manifest,
+            )
+
+        # Both RNA antigen subsetting and fusion reconciliation depend only on immutable
+        # sv.vcf.gz + pbfusion.breakpoints.groups.bed and write to disjoint paths (#264).
+        if want_rna_subset and include_sv_fusion:
+            (vaxrank_rna_bam, rna_subset_summary), sv_fus_prep = parallel(
+                _run_rna_antigen_subset,
+                _run_sv_and_fusion_prep,
+            )
+        else:
+            vaxrank_rna_bam, rna_subset_summary = _run_rna_antigen_subset()
+            sv_fus_prep = _run_sv_and_fusion_prep()
+        (
+            extra_vcfs,
+            sanitized_sv_path,
+            sv_tot,
+            sv_rw,
+            translated_fusions_tsv,
+            fusion_reconciliation_path,
+            translated_fusion_count,
+            dna_rna_concordant_count,
+            deduplicated_dna_sv_count,
+            fusion_input_manifest,
+        ) = sv_fus_prep
 
         vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
         all_five = out / "all-five"
