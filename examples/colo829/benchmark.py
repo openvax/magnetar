@@ -2706,7 +2706,12 @@ def main():
     if not local and args.pipeline_profile in ("fast", "ultra"):
         from magnetar.placement import open_prewarm_scopes
 
-        prewarm_stack, prewarm_statuses = open_prewarm_scopes(functions, idle_seconds=300)
+        prewarm_targets = {s.stage_id for s in spec.stages if s.depends_on}
+        prewarm_stack, prewarm_statuses = open_prewarm_scopes(
+            functions,
+            idle_seconds=300,
+            target_stages=prewarm_targets,
+        )
         unsupported_map = {
             sid: msg.removeprefix("unsupported: ")
             for sid, msg in prewarm_statuses.items()
