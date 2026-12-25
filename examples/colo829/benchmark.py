@@ -782,13 +782,6 @@ def validate_colo829_options(args, *, roles: tuple[str, ...] | list[str] | None 
             "--use-gds requires --gpu-align: Parabricks 4.8 documents --use-gds only for pbrun minimap2 "
             "(with --gpuwrite), not deepvariant or deepsomatic (#144)"
         )
-    if getattr(args, "include_sv_fusion_candidates", False):
-        profile = getattr(args, "pipeline_profile", "legacy")
-        if profile == "legacy":
-            raise ValueError(
-                "--include-sv-fusion-candidates is not supported with --pipeline-profile legacy "
-                "(use --pipeline-profile fast or ultra; #221)"
-            )
     if getattr(args, "coding_first_shard", False):
         profile = getattr(args, "pipeline_profile", "legacy")
         shard_roles = [r for r in (roles or ()) if is_somatic_shard(r)]
@@ -852,7 +845,8 @@ def build(root, roles, args, metadata):
     if wgs_fmt not in ("bam", "cram"):
         raise ValueError(f"Unsupported wgs_format {wgs_fmt!r}; expected 'bam' or 'cram'")
     wgs_idx = "bai" if wgs_fmt == "bam" else "crai"
-    recover_transloc = bool(getattr(args, "recover_translocations", False)) and ultra
+    recover_transloc = bool(ultra)
+    include_sv_fusion = bool(fast)
     outputs_by_role: dict[str, list[str]] = {}
     for role in roles:
         if role in shard_map:
@@ -937,7 +931,7 @@ def build(root, roles, args, metadata):
                     inputs.extend(worker.PHASE_INPUTS)
                 elif role == "rank_unified" and parent == "phase":
                     inputs.extend(worker.PHASE_INPUTS)
-                    if getattr(args, "include_sv_fusion_candidates", False):
+                    if include_sv_fusion:
                         inputs.extend(("sv.vcf.gz", "sv.vcf.gz.tbi"))
                 else:
                     inputs.extend(READS[parent] if local else outputs_by_role[parent])
@@ -1990,6 +1984,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     else:
         outputs = [storage.output(primary)]
     inputs = stage_external_inputs(role, data, local=local, remote=bool(remote))
+    profile = getattr(args, "pipeline_profile", "legacy")
     config = {
         "role": "call_phase_shard" if is_cp_shard else ("somatic_shard" if is_shard else role),
         "tiny": local,
@@ -2003,11 +1998,10 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
         "use_gds": bool(getattr(args, "use_gds", False)),
         "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
-        "overlap_hiphase": getattr(args, "overlap_hiphase", None),
-        "recover_translocations": bool(getattr(args, "recover_translocations", False)),
+        "recover_translocations": bool(profile == "ultra" and not local),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
         "retain_rna_subset": bool(getattr(args, "retain_rna_subset", False)),
-        "include_sv_fusion_candidates": bool(getattr(args, "include_sv_fusion_candidates", False)),
+        "include_sv_fusion_candidates": bool(profile in ("fast", "ultra") and not local),
         "gpu_align_chunks": int(getattr(args, "gpu_align_chunks", 1) or 1),
     }
     if is_shard or is_cp_shard:
@@ -2527,20 +2521,6 @@ def main():
         help="WGS alignment handoff format between Wave 1 and Wave 2 ('cram' uses CRAM v3.1 cutting transfer size ~40-60%%; RNA stays BAM).",
     )
     parser.add_argument(
-        "--overlap-hiphase",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help=(
-            "Override HiPhase || DeepSomatic overlap on >=24 vCPU call_phase_shard workers "
-            "(precedence: explicit --overlap-hiphase/--no-overlap-hiphase > MAGNETAR_OVERLAP_HIPHASE env > auto-on)."
-        ),
-    )
-    parser.add_argument(
-        "--recover-translocations",
-        action="store_true",
-        help="Opt-in (#102): emit full-pileup haplotagged ±10 kb breakpoint sidecars per ultra shard and recover cross-shard inter-chromosomal BNDs in rank_unified.",
-    )
-    parser.add_argument(
         "--rna-antigen-subset",
         action="store_true",
         help="Opt-in (#106): feed isovar/Vaxrank a semantics-preserving antigen-locus RNA subset BAM (preserving all 5 mandatory read classes & 100%%-RNA expression.tsv).",
@@ -2549,11 +2529,6 @@ def main():
         "--retain-rna-subset",
         action="store_true",
         help="Keep the transient antigen-locus RNA subset BAM/BAI inside the published rank output directory (default: scoped scratch only; #174).",
-    )
-    parser.add_argument(
-        "--include-sv-fusion-candidates",
-        action="store_true",
-        help="Opt-in (#129): feed sanitized somatic SV VCF and RNA fusion evidence alongside coding small variants into Vaxrank ranking (default: coding small-variant baseline scope).",
     )
     parser.add_argument(
         "--personal-normal-refine",

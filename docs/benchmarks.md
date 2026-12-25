@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.48` (updated 2026-12-25)**
+> **Living Technical Report — `magnetar v0.2.49` (updated 2026-12-25)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -92,7 +92,7 @@ Every benchmark entry in this report distinguishes **engineering targets**, **co
 1. **Driver clock start**: Monotonic wall-clock starts at first input download (`download_start`) and also records initial job submission (`submit_start`) so provisioning and prewarm latency stay visible.
 2. **Completed end-to-end result**: Requires (a) all mandatory alignment, calling, phasing, SV, RNA, and unified ranking stages exiting `0` (no silent stage drops), (b) both HLA ranking conditions (`all-five` and `unc-loh` replay) plus holistic Sleuth QC and DIA-MS control-peptide audit returning `PASS`, and (c) verified destination manifest upload and checksum verification in the results bucket.
 3. **Partial or failed runs**: Runs without a verified endpoint are labeled **FAILED / INCOMPLETE** with their failure timestamp and omitted evidence classes; they are never reported as end-to-end wall times.
-4. **Ranking scope disclosure**: Default COLO829 `fast`/`ultra` runs evaluate the `coding_small_variants_baseline` scope (`coding.vcf.gz` + `germline-context.vcf` + `rna.bam` + `expression.tsv`). Somatic SVs (`sv.vcf.gz`) and `pbfusion` breakpoint BEDs are produced as evidence artifacts and only enter Vaxrank candidate ranking when `--include-sv-fusion-candidates` is enabled (`ranking-contract.json`).
+4. **Ranking scope disclosure**: Starting in `v0.2.49`, COLO829 `fast` and `ultra` runs include coding small variants, sanitized somatic SVs (`sv.vcf.gz`), and reconciled translated RNA fusions (`reconciled_fusions.translated.tsv` via `vaxrank_input_manifest.json`) by default, and sharded `ultra` always runs cross-shard translocation recovery (`translocation-recovery.json`). The `legacy` profile preserves the historical `coding_small_variants_baseline` scope (`coding.vcf.gz` + `germline-context.vcf` + `rna.bam` + `expression.tsv`).
 
 ---
 

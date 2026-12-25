@@ -314,7 +314,7 @@ def test_unified_tumor_profile_vaxrank_flags_and_mhc_status_roundtrip(tmp_path: 
 
 
 def test_fast_profile_sv_binding_and_ranking_contract_zero_record_truth(tmp_path: Path):
-    """#221: fast profile binds sv.vcf.gz(.tbi) when --include-sv-fusion-candidates is set and disables incomplete early phase handoff."""
+    """#221: fast/ultra profiles bind sv.vcf.gz(.tbi) by default and disable incomplete early phase handoff."""
     base_args = SimpleNamespace(
         mode="plan",
         project="demo-proj",
@@ -338,11 +338,8 @@ def test_fast_profile_sv_binding_and_ranking_contract_zero_record_truth(tmp_path
         gpu_align_chunks=1,
         use_gds=False,
         wgs_format="bam",
-        overlap_hiphase=True,
-        recover_translocations=False,
         rna_antigen_subset=False,
         retain_rna_subset=False,
-        include_sv_fusion_candidates=True,
         personal_normal_refine=False,
         pangenome_gfa=None,
         stream_reads=False,
@@ -365,10 +362,12 @@ def test_fast_profile_sv_binding_and_ranking_contract_zero_record_truth(tmp_path
     # Phase early checkpoint only covers phased.vcf.gz(.tbi), NOT sv.vcf.gz, so early handoff MUST be disabled!
     assert "checkpoint" not in links_sv["phase"]
 
-    # Legacy profile rejects --include-sv-fusion-candidates loudly.
+    # Legacy profile stays on the historical coding small-variant baseline (no sv.vcf.gz in evidence inputs).
     legacy_args = SimpleNamespace(**{**vars(base_args), "pipeline_profile": "legacy", "somatic_shards": 1})
-    with pytest.raises(ValueError, match="legacy"):
-        benchmark.validate_colo829_options(legacy_args)
+    legacy_roles = (*benchmark.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
+    spec_legacy = benchmark.build(tmp_path, legacy_roles, legacy_args, meta)
+    evidence_stage = next(s for s in spec_legacy.stages if s.stage_id == "evidence")
+    assert "sv.vcf.gz" not in evidence_stage.inputs
 
     # Ranking contract NEVER marks zero-record SV file as ranked=True when omitted from Vaxrank argv!
     sv_file = tmp_path / "empty_sv.vcf.gz"

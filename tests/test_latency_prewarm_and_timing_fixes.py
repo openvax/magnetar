@@ -741,7 +741,7 @@ def test_open_prewarm_scopes_preserves_bound_lifetime_dispatch_records_reuse_and
         assert summary["attempted_count"] == 1
         assert summary["reused_count"] == 1
 
-    # launch_remote forwards --coding-bed, --include-sv-fusion-candidates, and --retain-rna-subset cleanly
+    # launch_remote forwards --coding-bed and --retain-rna-subset cleanly (SV/fusion candidates are default-on in fast/ultra).
     from examples.colo829 import launch_remote as lr
     bed = tmp_path / "coding.bed"
     bed.write_text("chr7\t140753300\t140753400\n", encoding="utf-8")
@@ -751,13 +751,12 @@ def test_open_prewarm_scopes_preserves_bound_lifetime_dispatch_records_reuse_and
         "--storage", "gs://demo-bucket/prefix",
         "--coding-first-shard",
         "--coding-bed", str(bed),
-        "--include-sv-fusion-candidates",
         "--retain-rna-subset",
     ])
     spec, uploads = lr.build_controller_spec(args)
     assert any(dst.endswith("/inputs/coding.bed") for _, dst in uploads)
     assert "--coding-bed" in spec.workflow_command
-    assert "--include-sv-fusion-candidates" in spec.workflow_command
+    assert "--include-sv-fusion-candidates" not in spec.workflow_command
     assert "--retain-rna-subset" in spec.workflow_command
 
 
