@@ -565,7 +565,9 @@ def build_antigen_locus_rna_subset(
         raise ValueError("CRAM RNA input requires reference_fasta")
 
     try:
-        import pysam  # type: ignore[import-not-found]
+        import importlib
+
+        pysam: Any = importlib.import_module("pysam")
     except ImportError:
         pysam = None
 

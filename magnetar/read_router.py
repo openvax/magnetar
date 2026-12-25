@@ -560,7 +560,9 @@ def compute_global_alignment_stats(
 
     if measure_exact_bases:
         try:
-            import pysam  # type: ignore[import-not-found]
+            import importlib
+
+            pysam: Any = importlib.import_module("pysam")
         except ImportError:
             pysam = None
         if pysam is not None:

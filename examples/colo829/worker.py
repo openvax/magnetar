@@ -4319,7 +4319,9 @@ def build_sidecar_phasing_windows_bed(
 
     by_chrom: dict[str, list[tuple[int, int]]] = defaultdict(list)
     try:
-        import pysam  # type: ignore[import-not-found]
+        import importlib
+
+        pysam = importlib.import_module("pysam")
     except ImportError:
         pysam = None
     if pysam is not None:
