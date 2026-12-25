@@ -1380,3 +1380,88 @@ def test_cpu_align_nonsharded_cram_skips_idxstats(tmp_path: Path, monkeypatch):
     assert (out_dir / "normal.qc.txt").is_file()
     assert not (out_dir / "normal.idxstats.tsv").exists()
     assert not any(len(c) >= 2 and c[0] == "samtools" and c[1] == "idxstats" for c in seen_cmds)
+
+
+def test_gather_ultra_sv_and_translocations_matches_severus_target_bam_sample_column(tmp_path: Path, monkeypatch):
+    """#262: Cross-shard Severus receives transloc_sidecar/tumor.ht.bam so sample column matches per-shard tumor.ht."""
+    if not shutil.which("samtools"):
+        pytest.skip("samtools not installed")
+    import gzip
+
+    work = tmp_path / "work"
+    out_dir = tmp_path / "out"
+    work.mkdir()
+    out_dir.mkdir()
+    monkeypatch.chdir(work)
+
+    # Create two real indexed sidecar shard BAMs (tumor + normal) with a cross-shard chr1<->chr2 split read.
+    sam = (
+        "@HD\tVN:1.6\tSO:coordinate\n"
+        "@SQ\tSN:chr1\tLN:500000\n"
+        "@SQ\tSN:chr2\tLN:500000\n"
+        "bnd1\t0\tchr1\t100000\t60\t50=\t*\t0\t0\t" + "A" * 50 + "\t" + "I" * 50 + "\n"
+        "bnd1\t2048\tchr2\t250000\t60\t50=\t*\t0\t0\t" + "C" * 50 + "\t" + "I" * 50 + "\n"
+    )
+    for name in ("tumor_transloc_shard_00.bam", "normal_transloc_shard_00.bam"):
+        bam_p = work / name
+        subprocess.run(["samtools", "view", "-bo", str(bam_p), "-"], input=sam.encode(), check=True)
+        subprocess.run(["samtools", "index", str(bam_p)], check=True)
+
+    # Per-shard Severus VCF emitted with sample column `tumor.ht` (derived from tumor.ht.bam).
+    shard_vcf_text = (
+        "##fileformat=VCFv4.2\n"
+        "##contig=<ID=chr1,length=500000>\n"
+        "##contig=<ID=chr2,length=500000>\n"
+        "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type\">\n"
+        "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\ttumor.ht\n"
+        "chr1\t50000\tDEL1\tA\t<DEL>\t60\tPASS\tSVTYPE=DEL;SVLEN=-1000\tGT\t0/1\n"
+    )
+    with gzip.open(work / "sv_shard_00.vcf.gz", "wt", encoding="utf-8") as fh:
+        fh.write(shard_vcf_text)
+
+    def _severus_stem_run(*argv, **kw):
+        cmd = [str(x) for x in argv]
+        if cmd and cmd[0] == "severus":
+            target_bam = Path(cmd[cmd.index("--target-bam") + 1])
+            out_sev = Path(cmd[cmd.index("--out-dir") + 1]) / "somatic_SVs"
+            out_sev.mkdir(parents=True, exist_ok=True)
+            # Mimic real Severus 1.7: derive VCF sample column strictly from target BAM stem!
+            sample_col = target_bam.stem
+            (out_sev / "severus_somatic.vcf").write_text(
+                "##fileformat=VCFv4.2\n"
+                "##contig=<ID=chr1,length=500000>\n"
+                "##contig=<ID=chr2,length=500000>\n"
+                "##INFO=<ID=SVTYPE,Number=1,Type=String,Description=\"Type\">\n"
+                "##INFO=<ID=MATEID,Number=1,Type=String,Description=\"Mate\">\n"
+                "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n"
+                f"#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\t{sample_col}\n"
+                "chr1\t100000\tBND1_1\tA\tA[chr2:250000[\t60\tPASS\tSVTYPE=BND;MATEID=BND1_2\tGT\t0/1\n"
+                "chr2\t250000\tBND1_2\tC\t]chr1:100000]C\t60\tPASS\tSVTYPE=BND;MATEID=BND1_1\tGT\t0/1\n",
+                encoding="utf-8",
+            )
+            return None
+        return subprocess.run(cmd, check=True)
+
+    monkeypatch.setattr(worker, "run", _severus_stem_run)
+    sv_cnt, stats = worker.gather_ultra_sv_and_translocations(
+        out_dir,
+        cpus=4,
+        recover_translocations=True,
+        shard_chrom_map={"chr1": "shard_00", "chr2": "shard_01"},
+    )
+    assert sv_cnt == 3
+    assert stats is not None
+    assert stats["intra_and_same_shard_records"] == 1
+    assert stats["cross_shard_bnd_records"] == 2
+    assert stats["mate_pairs_intact"] == 1
+    assert (work / "transloc_sidecar" / "tumor.ht.bam").is_file()
+    assert (out_dir / "sv.vcf.gz").is_file()
+
+
+def test_ultra_rank_unified_honors_preferred_gpu_g4():
+    """#262: ultra rank_unified respects preferred_gpu='G4' instead of hardcoding L4."""
+    ultra_prof = benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile="ultra")
+    assert ultra_prof.preferred_gpu == "G4"
+    fast_prof = benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile="fast")
+    assert fast_prof.preferred_gpu == "L4"

@@ -411,10 +411,12 @@ def fast_stage_profile(
         )
     if pkey == "rank_unified":
         # MHCflurry batch scoring + 24-worker Isovar extraction + parallel translocation Severus
-        # requires modern CPUs + Gen3+ GPU (L4/G4/A100) in ultra mode to avoid 45m Haswell/T4 timeouts.
+        # requires modern CPUs + Gen3+ GPU (G4/L4/A100) in ultra mode to avoid 45m Haswell/T4 timeouts.
+        # Respect preferred_gpu (e.g. G4) in ultra mode so rank_unified uses available Blackwell capacity
+        # instead of burning minutes hunting stocked-out L4 zones first (#262).
         is_ultra = pipeline_profile == "ultra"
         rank_pin = ("T4" if pinned_gpu == "T4" else "L4") if pinned_gpu else None
-        rank_pref = "L4"
+        rank_pref = preferred_gpu if (is_ultra and preferred_gpu) else "L4"
         return ResourceProfile(
             min_cpu=24 if is_ultra else 16,
             desired_cpu=48 if is_ultra else 24,
