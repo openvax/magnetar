@@ -193,7 +193,7 @@ from .gpu_context import (
     PolicyScoringResult,
 )
 from .handoff import combine_handoff_metrics
-from .hla import reconcile_hla
+from .hla import build_hla_allele_status_bundle, parse_t1k_abundance, reconcile_hla
 from .hmf import (
     HMF_BUNDLE_SCHEMA,
     HMF_BUNDLE_SCHEMA_VERSION,
@@ -1375,6 +1375,7 @@ __all__ = [
     "build_command",
     "build_hifiasm_diploid_normal_command",
     "build_hifiasm_gfa_to_fasta_commands",
+    "build_hla_allele_status_bundle",
     "build_hmf_workflow_stages",
     "build_lilac_command",
     "build_minigraph_pangenome_commands",
@@ -1573,6 +1574,7 @@ __all__ = [
     "parse_rna_fusion_table",
     "parse_sam_header_text",
     "parse_sv_mate_chrom",
+    "parse_t1k_abundance",
     "partition_genome_quadrants",
     "partition_loci_into_intervals",
     "plan_autonomous_schedule",

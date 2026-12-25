@@ -16,7 +16,9 @@ import subprocess
 import tarfile
 import time
 import zipfile
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 T1K_COMMIT = "9f09f4dccee4e7501b98a4e822943c0fb26a4e25"
 HLA_RELEASE = "3650"
@@ -331,3 +333,303 @@ def type_matched_normal(
             record["pb_starphase"] = {"version": "2.3.0", "database": "20261030", "elapsed_s": round(elapsed, 2)}
             record["concordance"] = reconcile_hla(genotype, Path(independent_path))
     Path(evidence_path).write_text(json.dumps(record, indent=2) + "\n")
+
+
+def parse_t1k_abundance(genotype_tsv: Path) -> dict[str, dict[str, float]]:
+    """Parse quality-filtered per-locus allele abundances from a T1K genotype TSV.
+
+    Follows T1K guidance by rejecting any allele call whose quality is
+    nonpositive or non-finite. Returns ``{locus: {protein_allele: abundance}}``.
+    """
+    by_locus: dict[str, dict[str, float]] = {}
+    with genotype_tsv.open(encoding="utf-8") as stream:
+        for row in csv.reader(stream, delimiter="\t"):
+            if not row or row[0].startswith("#") or row[0].lower() in ("gene", "gene_name"):
+                continue
+            if len(row) < 5:
+                raise ValueError(f"Truncated T1K genotype in {genotype_tsv.name}")
+            locus = row[0].strip()
+            locus_map = by_locus.setdefault(locus, {})
+            for idx in (2, 5):
+                if idx >= len(row) or row[idx] in ("", "."):
+                    continue
+                if idx + 2 >= len(row):
+                    raise ValueError(f"Missing T1K quality in {genotype_tsv.name}")
+                abund = float(row[idx + 1])
+                qual = float(row[idx + 2])
+                if not math.isfinite(qual) or qual <= 0 or not math.isfinite(abund):
+                    continue
+                alts = sorted({protein_allele(a.strip()) for a in row[idx].split(",") if a.strip()})
+                if len(alts) == 1:
+                    allele = alts[0]
+                    locus_map[allele] = max(locus_map.get(allele, 0.0), max(0.0, abund))
+    return by_locus
+
+
+def _parse_lilac_allele_evidence(lilac_path: Path) -> dict[str, dict[str, Any]]:
+    """Extract allele-specific tumor DNA copy number, LOH, and somatic hits from LILAC TSV."""
+    evidence: dict[str, dict[str, Any]] = {}
+    with lilac_path.open(encoding="utf-8") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            raw = (row.get("Allele") or "").strip()
+            if not raw:
+                continue
+            allele = protein_allele(raw)
+            cn_raw = row.get("TumorCopyNumber")
+            cn_val: float | None = None
+            if cn_raw not in (None, "", ".", "NA"):
+                try:
+                    parsed = float(cn_raw)
+                    if math.isfinite(parsed):
+                        cn_val = parsed
+                except ValueError:
+                    cn_val = None
+            somatic_hits = 0
+            for col in ("SomaticMissense", "SomaticNonsenseOrFrameshift", "SomaticSplice", "SomaticInframeIndel"):
+                raw_cnt = row.get(col)
+                if raw_cnt not in (None, "", ".", "NA"):
+                    try:
+                        somatic_hits += int(float(raw_cnt))
+                    except ValueError:
+                        pass
+            evidence[allele] = {
+                "dna_copy_number": cn_val,
+                "dna_loh": (cn_val < 0.5) if cn_val is not None else None,
+                "somatic_hits": somatic_hits,
+                "source": "LILAC",
+            }
+    return evidence
+
+
+def _parse_lohhla_allele_evidence(lohhla_path: Path) -> dict[str, dict[str, Any]]:
+    """Extract allele-specific DNA LOH calls from a LOHHLA prediction table."""
+    evidence: dict[str, dict[str, Any]] = {}
+    with lohhla_path.open(encoding="utf-8") as stream:
+        first = stream.readline()
+        if not first:
+            return evidence
+        delim = "\t" if "\t" in first else ("," if "," in first else None)
+        stream.seek(0)
+        reader = csv.DictReader(stream, delimiter=delim or "\t")
+        for row in reader:
+            pval_raw = row.get("PVal_unique") or row.get("LossAllele_PVal")
+            pval: float | None = None
+            if pval_raw not in (None, "", ".", "NA"):
+                try:
+                    parsed = float(pval_raw)
+                    if math.isfinite(parsed):
+                        pval = parsed
+                except ValueError:
+                    pval = None
+            for idx in ("1", "2"):
+                raw_a = (row.get(f"HLA_A_type{idx}") or row.get(f"HLA_type{idx}") or "").strip()
+                if not raw_a or raw_a in (".", "NA"):
+                    continue
+                try:
+                    allele = protein_allele(raw_a)
+                except TypeError:
+                    continue
+                cn_raw = row.get(f"HLA_type{idx}copyNum_withBAFBin") or row.get(f"HLA_type{idx}copyNum")
+                cn_val: float | None = None
+                if cn_raw not in (None, "", ".", "NA"):
+                    try:
+                        parsed = float(cn_raw)
+                        if math.isfinite(parsed):
+                            cn_val = parsed
+                    except ValueError:
+                        cn_val = None
+                is_lost = bool(cn_val is not None and cn_val < 0.5 and (pval is None or pval < 0.05))
+                evidence[allele] = {
+                    "dna_copy_number": cn_val,
+                    "dna_loh": is_lost if cn_val is not None else None,
+                    "dna_loh_pvalue": pval,
+                    "source": "LOHHLA",
+                }
+    return evidence
+
+
+def _allele_locus(allele: str) -> str:
+    mhc = importlib.import_module("mhcgnomes")
+    parsed = mhc.parse(allele, raise_on_error=False)
+    if isinstance(parsed, mhc.Allele):
+        return parsed.gene.to_string()
+    return allele.split("*", 1)[0]
+
+
+def build_hla_allele_status_bundle(
+    inherited_alleles: Sequence[str],
+    *,
+    normal_source: str = "T1K_DNA",
+    tumor_dna_t1k_paths: Sequence[Path] = (),
+    lilac_paths: Sequence[Path] = (),
+    lohhla_paths: Sequence[Path] = (),
+    t1k_rna_paths: Sequence[Path] = (),
+    mhc_baf_path: Path | None = None,
+    tumor_purity: float | None = None,
+    concordance: dict[str, dict] | None = None,
+) -> dict[str, Any]:
+    """Assemble a Vaxrank-compatible MHC allele status bundle from verified normal + tumor evidence.
+
+    Preserves every inherited matched-normal allele, evaluates allele-specific
+    DNA copy number/LOH (LILAC/LOHHLA) and RNA expression (T1K RNA) separately
+    from locus-level MHC BAF imbalance, and keeps status ``unknown`` whenever
+    tumor retention/loss is unassessed (including absence from tumor T1K alone).
+
+    Parameters
+    ----------
+    inherited_alleles : sequence of str
+        Verified matched-normal alleles at protein resolution.
+    normal_source : str, default "T1K_DNA"
+        Source label for matched-normal genotyping.
+    tumor_dna_t1k_paths : sequence of Path, optional
+        Tumor DNA T1K genotype TSVs (recorded as observational notes only; never
+        drop inherited alleles or establish LOH without copy-number evidence).
+    lilac_paths, lohhla_paths : sequence of Path, optional
+        Allele-specific tumor DNA copy-number/LOH tables.
+    t1k_rna_paths : sequence of Path, optional
+        Quality-filtered tumor RNA T1K genotype TSVs for allele-specific expression.
+    mhc_baf_path : Path, optional
+        Locus-level MHC BAF audit JSON (recorded as locus-level imbalance only,
+        never fabricated into allele-specific LOH).
+    tumor_purity : float, optional
+        Specimen tumor purity carried on allele records.
+    concordance : dict, optional
+        Optional per-locus normal typing reconciliation from :func:`reconcile_hla`.
+
+    Returns
+    -------
+    dict
+        JSON payload loadable directly by ``vaxrank.mhc_allele_status.load_mhc_allele_status``.
+    """
+    canonical_inherited = sorted({protein_allele(a) for a in inherited_alleles})
+    lilac_ev: dict[str, dict[str, Any]] = {}
+    for lp in lilac_paths:
+        if lp.is_file():
+            lilac_ev.update(_parse_lilac_allele_evidence(lp))
+    lohhla_ev: dict[str, dict[str, Any]] = {}
+    for lh in lohhla_paths:
+        if lh.is_file():
+            lohhla_ev.update(_parse_lohhla_allele_evidence(lh))
+
+    tumor_dna_seen: set[str] = set()
+    has_tumor_dna_t1k = False
+    for tp in tumor_dna_t1k_paths:
+        if tp.is_file():
+            has_tumor_dna_t1k = True
+            tumor_dna_seen.update(parse_t1k_alleles(tp))
+
+    rna_abund_by_locus: dict[str, dict[str, float]] = {}
+    has_t1k_rna = False
+    for rp in t1k_rna_paths:
+        if rp.is_file():
+            has_t1k_rna = True
+            parsed_rna = parse_t1k_abundance(rp)
+            for loc, amap in parsed_rna.items():
+                dest = rna_abund_by_locus.setdefault(loc, {})
+                for allele, ab in amap.items():
+                    dest[allele] = max(dest.get(allele, 0.0), ab)
+
+    locus_imbalance_flag: bool | None = None
+    if mhc_baf_path is not None and mhc_baf_path.is_file():
+        try:
+            baf_doc = json.loads(mhc_baf_path.read_text(encoding="utf-8"))
+            if isinstance(baf_doc, dict):
+                if "chr6p_imbalance" in baf_doc:
+                    locus_imbalance_flag = bool(baf_doc["chr6p_imbalance"])
+                elif "mhc_loh_detected" in baf_doc:
+                    locus_imbalance_flag = bool(baf_doc["mhc_loh_detected"])
+                elif isinstance(baf_doc.get("mean_minor_baf"), (int, float)):
+                    locus_imbalance_flag = float(baf_doc["mean_minor_baf"]) < 0.25
+        except (OSError, json.JSONDecodeError, ValueError):
+            locus_imbalance_flag = None
+
+    # Group inherited alleles by locus for sister-allele RNA silencing comparison.
+    inherited_by_locus: dict[str, list[str]] = {}
+    for allele in canonical_inherited:
+        inherited_by_locus.setdefault(_allele_locus(allele), []).append(allele)
+
+    records: list[dict[str, Any]] = []
+    for allele in canonical_inherited:
+        locus = _allele_locus(allele)
+        notes: list[str] = [f"inherited_from={normal_source}"]
+        sources: list[str] = [normal_source]
+
+        dna_cn: float | None = None
+        dna_loh: bool | None = None
+        dna_loh_pval: float | None = None
+        status = "unknown"
+
+        ev_dna = lilac_ev.get(allele) or lohhla_ev.get(allele)
+        if ev_dna is not None:
+            dna_cn = ev_dna.get("dna_copy_number")
+            dna_loh = ev_dna.get("dna_loh")
+            dna_loh_pval = ev_dna.get("dna_loh_pvalue")
+            sources.append(str(ev_dna.get("source") or "DNA_CN"))
+            if dna_loh is True:
+                status = "lost"
+                notes.append(f"allele_specific_dna_loss(cn={dna_cn})")
+            elif dna_loh is False:
+                status = "retained"
+                notes.append(f"allele_specific_dna_retained(cn={dna_cn})")
+
+        if has_tumor_dna_t1k:
+            if allele in tumor_dna_seen:
+                notes.append("observed_in_tumor_t1k_dna")
+            else:
+                notes.append("omitted_in_tumor_t1k_dna(unassessed_without_cn_loh)")
+
+        rna_ratio: float | None = None
+        rna_abund: float | None = None
+        if has_t1k_rna:
+            loc_map = rna_abund_by_locus.get(locus, {})
+            inherited_abunds = {a: loc_map.get(a, 0.0) for a in inherited_by_locus.get(locus, [allele])}
+            locus_total = sum(inherited_abunds.values())
+            rna_abund = inherited_abunds.get(allele, 0.0)
+            sister_max = max((v for a, v in inherited_abunds.items() if a != allele), default=0.0)
+            if locus_total > 0:
+                rna_ratio = round(rna_abund / locus_total, 4)
+            elif rna_abund == 0.0 and loc_map:
+                rna_ratio = 0.0
+            sources.append("T1K_RNA")
+            if dna_loh is not True:
+                if sister_max >= 10.0 and (rna_abund == 0.0 or (rna_ratio is not None and rna_ratio < 0.05)):
+                    status = "silenced"
+                    notes.append(f"allele_specific_rna_silenced(abund={rna_abund:.1f},sister_max={sister_max:.1f})")
+                elif rna_abund >= 10.0 and (rna_ratio is None or rna_ratio >= 0.15):
+                    if status == "unknown":
+                        status = "retained"
+                    notes.append(f"expressed_in_tumor_rna(abund={rna_abund:.1f})")
+                else:
+                    notes.append(f"rna_expression_inconclusive(abund={rna_abund:.1f})")
+
+        if locus_imbalance_flag is True:
+            notes.append("chr6p_locus_level_imbalance_observed(not_allele_specific_alone)")
+        elif locus_imbalance_flag is False:
+            notes.append("chr6p_locus_level_balanced")
+
+        rec: dict[str, Any] = {
+            "allele": allele,
+            "status": status,
+            "assay_source": "+".join(dict.fromkeys(sources)),
+            "notes": "; ".join(notes),
+        }
+        if dna_cn is not None:
+            rec["dna_copy_number"] = dna_cn
+        if dna_loh is not None:
+            rec["dna_loh"] = dna_loh
+        if dna_loh_pval is not None:
+            rec["dna_loh_pvalue"] = dna_loh_pval
+        if rna_abund is not None:
+            rec["bulk_rna_tpm"] = round(rna_abund, 4)
+        if rna_ratio is not None:
+            rec["bulk_rna_allele_ratio"] = rna_ratio
+        if tumor_purity is not None:
+            rec["tumor_purity"] = float(tumor_purity)
+        records.append(rec)
+
+    payload: dict[str, Any] = {"alleles": records}
+    if concordance is not None:
+        payload["concordance"] = concordance
+    if locus_imbalance_flag is not None:
+        payload["chr6p_locus_imbalance"] = locus_imbalance_flag
+    return payload
