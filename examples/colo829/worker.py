@@ -4381,10 +4381,19 @@ def gather_ultra_sv_and_translocations(
                 f"found tumor={len(tumor_transloc_bams)}, normal={len(normal_transloc_bams)}."
             )
 
+        # Place merged sidecar BAMs inside a dedicated directory using the exact same
+        # tumor.ht.bam / normal.ht.bam filenames as per-shard Severus so Severus emits the
+        # identical `tumor.ht` VCF sample column and strict merge validation passes (#262).
+        transloc_dir = Path("transloc_sidecar")
+        transloc_dir.mkdir(exist_ok=True)
         m_threads = min(8, max(2, cpus // 4))
         t_side, n_side = parallel(
-            lambda: merge_translocation_sidecar_bams(tumor_transloc_bams, "tumor_transloc.bam", threads=m_threads),
-            lambda: merge_translocation_sidecar_bams(normal_transloc_bams, "normal_transloc.bam", threads=m_threads),
+            lambda: merge_translocation_sidecar_bams(
+                tumor_transloc_bams, transloc_dir / "tumor.ht.bam", threads=m_threads,
+            ),
+            lambda: merge_translocation_sidecar_bams(
+                normal_transloc_bams, transloc_dir / "normal.ht.bam", threads=m_threads,
+            ),
         )
         t_bam_path, t_reads = t_side
         n_bam_path, n_reads = n_side
