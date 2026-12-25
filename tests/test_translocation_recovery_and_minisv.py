@@ -338,8 +338,8 @@ def test_minisv_tier_plans_and_sv_truth_benchmark(tmp_path: Path):
     assert "ultra sharded + sidecar" in md and "1.0000 (1/1)" in md
 
 
-def test_colo829_recover_translocations_opt_in_wiring(tmp_path: Path):
-    base_args = argparse.Namespace(
+def test_colo829_ultra_always_wires_translocation_recovery(tmp_path: Path):
+    ultra_args = argparse.Namespace(
         mode="plan",
         pipeline_profile="ultra",
         accelerator="auto",
@@ -350,31 +350,28 @@ def test_colo829_recover_translocations_opt_in_wiring(tmp_path: Path):
         storage="gs://bucket/prefix",
         image="ubuntu:24.04",
         wgs_format="bam",
-        recover_translocations=False,
     )
     roles = colo_bench.ultra_roles(2)
-    spec_default = colo_bench.build(tmp_path, roles, base_args, {"run_id": "test"})
-    cp0_default = next(s for s in spec_default.stages if s.stage_id == "call_phase_shard_00")
-    assert "tumor_transloc_shard_00.bam" not in cp0_default.outputs
-
-    opt_in_args = argparse.Namespace(**{**vars(base_args), "recover_translocations": True})
-    spec_opt = colo_bench.build(tmp_path, roles, opt_in_args, {"run_id": "test"})
-    cp0_opt = next(s for s in spec_opt.stages if s.stage_id == "call_phase_shard_00")
-    rank_opt = next(s for s in spec_opt.stages if s.stage_id == "rank_unified")
-    assert "tumor_transloc_shard_00.bam" in cp0_opt.outputs
-    assert "normal_transloc_shard_00.bam" in cp0_opt.outputs
-    assert "tumor_global_stats_shard_00.json" in cp0_opt.outputs
-    assert "normal_global_stats_shard_00.json" in cp0_opt.outputs
-    assert "tumor_transloc_shard_00.bam" in rank_opt.inputs
-    cmap = json.loads(rank_opt.params["shard_chrom_map_json"])
+    spec = colo_bench.build(tmp_path, roles, ultra_args, {"run_id": "test"})
+    cp0 = next(s for s in spec.stages if s.stage_id == "call_phase_shard_00")
+    rank = next(s for s in spec.stages if s.stage_id == "rank_unified")
+    assert "tumor_transloc_shard_00.bam" in cp0.outputs
+    assert "normal_transloc_shard_00.bam" in cp0.outputs
+    assert "tumor_global_stats_shard_00.json" in cp0.outputs
+    assert "normal_global_stats_shard_00.json" in cp0.outputs
+    assert "tumor_transloc_shard_00.bam" in rank.inputs
+    assert "translocation-recovery.json" in rank.outputs
+    cmap = json.loads(rank.params["shard_chrom_map_json"])
     assert "chr1" in cmap and "chr2" in cmap
 
+    # Sharded ultra enables translocation recovery without requiring a manual CLI flag.
     launch_args = colo_launch.build_parser().parse_args([
         "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
-        "--pipeline-profile", "ultra", "--recover-translocations",
+        "--pipeline-profile", "ultra",
     ])
     cmd = colo_launch.build_colo829_workflow_command(launch_args)
-    assert "--recover-translocations" in cmd
+    assert "--pipeline-profile ultra" in cmd
+    assert "--recover-translocations" not in cmd
 
 
 def test_sv_truth_benchmark_handles_valle_inclan_unprefixed_bnds_and_severus_mate_id(tmp_path: Path):

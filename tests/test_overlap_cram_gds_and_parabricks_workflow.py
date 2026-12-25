@@ -110,7 +110,8 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
     assert "normal_shard_00.cram" in st_map["call_phase_shard_00"].inputs
     assert "tumor_shard_00.cram.crai" in st_map["call_phase_shard_00"].inputs
 
-    # Verify launch_remote forwards --use-gds, --wgs-format cram, --overlap-hiphase, --gpu-align-chunks
+    # Verify launch_remote forwards --use-gds, --wgs-format cram, --gpu-align-chunks, and no longer exposes
+    # the removed manual --overlap-hiphase / --recover-translocations / --include-sv-fusion-candidates knobs.
     parser = launch_remote.build_parser()
     parsed = parser.parse_args(
         [
@@ -122,30 +123,19 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
             "--gpu-align-chunks", "4",
             "--use-gds",
             "--wgs-format", "cram",
-            "--overlap-hiphase",
         ]
     )
     cmd_str = launch_remote.build_colo829_workflow_command(parsed)
     assert "--gpu-align-chunks 4" in cmd_str
     assert "--use-gds" in cmd_str
     assert "--wgs-format cram" in cmd_str
-    assert "--overlap-hiphase" in cmd_str
+    assert "--overlap-hiphase" not in cmd_str
+    assert "--recover-translocations" not in cmd_str
+    assert "--include-sv-fusion-candidates" not in cmd_str
 
-    # Default parser enables --overlap-hiphase automatically; --no-overlap-hiphase opts out cleanly.
-    default_parsed = parser.parse_args(
-        ["--project", "p", "--subnet", "s", "--storage", "gs://b/p", "--pipeline-profile", "ultra"]
-    )
-    assert default_parsed.overlap_hiphase is True
-    assert "--overlap-hiphase" in launch_remote.build_colo829_workflow_command(default_parsed)
-
-    disabled_parsed = parser.parse_args(
-        [
-            "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
-            "--pipeline-profile", "ultra", "--no-overlap-hiphase",
-        ]
-    )
-    assert disabled_parsed.overlap_hiphase is False
-    assert "--no-overlap-hiphase" in launch_remote.build_colo829_workflow_command(disabled_parsed)
+    for removed_flag in ("--overlap-hiphase", "--no-overlap-hiphase", "--recover-translocations", "--include-sv-fusion-candidates"):
+        with pytest.raises(SystemExit):
+            parser.parse_args(["--project", "p", "--subnet", "s", "--storage", "gs://b/p", removed_flag])
 
 
 def test_should_overlap_hiphase_auto_policy(monkeypatch: pytest.MonkeyPatch):
