@@ -43,7 +43,7 @@ runplz = ["runplz>=5.25.18"]
 sleuth = ["pirlygenes"]
 hla = ["datacache>=2,<3", "mhcgnomes>=3.107,<4"]
 tcrsift = ["tcrsift"]
-vaxrank = ["vaxrank>=3.160.3"]
+vaxrank = ["vaxrank>=3.160.4"]
 dev = ["mhcgnomes>=3.107,<4", "packaging>=24.0", "pytest>=8.0", "ruff>=0.8", "ty>=0.0.1a1"]
 
 [project.scripts]
