@@ -552,8 +552,8 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
 
     def fake_run(*argv, **kw):
         args_s = [str(x) for x in argv]
-        if "--output-dir" in args_s:
-            od = Path(args_s[args_s.index("--output-dir") + 1])
+        if "--output-csv" in args_s:
+            od = Path(args_s[args_s.index("--output-csv") + 1]).parent
             (od / "ranked.csv").write_text(
                 "source_identifier,chr,pos,ref,alt,gene_name,amino_acids,score\n"
                 "chr7:140753336 A>T,chr7,140753336,A,T,BRAF,XAELLLLHGGAQLX,50.0\n",

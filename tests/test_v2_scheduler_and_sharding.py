@@ -360,8 +360,8 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "3.160.4"
-    assert evidence.LATEST_PINS["isovar"] == "2.34.4"
+    assert evidence.LATEST_PINS["vaxrank"] == "3.160.8"
+    assert evidence.LATEST_PINS["isovar"] == "2.34.8"
     assert evidence.LATEST_PINS["topiary"] == "6.37.0"
     assert evidence.LATEST_PINS["mhctools"] == "4.43.0"
     assert evidence.LATEST_PINS["varcode"] == "15.21.1"
@@ -944,14 +944,17 @@ def test_sharded_fast_worker_runtime_slice_gather_and_rank_unified(tmp_path, mon
         if argv and str(argv[0]) == worker.sys.executable:
             args_str = [str(x) for x in argv]
             invocations.append(args_str)
-            out_dir = Path(args_str[args_str.index("--output-dir") + 1])
+            out_dir = Path(args_str[args_str.index("--output-csv") + 1]).parent
             (out_dir / "ranked.csv").write_text("gene,amino_acids\nBRAF,XAELLLLHGGAQLX\n")
             if "--external-input" not in args_str:
+                assert "--output-dir" in args_str
                 (out_dir / "isovar.csv").write_text(
                     "protein_sequence,predicted_effect_mutant_protein_sequence\nXAELLLLHGGAQLX,XAELLLLHGGAQLX\n"
                 )
                 with gzip.open(out_dir / "epitopes.tsv.gz", "wt") as gz:
                     gz.write("peptide\tcontext\nAELLLLHGGAQL\tctx\n")
+            else:
+                assert "--output-dir" not in args_str
             return
         real_run(*argv, **options)
 

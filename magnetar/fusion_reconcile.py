@@ -1211,6 +1211,8 @@ def translate_fusion_junction(
     junction: RnaFusionJunction,
     transcripts: Sequence[TranscriptModel],
     fasta: IndexedFastaReader,
+    *,
+    flank_aa: int | None = 50,
 ) -> tuple[TranslatedFusionPeptide | None, str]:
     """Translate an RNA fusion junction from GTF coding transcripts and FASTA.
 
@@ -1222,6 +1224,11 @@ def translate_fusion_junction(
         Coding transcript models parsed from a GTF annotation.
     fasta : IndexedFastaReader
         Reference FASTA sequence reader.
+    flank_aa : int or None, default 50
+        Maximum wild-type amino acids retained upstream of the junction (and
+        downstream for in-frame fusions). Out-of-frame fusions always retain
+        the full novel frameshift tail downstream of the junction. Pass
+        ``None`` to retain the full-length partner protein sequences.
 
     Returns
     -------
@@ -1301,19 +1308,37 @@ def translate_fusion_junction(
     if any(ch not in canonical_aa for ch in left_aa + right_aa):
         return None, "non_canonical_amino_acids"
 
+    trimmed_left = False
+    trimmed_right = False
+    if flank_aa is not None and flank_aa > 0:
+        if len(left_aa) > flank_aa:
+            left_aa = left_aa[-flank_aa:]
+            trimmed_left = True
+        # For in-frame fusions only junction-spanning peptides are novel, so
+        # cap wild-type 3' context too; out-of-frame fusions keep the full novel
+        # frameshift tail downstream of the junction.
+        if is_in_frame and len(right_aa) > flank_aa:
+            right_aa = right_aa[:flank_aa]
+            trimmed_right = True
+
     # Follow Topiary/Arriba mixed-case convention for split-codon boundaries:
     # lowercase first 3' residue immediately after '|' signals split_codon=True.
     if split_codon:
         formatted_right = right_aa[0].lower() + right_aa[1:]
     else:
         formatted_right = right_aa
-    peptide = f"{left_aa}|{formatted_right}{'*' if stop_found else ''}"
-    completeness = "complete" if (left_aa.startswith("M") and stop_found) else "partial"
+    emit_stop = stop_found and not trimmed_right
+    peptide = f"{left_aa}|{formatted_right}{'*' if emit_stop else ''}"
+    completeness = (
+        "complete"
+        if (not trimmed_left and not trimmed_right and left_aa.startswith("M") and stop_found)
+        else "partial"
+    )
 
     return (
         TranslatedFusionPeptide(
             peptide_sequence=peptide,
-            junction_position=left_full_codons,
+            junction_position=len(left_aa),
             split_codon=split_codon,
             reading_frame=reading_frame,
             transcript_id1=tx1.transcript_id,
@@ -1504,6 +1529,7 @@ def reconcile_and_translate_fusions(
     rna_specimen_id: str | None = None,
     max_dna_rna_distance_bp: int = 50_000,
     min_supporting_reads: int = 1,
+    flank_aa: int | None = 50,
 ) -> FusionReconciliationResult:
     """Reconcile specimen-matched DNA SVs with RNA fusions and translate coding junctions.
 
@@ -1633,7 +1659,9 @@ def reconcile_and_translate_fusions(
             elif clean_fusion_text(junction.peptide_sequence):
                 translated, rej_reason = _normalize_caller_peptide(junction)
             elif fasta_reader is not None and transcripts:
-                translated, rej_reason = translate_fusion_junction(junction, transcripts, fasta_reader)
+                translated, rej_reason = translate_fusion_junction(
+                    junction, transcripts, fasta_reader, flank_aa=flank_aa
+                )
             else:
                 rej_reason = "missing_reference_or_gtf_for_translation"
 

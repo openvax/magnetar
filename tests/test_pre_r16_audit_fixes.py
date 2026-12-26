@@ -588,3 +588,189 @@ def test_asymmetric_bnd_filter_dropped_cleanly_while_corrupt_orphan_raises(tmp_p
             tmp_path / "merged_fail.vcf",
             shard_chrom_map={"s0": ("chr1",), "s1": ("chr2",)},
         )
+
+
+def test_audit_vaxrank_dossier_ignores_zero_score_audit_retained_masked_epitopes(tmp_path: Path):
+    """Audit-retained masked LOH epitopes with score == 0.0 must not trip the LOH leak gate,
+    while any masked allele with score > 0.0 must still fail loudly."""
+    dossier_path = tmp_path / "unc_loh_dossier.json"
+    dossier_path.write_text(
+        json.dumps(
+            {
+                "vaxrank_version": "3.160.8",
+                "candidate_count": 1,
+                "mhc_allele_status": {
+                    "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+                    "loss_of_mhc": {"lost_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+                },
+                "candidates": [
+                    {
+                        "target_epitope_score": 1.8,
+                        "immunogenicity_and_geometry": {
+                            "best_allele": "HLA-C*03:04",
+                            "top_epitopes": [
+                                {"sequence": "AALAEAATL", "best_allele": "HLA-C*03:04", "score": 1.6},
+                                {"sequence": "RRSPTAPTPPL", "best_allele": "HLA-C*07:06", "score": 0.0},
+                                {"sequence": "LLESGGREDLTY", "best_allele": "HLA-B*08:01", "score": 0.0},
+                            ],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed = worker.audit_vaxrank_dossier(dossier_path)
+    assert parsed["observed_alleles"] == ["HLA-C*03:04"]
+    assert parsed["masked_zero_score_epitopes"] == 2
+    assert parsed["masked_positive_score_leaks"] == []
+
+    base_audit = {
+        "all-five/ranked.csv": {"rows": 100, "peptides": list(worker.PEPTIDES[:3])},
+        "all-five/isovar.csv": {
+            "rows": 200,
+            "peptides": list(worker.PEPTIDES[:3]),
+            "predicted_effect_peptides": list(worker.PEPTIDES),
+        },
+        "all-five/epitopes.tsv": {"rows": 500, "peptides": list(worker.PEPTIDES[:3])},
+        "unc-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
+        "unc-loh/dossier.json": parsed,
+        "final": "PASS",
+    }
+    assert worker.evaluate_colo829_audit(base_audit)["passed"] is True
+
+    # A masked allele with positive score MUST still be caught as a leak.
+    leaked_path = tmp_path / "unc_loh_leaked.json"
+    leaked_path.write_text(
+        json.dumps(
+            {
+                "candidate_count": 1,
+                "mhc_allele_status": {"masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+                "candidates": [
+                    {
+                        "target_epitope_score": 1.0,
+                        "immunogenicity_and_geometry": {
+                            "best_allele": "HLA-A*01:01",
+                            "top_epitopes": [{"sequence": "BADPEP", "best_allele": "HLA-B*08:01", "score": 0.4}],
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    leaked = worker.audit_vaxrank_dossier(leaked_path)
+    assert leaked["masked_positive_score_leaks"] == ["HLA-B*08:01"]
+    assert "HLA-B*08:01" in leaked["observed_alleles"]
+    assert worker.evaluate_colo829_audit({**base_audit, "unc-loh/dossier.json": leaked})["passed"] is False
+
+
+def test_translate_fusion_junction_trims_wt_flanks_but_keeps_frameshift_tail(tmp_path: Path):
+    """Long 5' (and in-frame 3') wild-type fusion flanks are trimmed to flank_aa while
+    out-of-frame fusions keep the full novel frameshift tail."""
+    from magnetar.fusion_reconcile import (
+        IndexedFastaReader,
+        RnaFusionJunction,
+        TranscriptModel,
+        translate_fusion_junction,
+    )
+
+    # 80 codons of 5' partner (ATG + 79x GCT -> M + 79x A) and 90 codons of 3' partner (89x GAA -> E + TAA stop).
+    seq1 = "ATG" + ("GCT" * 79)  # 240 bp = 80 aa
+    seq2_inframe = ("GAA" * 89) + "TAA"  # 270 bp = 89 aa + *
+    # Out-of-frame: shift by 1 bp -> 'C' + ("CTT" * 75) -> C + 75x L + TGA stop = 76 novel aa!
+    seq2_oof = "A" + ("CTT" * 75) + "TGA"
+
+    fa = tmp_path / "ref.fa"
+    fa.write_text(f">chr1\n{seq1}\n>chr2\n{seq2_inframe}\n>chr3\n{seq2_oof}\n", encoding="utf-8")
+    # Build minimal .fai index
+    off1 = len(">chr1\n")
+    off2 = off1 + len(seq1) + 1 + len(">chr2\n")
+    off3 = off2 + len(seq2_inframe) + 1 + len(">chr3\n")
+    (tmp_path / "ref.fa.fai").write_text(
+        f"chr1\t{len(seq1)}\t{off1}\t{len(seq1)}\t{len(seq1) + 1}\n"
+        f"chr2\t{len(seq2_inframe)}\t{off2}\t{len(seq2_inframe)}\t{len(seq2_inframe) + 1}\n"
+        f"chr3\t{len(seq2_oof)}\t{off3}\t{len(seq2_oof)}\t{len(seq2_oof) + 1}\n",
+        encoding="utf-8",
+    )
+
+    txs = [
+        TranscriptModel(
+            transcript_id="ENST1",
+            gene_id="ENSG1",
+            gene_name="GENE1",
+            chrom="chr1",
+            strand="+",
+            cds_exons=((1, len(seq1), 0),),
+            exons=((1, len(seq1)),),
+        ),
+        TranscriptModel(
+            transcript_id="ENST2",
+            gene_id="ENSG2",
+            gene_name="GENE2",
+            chrom="chr2",
+            strand="+",
+            cds_exons=((1, len(seq2_inframe), 0),),
+            exons=((1, len(seq2_inframe)),),
+        ),
+        TranscriptModel(
+            transcript_id="ENST3",
+            gene_id="ENSG3",
+            gene_name="GENE3",
+            chrom="chr3",
+            strand="+",
+            cds_exons=((1, len(seq2_oof), 0),),
+            exons=((1, len(seq2_oof)),),
+        ),
+    ]
+    reader = IndexedFastaReader(fa)
+
+    # In-frame fusion: both 5' (80 aa) and 3' (89 aa) WT flanks trimmed to 50 aa each!
+    inframe_j = RnaFusionJunction(
+        fusion_id="f_in",
+        caller="pbfusion",
+        gene1="GENE1",
+        gene2="GENE2",
+        chrom1="chr1",
+        pos1=len(seq1),
+        strand1="+",
+        chrom2="chr2",
+        pos2=1,
+        strand2="+",
+    )
+    res_in, err_in = translate_fusion_junction(inframe_j, txs, reader, flank_aa=50)
+    assert err_in == "" and res_in is not None
+    assert res_in.reading_frame == "in-frame"
+    assert res_in.junction_position == 50
+    left_in, right_in = res_in.peptide_sequence.split("|")
+    assert len(left_in) == 50 and len(right_in) == 50
+    assert not right_in.endswith("*")
+    assert res_in.source_protein_completeness == "partial"
+
+    # Out-of-frame fusion (pos2=2 skips 1 bp -> phase mismatch): 5' trimmed to 50 aa,
+    # full 75-aa novel frameshift tail preserved through stop codon!
+    oof_j = RnaFusionJunction(
+        fusion_id="f_oof",
+        caller="pbfusion",
+        gene1="GENE1",
+        gene2="GENE3",
+        chrom1="chr1",
+        pos1=len(seq1),
+        strand1="+",
+        chrom2="chr3",
+        pos2=2,
+        strand2="+",
+    )
+    res_oof, err_oof = translate_fusion_junction(oof_j, txs, reader, flank_aa=50)
+    assert err_oof == "" and res_oof is not None
+    assert res_oof.reading_frame == "out-of-frame"
+    assert res_oof.junction_position == 50
+    left_oof, right_oof = res_oof.peptide_sequence.split("|")
+    assert len(left_oof) == 50
+    assert right_oof == ("L" * 75) + "*"
+    assert res_oof.source_protein_completeness == "partial"
+
+    # flank_aa=None preserves full untruncated protein.
+    res_full, _ = translate_fusion_junction(inframe_j, txs, reader, flank_aa=None)
+    assert res_full is not None and res_full.junction_position == 80
+    assert res_full.source_protein_completeness == "complete"
