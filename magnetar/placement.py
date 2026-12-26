@@ -8,6 +8,7 @@ import time
 from collections.abc import Collection
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
+from types import TracebackType
 from typing import Any
 
 _GCE_CLOUD_QUOTAS_V2_ONLY_METRICS: tuple[str, ...] = (
@@ -133,6 +134,19 @@ class StockoutLedger:
                 self._entries.pop(key, None)
                 return False
             return True
+
+
+def is_quota_insert_rejection_error(exc: BaseException) -> bool:
+    """Return True if ``exc`` indicates a pre-allocation GCE/provider quota insert rejection (#267)."""
+    worker_created = getattr(exc, "worker_created", None)
+    if worker_created is True:
+        return False
+    msg = str(exc).lower()
+    return (
+        "quota_exceeded" in msg
+        or "gce quota rejected the insert" in msg
+        or ("quota" in msg and "exceeded" in msg)
+    )
 
 
 def is_capacity_stockout_error(exc: BaseException, *, require_explicit_uncreated: bool = True) -> bool:
@@ -502,7 +516,7 @@ class PlacementPool:
             self._warm_futures[id(fn)] = future
 
     def has_active_warm(self, fn: Any) -> bool:
-        """Return True if ``fn`` has a running or succeeded warm future (never if warm failed)."""
+        """Return True if ``fn`` has a running or live succeeded warm future (never if failed/expired)."""
         with self._warm_lock:
             future = self._warm_futures.get(id(fn))
         if future is None:
@@ -518,10 +532,53 @@ class PlacementPool:
         exc_fn = getattr(future, "exception", None)
         if callable(exc_fn):
             try:
-                return exc_fn() is None
+                if exc_fn() is not None:
+                    return False
             except (CancelledError, TimeoutError, RuntimeError):
                 return False
-        return True
+        # Guard against an expired warm worker whose Future completed earlier (#267).
+        app = getattr(fn, "app", None)
+        pool = getattr(app, "worker_pool", None) if app is not None else None
+        workers = getattr(pool, "_workers", None) if pool is not None else None
+        return not (isinstance(workers, (list, tuple, set)) and len(workers) == 0)
+
+    def _resolve_active_warm_future(self, fn: Any, candidate: dict) -> tuple[bool, bool]:
+        """Check an active warm future for ``fn`` before quota/spawn (#267).
+
+        Returns ``(warm_ready, warm_failed_precreate)``:
+        - ``(True, False)``: warm worker is live and ready; skip double-counting GCE quota.
+        - ``(False, True)``: in-flight warm failed with stockout/quota; skip this candidate
+          immediately instead of triggering a second 360s Flex-Start attempt.
+        - ``(False, False)``: no warm future (normal cold-boot path).
+        """
+        if not self.has_active_warm(fn):
+            return False, False
+        with self._warm_lock:
+            future = self._warm_futures.get(id(fn))
+        result_fn = getattr(future, "result", None)
+        done_fn = getattr(future, "done", None)
+        if callable(done_fn) and callable(result_fn):
+            try:
+                result_fn()
+            except Exception as exc:  # noqa: BLE001
+                with self._warm_lock:
+                    self._warm_futures.pop(id(fn), None)
+                if is_capacity_stockout_error(exc, require_explicit_uncreated=False) or is_quota_insert_rejection_error(exc):
+                    if self.stockout_ledger is not None:
+                        self.stockout_ledger.mark_stockout(candidate)
+                    self.record(
+                        "prewarm failed before spawn",
+                        region=candidate.get("region"),
+                        provisioning=candidate.get("provisioning"),
+                        detail=str(exc)[:240],
+                        eligible=False,
+                    )
+                    return False, True
+                return False, False
+        # Re-check pool liveness after warm completion in case idle timer already retired it.
+        if not self.has_active_warm(fn):
+            return False, False
+        return True, False
 
     def release_reservation(self):
         token = self._reservation_token
@@ -661,6 +718,25 @@ class PlacementPool:
                 self.remaining.append((fn, plan))
                 self.selected = None
                 continue
+            # Never launch a stockout-blacklisted or demoted slow Flex-Start candidate when
+            # healthy sibling-blocked shapes are merely waiting on QuotaBackpressureError (#267).
+            if quota_blocked and (
+                id(fn) in deferred_ids
+                or id(fn) in demoted_ids
+                or (self.stockout_ledger is not None and self.stockout_ledger.is_stocked_out(candidate))
+            ):
+                self.record(
+                    "skipped stocked-out candidate in favor of sibling quota backpressure",
+                    region=region,
+                    provisioning=candidate.get("provisioning"),
+                    eligible=False,
+                )
+                self.selected = None
+                continue
+            warm_ready, warm_failed_precreate = self._resolve_active_warm_future(fn, candidate)
+            if warm_failed_precreate:
+                self.selected = None
+                continue
             if worker.get("accelerator_source"):
                 self.record(
                     f"accelerator resolved ({worker['accelerator_source']})",
@@ -681,13 +757,20 @@ class PlacementPool:
                 )
             scope_key = (provider, candidate.get("project"), region)
             priority = self.priorities[id(plan)] if self.locality else (0, 0)
-            if self.unknown_priority is not None and priority > self.unknown_priority:
+            if self.unknown_priority is not None and priority > self.unknown_priority and not warm_ready:
                 self.record("cheaper placement quota unknown", region=region, eligible=False)
                 quota_unknown.append((fn, plan))
                 continue
-            if not self._check_readiness(fn, plan):
+            if not warm_ready and not self._check_readiness(fn, plan):
                 continue
-            if provider == "slurm":
+            if provider == "slurm" or warm_ready:
+                if warm_ready:
+                    self.record(
+                        "reusing active prewarmed worker (quota already allocated)",
+                        region=region,
+                        provisioning=candidate.get("provisioning"),
+                        eligible=True,
+                    )
                 if self.before_submit:
                     self.before_submit(plan, *args)
                 self._last_candidate = candidate
@@ -828,7 +911,9 @@ class PlacementPool:
         raise RuntimeError("No placement with verified quota headroom")
 
     def retry_placement(self, exc):
-        if not is_capacity_stockout_error(exc, require_explicit_uncreated=True):
+        is_stockout = is_capacity_stockout_error(exc, require_explicit_uncreated=True)
+        is_quota_reject = is_quota_insert_rejection_error(exc)
+        if not is_stockout and not is_quota_reject:
             self.release_reservation()
             return False
         try:
@@ -839,6 +924,8 @@ class PlacementPool:
             is_capacity = type(exc).__name__ == "CapacityExhausted"
         if is_capacity:
             self.record("stockout")
+        elif is_quota_reject:
+            self.record("quota_rejected", detail=str(exc)[:240])
         else:
             self.record("zone_unavailable", detail=str(exc)[:240])
         if self.stockout_ledger is not None and self._last_candidate is not None:
@@ -906,12 +993,14 @@ class PrewarmController:
         record=None,
         required_parents: dict[str, tuple[str, ...]] | None = None,
         lead_parent_groups: dict[str, tuple[Collection[str], ...]] | None = None,
+        lead_parent_min_seen: dict[str, int] | None = None,
         resolve_pool=None,
         budget_guard=None,
         unsupported: dict[str, str] | None = None,
         min_publication_bytes: dict[str, int] | None = None,
         stockout_ledger: StockoutLedger | None = None,
         placement_pools: dict[str, PlacementPool] | None = None,
+        scope_registry: Any = None,
     ):
         self.pool = pool
         self.triggers = {k: tuple(v) for k, v in triggers.items()}
@@ -926,6 +1015,10 @@ class PrewarmController:
             for target, groups in (lead_parent_groups or {}).items()
             if groups
         }
+        self.lead_parent_min_seen: dict[str, int] = {
+            str(target): max(1, int(cnt))
+            for target, cnt in (lead_parent_min_seen or {}).items()
+        }
         self.resolve_pool = resolve_pool
         self.budget_guard = budget_guard
         self.min_publication_bytes: dict[str, int] = {
@@ -933,8 +1026,11 @@ class PrewarmController:
         }
         self.stockout_ledger = stockout_ledger
         self.placement_pools: dict[str, PlacementPool] = dict(placement_pools or {})
+        self.scope_registry = scope_registry
+        self._arrange_lock = threading.Lock()
         self.warmed: dict[str, object] = {}
         self._warming: set[str] = set()
+        self._spawned_targets: set[str] = set()
         self._warmed_fn: dict[str, object] = {}
         self._warmed_machine: dict[str, str | None] = {}
         self._warmed_candidate: dict[str, dict | None] = {}
@@ -991,24 +1087,30 @@ class PrewarmController:
                 and cand.get("provider") == "gcp"
                 and cand.get("provisioning") == "flex_start"
             ):
-                prev_selected = pool_obj.selected
-                arranged = cand_plan
-                try:
-                    pool_obj.selected = cand.get("machine")
-                    arranged = pool_obj.arrange(cand_fn, cand_plan, ())
-                except (OSError, RuntimeError, ValueError):
+                # Serialize Flex-Start catalog probes across sibling prewarm threads to avoid
+                # concurrent gcloud SQLite lock contention, and re-check stockout_ledger inside
+                # the lock so only the first shard probes a dry machine family (#267).
+                with self._arrange_lock:
+                    if self.stockout_ledger is not None and self.stockout_ledger.is_stocked_out(cand):
+                        continue
+                    prev_selected = pool_obj.selected
                     arranged = cand_plan
-                finally:
-                    pool_obj.selected = prev_selected
-                if arranged.get("_all_zones_unlisted") or (
-                    arranged.get("_flex_start_slow") and idx < len(choices) - 1
-                ):
-                    if self.stockout_ledger is not None:
-                        self.stockout_ledger.mark_stockout(cand)
-                    continue
-                arranged_cands = arranged.get("candidates") or ()
-                if arranged_cands:
-                    cand = arranged_cands[0]
+                    try:
+                        pool_obj.selected = cand.get("machine")
+                        arranged = pool_obj.arrange(cand_fn, cand_plan, ())
+                    except (OSError, RuntimeError, ValueError):
+                        arranged = cand_plan
+                    finally:
+                        pool_obj.selected = prev_selected
+                    if arranged.get("_all_zones_unlisted") or (
+                        arranged.get("_flex_start_slow") and idx < len(choices) - 1
+                    ):
+                        if self.stockout_ledger is not None:
+                            self.stockout_ledger.mark_stockout(cand)
+                        continue
+                    arranged_cands = arranged.get("candidates") or ()
+                    if arranged_cands:
+                        cand = arranged_cands[0]
             return cand_fn, cand, pool_obj, None
         return None, None, pool_obj, "all candidates marked stocked out"
 
@@ -1031,22 +1133,32 @@ class PrewarmController:
             detail = f"{type(exc).__name__}: {exc}"
             with self._lock:
                 self.warm_failed[target_stage] = detail
-            if is_capacity_stockout_error(exc, require_explicit_uncreated=False):
+            if is_capacity_stockout_error(exc, require_explicit_uncreated=False) or is_quota_insert_rejection_error(exc):
                 if self.stockout_ledger is not None and candidate is not None:
                     self.stockout_ledger.mark_stockout(candidate)
                 if self.record:
-                    with suppress(Exception):
+                    with self._lock, suppress(Exception):
                         self.record(target_stage, "prewarm stockout", detail[:240])
             elif self.record:
-                with suppress(Exception):
+                with self._lock, suppress(Exception):
                     self.record(target_stage, "prewarm failed", detail[:240])
 
         add_cb(_on_done)
 
     def on_failure(self, stage: str, shard=None) -> None:
-        """Mark ``stage`` as failed so downstream targets are never prewarmed after failure."""
+        """Mark ``stage`` as failed and immediately retire any unspawned prewarmed workers (#267)."""
+        idle_to_close: list[str] = []
         with self._lock:
             self.failed_parents.add(str(stage))
+            if self.scope_registry is not None:
+                for target_stage in list(self.warmed):
+                    if target_stage not in self._spawned_targets:
+                        idle_to_close.append(target_stage)
+        close_stage = getattr(self.scope_registry, "close_stage", None)
+        if callable(close_stage):
+            for target_stage in idle_to_close:
+                with suppress(Exception):
+                    close_stage(target_stage)
 
     def _pool_for(self, fn):
         if self.resolve_pool is not None:
@@ -1070,9 +1182,12 @@ class PrewarmController:
             return sorted(req - seen)
         grouped = frozenset().union(*groups)
         missing = sorted((req - grouped) - seen)
+        min_seen = self.lead_parent_min_seen.get(target_stage, 1)
         for grp in groups:
-            if not (grp & seen):
-                missing.append(f"any({', '.join(sorted(grp))})")
+            need = min(len(grp), min_seen)
+            have = len(grp & seen)
+            if have < need:
+                missing.append(f"at_least_{need}_of({', '.join(sorted(grp))})")
         return missing
 
     def _warm_one_target(
@@ -1119,7 +1234,7 @@ class PrewarmController:
                     return None
             try:
                 future = pool.warm(target_fn)
-            except (ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError) as exc:
                 with self._lock:
                     self._record_skip_locked(target_stage, upstream_stage, str(exc))
                 return None
@@ -1241,6 +1356,7 @@ class PrewarmController:
     ) -> None:
         """Validate a newly spawned stage against any prewarmed target without fabricating reuse."""
         with self._lock:
+            self._spawned_targets.add(str(target_stage))
             if target_stage not in self.warm_started_at or target_stage in self._recorded_outcomes:
                 return
             warm_err = self.warm_failed.get(target_stage)
@@ -1361,6 +1477,46 @@ class PrewarmController:
             }
 
 
+class PrewarmScopeRegistry(ExitStack):
+    """``ExitStack`` subclass that can retire individual one-shot stage pools immediately on completion (#267)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stage_stacks: dict[str, ExitStack] = {}
+        self._stage_lock = threading.Lock()
+
+    def register_stage_context(self, stage_id: str, ctx: Any) -> None:
+        with self._stage_lock:
+            sub = self._stage_stacks.get(stage_id)
+            if sub is None:
+                sub = ExitStack()
+                self._stage_stacks[stage_id] = sub
+            sub.enter_context(ctx)
+
+    def close_stage(self, stage_id: str) -> bool:
+        with self._stage_lock:
+            sub = self._stage_stacks.pop(str(stage_id), None)
+        if sub is None:
+            return False
+        sub.close()
+        return True
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+        /,
+    ) -> bool:
+        with self._stage_lock:
+            subs = list(self._stage_stacks.values())
+            self._stage_stacks.clear()
+        for sub in reversed(subs):
+            with suppress(Exception):
+                sub.close()
+        return bool(super().__exit__(exc_type, exc_value, traceback))
+
+
 def open_prewarm_scopes(
     functions: dict[str, object],
     *,
@@ -1368,19 +1524,15 @@ def open_prewarm_scopes(
     idle_seconds: int = 300,
     max_concurrency: int = 1,
     target_stages: Collection[str] | None = None,
-) -> tuple[ExitStack, dict[str, str]]:
-    """Open live ``runplz`` ``App.reuse_workers(...)`` scopes for eligible target stages (#159, #259).
+) -> tuple[PrewarmScopeRegistry, dict[str, str]]:
+    """Open live ``runplz`` ``App.reuse_workers(...)`` scopes for eligible target stages (#159, #259, #267).
 
-    Returns ``(stack, status_by_stage)``. Callers must close ``stack`` (e.g. via ``with stack:``)
-    so unused warmed workers are always expired cleanly when the run ends. Derives each app's
-    lifetime from at least its bound ``worker_lifetime_seconds`` so long-running stages are never
-    silently truncated by a smaller global prewarm lifetime. When ``target_stages`` is provided,
-    only stages in that set open worker-reuse scopes so leaf-parent stages (such as Wave 1 CPU
-    aligners) tear down immediately on completion instead of idling for ``idle_seconds``. Any
-    targeted stage whose backend or config does not support worker reuse is recorded explicitly
-    as ``"unsupported: <reason>"``.
+    Returns ``(registry, status_by_stage)`` where ``registry`` is a :class:`PrewarmScopeRegistry`
+    (an ``ExitStack`` subclass). Callers may call ``registry.close_stage(stage_id)`` as soon as
+    a one-shot stage finishes so its completed GPU VM tears down immediately rather than idling
+    for ``idle_seconds`` holding GCE quota, and must close ``registry`` when the run ends.
     """
-    stack = ExitStack()
+    stack = PrewarmScopeRegistry()
     status_by_stage: dict[str, str] = {}
     entered_apps: set[int] = set()
     allowed_targets = {str(s) for s in target_stages} if target_stages is not None else None
@@ -1416,7 +1568,7 @@ def open_prewarm_scopes(
                     idle_seconds=eff_idle,
                     max_concurrency=int(max_concurrency),
                 )
-                stack.enter_context(ctx)
+                stack.register_stage_context(str(stage_id), ctx)
                 entered_apps.add(id(app))
                 stage_status = "active"
             except (ValueError, RuntimeError, TypeError) as exc:

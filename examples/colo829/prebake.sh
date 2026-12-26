@@ -441,16 +441,19 @@ wait_checked "$PID_MHCFLURRY" "mhcflurry-downloads" /tmp/prebake-job-mhcflurry.l
 wait_checked "$PID_PYENSEMBL" "pyensembl-install" /tmp/prebake-job-pyensembl.log
 
 emit_prebake_progress 3 "model_caches" "Parallel model & reference caches (MHCflurry + Ensembl 115 + VXKMER01)" "running" 75 "Building & verifying VXKMER01 full + CTA-excluded reference proteomes"
+rm -rf "$VAXRANK_REF_PEPTIDES_DIR" && mkdir -p "$VAXRANK_REF_PEPTIDES_DIR" && chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
 "$VENV_DIR/bin/python" -c "
+from pathlib import Path
 import parakeet
 from pyensembl import EnsemblRelease
-from vaxrank.reference_proteome import ReferenceProteome
+from vaxrank.reference_proteome import prebake_reference_proteome
 g = EnsemblRelease(115, species='homo_sapiens')
-rp = ReferenceProteome.from_genome(g)
-assert rp.contains('SIINFEKL') is not None
-rp_cta = ReferenceProteome.from_genome(g, exclude_cta_genes=True)
-assert rp_cta.contains('SIINFEKL') is not None
-print('Pre-baked VXKMER01 full + CTA-excluded reference proteome caches & Parakeet verified:', parakeet.__file__)
+summary = prebake_reference_proteome(g, include_cta=True, force=True)
+src_dir = Path(summary['source_proteome_dir'])
+cta_path = Path(summary['cta_cache_path']) if summary.get('cta_cache_path') else None
+assert src_dir.is_dir() and any(src_dir.iterdir()), f'Missing persisted source proteome cache in {src_dir}'
+assert cta_path is not None and cta_path.is_file(), f'Missing persisted CTA cache: {cta_path}'
+print('Pre-baked persisted VXKMER01 full + CTA caches & Parakeet verified:', summary, parakeet.__file__)
 "
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   "$VENV_DIR/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable in prebaked venv'; print('CUDA torch verified:', torch.cuda.get_device_name(0))"
@@ -693,16 +696,14 @@ def gcs_generation(uri: str, explicit: str) -> str | None:
         return explicit
     if not uri.startswith("gs://"):
         return None
-    try:
-        out = subprocess.check_output(
-            ["gcloud", "storage", "objects", "describe", uri, "--format=value(generation)"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-        ).strip()
-        return out or None
-    except Exception:
-        return None
+    out = subprocess.check_output(
+        ["gcloud", "storage", "objects", "describe", uri, "--format=value(generation)"],
+        text=True,
+        timeout=20,
+    ).strip()
+    if not out:
+        raise RuntimeError(f"Empty GCS object generation for {uri}")
+    return out
 
 
 def tool_version(argv: list[str]) -> str | None:

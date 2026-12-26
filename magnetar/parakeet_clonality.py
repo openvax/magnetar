@@ -32,12 +32,15 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import logging
 import math
 import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 from .pyclone import (
     PYCLONE_VI_CAVEATS,
@@ -454,18 +457,30 @@ def _fit_array_backend(
     use_f32 = sub_backend == "metal"
     binom_impl = _binomial_loglik_single_mult_f32 if use_f32 else _binomial_loglik_single_mult
     bb_impl = _beta_binomial_loglik_single_mult_f32 if use_f32 else _beta_binomial_loglik_single_mult
-    if use_parakeet and par_mod is not None:
-        binom_fn = _get_parakeet_kernel(par_mod, sub_backend, binom_impl)
-        bb_fn = _get_parakeet_kernel(par_mod, sub_backend, bb_impl)
-        theta_fn = _get_parakeet_kernel(par_mod, sub_backend, _cavi_theta_update)
-        gamma_fn = _get_parakeet_kernel(par_mod, sub_backend, _cavi_gamma_logits)
-        lsm_fn = _get_parakeet_kernel(par_mod, sub_backend, _log_softmax_last_axis)
-    else:
-        binom_fn = binom_impl
-        bb_fn = bb_impl
-        theta_fn = _cavi_theta_update
-        gamma_fn = _cavi_gamma_logits
-        lsm_fn = _log_softmax_last_axis
+
+    def _safe_parakeet_kernel(impl_fn):
+        if not (use_parakeet and par_mod is not None):
+            return impl_fn
+        try:
+            compiled = _get_parakeet_kernel(par_mod, sub_backend, impl_fn)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Parakeet kernel compilation failed for %s (%s); falling back to NumPy", impl_fn.__name__, exc)
+            return impl_fn
+
+        def _wrapped(*args, **kwargs):
+            try:
+                return compiled(*args, **kwargs)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Parakeet kernel execution failed for %s (%s); falling back to NumPy", impl_fn.__name__, exc)
+                return impl_fn(*args, **kwargs)
+
+        return _wrapped
+
+    binom_fn = _safe_parakeet_kernel(binom_impl)
+    bb_fn = _safe_parakeet_kernel(bb_impl)
+    theta_fn = _safe_parakeet_kernel(_cavi_theta_update)
+    gamma_fn = _safe_parakeet_kernel(_cavi_gamma_logits)
+    lsm_fn = _safe_parakeet_kernel(_log_softmax_last_axis)
 
     # Marginalize uniformly over valid multiplicity states v in {1 .. max(1, major_cn)}.
     mult_terms = []

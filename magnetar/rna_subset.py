@@ -658,9 +658,11 @@ def build_antigen_locus_rna_subset(
 
     if pysam is not None and coord_sorted and not is_cram:
         # Single-pass binary BAM/CRAM->BAM streaming with monotonic interval cursor (#264).
-        in_mode = "rc" if in_p.suffix == ".cram" else "rb"
+        is_cram_in = in_p.suffix.lower() == ".cram"
+        is_sam_in = in_p.suffix.lower() == ".sam"
+        in_mode = "rc" if is_cram_in else ("r" if is_sam_in else "rb")
         src_kw: dict[str, Any] = {"threads": t_in_int}
-        if reference_fasta and in_p.suffix == ".cram":
+        if reference_fasta and is_cram_in:
             src_kw["reference_filename"] = str(reference_fasta)
         with (
             pysam.AlignmentFile(str(in_p), in_mode, **src_kw) as src,
@@ -701,11 +703,8 @@ def build_antigen_locus_rna_subset(
                         if flag & 0x4 or tid < 0:
                             primary_unmapped_total += 1
                         else:
-                            if aln.cigartuples:
-                                cs = aln.get_cigar_stats()[0]
-                                aln_bp = int(cs[0] + cs[2] + cs[7] + cs[8])
-                            else:
-                                aln_bp = 0
+                            cs = aln.get_cigar_stats()[0]
+                            aln_bp = int(cs[0] + cs[2] + cs[7] + cs[8])
                             primary_mapped_total += 1
                             primary_mapped_by_tid[tid] += 1
                             aligned_bases_by_tid[tid] += aln_bp

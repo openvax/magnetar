@@ -707,7 +707,11 @@ def parse_pbfusion_breakpoints(
             strand1 = parse_strand(cols[8]) if len(cols) > 8 else ""
             strand2 = parse_strand(cols[9]) if len(cols) > 9 else ""
             info_raw = cols[10] if len(cols) > 10 else ""
+            extra_raw = cols[11] if len(cols) > 11 else ""
             info = _parse_pbfusion_info(info_raw)
+            if extra_raw:
+                for k, v in _parse_pbfusion_info(extra_raw).items():
+                    info.setdefault(k, v)
 
             # In BEDPE 0-based half-open coordinates:
             # - 5' partner on '+' cuts at exon end == 1-based end (e1); on '-' cuts at lower coord (s1 + 1).
@@ -721,7 +725,21 @@ def parse_pbfusion_breakpoints(
             rc = parse_safe_int(info.get("RC") or info.get("READS") or info.get("SUPPORT"))
             if rc is None and raw_score.isdigit():
                 rc = int(raw_score)
-            conf = normalize_fusion_confidence(info.get("CL") or raw_score, support_reads=rc)
+            # In pbfusion BEDPE, cols[7] (raw_score) carries quality tier (HIGH/MEDIUM/LOW),
+            # whereas INFO CL= carries event classification (e.g. Readthrough, Overlap, SenseAntisense).
+            # Never let a classification label shadow raw_score or promote LOW/artifact calls to high (#268).
+            raw_cl = clean_fusion_text(info.get("CL"))
+            cl_lower = raw_cl.lower()
+            artifact_classes = {"readthrough", "overlap", "senseantisense", "antisense"}
+            is_artifact_class = any(tok in cl_lower for tok in artifact_classes)
+            if raw_score and not raw_score.isdigit():
+                conf = normalize_fusion_confidence(raw_score, support_reads=rc)
+            elif is_artifact_class:
+                conf = "low"
+            else:
+                conf = normalize_fusion_confidence(raw_cl or raw_score, support_reads=rc)
+            if is_artifact_class and conf == "high":
+                conf = "low"
 
             junctions.append(
                 RnaFusionJunction(
@@ -1279,6 +1297,9 @@ def translate_fusion_junction(
     right_aa = "".join(residues[left_full_codons:])
     if not left_aa or not right_aa:
         return None, "empty_fusion_partner_translation"
+    canonical_aa = set("ACDEFGHIKLMNPQRSTVWY")
+    if any(ch not in canonical_aa for ch in left_aa + right_aa):
+        return None, "non_canonical_amino_acids"
 
     # Follow Topiary/Arriba mixed-case convention for split-codon boundaries:
     # lowercase first 3' residue immediately after '|' signals split_codon=True.
@@ -1392,6 +1413,10 @@ def _normalize_caller_peptide(
         raw_seq = f"{left}|{right}{'*' if stop else ''}"
     else:
         return None, "missing_junction_position"
+
+    canonical_aa = set("ACDEFGHIKLMNPQRSTVWY")
+    if any(ch not in canonical_aa for ch in (left + right).upper()):
+        return None, "non_canonical_amino_acids"
 
     rf_raw = clean_fusion_text(junction.reading_frame).lower().replace("_", "-").replace(" ", "-")
     if rf_raw in ("in-frame", "inframe", "inframefusion"):

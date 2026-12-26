@@ -1111,9 +1111,15 @@ def build_remote_controller_startup_script(
     stage_inputs_block = "\n".join(stage_inputs_lines)
     upload_log_block = ""
     if spec.gcs_log_uri:
+        log_parent = spec.gcs_log_uri.rsplit("/", 1)[0]
         upload_log_block = (
             f'gcloud storage cp "$RUN_DIR/controller.log" {shlex.quote(spec.gcs_log_uri)} '
-            ">/dev/null 2>&1 || true"
+            ">/dev/null 2>&1 || true\n"
+            f'  for _f in submission.json handoffs.json prewarm-summary.json decisions.jsonl events.jsonl preflight-placement.json budget.json; do\n'
+            f'    if [[ -f "$RUN_DIR/$_f" ]]; then\n'
+            f'      gcloud storage cp "$RUN_DIR/$_f" {shlex.quote(log_parent)}/"$_f" >/dev/null 2>&1 || true\n'
+            f'    fi\n'
+            f'  done'
         )
     delete_block = ""
     if spec.delete_on_finish:
@@ -1149,10 +1155,22 @@ export PREBAKE_PROGRESS_FILE="$RUN_DIR/prebake-progress.json"
 mkdir -p "$RUN_DIR" "$CTRL_DIR"
 exec > >(tee -a "$RUN_DIR/controller.log") 2>&1
 
+_CLEANED_UP=0
 _upload_controller_log() {{
+  sync "$RUN_DIR/controller.log" 2>/dev/null || true
   {upload_log_block or ":"}
 }}
-trap _upload_controller_log EXIT
+_controller_cleanup() {{
+  local rc=$?
+  if [[ "$_CLEANED_UP" -eq 1 ]]; then
+    return
+  fi
+  _CLEANED_UP=1
+  _upload_controller_log
+  {delete_block or ":"}
+  return "$rc"
+}}
+trap _controller_cleanup EXIT
 
 echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Bootstrapping Magnetar remote controller in $RUN_DIR"
 for _i in $(seq 1 30); do
@@ -1217,8 +1235,6 @@ set +e
 WORKFLOW_RC=$?
 set -e
 echo "[$(date -u +%Y-%m-%dT%H:%M:%SZ)] Workflow exited with status $WORKFLOW_RC"
-_upload_controller_log
-{delete_block}
 exit "$WORKFLOW_RC"
 """
 

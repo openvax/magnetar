@@ -43,6 +43,9 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import logging
+
+logger = logging.getLogger(__name__)
 import importlib
 import json
 import math
@@ -646,8 +649,15 @@ def _solve_purity_ploidy_grid(
         qg = np.array(q_vals, dtype=dtype).reshape((1, 1, -1))
 
         impl = _cn_grid_loss_f32 if use_f32 else _cn_grid_loss_f64
-        fn = _get_compiled_kernel(sub, impl) if use_parakeet else impl
-        loss_mat = np.asarray(fn(r2, bo, hb, wt, pg, qg), dtype=np.float64)
+        if use_parakeet:
+            try:
+                fn = _get_compiled_kernel(sub, impl)
+                loss_mat = np.asarray(fn(r2, bo, hb, wt, pg, qg), dtype=np.float64)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Parakeet CN grid kernel failed (%s); falling back to NumPy", exc)
+                loss_mat = np.asarray(impl(r2, bo, hb, wt, pg, qg), dtype=np.float64)
+        else:
+            loss_mat = np.asarray(impl(r2, bo, hb, wt, pg, qg), dtype=np.float64)
         flat_idx = int(np.argmin(loss_mat))
         best_i, best_j = divmod(flat_idx, len(q_vals))
         best_loss = float(loss_mat[best_i, best_j])
@@ -1592,16 +1602,22 @@ def extract_depth_bins_from_idxstats_and_vcf(
     t_idx = _idxstats(tum_p)
     n_idx = _idxstats(norm_p)
 
+    has_chr = any(k.startswith("chr") for k in t_idx)
     primary = (
-        [f"chr{i}" for i in range(1, 23)]
-        if any(k.startswith("chr") for k in t_idx)
-        else [str(i) for i in range(1, 23)]
+        [*(f"chr{i}" for i in range(1, 23)), "chrX", "chrY"]
+        if has_chr
+        else [*(str(i) for i in range(1, 23)), "X", "Y"]
     )
-    allowed = set(chroms) if chroms is not None else None
-    valid_chroms = [
-        c for c in primary
-        if c in t_idx and c in n_idx and t_idx[c][0] > 0 and (allowed is None or c in allowed)
-    ]
+    if chroms is not None:
+        valid_chroms = [
+            c for c in chroms
+            if c in t_idx and c in n_idx and t_idx[c][0] > 0
+        ]
+    else:
+        valid_chroms = [
+            c for c in primary
+            if c in t_idx and c in n_idx and t_idx[c][0] > 0
+        ]
 
     # Collect binned tumor/normal counts and germline het-SNP BAFs via pysam when available.
     try:

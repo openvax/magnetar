@@ -780,12 +780,16 @@ int main(int argc, char **argv) {
         );
     }
     fputs("\n  ]\n}\n", out);
-    fclose(out);
+    int close_rc = fclose(out);
 
     free_loci(&hets);
     free_loci(&soms);
     free_depth_grid(&tumor_grid);
     free_depth_grid(&normal_grid);
     sam_hdr_destroy(master_hdr);
+    if (close_rc != 0) {
+        fprintf(stderr, "align_profile_scan: failed writing output JSON\n");
+        return 1;
+    }
     return 0;
 }

@@ -306,7 +306,14 @@ def extract_full_pileup_window_sidecar(
         bed_p.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in windows), encoding="utf-8")
 
         if windows:
-            cmd = ["samtools", "view", "-@", str(max(1, threads)), "--write-index", "-L", str(bed_p)]
+            src_has_idx = any(
+                Path(f"{align_path}{ext}").is_file()
+                for ext in (".bai", ".csi", ".crai")
+            )
+            cmd = ["samtools", "view", "-@", str(max(1, threads)), "--write-index"]
+            if src_has_idx:
+                cmd.append("-M")
+            cmd.extend(["-L", str(bed_p)])
             if is_cram:
                 cmd.extend(["-O", "cram,version=3.1", "-T", str(reference_fasta)])
             else:
@@ -548,6 +555,7 @@ def merge_sharded_and_translocation_sv_vcfs(
                         header_lines.append(hline)
                         existing_set.add(hline)
 
+    intra_single_bnd_loci: set[tuple[str, int, str]] = set()
     for shard_idx, p in enumerate(shard_paths):
         _validate_and_collect_header(p)
         prefix = f"sh{shard_idx:02d}"
@@ -562,6 +570,8 @@ def merge_sharded_and_translocation_sv_vcfs(
                     continue
                 chrom, pos_s = cols[0], cols[1]
                 pos = int(pos_s)
+                if _SINGLE_BND_ALT_RE.match(cols[4].strip()):
+                    intra_single_bnd_loci.add((chrom, pos, cols[4].strip()))
                 new_id, _mates, out_line = _namespace_sv_record(list(cols), prefix)
                 if new_id != "." and new_id in seen_ids:
                     raise ValueError(f"Duplicate SV ID {new_id!r} within shard VCF {p}")
@@ -569,6 +579,9 @@ def merge_sharded_and_translocation_sv_vcfs(
                     seen_ids.add(new_id)
                 intra_records.append((chrom, pos, out_line))
 
+    filtered_tx_ids: set[str] = set()
+    cross_records_by_id: dict[str, tuple[str, int, str]] = {}
+    cross_records_unkeyed: list[tuple[str, int, str]] = []
     if transloc_path is not None:
         _validate_and_collect_header(transloc_path)
         tx_prefix = "tx"
@@ -579,13 +592,17 @@ def merge_sharded_and_translocation_sv_vcfs(
                 cols = line.rstrip("\r\n").split("\t")
                 if len(cols) < 8:
                     continue
-                if pass_only and cols[6] not in ("PASS", "."):
+                chrom, pos_s, raw_vid, _, alt, _, filt, info = cols[:8]
+                if pass_only and filt not in ("PASS", "."):
+                    if raw_vid and raw_vid != ".":
+                        filtered_tx_ids.add(f"{tx_prefix}_{raw_vid}")
                     continue
-                chrom, pos_s, _vid, _, alt, _, _, info = cols[:8]
                 is_single_bnd = bool(_SINGLE_BND_ALT_RE.match(alt.strip()))
                 if not is_single_bnd and not is_cross_shard_interchromosomal_bnd(chrom, alt, info, shard_chrom_map):
                     continue
                 pos = int(pos_s)
+                if is_single_bnd and (chrom, pos, alt.strip()) in intra_single_bnd_loci:
+                    continue
                 new_id, mates, out_line = _namespace_sv_record(list(cols), tx_prefix)
                 if new_id != "." and new_id in seen_ids:
                     raise ValueError(f"Duplicate SV ID {new_id!r} in translocation recovery VCF {transloc_path}")
@@ -593,13 +610,26 @@ def merge_sharded_and_translocation_sv_vcfs(
                     seen_ids.add(new_id)
                 if is_single_bnd and not mates:
                     single_breakend_records += 1
+                    cross_records_unkeyed.append((chrom, pos, out_line))
                 else:
                     if new_id == ".":
                         raise ValueError(
                             f"Cross-shard BND at {chrom}:{pos} in {transloc_path} is missing a record ID."
                         )
                     cross_mate_map[new_id] = set(mates)
-                cross_records.append((chrom, pos, out_line))
+                    cross_records_by_id[new_id] = (chrom, pos, out_line)
+
+    # Drop asymmetric-FILTER BND records whose reciprocal mate was explicitly filtered
+    # non-PASS in transloc_path, while still rejecting genuinely corrupt/missing mates (#269).
+    asymmetric_dropped_ids: set[str] = set()
+    for vid, mates in list(cross_mate_map.items()):
+        if mates and any(mid in filtered_tx_ids for mid in mates) and all(
+            (mid in cross_mate_map or mid in filtered_tx_ids) for mid in mates
+        ):
+            asymmetric_dropped_ids.add(vid)
+    for vid in asymmetric_dropped_ids:
+        cross_mate_map.pop(vid, None)
+        cross_records_by_id.pop(vid, None)
 
     orphan_or_nonreciprocal: list[str] = []
     reciprocal_pairs: set[tuple[str, str]] = set()
@@ -624,6 +654,7 @@ def merge_sharded_and_translocation_sv_vcfs(
             + ", ".join(orphan_or_nonreciprocal[:10])
         )
 
+    cross_records = list(cross_records_unkeyed) + list(cross_records_by_id.values())
     all_recs = intra_records + cross_records
     all_recs.sort(key=lambda r: (contig_order.get(r[0], 10_000), r[0], r[1], r[2]))
 
@@ -655,6 +686,7 @@ def merge_sharded_and_translocation_sv_vcfs(
         "intra_and_same_shard_records": len(intra_records),
         "cross_shard_bnd_records": len(cross_records),
         "single_breakend_records": single_breakend_records,
+        "dropped_asymmetric_bnd_filter": len(asymmetric_dropped_ids),
         "total_merged_records": len(all_recs),
         "cross_shard_mate_refs": total_mate_refs,
         "mate_pairs_intact": len(reciprocal_pairs),
