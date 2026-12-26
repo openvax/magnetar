@@ -335,6 +335,7 @@ def dispatch_ready(
     on_spawn=None,
     on_failure=None,
     on_allocation=None,
+    on_stage_done=None,
     quota_wait_seconds=300,
 ):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
@@ -425,12 +426,18 @@ def dispatch_ready(
 
         def _release_once(*, allow_quota_release: bool = True):
             nonlocal token_released
-            release_res = getattr(functions[key], "release_reservation", None)
-            if callable(release_res):
-                release_res()
+            if allow_quota_release:
+                release_res = getattr(functions[key], "release_reservation", None)
+                if callable(release_res):
+                    release_res()
             if allow_quota_release and not token_released and quota is not None and token is not None:
                 token_released = True
                 quota.release(token)
+
+        def _notify_stage_done(*, ok: bool) -> None:
+            if on_stage_done is not None and not stages[key].get("scatter_by"):
+                with suppress(Exception):
+                    on_stage_done(key, shard, ok=ok)
 
         try:
             try:
@@ -445,10 +452,12 @@ def dispatch_ready(
             ):
                 return relocate
             confirmed = quota_release_confirmed(handle, exc)
+            _notify_stage_done(ok=False)
             _release_once(allow_quota_release=confirmed)
             if not confirmed and quota is not None and token is not None:
                 explain(key, "quota_held", "uncertain provider teardown; reservation held for reconciliation")
             raise
+        _notify_stage_done(ok=True)
         _release_once(allow_quota_release=True)
         if handoff:
             handoff.commit(key, shard, handle)
@@ -659,6 +668,7 @@ def observe_run(
     on_spawn=None,
     on_failure=None,
     on_allocation=None,
+    on_stage_done=None,
 ):
     """Keep a driver-local, append-only history without arguments or worker logs."""
     import inspect
@@ -736,6 +746,7 @@ def observe_run(
             or on_spawn is not None
             or on_failure is not None
             or on_allocation is not None
+            or on_stage_done is not None
         ):
             sig = inspect.signature(dispatch)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -747,6 +758,8 @@ def observe_run(
                 extra_kw["on_failure"] = on_failure
             if on_allocation is not None and ("on_allocation" in sig.parameters or has_var_kw):
                 extra_kw["on_allocation"] = on_allocation
+            if on_stage_done is not None and ("on_stage_done" in sig.parameters or has_var_kw):
+                extra_kw["on_stage_done"] = on_stage_done
         try:
             if quota_db is not None:
                 guard = GcpQuota(functions, stages, quota_db, quota_wait)

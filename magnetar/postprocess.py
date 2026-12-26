@@ -776,7 +776,12 @@ def sanitize_sv_vcf_for_varcode(
         '##INFO=<ID=MAGNETAR_ORIG_ALT,Number=1,Type=String,'
         'Description="Original sequence-resolved ALT preserved before varcode symbolic <INS> normalization">\n'
     )
+    insseq_header = (
+        '##INFO=<ID=INSSEQ,Number=1,Type=String,'
+        'Description="Inserted nucleotide sequence for symbolic <INS> structural variants">\n'
+    )
     has_orig_alt_header = False
+    has_insseq_header = False
     out_open = gzip.open if dst.suffix == ".gz" else open
     with _open_vcf_text(src) as ih, out_open(dst, "wt", encoding="utf-8") as oh:
         for line in ih:
@@ -785,12 +790,17 @@ def sanitize_sv_vcf_for_varcode(
             if line.startswith("##"):
                 if "ID=MAGNETAR_ORIG_ALT," in line:
                     has_orig_alt_header = True
+                if "ID=INSSEQ," in line:
+                    has_insseq_header = True
                 oh.write(line)
                 continue
             if line.startswith("#CHROM"):
                 if not has_orig_alt_header:
                     oh.write(orig_alt_header)
                     has_orig_alt_header = True
+                if not has_insseq_header:
+                    oh.write(insseq_header)
+                    has_insseq_header = True
                 oh.write(line)
                 continue
             if line.startswith("#"):
@@ -817,6 +827,8 @@ def sanitize_sv_vcf_for_varcode(
                 if svtype == "INS" and is_literal_dna:
                     if not any(tok.startswith("MAGNETAR_ORIG_ALT=") for tok in info_tokens):
                         info_tokens.append(f"MAGNETAR_ORIG_ALT={alt}")
+                    if not any(tok.startswith(("INSSEQ=", "SVINSSEQ=")) for tok in info_tokens):
+                        info_tokens.append(f"INSSEQ={alt}")
                     parts[4] = "<INS>"
                     parts[7] = ";".join(info_tokens)
                     rewritten += 1
@@ -1109,8 +1121,12 @@ def run_postprocess_pipeline(
     if mhc_predictor and not any(a.split("=")[0] in ("--predictor", "--mhc-predictor") for a in extra_list):
         extra_list.extend(["--mhc-predictor", mhc_predictor])
 
+    has_direct_variants = any(
+        tok in ("--vcf", "--maf", "--variant", "--json-variants")
+        for tok in assembled.recommended_vaxrank_flags
+    )
     if preserve_isovar_topiary:
-        if "--output-isovar-csv" not in extra_list:
+        if has_direct_variants and "--output-isovar-csv" not in extra_list:
             extra_list.extend(["--output-isovar-csv", str(isovar_csv)])
         if "--output-epitopes" not in extra_list and "--no-output-epitopes" not in extra_list:
             extra_list.extend(["--output-epitopes", str(topiary_epitopes)])

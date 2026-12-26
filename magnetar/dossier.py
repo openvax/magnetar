@@ -159,7 +159,12 @@ def load_vaxrank_ranked_candidates(
                 elif src_id:
                     mutation = src_id
 
-            raw_rank = (row.get("rank") or row.get("vaccine_peptide_rank") or "").strip()
+            raw_rank = (
+                row.get("rank")
+                or row.get("vaccine_peptide_rank")
+                or row.get("source_rank")
+                or ""
+            ).strip()
             try:
                 rank_num = int(raw_rank) if raw_rank else idx
             except ValueError:
@@ -209,7 +214,20 @@ def load_vaxrank_ranked_candidates(
             if not presenting:
                 presenting = "unavailable"
 
-            antigen_cls = (row.get("antigen_class") or row.get("source_type") or "SNV").strip() or "SNV"
+            raw_cls = (
+                row.get("antigen_class")
+                or row.get("source_type")
+                or row.get("source_kind")
+                or row.get("variant_types")
+                or ""
+            ).strip()
+            cls_map = {
+                "mutation": "SNV",
+                "fusion": "Fusion",
+                "structural_variant": "SV",
+                "sv": "SV",
+            }
+            antigen_cls = cls_map.get(raw_cls.lower(), raw_cls) or "SNV"
             out.append(
                 VaccineCandidateRow(
                     rank=rank_num,
@@ -362,7 +380,7 @@ def build_sample_dossier(
         )
 
     # 4. Purity, Ploidy & DNA-vs-RNA Concordance
-    if prof_d and prof_d.get("copy_number"):
+    if prof_d and isinstance(prof_d.get("copy_number"), dict) and prof_d["copy_number"].get("status") != "unavailable":
         cn = prof_d["copy_number"]
         dna_p = float(cn.get("purity", 0.0))
         ploidy = float(cn.get("ploidy", 2.0))

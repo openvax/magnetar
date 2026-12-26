@@ -566,9 +566,11 @@ def compute_global_alignment_stats(
         except ImportError:
             pysam = None
         if pysam is not None:
-            mode = "rc" if p.suffix == ".cram" else "rb"
+            is_cram_in = p.suffix.lower() == ".cram"
+            is_sam_in = p.suffix.lower() == ".sam"
+            mode = "rc" if is_cram_in else ("r" if is_sam_in else "rb")
             open_kw: dict[str, Any] = {"threads": max(1, threads)}
-            if reference_fasta and p.suffix == ".cram":
+            if reference_fasta and is_cram_in:
                 open_kw["reference_filename"] = str(reference_fasta)
             with pysam.AlignmentFile(str(p), mode, **open_kw) as src:
                 refs = tuple(src.references)
@@ -598,11 +600,8 @@ def compute_global_alignment_stats(
                     if flag & 0x4 or tid < 0:
                         primary_unmapped_total += 1
                         continue
-                    if aln.cigartuples:
-                        cs = aln.get_cigar_stats()[0]
-                        aln_bp = int(cs[0] + cs[2] + cs[7] + cs[8])
-                    else:
-                        aln_bp = 0
+                    cs = aln.get_cigar_stats()[0]
+                    aln_bp = int(cs[0] + cs[2] + cs[7] + cs[8])
                     primary_mapped_total += 1
                     primary_mapped_by_tid[tid] += 1
                     aligned_bases_by_tid[tid] += aln_bp

@@ -1,0 +1,590 @@
+"""Regression tests for pre-r16 audit hardening (#267, #268, #269)."""
+
+from __future__ import annotations
+
+import gzip
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from examples.colo829 import benchmark, worker
+from magnetar.cloud import (
+    RemoteControllerSpec,
+    build_remote_controller_startup_script,
+    resolve_gcp_candidates,
+)
+from magnetar.dispatch import dispatch_ready
+from magnetar.dossier import build_sample_dossier, load_vaxrank_ranked_candidates
+from magnetar.fusion_reconcile import (
+    RnaFusionJunction,
+    _normalize_caller_peptide,
+    parse_pbfusion_breakpoints,
+)
+from magnetar.placement import (
+    PlacementPool,
+    PrewarmController,
+    PrewarmScopeRegistry,
+    QuotaBackpressureError,
+    StockoutLedger,
+    is_quota_insert_rejection_error,
+    open_prewarm_scopes,
+)
+from magnetar.postprocess import sanitize_sv_vcf_for_varcode
+from magnetar.translocation_recovery import merge_sharded_and_translocation_sv_vcfs
+
+
+def _make_pool_plan(
+    machine: str,
+    region: str,
+    zone: str,
+    *,
+    provisioning: str = "flex_start",
+    gpu: str = "G4",
+    gpu_count: int = 1,
+) -> dict:
+    return {
+        "ok": True,
+        "worker": {
+            "detached": False,
+            "reuse": False,
+            "on_finish": "delete",
+            "lifetime": {
+                "survives_launcher_loss": True,
+                "termination_action": "DELETE",
+                "worker_lifetime_seconds": 2700,
+            },
+        },
+        "candidates": [
+            {
+                "provider": "gcp",
+                "project": "demo-proj",
+                "region": region,
+                "zone": zone,
+                "machine": machine,
+                "gpu": gpu,
+                "gpu_count": gpu_count,
+                "boot_type": "hyperdisk-balanced",
+                "boot_gb": 1000,
+                "provisioning": provisioning,
+                "worker_lifetime_seconds": 2700,
+            }
+        ],
+    }
+
+
+def test_quota_insert_rejection_triggers_spillover_and_stockout(tmp_path: Path, monkeypatch):
+    """#267: Cloud Quotas v2 QUOTA_EXCEEDED insert failures spill over and mark stockout ledger."""
+    from runplz import quota as rp_quota
+
+    quota_err = RuntimeError(
+        "HttpError 403: QUOTA_EXCEEDED: Quota 'NVIDIA_RTX_PRO_6000_GPUS' exceeded. Limit: 0.0 in region us-west4."
+    )
+    hdb_err = RuntimeError("GCE insert failed: Quota 'HDB_TOTAL_GB' exceeded in region us-central1")
+    user_err = RuntimeError("ValueError: malformed FASTQ input")
+
+    assert is_quota_insert_rejection_error(quota_err) is True
+    assert is_quota_insert_rejection_error(hdb_err) is True
+    assert is_quota_insert_rejection_error(user_err) is False
+
+    monkeypatch.setattr(rp_quota, "snapshot", lambda cand, **kw: {"project": cand["project"], "region": cand["region"]})
+    monkeypatch.setattr(rp_quota, "assess", lambda cand, snap, pending=(), max_age=60: {"status": "fits", "checks": []})
+
+    ledger = StockoutLedger()
+    fn1 = SimpleNamespace(name="g4-us-east1-a", spawn=lambda *a, **kw: "h1")
+    fn2 = SimpleNamespace(name="g2-us-east1-b", spawn=lambda *a, **kw: "h2")
+    p1 = _make_pool_plan("g4-standard-48", "us-east1", "us-east1-b", provisioning="flex_start", gpu="G4", gpu_count=1)
+    p2 = _make_pool_plan("g2-standard-48", "us-east1", "us-east1-b", provisioning="spot", gpu="L4", gpu_count=4)
+    pool = PlacementPool(
+        [(fn1, p1), (fn2, p2)],
+        tmp_path / "placement.jsonl",
+        allow_spot=True,
+        stockout_ledger=ledger,
+    )
+    assert pool.spawn("arg") == "h1"
+    assert pool.retry_placement(quota_err) is True
+    assert ledger.is_stocked_out(p1["candidates"][0]) is True
+    assert len(pool.remaining) == 1
+    assert pool.remaining[0][0] is fn2
+    assert pool.retry_placement(user_err) is False
+
+
+def test_placement_pool_skips_double_quota_for_live_warm_and_avoids_demoted_fallback(tmp_path: Path, monkeypatch):
+    """#267: Live warm workers skip double quota accounting, failed warms skip candidate, demoted never bypass quota."""
+    from runplz import quota as rp_quota
+
+    quota_calls: list[dict] = []
+    monkeypatch.setattr(rp_quota, "snapshot", lambda cand, **kw: {"project": cand["project"], "region": cand["region"]})
+
+    allow_flag = {"allow": False}
+
+    def _fake_assess(candidate, snapshot, pending=(), max_age=60):
+        quota_calls.append(dict(candidate))
+        if allow_flag["allow"] == "transient":
+            return {"status": "exhausted" if pending else "fits", "checks": []}
+        return {"status": "fits" if allow_flag["allow"] else "exhausted", "checks": []}
+
+    monkeypatch.setattr(rp_quota, "assess", _fake_assess)
+
+    spawned: list[str] = []
+
+    class _FakeWarmFn:
+        def __init__(self, label: str, workers: list[object]):
+            self.label = label
+            self.app = SimpleNamespace(worker_pool=SimpleNamespace(_workers=workers))
+
+        def spawn(self, *args, **kwargs):
+            spawned.append(self.label)
+            return f"handle-{self.label}"
+
+    # 1. Live warm worker skips check_quota so quota isn't double-counted.
+    live_fn = _FakeWarmFn("live", workers=[object()])
+    plan_live = _make_pool_plan("g4-standard-48", "us-east1", "us-east1-b", provisioning="flex_start")
+    pool_live = PlacementPool([(live_fn, plan_live)], tmp_path / "p_live.jsonl")
+    pool_live.register_warm_future(live_fn, SimpleNamespace(done=lambda: True, result=lambda: None))
+    assert pool_live.spawn("arg") == "handle-live"
+    assert spawned == ["live"]
+    assert quota_calls == []
+
+    # 2. In-flight warm future that failed with stockout marks ledger and spills cleanly to second candidate.
+    allow_flag["allow"] = True
+    ledger = StockoutLedger()
+    bad_fn = _FakeWarmFn("bad", workers=[object()])
+    ok_fn = _FakeWarmFn("ok", workers=[])
+    p_bad = _make_pool_plan("g4-standard-48", "us-east1", "us-east1-b", provisioning="flex_start", gpu="G4", gpu_count=1)
+    p_ok = _make_pool_plan("g2-standard-48", "us-east1", "us-east1-b", provisioning="spot", gpu="L4", gpu_count=4)
+    pool_fail_warm = PlacementPool(
+        [(bad_fn, p_bad), (ok_fn, p_ok)],
+        tmp_path / "p_fail_warm.jsonl",
+        allow_spot=True,
+        stockout_ledger=ledger,
+    )
+
+    def _boom():
+        raise RuntimeError("QUOTA_EXCEEDED: Quota 'G4_GPUS' exceeded in us-east1")
+
+    pool_fail_warm.register_warm_future(bad_fn, SimpleNamespace(done=lambda: True, result=_boom))
+    assert pool_fail_warm.spawn("arg") == "handle-ok"
+    assert spawned == ["live", "ok"]
+    assert ledger.is_stocked_out(p_bad["candidates"][0]) is True
+
+    # 3. When candidate A is transiently quota-blocked and candidate B is stockout-blacklisted, raise QuotaBackpressureError.
+    allow_flag["allow"] = "transient"
+    ledger2 = StockoutLedger()
+    p_q = _make_pool_plan("g4-standard-48", "us-east1", "us-east1-b", provisioning="flex_start", gpu="G4", gpu_count=1)
+    p_s = _make_pool_plan("g2-standard-48", "us-east1", "us-east1-b", provisioning="spot", gpu="L4", gpu_count=4)
+    ledger2.mark_stockout(p_s["candidates"][0])
+
+    class _PendingRes:
+        def pending(self):
+            return {"sib": {"metric": "L4"}}
+
+        def reserve(self, candidate, snapshot, max_age=60):
+            return {"status": "exhausted", "checks": []}
+
+    pool_bp = PlacementPool(
+        [(_FakeWarmFn("q", []), p_q), (_FakeWarmFn("s", []), p_s)],
+        tmp_path / "p_bp.jsonl",
+        allow_spot=True,
+        stockout_ledger=ledger2,
+        reservations=_PendingRes(),
+    )
+    with pytest.raises(QuotaBackpressureError):
+        pool_bp.spawn("arg")
+
+
+def test_prewarm_scope_registry_closes_completed_stage_immediately_and_waits_for_four_of_six_shards():
+    """#267: Completed one-shot stage pools tear down immediately; 6-shard rank_unified waits for 4 of 6 shards."""
+    warmed: list[str] = []
+
+    class _FakePool:
+        def __init__(self, label: str):
+            self.label = label
+            self.expired = False
+
+        def warm(self, fn):
+            warmed.append(f"{self.label}:{fn.name}")
+            return SimpleNamespace(done=lambda: True, result=lambda: None)
+
+    class _FakeApp:
+        def __init__(self, label: str):
+            self.label = label
+            self.worker_pool = None
+            self.closed = 0
+
+        def reuse_workers(self, **limits):
+            app = self
+
+            class _Ctx:
+                def __enter__(self):
+                    app.worker_pool = _FakePool(app.label)
+                    return app.worker_pool
+
+                def __exit__(self, *exc):
+                    app.worker_pool = None
+                    app.closed += 1
+
+            return _Ctx()
+
+    shard_apps = [_FakeApp(f"s{i}") for i in range(6)]
+    rank_app = _FakeApp("rank")
+    stages = {
+        "normal": {"depends_on": []},
+        "tumor": {"depends_on": []},
+        "rna": {"depends_on": []},
+    }
+    functions: dict[str, object] = {}
+    for i, app in enumerate(shard_apps):
+        sid = f"call_phase_shard_{i:02d}"
+        stages[sid] = {"depends_on": ["normal", "tumor"]}
+        functions[sid] = SimpleNamespace(name=sid, app=app)
+    stages["rank_unified"] = {"depends_on": [*[f"call_phase_shard_{i:02d}" for i in range(6)], "rna"]}
+    functions["rank_unified"] = SimpleNamespace(name="rank_unified", app=rank_app)
+
+    stack, statuses = open_prewarm_scopes(functions, idle_seconds=300)
+    assert isinstance(stack, PrewarmScopeRegistry)
+    with stack:
+        assert all(v == "active" for v in statuses.values())
+        ctrl = benchmark.build_colo829_prewarm_controller(
+            None, stages, functions, scope_registry=stack,
+        )
+        assert isinstance(ctrl, PrewarmController)
+
+        # RNA + first 3 of 6 shards must NOT warm rank_unified yet (threshold is 4 of 6).
+        assert ctrl.on_publication("rna") == []
+        for i in range(3):
+            assert ctrl.on_publication(f"call_phase_shard_{i:02d}") == []
+        assert "rank:rank_unified" not in warmed
+
+        # 4th of 6 shards crosses lead_parent_min_seen == 4 and warms rank_unified!
+        started = ctrl.on_publication("call_phase_shard_03")
+        assert [s for s, _ in started] == ["rank_unified"]
+        assert "rank:rank_unified" in warmed
+
+        # Closing shard_00 via registry tears down ONLY shard_00 immediately.
+        assert stack.close_stage("call_phase_shard_00") is True
+        assert shard_apps[0].closed == 1 and shard_apps[0].worker_pool is None
+        assert shard_apps[1].closed == 0 and shard_apps[1].worker_pool is not None
+
+        # on_failure retires unused warm stages immediately.
+        ctrl.on_failure("call_phase_shard_04")
+        assert rank_app.closed == 1 and rank_app.worker_pool is None
+
+    # Exiting the registry closes all remaining stage scopes cleanly.
+    assert all(app.closed == 1 and app.worker_pool is None for app in shard_apps)
+
+
+def test_dispatch_ready_invokes_on_stage_done_for_completed_stage():
+    """#267: dispatch_ready invokes on_stage_done immediately on non-scatter completion."""
+    done_events: list[tuple[str, object, bool]] = []
+
+    class _Handle:
+        def done(self):
+            return True
+
+        def result(self):
+            return {"ok": True}
+
+    class _Fn:
+        def spawn(self, *args):
+            return _Handle()
+
+    stages = {"a": {"depends_on": []}, "b": {"depends_on": ["a"]}}
+    functions = {"a": _Fn(), "b": _Fn()}
+    dispatch_ready(
+        stages,
+        functions,
+        cleanup=lambda k: None,
+        on_stage_done=lambda key, shard, ok=True: done_events.append((key, shard, ok)),
+    )
+    assert done_events == [("a", None, True), ("b", None, True)]
+
+
+def test_ultra_rank_unified_prefers_single_g4_and_controller_trap_and_prebake_contract():
+    """#267: Ultra rank_unified selects 1x G4 (g4-standard-48), startup script traps EXIT, prebake persists mmap caches."""
+    args = SimpleNamespace(
+        region="us-east1",
+        zone="us-east1-b",
+        project="proj",
+        network="net",
+        subnet="sub",
+        h100_subnet="",
+        service_account="sa@proj.iam.gserviceaccount.com",
+        spot=True,
+        allow_remote=True,
+        remote_regions="",
+        preferred_gpu="G4",
+        pipeline_profile="ultra",
+        gpu_align=False,
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+        internal_ssh=True,
+        colocate_dna_region=False,
+    )
+    prof = benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile="ultra")
+    assert prof.desired_memory_gb == 180
+    cands, _ = resolve_gcp_candidates(
+        prof,
+        benchmark.gcp_sites_for_stage("rank_unified", args),
+        max_per_family=benchmark.stage_max_per_family("rank_unified", "ultra"),
+    )
+    g4_names = [c.offering.name for c in cands if c.offering.name.startswith("g4-")]
+    assert g4_names and g4_names[0] == "g4-standard-48"
+
+    startup = build_remote_controller_startup_script(
+        RemoteControllerSpec(
+            project="demo-proj",
+            zone="us-east1-b",
+            workflow_command="python -m examples.colo829.benchmark",
+            gcs_console_uri="gs://b/run1/console",
+            gcs_log_uri="gs://b/run1/controller.log",
+            delete_on_finish=True,
+        ),
+        instance_name="magnetar-ctrl-test",
+    )
+    assert "trap _controller_cleanup EXIT" in startup
+    assert "budget.json" in startup
+    assert "compute instances delete" in startup
+
+    prebake_txt = (Path(__file__).resolve().parents[1] / "examples" / "colo829" / "prebake.sh").read_text(encoding="utf-8")
+    assert "prebake_reference_proteome" in prebake_txt
+    assert "ReferenceProteome.from_genome" not in prebake_txt
+
+
+def test_pbfusion_parser_uses_score_column_and_rejects_noncanonical_peptides(tmp_path: Path):
+    """#268: pbfusion score column drives confidence, artifact classes demote, and 'X' peptides are rejected."""
+    bed = tmp_path / "pbfusion.breakpoints.groups.bed"
+    bed.write_text(
+        "#chr1\tstart1\tend1\tchr2\tstart2\tend2\tid\tscore\tstrand1\tstrand2\tinfo\textra\n"
+        "chr1\t1000\t1010\tchr2\t2000\t2010\tBP1\tHIGH\t+\t+\tRC=12;GN=GENEA,GENEB;CL=Readthrough\tGI=ENSG000001,ENSG000002;MI=0.95\n"
+        "chr3\t3000\t3010\tchr4\t4000\t4010\tBP2\tMEDIUM\t+\t-\tRC=8;GN=GENEC,GENED;CL=GeneFusion\tGI=ENSG000003,ENSG000004;MI=0.80\n",
+        encoding="utf-8",
+    )
+    calls = parse_pbfusion_breakpoints(bed)
+    assert len(calls) == 2
+    by_id = {c.fusion_id: c for c in calls}
+    # Artifact class Readthrough is demoted from HIGH -> low instead of leaking CL into confidence.
+    assert by_id["BP1"].confidence == "low"
+    assert by_id["BP1"].gene_id1 == "ENSG000001" and by_id["BP1"].gene_id2 == "ENSG000002"
+    # Genuine GeneFusion keeps medium score from column 8 and parses GI from column 12 EXTRA.
+    assert by_id["BP2"].confidence == "medium"
+    assert by_id["BP2"].gene_id1 == "ENSG000003" and by_id["BP2"].gene_id2 == "ENSG000004"
+
+    j_ok = RnaFusionJunction("F1", "arriba", "G1", "G2", "chr1", 100, "+", "chr2", 200, "+", peptide_sequence="MKTLLVFG|KLPQRSTVW")
+    j_x = RnaFusionJunction("F2", "arriba", "G1", "G2", "chr1", 100, "+", "chr2", 200, "+", peptide_sequence="MKTLLVXG|KLPQRSTVW")
+    pep_ok, reason_ok = _normalize_caller_peptide(j_ok)
+    pep_x, reason_x = _normalize_caller_peptide(j_x)
+    assert pep_ok is not None and pep_ok.peptide_sequence == "MKTLLVFG|KLPQRSTVW" and reason_ok == ""
+    assert pep_x is None and reason_x == "non_canonical_amino_acids"
+
+
+def test_sanitize_sv_vcf_preserves_insseq_for_varcode(tmp_path: Path):
+    """#268: Severus REF=N insertions retain full alt sequence via INFO/INSSEQ alongside MAGNETAR_ORIG_ALT."""
+    src = tmp_path / "in.vcf.gz"
+    dst = tmp_path / "out.vcf.gz"
+    vcf_text = (
+        "##fileformat=VCFv4.2\n"
+        '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+        "chr7\t1000\tsv_ins1\tN\tACGTACGTACGT\t50\tPASS\tSVTYPE=INS;SVLEN=12\n"
+        "chr7\t2000\tsv_del1\tACGT\tA\t50\tPASS\tSVTYPE=DEL;SVLEN=-3\n"
+    )
+    with gzip.open(src, "wt", encoding="utf-8") as fh:
+        fh.write(vcf_text)
+
+    out_path, rewritten, total = sanitize_sv_vcf_for_varcode(src, dst)
+    assert out_path == dst
+    assert total == 2
+    assert rewritten == 1
+    with gzip.open(dst, "rt", encoding="utf-8") as fh:
+        lines = fh.read().splitlines()
+    assert any(line.startswith("##INFO=<ID=INSSEQ,") for line in lines)
+    data_lines = [line for line in lines if not line.startswith("#")]
+    ins_cols = data_lines[0].split("\t")
+    assert ins_cols[4] == "<INS>"
+    assert "INSSEQ=ACGTACGTACGT" in ins_cols[7]
+    assert "MAGNETAR_ORIG_ALT=ACGTACGTACGT" in ins_cols[7]
+    del_cols = data_lines[1].split("\t")
+    assert del_cols[4] == "A"
+
+
+def test_evaluate_colo829_audit_validates_unc_loh_dossier_and_rejects_missing_provenance(tmp_path: Path):
+    """#268: LOH gate requires allele provenance from unc-loh/dossier.json (or ranked.csv) and catches leaks."""
+    dossier_path = tmp_path / "dossier.json"
+    dossier_doc = {
+        "vaxrank_version": "3.160.4",
+        "candidate_count": 2,
+        "mhc_allele_status": {
+            "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+            "loss_of_mhc": {"lost_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+        },
+        "candidates": [
+            {
+                "immunogenicity_and_geometry": {
+                    "best_allele": "HLA-A*01:01",
+                    "top_epitopes": [{"best_allele": "HLA-A*01:01"}, {"best_allele": "HLA-B*40:02"}],
+                }
+            }
+        ],
+    }
+    dossier_path.write_text(json.dumps(dossier_doc), encoding="utf-8")
+    parsed = worker.audit_vaxrank_dossier(dossier_path)
+    assert parsed["masked_alleles"] == ["HLA-B*08:01", "HLA-C*07:06"]
+    assert parsed["observed_alleles"] == ["HLA-A*01:01", "HLA-B*40:02"]
+
+    base_audit = {
+        "all-five/ranked.csv": {"rows": 100, "peptides": list(worker.PEPTIDES[:3])},
+        "all-five/isovar.csv": {
+            "rows": 200,
+            "peptides": list(worker.PEPTIDES[:3]),
+            "predicted_effect_peptides": list(worker.PEPTIDES),
+        },
+        "all-five/epitopes.tsv": {"rows": 500, "peptides": list(worker.PEPTIDES[:3])},
+        "unc-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
+        "final": "PASS",
+    }
+
+    # Missing allele provenance (no dossier.json AND no allele column in ranked.csv) MUST fail!
+    no_prov = worker.evaluate_colo829_audit(dict(base_audit))
+    assert no_prov["passed"] is False
+    assert "loh_excluded_alleles_absent:unc-loh/ranked.csv" in no_prov["failed_gates"]
+
+    # Valid unc-loh/dossier.json provenance passes!
+    good_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/dossier.json": parsed})
+    assert good_gate["passed"] is True
+
+    # Leaked excluded allele in unc-loh/dossier.json fails!
+    leaked_dossier = {**parsed, "observed_alleles": ["HLA-A*01:01", "HLA-B*08:01"]}
+    leaked_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/dossier.json": leaked_dossier})
+    assert leaked_gate["passed"] is False
+    assert "loh_excluded_alleles_absent:unc-loh/ranked.csv" in leaked_gate["failed_gates"]
+
+    # Incomplete masking in unc-loh/dossier.json fails!
+    partial_mask = {**parsed, "masked_alleles": ["HLA-B*08:01"]}
+    partial_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/dossier.json": partial_mask})
+    assert partial_gate["passed"] is False
+
+
+def test_dossier_skips_unavailable_cn_badge_and_maps_vaxrank_3160_source_kind(tmp_path: Path):
+    """#268: Unavailable CN omits fake 0.0% | 2.00n badge; Vaxrank 3.160 source_kind maps cleanly."""
+    dossier = build_sample_dossier(
+        patient_id="COLO829",
+        specimen_id="COLO829",
+        genome_build="GRCh38",
+        cancer_type="SKCM",
+        tumor_profile={"copy_number": {"status": "unavailable"}, "hla_apm": {"loh_alleles": ["HLA-B*08:01"]}},
+    )
+    labels = [b.label for b in dossier.badges]
+    assert "DNA Purity & Ploidy" not in labels
+    assert "HLA-LOH & APM" in labels
+
+    ranked_csv = tmp_path / "ranked.csv"
+    ranked_csv.write_text(
+        "source_rank,source_kind,source_id,gene,amino_acids,combined_score\n"
+        "1,mutation,chr7:140753336 A>T,BRAF,LATEKSRWSG,0.95\n"
+        "2,fusion,BRAF::AGK,BRAF::AGK,MKTVFLPQRS,0.88\n"
+        "3,structural_variant,chr1:1000-2000_DEL,GENE1,ACDEFGHIKL,0.72\n",
+        encoding="utf-8",
+    )
+    cands = load_vaxrank_ranked_candidates(ranked_csv)
+    assert [(c.rank, c.antigen_class) for c in cands] == [(1, "SNV"), (2, "Fusion"), (3, "SV")]
+
+
+@pytest.mark.skipif(not shutil.which("samtools"), reason="requires samtools")
+def test_probe_canary_handles_boolean_prebaked_flag_and_sidecar_bed_preserves_header_order(tmp_path: Path, monkeypatch):
+    """#269: Boolean prebaked_dir never crashes Path(True); sidecar BED keeps BAM header order and merges <=1kb gaps."""
+    monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+    out = tmp_path / "probe_out"
+    out.mkdir()
+    report = worker.run_worker_probe_canary(
+        out,
+        inputs={},
+        config={},
+        required_tools=("samtools",),
+        prebaked_dir=True,
+    )
+    assert report["ok"] is True
+    assert report["prebaked_checks"] == {}
+
+    sam = tmp_path / "sidecar.sam"
+    bam = tmp_path / "sidecar.bam"
+    # Header puts chr10 BEFORE chr2 to verify header order is preserved (not lexicographic).
+    # Two reads on chr2 separated by 500 bp after padding must merge into one interval (gap <= 1000 bp).
+    sam.write_text(
+        "@HD\tVN:1.6\tSO:coordinate\n"
+        "@SQ\tSN:chr10\tLN:1000000\n"
+        "@SQ\tSN:chr2\tLN:1000000\n"
+        "r1\t0\tchr10\t50000\t60\t100M\t*\t0\t0\t" + ("A" * 100) + "\t" + ("I" * 100) + "\n"
+        "r2\t0\tchr2\t50000\t60\t100M\t*\t0\t0\t" + ("A" * 100) + "\t" + ("I" * 100) + "\n"
+        "r3\t0\tchr2\t50700\t60\t100M\t*\t0\t0\t" + ("A" * 100) + "\t" + ("I" * 100) + "\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["samtools", "view", "-bS", str(sam), "-o", str(bam)], check=True)
+    bed = tmp_path / "windows.bed"
+    n_win = worker.build_sidecar_phasing_windows_bed(bam, bed, pad_bp=100, merge_gap_bp=1000, threads=1)
+    assert n_win == 2
+    rows = [line.split("\t") for line in bed.read_text(encoding="utf-8").splitlines()]
+    assert [r[0] for r in rows] == ["chr10", "chr2"]
+    assert int(rows[1][1]) == 49899 and int(rows[1][2]) == 50899
+
+
+def test_asymmetric_bnd_filter_dropped_cleanly_while_corrupt_orphan_raises(tmp_path: Path):
+    """#269: Asymmetric-FILTER BND orphans are dropped cleanly; genuinely missing mates still raise."""
+    hdr = (
+        "##fileformat=VCFv4.2\n"
+        '##INFO=<ID=SVTYPE,Number=1,Type=String,Description="SV type">\n'
+        '##INFO=<ID=MATEID,Number=1,Type=String,Description="Mate ID">\n'
+        '##FILTER=<ID=LowQual,Description="Low quality">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"
+    )
+    shard_vcf = tmp_path / "shard0.vcf"
+    shard_vcf.write_text(
+        hdr + "chr1\t1000\tsv_del_1\tA\t<DEL>\t60\tPASS\tSVTYPE=DEL\n",
+        encoding="utf-8",
+    )
+
+    # Case 1: BND_A is PASS, reciprocal BND_B exists in transloc_vcf with FILTER=LowQual -> clean drop!
+    asym_vcf = tmp_path / "transloc_asym.vcf"
+    asym_vcf.write_text(
+        hdr
+        + "chr1\t5000\tBND_A\tA\tA[chr2:8000[\t60\tPASS\tSVTYPE=BND;MATEID=BND_B\n"
+        + "chr2\t8000\tBND_B\tC\t]chr1:5000]C\t10\tLowQual\tSVTYPE=BND;MATEID=BND_A\n"
+        + "chr1\t9000\tBND_OK1\tG\tG[chr3:4000[\t60\tPASS\tSVTYPE=BND;MATEID=BND_OK2\n"
+        + "chr3\t4000\tBND_OK2\tT\t]chr1:9000]T\t60\tPASS\tSVTYPE=BND;MATEID=BND_OK1\n",
+        encoding="utf-8",
+    )
+    out_ok = tmp_path / "merged_ok.vcf"
+    stats = merge_sharded_and_translocation_sv_vcfs(
+        [shard_vcf],
+        asym_vcf,
+        out_ok,
+        shard_chrom_map={"s0": ("chr1",), "s1": ("chr2",), "s2": ("chr3",)},
+    )
+    assert stats["dropped_asymmetric_bnd_filter"] == 1
+    assert stats["cross_shard_bnd_records"] == 2
+    merged_ids = [
+        line.split("\t")[2]
+        for line in out_ok.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert not any(vid.endswith("BND_A") for vid in merged_ids)
+    assert any(vid.endswith("sv_del_1") for vid in merged_ids)
+    assert any(vid.endswith("BND_OK1") for vid in merged_ids)
+    assert any(vid.endswith("BND_OK2") for vid in merged_ids)
+
+    # Case 2: BND_ORPHAN has NO mate anywhere in transloc_vcf -> must still fail loudly!
+    corrupt_vcf = tmp_path / "transloc_corrupt.vcf"
+    corrupt_vcf.write_text(
+        hdr + "chr1\t5000\tBND_ORPHAN\tA\tA[chr2:8000[\t60\tPASS\tSVTYPE=BND;MATEID=BND_MISSING\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="orphan/non-reciprocal BND mate"):
+        merge_sharded_and_translocation_sv_vcfs(
+            [shard_vcf],
+            corrupt_vcf,
+            tmp_path / "merged_fail.vcf",
+            shard_chrom_map={"s0": ("chr1",), "s1": ("chr2",)},
+        )

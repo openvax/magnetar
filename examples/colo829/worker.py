@@ -2304,7 +2304,10 @@ def run_worker_probe_canary(
             errors.append(f"missing required CLI tool on PATH: {tool}")
 
     native_modes: dict[str, str | None] = {}
-    eff_prebaked = prebaked_dir if prebaked_dir is not None else os.environ.get("MAGNETAR_PREBAKED_DIR")
+    if isinstance(prebaked_dir, bool):
+        eff_prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR") if prebaked_dir else None
+    else:
+        eff_prebaked = prebaked_dir if prebaked_dir is not None else os.environ.get("MAGNETAR_PREBAKED_DIR")
     prebaked_checks: dict[str, object] = {}
     if eff_prebaked:
         base = Path(eff_prebaked)
@@ -2402,6 +2405,8 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
             if sa_mode == "htslib":
                 col_arg = "" if mode == "oarfish-reads" else "--collated-out collated.bam "
                 script(
+                    f"PID_FUS=''\n"
+                    f"trap '[[ -n \"$PID_FUS\" ]] && kill \"$PID_FUS\" 2>/dev/null || true; rm -f fus_fifo_q' EXIT\n"
                     f"rm -f fus_fifo_q\n"
                     f"mkfifo fus_fifo_q\n"
                     f"samtools sort --write-index -l 1 -@ {t_sort} -m 2G -o fusion.bam##idx##fusion.bam.bai fus_fifo_q &\n"
@@ -2410,6 +2415,7 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
                     f'| {sa_fix_bin} --input - --no-stdout --threads {t_col} --fusion-out fus_fifo_q {col_arg}'
                     f'--metrics-out "$2" --qc-out "$3"\n'
                     f"wait $PID_FUS\n"
+                    f"PID_FUS=''\n"
                     f"rm -f fus_fifo_q",
                     out / "rna.bam",
                     out / "fusion-input.json",
@@ -2428,6 +2434,10 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
                 col_arg = "" if mode == "oarfish-reads" else "--collated-out col_fifo_q "
                 col_wait = "$PID_FUS" if mode == "oarfish-reads" else "$PID_FUS $PID_COL"
                 script(
+                    f"PID_FUS='' PID_COL=''\n"
+                    f"trap '[[ -n \"$PID_FUS\" ]] && kill \"$PID_FUS\" 2>/dev/null || true; "
+                    f"[[ -n \"$PID_COL\" ]] && kill \"$PID_COL\" 2>/dev/null || true; "
+                    f"rm -f fus_fifo_q col_fifo_q' EXIT\n"
                     f"rm -f fus_fifo_q col_fifo_q\n"
                     f"mkfifo fus_fifo_q\n"
                     f"samtools sort --write-index -l 1 -@ {t_sort} -m 2G -o fusion.bam##idx##fusion.bam.bai fus_fifo_q &\n"
@@ -2437,6 +2447,7 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
                     f"| samtools view -h -@ {t_in} - "
                     f'| {sa_fix_bin} --fusion-out fus_fifo_q {col_arg}--metrics-out "$2" --qc-out "$3" >/dev/null\n'
                     f"wait {col_wait}\n"
+                    f"PID_FUS='' PID_COL=''\n"
                     f"rm -f fus_fifo_q col_fifo_q",
                     out / "rna.bam",
                     out / "fusion-input.json",
@@ -2547,10 +2558,10 @@ DEFAULT_DV_PARTITIONS = 2
 
 def caller_memory_gib(tool, host_gib, *, sharded=False):
     """Reserve host RAM outside the shared container for this benchmark."""
-    reserve = 32 if (sharded and host_gib < 256) else HOST_RESERVE_GIB
+    reserve = 44 if (sharded and host_gib < 256) else HOST_RESERVE_GIB
     available = host_gib - reserve
     if tool == "deepvariant":
-        # Measured peak on r13 largest shard (1,139 Mb) was 82.99 GiB; 192 GiB g2-standard-48 gives 160 GiB container + 32 GiB host reserve.
+        # Measured peak on r13 largest shard (1,139 Mb) was 82.99 GiB; 192 GiB g2-standard-48 gives 148 GiB container + 44 GiB host reserve.
         minimum = 128 if sharded else DEEPVARIANT_BUDGET_GIB[2]
     elif tool == "deepsomatic":
         # Measured peak on r13 shards (320-1,139 Mb) was 99.6-122.6 GiB; whole-genome peaked at 236.13 GiB.
@@ -3776,6 +3787,43 @@ def audit_table(handle, name):
     return result
 
 
+def audit_vaxrank_dossier(path: str | Path) -> dict:
+    """Extract allele masking provenance and observed presenting alleles from Vaxrank dossier.json (#268)."""
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError(f"Expected JSON object in {path}")
+    mhc_status = data.get("mhc_allele_status") or {}
+    loss_info = mhc_status.get("loss_of_mhc") or {}
+    masked: set[str] = set()
+    for src in (mhc_status.get("masked_alleles"), loss_info.get("lost_alleles")):
+        if isinstance(src, list):
+            masked.update(str(a).strip() for a in src if str(a).strip())
+    observed: set[str] = set()
+    candidates = data.get("candidates") or []
+    if isinstance(candidates, list):
+        for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
+            ig = cand.get("immunogenicity_and_geometry") or {}
+            if isinstance(ig, dict):
+                best = ig.get("best_allele")
+                if isinstance(best, str) and best.strip():
+                    observed.add(best.strip())
+                top_eps = ig.get("top_epitopes") or []
+                if isinstance(top_eps, list):
+                    for ep in top_eps:
+                        if isinstance(ep, dict):
+                            ep_al = ep.get("best_allele") or ep.get("allele")
+                            if isinstance(ep_al, str) and ep_al.strip():
+                                observed.add(ep_al.strip())
+    return {
+        "candidate_count": int(data.get("candidate_count", len(candidates) if isinstance(candidates, list) else 0)),
+        "masked_alleles": sorted(masked),
+        "observed_alleles": sorted(observed),
+        "vaxrank_version": data.get("vaxrank_version"),
+    }
+
+
 def evaluate_colo829_audit(
     audit: dict,
     *,
@@ -3784,7 +3832,7 @@ def evaluate_colo829_audit(
     loh_excluded_alleles: tuple[str, ...] = ("HLA-B*08:01", "HLA-C*07:06"),
     isovar_shared_replay: bool = True,
 ) -> dict:
-    """Evaluate machine-checkable COLO829 correctness gates across both HLA conditions (#140)."""
+    """Evaluate machine-checkable COLO829 correctness gates across both HLA conditions (#140, #268)."""
     checks: dict[str, dict] = {}
     failed_gates: list[str] = []
 
@@ -3812,12 +3860,36 @@ def evaluate_colo829_audit(
     )
 
     unc_ranked = audit.get("unc-loh/ranked.csv") or {}
-    unc_alleles = set(unc_ranked.get("observed_alleles") or ())
+    unc_dossier = audit.get("unc-loh/dossier.json") or {}
+    unc_alleles = set(unc_ranked.get("observed_alleles") or ()) | set(unc_dossier.get("observed_alleles") or ())
+    masked_alleles = set(unc_dossier.get("masked_alleles") or ())
     leaked = sorted(a for a in loh_excluded_alleles if a in unc_alleles)
+    missing_masked = (
+        sorted(a for a in loh_excluded_alleles if a not in masked_alleles)
+        if unc_dossier
+        else []
+    )
+    has_provenance = bool(unc_alleles) or bool(masked_alleles)
+    if not has_provenance:
+        loh_ok = False
+        loh_detail = "missing allele provenance in unc-loh/dossier.json and unc-loh/ranked.csv"
+    elif leaked:
+        loh_ok = False
+        loh_detail = f"excluded alleles leaked={leaked}"
+    elif missing_masked:
+        loh_ok = False
+        loh_detail = f"excluded alleles missing from unc-loh/dossier.json masked_alleles={missing_masked}"
+    else:
+        loh_ok = True
+        loh_detail = (
+            f"excluded alleles masked={sorted(masked_alleles)} and absent from {len(unc_alleles)} observed allele(s)"
+            if masked_alleles
+            else f"no excluded LOH alleles present across {len(unc_alleles)} observed allele(s)"
+        )
     _rec(
         "loh_excluded_alleles_absent:unc-loh/ranked.csv",
-        not leaked,
-        f"excluded alleles leaked={leaked}" if leaked else "no excluded LOH alleles present",
+        loh_ok,
+        loh_detail,
     )
 
     sleuth_verdict = audit.get("final")
@@ -4175,6 +4247,7 @@ def rank(out, config, bindings):
             folder / "isovar.csv",
             "--output-tumor-board-dossier",
             folder / "dossier.json",
+            "--mrna-no-optimize-linkers",
             "--force-overwrite",
         ]
         if loh:
@@ -4274,6 +4347,9 @@ def rank(out, config, bindings):
             "loh_alleles": list(hla_prof.loh_alleles),
             "retained_alleles": list(hla_prof.retained_alleles),
             "unassessed_alleles": list(hla_prof.unassessed_alleles),
+            "allele_statuses": [a.to_dict() for a in hla_prof.allele_statuses],
+            "apm_gene_tpm": dict(hla_prof.apm_gene_tpm),
+            "somatic_variants": [v.to_dict() for v in hla_prof.somatic_variants],
         }
         if cn_result is not None:
             clone_mat = build_clonality_matrix_from_somatic_vcf(
@@ -4301,8 +4377,8 @@ def rank(out, config, bindings):
                 }
         else:
             audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
-    except (OSError, ValueError, RuntimeError) as exc:
-        audit["tumor_profile_note"] = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
     (out / "audit.json").write_text(json.dumps(audit, indent=2))
     return audit["all-five/ranked.csv"]["rows"]
 
@@ -4312,12 +4388,19 @@ def build_sidecar_phasing_windows_bed(
     out_bed: str | Path,
     *,
     pad_bp: int = 10_000,
+    merge_gap_bp: int = 1_000,
     threads: int = 4,
 ) -> int:
-    """Derive merged covered genomic intervals from a sparse translocation sidecar BAM (#178, #264)."""
+    """Derive merged covered genomic intervals from a sparse translocation sidecar BAM (#178, #264, #269).
+
+    Preserves the BAM header contig order and merges intervals separated by <= ``merge_gap_bp``
+    so multi-window ``bcftools view -R`` never emits out-of-order or duplicated spanning records
+    that break ``tabix -p vcf``.
+    """
     from magnetar.rna_subset import cigar_reference_span
 
     by_chrom: dict[str, list[tuple[int, int]]] = defaultdict(list)
+    contig_order: list[str] = []
     try:
         import importlib
 
@@ -4327,6 +4410,7 @@ def build_sidecar_phasing_windows_bed(
     if pysam is not None:
         with pysam.AlignmentFile(str(sidecar_bam), "rb", threads=max(1, threads)) as src:
             refs = tuple(src.references)
+            contig_order = list(refs)
             by_tid: list[list[tuple[int, int]]] = [[] for _ in refs]
             for aln in src.fetch(until_eof=True):
                 if aln.flag & 0x4 or aln.reference_id < 0:
@@ -4339,6 +4423,19 @@ def build_sidecar_phasing_windows_bed(
                 if spans:
                     by_chrom[refs[tid]] = spans
     else:
+        hdr = subprocess.run(
+            ["samtools", "view", "-H", str(sidecar_bam)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if hdr.returncode == 0:
+            for hline in hdr.stdout.splitlines():
+                if hline.startswith("@SQ\t"):
+                    for tok in hline.split("\t")[1:]:
+                        if tok.startswith("SN:"):
+                            contig_order.append(tok[3:])
+                            break
         cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0x4", str(sidecar_bam)]
         with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
             assert proc.stdout is not None
@@ -4354,13 +4451,17 @@ def build_sidecar_phasing_windows_bed(
                 by_chrom[chrom].append((max(0, pos0 - pad_bp), pos0 + span + pad_bp))
             if proc.wait() != 0:
                 raise RuntimeError(f"samtools view failed extracting sidecar intervals from {sidecar_bam}")
+    ordered_chroms = [c for c in contig_order if c in by_chrom]
+    seen_chroms = set(ordered_chroms)
+    ordered_chroms.extend(c for c in sorted(by_chrom) if c not in seen_chroms)
+    gap = max(0, int(merge_gap_bp))
     merged_count = 0
     with Path(out_bed).open("w", encoding="utf-8") as fh:
-        for chrom in sorted(by_chrom):
+        for chrom in ordered_chroms:
             spans = sorted(by_chrom[chrom])
             a, b = spans[0]
             for s, e in spans[1:]:
-                if s > b:
+                if s > b + gap:
                     fh.write(f"{chrom}\t{a}\t{b}\n")
                     merged_count += 1
                     a, b = s, e
@@ -4622,6 +4723,9 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                 "loh_alleles": list(hla_prof.loh_alleles),
                 "retained_alleles": list(hla_prof.retained_alleles),
                 "unassessed_alleles": list(hla_prof.unassessed_alleles),
+                "allele_statuses": [a.to_dict() for a in hla_prof.allele_statuses],
+                "apm_gene_tpm": dict(hla_prof.apm_gene_tpm),
+                "somatic_variants": [v.to_dict() for v in hla_prof.somatic_variants],
             }
             if cn_res is not None:
                 clone_mat = build_clonality_matrix_from_somatic_vcf(
@@ -4649,8 +4753,8 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                     }
             else:
                 side_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
-        except (OSError, ValueError, RuntimeError) as exc:
-            side_audit["tumor_profile_note"] = str(exc)
+        except Exception as exc:  # noqa: BLE001
+            side_audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
         return side_audit, cn_res
 
     vaxrank_rna_bam: str | Path = "rna.bam"
@@ -4808,6 +4912,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                             {
                                 "schema": "vaxrank.input_manifest.v1",
                                 "patient_id": "COLO829",
+                                "sample_id": "COLO829",
                                 "reference_assembly": "GRCh38",
                                 "mhc_alleles": [a.strip() for a in ALLELES.split(",") if a.strip()],
                                 "inputs": [{"format": "fusions", "path": str(trans_fus_tsv)}],
@@ -4890,6 +4995,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             "--output-ascii-report", all_five / "report.txt",
             "--output-json-file", all_five / "report.json",
             "--duplicate-candidates", "best",
+            "--mrna-no-optimize-linkers",
             "--force-overwrite",
         ]
         rna_in_bytes = Path(vaxrank_rna_bam).stat().st_size if Path(vaxrank_rna_bam).is_file() else None
@@ -4912,6 +5018,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             "--output-csv", unc_loh / "ranked.csv",
             "--output-tumor-board-dossier", unc_loh / "dossier.json",
             "--duplicate-candidates", "best",
+            "--mrna-no-optimize-linkers",
             "--no-output-epitopes",
             "--force-overwrite",
         ]
@@ -4968,6 +5075,10 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         else:
             with table.open(newline="") as handle:
                 audit[name] = audit_table(handle, table.name)
+    for dossier_key in ("all-five/dossier.json", "unc-loh/dossier.json"):
+        dpath = out / dossier_key
+        if dpath.is_file():
+            audit[dossier_key] = audit_vaxrank_dossier(dpath)
     audit.update(side_audit)
     audit["unc-loh/isovar.csv"]["copied_from"] = "all-five/isovar.csv"
     audit["correctness_gates"] = evaluate_colo829_audit(audit, isovar_shared_replay=True)
@@ -5021,8 +5132,8 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         )
         dossier_paths = write_sample_dossier(dossier, out)
         audit["sample_dossier"] = {k: str(v.name) for k, v in dossier_paths.items()}
-    except (OSError, ValueError, RuntimeError) as exc:
-        audit["sample_dossier_note"] = str(exc)
+    except Exception as exc:  # noqa: BLE001
+        audit["sample_dossier_note"] = f"{type(exc).__name__}: {exc}"
 
     audit["step_timings_s"] = tlog.timings
     audit["coding_bed"] = coding_bed_info
@@ -5582,7 +5693,8 @@ def execute(config, bindings):
                 if summary_path.is_file():
                     record["shard_summary"] = json.loads(summary_path.read_text())
             elif role == "probe":
-                probe_report = run_worker_probe_canary(out, inputs, config, prebaked_dir=prebaked)
+                probe_dir = os.environ.get("MAGNETAR_PREBAKED_DIR") if prebaked else None
+                probe_report = run_worker_probe_canary(out, inputs, config, prebaked_dir=probe_dir)
                 record["probe"] = probe_report
                 count = max(1, n)
             elif role == "verify":

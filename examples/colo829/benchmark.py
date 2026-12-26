@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -421,7 +422,7 @@ def fast_stage_profile(
             min_cpu=24 if is_ultra else 16,
             desired_cpu=48 if is_ultra else 24,
             min_memory_gb=96 if is_ultra else 64,
-            desired_memory_gb=192 if is_ultra else 96,
+            desired_memory_gb=180 if is_ultra else 96,
             min_gpus=1,
             desired_gpus=1,
             min_gpu_memory_gb=16,
@@ -1388,20 +1389,21 @@ compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
 echo "[3/5] Pre-warming vaxrank 3.160.4 persisted mmap reference proteome caches..."
+sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
 "$VENV_DIR/bin/python" -c "
 import parakeet, vaxrank
 from pathlib import Path
 from pyensembl import EnsemblRelease
-from vaxrank.reference_proteome import ReferenceProteome
+from vaxrank.reference_proteome import prebake_reference_proteome
 g = EnsemblRelease(115, species='homo_sapiens')
-rp = ReferenceProteome.from_genome(g)
-assert rp.contains('SIINFEKL') is not None
-rp_cta = ReferenceProteome.from_genome(g, exclude_cta_genes=True)
-assert rp_cta.contains('SIINFEKL') is not None
-cache_files = list(Path('$VAXRANK_REF_PEPTIDES_DIR').rglob('*'))
-print(f'Verified vaxrank {vaxrank.__version__} mmap proteome caches ({len(cache_files)} entries in $VAXRANK_REF_PEPTIDES_DIR)')
+summary = prebake_reference_proteome(g, include_cta=True, force=True)
+src_dir = Path(summary['source_proteome_dir'])
+assert src_dir.is_dir() and summary['total_bytes'] > 0, f'Failed to persist source proteome cache: {summary}'
+cta_p = summary.get('cta_cache_path')
+assert cta_p and Path(cta_p).is_file(), f'Failed to persist CTA cache: {summary}'
+print(f'Verified vaxrank {vaxrank.__version__} mmap proteome caches: {summary}')
 "
 
 echo "[4/5] Building validated coding.bed + coding-bed-identity.json..."
@@ -1471,7 +1473,7 @@ print(f"Pre-baked validated coding.bed ({intervals} intervals).")
 PY
 
 echo "[5/5] Writing verified bundle-identity.json and fixing permissions..."
-sudo "$VENV_DIR/bin/python" - "$PREBAKED_DIR" "$TOOLS_DIR" "$PARABRICKS_REF" "${REF_GCS_URI:-}" "${GTF_GCS_URI:-}" "${TRANSCRIPTS_GCS_URI:-}" "${PREBAKE_IMAGE_NAME:-}" <<'PY'
+"$VENV_DIR/bin/python" - "$PREBAKED_DIR" "$TOOLS_DIR" "$PARABRICKS_REF" "${REF_GCS_URI:-}" "${GTF_GCS_URI:-}" "${TRANSCRIPTS_GCS_URI:-}" "${PREBAKE_IMAGE_NAME:-}" /tmp/bundle-identity.json <<'PY'
 import hashlib, json, subprocess, sys
 from importlib.metadata import PackageNotFoundError, version as pkg_version
 from pathlib import Path
@@ -1479,7 +1481,7 @@ from pathlib import Path
 prebaked = Path(sys.argv[1])
 tools_dir = Path(sys.argv[2])
 pb_ref = sys.argv[3]
-ref_uri, gtf_uri, tx_uri, img_name = sys.argv[4:8]
+ref_uri, gtf_uri, tx_uri, img_name, out_json = sys.argv[4:9]
 
 
 def sha256_file(p: Path) -> str:
@@ -1493,16 +1495,14 @@ def sha256_file(p: Path) -> str:
 def gcs_generation(uri: str) -> str | None:
     if not uri.startswith("gs://"):
         return None
-    try:
-        out = subprocess.check_output(
-            ["gcloud", "storage", "objects", "describe", uri, "--format=value(generation)"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-            timeout=20,
-        ).strip()
-        return out or None
-    except Exception:
-        return None
+    out = subprocess.check_output(
+        ["gcloud", "storage", "objects", "describe", uri, "--format=value(generation)"],
+        text=True,
+        timeout=20,
+    ).strip()
+    if not out:
+        raise RuntimeError(f"Empty GCS object generation for {uri}")
+    return out
 
 
 def tool_version(argv: list[str]) -> str | None:
@@ -1587,9 +1587,11 @@ if tx_p.is_file():
         "sha256": sha256_file(tx_p),
     }
 
-(prebaked / "bundle-identity.json").write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-print(f"Wrote verified bundle-identity.json: {prebaked / 'bundle-identity.json'}")
+Path(out_json).write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+print(f"Prepared verified bundle-identity.json: {out_json}")
 PY
+sudo mv /tmp/bundle-identity.json "$PREBAKED_DIR/bundle-identity.json"
+echo "Installed verified bundle-identity.json: $PREBAKED_DIR/bundle-identity.json"
 sudo chmod -R a+rX "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
 echo "Incremental COLO829 stack refresh complete."
@@ -2241,7 +2243,13 @@ class Delivery(ReceiptHandoff):
         selected = super().inputs(key, shard)
         if key == "somatic" and self.stages[key].get("params", {}).get("compute_region"):
             reference = json.loads((self.root / "inputs.json").read_text())["ref"]
-            record_transfer(self.root, selected, reference)
+            expected = sorted(
+                name
+                for parent in ("normal", "tumor")
+                for name in (self.stages.get(parent, {}).get("outputs") or ())
+                if name in selected
+            ) or None
+            record_transfer(self.root, selected, reference, expected_files=expected)
         if key == "rank":
             # Only this invocation's successful CPU result can authorize
             # transport. Never derive the digest from a bucket or a cache.
@@ -2388,8 +2396,9 @@ def build_colo829_prewarm_controller(
     record=None,
     unsupported: dict[str, str] | None = None,
     stockout_ledger: StockoutLedger | None = None,
+    scope_registry: object | None = None,
 ) -> PrewarmController | None:
-    """Create a ``PrewarmController`` wired to live per-app ``worker_pool`` scopes and final-parent gates (#159, #200)."""
+    """Create a ``PrewarmController`` wired to live per-app ``worker_pool`` scopes and final-parent gates (#159, #200, #267)."""
     triggers = build_prewarm_triggers(stages, functions)
     if not triggers:
         return None
@@ -2408,14 +2417,15 @@ def build_colo829_prewarm_controller(
         if st.get("depends_on")
     }
     lead_groups: dict[str, tuple[frozenset[str], ...]] = {}
+    lead_min_seen: dict[str, int] = {}
     for sid, parents in req_parents.items():
         cp_parents = tuple(p for p in parents if is_call_phase_shard(p))
         if len(cp_parents) >= 2:
-            # Wave 2 ultra shards launch together and finish within ~3m of each
-            # other while uploading ~1 GB in ~2s; start warming rank_unified as
-            # soon as RNA and the first Wave 2 shard enter publication so GPU VM
-            # boot hides behind the trailing shards (still gated on zero failed parents).
+            # Wait for RNA plus most Wave 2 shards (4 of 6 for 6 shards; 1 of 2 for 2 shards)
+            # so completed shard VMs have freed GCE GPU quota and rank_unified boots behind
+            # the final ~1-3m trailing shards without risking 300s idle expiry (#267).
             lead_groups[sid] = (frozenset(cp_parents),)
+            lead_min_seen[sid] = max(1, len(cp_parents) - 2)
     min_pub = {role: 1 << 20 for role in ("normal", "tumor", "rna") if role in stages}
     placement_pools = {sid: fn for sid, fn in functions.items() if isinstance(fn, PlacementPool)}
     return PrewarmController(
@@ -2424,10 +2434,12 @@ def build_colo829_prewarm_controller(
         record=record,
         required_parents=req_parents,
         lead_parent_groups=lead_groups,
+        lead_parent_min_seen=lead_min_seen,
         unsupported=unsupported,
         min_publication_bytes=min_pub,
         stockout_ledger=stockout_ledger,
         placement_pools=placement_pools,
+        scope_registry=scope_registry,
     )
 
 
@@ -2688,6 +2700,7 @@ def main():
     on_spawn = None
     on_failure = None
     on_allocation = None
+    on_stage_done = None
     prewarm = None
     prewarm_stack = None
     if not local and args.pipeline_profile in ("fast", "ultra"):
@@ -2710,6 +2723,7 @@ def main():
             functions,
             unsupported=unsupported_map,
             stockout_ledger=stockout_ledger,
+            scope_registry=prewarm_stack,
         )
         if prewarm is not None:
             on_publication = prewarm.on_publication
@@ -2721,8 +2735,13 @@ def main():
                 machine = fn_or_pool.selected if isinstance(fn_or_pool, PlacementPool) else None
                 prewarm.on_spawn(stage_key, spawned_fn=spawned_fn, machine=machine)
 
+            def _on_stage_done(stage_key, _shard=None, *, ok: bool = True):
+                if prewarm_stack is not None:
+                    prewarm_stack.close_stage(str(stage_key))
+
             on_spawn = _on_spawn
             on_failure = prewarm.on_failure
+            on_stage_done = _on_stage_done
     try:
         observe_run(
             dispatch_ready, stages, functions, None, spec.runtime.max_workers, root, meta["run_id"],
@@ -2731,8 +2750,8 @@ def main():
             on_spawn=on_spawn,
             on_failure=on_failure,
             on_allocation=on_allocation,
+            on_stage_done=on_stage_done,
         )
-        delivery.save(root, invocation)
         progress.update(state="completed", metrics=delivery.metrics)
         first_read = min(v["fetch_started"] for v in delivery.metrics.values())
         progress["first_download_to_delivery_s"] = round(time.time() - first_read, 3)
@@ -2740,6 +2759,8 @@ def main():
         progress["state"] = "failed"
         raise
     finally:
+        with suppress(Exception):
+            delivery.save(root, invocation)
         if prewarm_stack is not None:
             prewarm_stack.close()
         if prewarm is not None:
