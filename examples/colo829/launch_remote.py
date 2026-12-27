@@ -51,9 +51,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--mode", choices=("plan", "probe", "full"), default="full", help="Benchmark mode (default: full).")
     parser.add_argument(
         "--pipeline-profile",
-        choices=("ultra", "fast", "legacy"),
-        default="fast",
-        help="COLO829 pipeline profile: ultra (fused chr-sharded <1hr), fast, or legacy (default: fast).",
+        choices=("auto", "ultra", "fast", "legacy"),
+        default="auto",
+        help="Execution topology: auto (default; scheduler selects balanced 6-shard ultra DAG), ultra, fast, or legacy.",
     )
     parser.add_argument(
         "--accelerator",
@@ -67,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="G4",
         help="Soft GPU preference in fast auto mode (default: G4).",
     )
-    parser.add_argument("--somatic-shards", type=int, default=6, help="Number of sub-chromosome somatic shards (default: 6).")
+    parser.add_argument("--somatic-shards", type=int, default=None, help="Override scheduler-selected chromosome shard count (default: auto).")
     parser.add_argument("--coding-first-shard", action="store_true", help="Enable coding-first priority shard (requires --coding-bed).")
     parser.add_argument("--coding-bed", default=None, help="Local path or gs:// URI to 0-based coding BED required by --coding-first-shard.")
     parser.add_argument("--h100-subnet", default=None, help="Optional us-central1 subnet for remote H100 fallback/colocation.")
@@ -225,7 +225,7 @@ def build_colo829_workflow_command(
         "--prior-usd",
         str(args.prior_usd),
     ]
-    if args.pipeline_profile in ("fast", "ultra"):
+    if args.pipeline_profile in ("auto", "fast", "ultra") and args.somatic_shards is not None:
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
     if args.coding_first_shard:
         argv.append("--coding-first-shard")

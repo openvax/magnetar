@@ -14,16 +14,16 @@ from types import SimpleNamespace
 
 import pytest
 
-from magnetar.dossier import (
-    build_sample_dossier,
-    load_vaxrank_ranked_candidates,
-    write_sample_dossier,
-)
 from magnetar.genomics_interpretation import compute_variant_qc_and_tmb
 from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
 from magnetar.postprocess import prefilter_germline_near_somatic, prefilter_vcf_to_bed
 from magnetar.read_router import GLOBAL_STATS_SCHEMA, GlobalAlignmentStats, save_global_stats
 from magnetar.rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
+from magnetar.sample_report import (
+    build_sample_report,
+    load_vaxrank_ranked_candidates,
+    write_sample_report,
+)
 from magnetar.tumor_profiler import (
     CopyNumberLohResult,
     CopyNumberSegment,
@@ -33,6 +33,7 @@ from magnetar.tumor_profiler import (
     resolve_vcf_tumor_sample_index,
     validate_cn_depth_bins,
 )
+from magnetar.yaml_io import read_yaml, write_yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -387,9 +388,9 @@ def test_load_vaxrank_ranked_candidates_v3140_schema_to_dossier_html_and_json(tm
     assert cands[0].presenting_hla == "HLA-A*01:01,HLA-C*03:04"
     assert cands[0].mutant_rna_reads == 18
 
-    dossier = build_sample_dossier(patient_id="COLO829", vaccine_candidates=cands)
-    out_paths = write_sample_dossier(dossier, tmp_path / "dos")
-    doc = json.loads(out_paths["json"].read_text(encoding="utf-8"))
+    sample_rep = build_sample_report(patient_id="COLO829", vaccine_candidates=cands)
+    out_paths = write_sample_report(sample_rep, tmp_path / "rep")
+    doc = read_yaml(out_paths["yaml"])
     html_txt = out_paths["html"].read_text(encoding="utf-8")
     assert doc["vaccine_candidates"][0]["peptide"] == "GLATEKSRWSGSHQFEQLSGSILWM"
     assert "GLATEKSRWSGSHQFEQLSGSILWM" in html_txt
@@ -411,10 +412,11 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     bench = _load_colo829_module("benchmark")
     worker = _load_colo829_module("worker")
 
-    # #129 & #174: RNA binds pbfusion groups and rank_unified requires all promised deliverables including LOH dossier
+    # #129 & #174: RNA binds pbfusion groups and rank_unified requires all promised deliverables including LOH report
     assert "pbfusion.breakpoints.groups.bed" in bench.FILES["rna"]
-    for req in ("unc-loh/dossier.json", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
+    for req in ("unc-loh/tumor_board_report.yaml", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
         assert req in bench.FILES["rank_unified"]
+    for req in ("unc-loh/dossier.json", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
         assert req in bench.FILES["rank"]
 
     # #129: Ranking contract explicitly documents baseline vs comprehensive SV/fusion scope & HLA/purity sources
@@ -462,12 +464,14 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     )
     assert full_contract["scope"] == "comprehensive_small_variant_sv_fusion"
 
-    # #174: Publication output verifier catches missing LOH dossier AND near-limit overflow once metrics.json is counted
+    # #174: Publication output verifier catches missing LOH report AND near-limit overflow once metrics.yaml is counted
     pub_dir = tmp_path / "pub"
     pub_dir.mkdir()
     (pub_dir / "a.txt").write_bytes(b"x" * 900)
-    with pytest.raises(RuntimeError, match="unc-loh/dossier.json"):
-        worker.verify_stage_publication_outputs(pub_dir, role="rank_unified", required_files=["a.txt", "unc-loh/dossier.json"])
+    with pytest.raises(RuntimeError, match="unc-loh/tumor_board_report.yaml"):
+        worker.verify_stage_publication_outputs(
+            pub_dir, role="rank_unified", required_files=["a.txt", "unc-loh/tumor_board_report.yaml"]
+        )
     with pytest.raises(ValueError, match="exceeds the per-stage publication budget"):
         worker.verify_stage_publication_outputs(
             pub_dir,
@@ -559,7 +563,7 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
                 "chr7:140753336 A>T,chr7,140753336,A,T,BRAF,XAELLLLHGGAQLX,50.0\n",
                 encoding="utf-8",
             )
-            (od / "dossier.json").write_text("{}", encoding="utf-8")
+            write_yaml({"candidate_count": 1, "candidates": []}, od / "tumor_board_report.yaml")
             if "--external-input" not in args_s:
                 (od / "isovar.csv").write_text(
                     "protein_sequence,predicted_effect_mutant_protein_sequence\nXAELLLLHGGAQLX,XAELLLLHGGAQLX\n",
@@ -599,12 +603,12 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     # SV barrier completed BEFORE RNA subset started, saw sv.vcf.gz, and kept subset BAM OUTSIDE out/!
     assert timeline == ["sv_ready", "subset_saw_sv=True", "subset_in_out=False"]
     assert not (out / "rna_antigen_subset.bam").exists()
-    audit = json.loads((out / "audit.json").read_text(encoding="utf-8"))
+    audit = read_yaml(out / "audit.yaml")
     assert audit["copy_number_loh"]["status"] == "unavailable"
     assert audit["parakeet_clonality"]["status"] == "skipped"
     assert audit["hla_apm_summary"]["retained_alleles"] == []
     assert len(audit["hla_apm_summary"]["unassessed_alleles"]) == 5
-    # Dossier loaded real Vaxrank 3.140.1 candidate peptide + presenting HLA allele!
-    dos_json = json.loads((out / "sample_dossier.json").read_text(encoding="utf-8"))
-    assert dos_json["vaccine_candidates"][0]["peptide"] == "XAELLLLHGGAQLX"
-    assert dos_json["vaccine_candidates"][0]["presenting_hla"] == "HLA-A*01:01"
+    # Sample report loaded real Vaxrank candidate peptide + presenting HLA allele in YAML!
+    rep_yaml = read_yaml(out / "sample_report.yaml")
+    assert rep_yaml["vaccine_candidates"][0]["peptide"] == "XAELLLLHGGAQLX"
+    assert rep_yaml["vaccine_candidates"][0]["presenting_hla"] == "HLA-A*01:01"

@@ -360,7 +360,7 @@ def test_colo829_ultra_always_wires_translocation_recovery(tmp_path: Path):
     assert "tumor_global_stats_shard_00.json" in cp0.outputs
     assert "normal_global_stats_shard_00.json" in cp0.outputs
     assert "tumor_transloc_shard_00.bam" in rank.inputs
-    assert "translocation-recovery.json" in rank.outputs
+    assert "translocation-recovery.yaml" in rank.outputs
     cmap = json.loads(rank.params["shard_chrom_map_json"])
     assert "chr1" in cmap and "chr2" in cmap
 

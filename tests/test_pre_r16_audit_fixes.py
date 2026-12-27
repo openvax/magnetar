@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -18,7 +17,6 @@ from magnetar.cloud import (
     resolve_gcp_candidates,
 )
 from magnetar.dispatch import dispatch_ready
-from magnetar.dossier import build_sample_dossier, load_vaxrank_ranked_candidates
 from magnetar.fusion_reconcile import (
     RnaFusionJunction,
     _normalize_caller_peptide,
@@ -34,7 +32,9 @@ from magnetar.placement import (
     open_prewarm_scopes,
 )
 from magnetar.postprocess import sanitize_sv_vcf_for_varcode
+from magnetar.sample_report import build_sample_report, load_vaxrank_ranked_candidates
 from magnetar.translocation_recovery import merge_sharded_and_translocation_sv_vcfs
+from magnetar.yaml_io import write_yaml
 
 
 def _make_pool_plan(
@@ -411,11 +411,11 @@ def test_sanitize_sv_vcf_preserves_insseq_for_varcode(tmp_path: Path):
     assert del_cols[4] == "A"
 
 
-def test_evaluate_colo829_audit_validates_unc_loh_dossier_and_rejects_missing_provenance(tmp_path: Path):
-    """#268: LOH gate requires allele provenance from unc-loh/dossier.json (or ranked.csv) and catches leaks."""
-    dossier_path = tmp_path / "dossier.json"
-    dossier_doc = {
-        "vaxrank_version": "3.160.4",
+def test_evaluate_colo829_audit_validates_unc_loh_report_and_strict_sleuth_gates(tmp_path: Path):
+    """#268, #272: Explicit LOH masking fields + strict Sleuth allowlist (sample_swap passed + SKCM confirmed)."""
+    report_path = tmp_path / "tumor_board_report.yaml"
+    report_doc = {
+        "vaxrank_version": "3.160.11",
         "candidate_count": 2,
         "mhc_allele_status": {
             "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
@@ -423,18 +423,47 @@ def test_evaluate_colo829_audit_validates_unc_loh_dossier_and_rejects_missing_pr
         },
         "candidates": [
             {
+                "tumor_evolution_and_mhc": {
+                    "active_mhc_alleles": ["HLA-A*01:01", "HLA-B*40:02"],
+                    "masked_mhc_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+                },
                 "immunogenicity_and_geometry": {
                     "best_allele": "HLA-A*01:01",
-                    "top_epitopes": [{"best_allele": "HLA-A*01:01"}, {"best_allele": "HLA-B*40:02"}],
-                }
+                    "top_epitopes": [
+                        {
+                            "sequence": "AALAEAATL",
+                            "best_allele": "HLA-A*01:01",
+                            "score": 1.6,
+                            "masked": False,
+                            "mask_reason": None,
+                            "active_alleles": ["HLA-A*01:01"],
+                            "masked_alleles": [],
+                        },
+                        {
+                            "sequence": "BBBBBBBBB",
+                            "best_allele": "HLA-B*40:02",
+                            "score": 1.1,
+                            "masked": False,
+                            "mask_reason": None,
+                            "active_alleles": ["HLA-B*40:02"],
+                            "masked_alleles": [],
+                        },
+                    ],
+                },
             }
         ],
     }
-    dossier_path.write_text(json.dumps(dossier_doc), encoding="utf-8")
-    parsed = worker.audit_vaxrank_dossier(dossier_path)
+    write_yaml(report_doc, report_path)
+    parsed = worker.audit_vaxrank_report(report_path)
     assert parsed["masked_alleles"] == ["HLA-B*08:01", "HLA-C*07:06"]
-    assert parsed["observed_alleles"] == ["HLA-A*01:01", "HLA-B*40:02"]
+    assert parsed["active_alleles"] == ["HLA-A*01:01", "HLA-B*40:02"]
+    assert parsed["explicit_mask_fields_present"] is True
 
+    valid_sleuth_checks = {
+        "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
+        "sample_swap": {"status": "passed", "pairs": 1},
+        "somatic_drivers": {"status": "passed", "variants": 500},
+    }
     base_audit = {
         "all-five/ranked.csv": {"rows": 100, "peptides": list(worker.PEPTIDES[:3])},
         "all-five/isovar.csv": {
@@ -445,39 +474,65 @@ def test_evaluate_colo829_audit_validates_unc_loh_dossier_and_rejects_missing_pr
         "all-five/epitopes.tsv": {"rows": 500, "peptides": list(worker.PEPTIDES[:3])},
         "unc-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
         "final": "PASS",
+        "sleuth_checks": valid_sleuth_checks,
+        "sleuth_findings": [],
     }
 
-    # Missing allele provenance (no dossier.json AND no allele column in ranked.csv) MUST fail!
+    # Missing allele provenance MUST fail!
     no_prov = worker.evaluate_colo829_audit(dict(base_audit))
     assert no_prov["passed"] is False
     assert "loh_excluded_alleles_absent:unc-loh/ranked.csv" in no_prov["failed_gates"]
 
-    # Valid unc-loh/dossier.json provenance passes!
-    good_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/dossier.json": parsed})
+    # Valid unc-loh/tumor_board_report.yaml + verified Sleuth passes!
+    good_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": parsed})
     assert good_gate["passed"] is True
 
-    # Leaked excluded allele in unc-loh/dossier.json fails!
-    leaked_dossier = {**parsed, "observed_alleles": ["HLA-A*01:01", "HLA-B*08:01"]}
-    leaked_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/dossier.json": leaked_dossier})
+    # Skipped sample_swap MUST fail strict sleuth_qc gate!
+    skipped_swap = {
+        **base_audit,
+        "unc-loh/tumor_board_report.yaml": parsed,
+        "sleuth_checks": {**valid_sleuth_checks, "sample_swap": {"status": "skipped"}},
+    }
+    skipped_gate = worker.evaluate_colo829_audit(skipped_swap)
+    assert skipped_gate["passed"] is False
+    assert "sleuth_qc" in skipped_gate["failed_gates"]
+
+    # Missing/wrong inferred cancer type MUST fail strict sleuth_qc gate!
+    wrong_ct = {
+        **base_audit,
+        "unc-loh/tumor_board_report.yaml": parsed,
+        "sleuth_checks": {
+            **valid_sleuth_checks,
+            "rna_expression": {"status": "passed", "inferred_cancer_type": "LUAD"},
+        },
+    }
+    assert worker.evaluate_colo829_audit(wrong_ct)["passed"] is False
+
+    # Missing verdict (None) MUST fail strict sleuth_qc gate!
+    assert worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": parsed, "final": None})["passed"] is False
+
+    # Leaked excluded allele in unc-loh/tumor_board_report.yaml fails!
+    leaked_report = {**parsed, "active_alleles": ["HLA-A*01:01", "HLA-B*08:01"], "observed_alleles": ["HLA-A*01:01", "HLA-B*08:01"]}
+    leaked_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": leaked_report})
     assert leaked_gate["passed"] is False
     assert "loh_excluded_alleles_absent:unc-loh/ranked.csv" in leaked_gate["failed_gates"]
 
-    # Incomplete masking in unc-loh/dossier.json fails!
+    # Incomplete masking in unc-loh/tumor_board_report.yaml fails!
     partial_mask = {**parsed, "masked_alleles": ["HLA-B*08:01"]}
-    partial_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/dossier.json": partial_mask})
+    partial_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": partial_mask})
     assert partial_gate["passed"] is False
 
 
-def test_dossier_skips_unavailable_cn_badge_and_maps_vaxrank_3160_source_kind(tmp_path: Path):
+def test_sample_report_skips_unavailable_cn_badge_and_maps_vaxrank_3160_source_kind(tmp_path: Path):
     """#268: Unavailable CN omits fake 0.0% | 2.00n badge; Vaxrank 3.160 source_kind maps cleanly."""
-    dossier = build_sample_dossier(
+    sample_rep = build_sample_report(
         patient_id="COLO829",
         specimen_id="COLO829",
         genome_build="GRCh38",
         cancer_type="SKCM",
         tumor_profile={"copy_number": {"status": "unavailable"}, "hla_apm": {"loh_alleles": ["HLA-B*08:01"]}},
     )
-    labels = [b.label for b in dossier.badges]
+    labels = [b.label for b in sample_rep.badges]
     assert "DNA Purity & Ploidy" not in labels
     assert "HLA-LOH & APM" in labels
 
@@ -590,40 +645,68 @@ def test_asymmetric_bnd_filter_dropped_cleanly_while_corrupt_orphan_raises(tmp_p
         )
 
 
-def test_audit_vaxrank_dossier_ignores_zero_score_audit_retained_masked_epitopes(tmp_path: Path):
-    """Audit-retained masked LOH epitopes with score == 0.0 must not trip the LOH leak gate,
-    while any masked allele with score > 0.0 must still fail loudly."""
-    dossier_path = tmp_path / "unc_loh_dossier.json"
-    dossier_path.write_text(
-        json.dumps(
-            {
-                "vaxrank_version": "3.160.8",
-                "candidate_count": 1,
-                "mhc_allele_status": {
-                    "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
-                    "loss_of_mhc": {"lost_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
-                },
-                "candidates": [
-                    {
-                        "target_epitope_score": 1.8,
-                        "immunogenicity_and_geometry": {
-                            "best_allele": "HLA-C*03:04",
-                            "top_epitopes": [
-                                {"sequence": "AALAEAATL", "best_allele": "HLA-C*03:04", "score": 1.6},
-                                {"sequence": "RRSPTAPTPPL", "best_allele": "HLA-C*07:06", "score": 0.0},
-                                {"sequence": "LLESGGREDLTY", "best_allele": "HLA-B*08:01", "score": 0.0},
-                            ],
-                        },
-                    }
-                ],
-            }
-        ),
-        encoding="utf-8",
+def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heuristics(tmp_path: Path):
+    """#272: Audit-retained masked LOH epitopes pass ONLY via explicit masked=True + mask_reason,
+    never by score == 0.0 inference; positive-score leaks or missing mask_reason fail loudly."""
+    report_path = tmp_path / "unc_loh_report.yaml"
+    write_yaml(
+        {
+            "vaxrank_version": "3.160.11",
+            "candidate_count": 1,
+            "mhc_allele_status": {
+                "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+                "loss_of_mhc": {"lost_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+            },
+            "candidates": [
+                {
+                    "target_epitope_score": 1.8,
+                    "tumor_evolution_and_mhc": {
+                        "active_mhc_alleles": ["HLA-C*03:04"],
+                        "masked_mhc_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+                    },
+                    "immunogenicity_and_geometry": {
+                        "best_allele": "HLA-C*03:04",
+                        "top_epitopes": [
+                            {
+                                "sequence": "AALAEAATL",
+                                "best_allele": "HLA-C*03:04",
+                                "score": 1.6,
+                                "masked": False,
+                                "mask_reason": None,
+                                "active_alleles": ["HLA-C*03:04"],
+                                "masked_alleles": [],
+                            },
+                            {
+                                "sequence": "RRSPTAPTPPL",
+                                "best_allele": "HLA-C*07:06",
+                                "score": 0.0,
+                                "masked": True,
+                                "mask_reason": "dna_loh",
+                                "active_alleles": [],
+                                "masked_alleles": ["HLA-C*07:06"],
+                            },
+                            {
+                                "sequence": "LLESGGREDLTY",
+                                "best_allele": "HLA-B*08:01",
+                                "score": 0.0,
+                                "masked": True,
+                                "mask_reason": "dna_loh",
+                                "active_alleles": [],
+                                "masked_alleles": ["HLA-B*08:01"],
+                            },
+                        ],
+                    },
+                }
+            ],
+        },
+        report_path,
     )
-    parsed = worker.audit_vaxrank_dossier(dossier_path)
-    assert parsed["observed_alleles"] == ["HLA-C*03:04"]
-    assert parsed["masked_zero_score_epitopes"] == 2
+    parsed = worker.audit_vaxrank_report(report_path)
+    assert parsed["active_alleles"] == ["HLA-C*03:04"]
+    assert parsed["masked_epitope_count"] == 2
+    assert parsed["missing_mask_reason_count"] == 0
     assert parsed["masked_positive_score_leaks"] == []
+    assert parsed["unmasked_excluded_allele_leaks"] == []
 
     base_audit = {
         "all-five/ranked.csv": {"rows": 100, "peptides": list(worker.PEPTIDES[:3])},
@@ -634,35 +717,130 @@ def test_audit_vaxrank_dossier_ignores_zero_score_audit_retained_masked_epitopes
         },
         "all-five/epitopes.tsv": {"rows": 500, "peptides": list(worker.PEPTIDES[:3])},
         "unc-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
-        "unc-loh/dossier.json": parsed,
+        "unc-loh/tumor_board_report.yaml": parsed,
         "final": "PASS",
+        "sleuth_checks": {
+            "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
+            "sample_swap": {"status": "passed", "pairs": 1},
+            "somatic_drivers": {"status": "passed", "variants": 100},
+        },
+        "sleuth_findings": [],
     }
     assert worker.evaluate_colo829_audit(base_audit)["passed"] is True
 
-    # A masked allele with positive score MUST still be caught as a leak.
-    leaked_path = tmp_path / "unc_loh_leaked.json"
-    leaked_path.write_text(
-        json.dumps(
-            {
-                "candidate_count": 1,
-                "mhc_allele_status": {"masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
-                "candidates": [
-                    {
-                        "target_epitope_score": 1.0,
-                        "immunogenicity_and_geometry": {
-                            "best_allele": "HLA-A*01:01",
-                            "top_epitopes": [{"sequence": "BADPEP", "best_allele": "HLA-B*08:01", "score": 0.4}],
-                        },
+    # Score == 0.0 WITHOUT explicit masked=True MUST fail (no brittle score == 0.0 inference!).
+    unmarked_path = tmp_path / "unc_loh_unmarked_zero.yaml"
+    write_yaml(
+        {
+            "candidate_count": 1,
+            "mhc_allele_status": {"masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+            "candidates": [
+                {
+                    "immunogenicity_and_geometry": {
+                        "best_allele": "HLA-A*01:01",
+                        "top_epitopes": [{"sequence": "BADPEP", "best_allele": "HLA-B*08:01", "score": 0.0}],
                     }
-                ],
-            }
-        ),
+                }
+            ],
+        },
+        unmarked_path,
+    )
+    unmarked = worker.audit_vaxrank_report(unmarked_path)
+    assert worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": unmarked})["passed"] is False
+
+    # A masked allele with positive score MUST still be caught as a leak.
+    leaked_path = tmp_path / "unc_loh_leaked.yaml"
+    write_yaml(
+        {
+            "candidate_count": 1,
+            "mhc_allele_status": {"masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+            "candidates": [
+                {
+                    "target_epitope_score": 1.0,
+                    "immunogenicity_and_geometry": {
+                        "best_allele": "HLA-A*01:01",
+                        "top_epitopes": [
+                            {
+                                "sequence": "BADPEP",
+                                "best_allele": "HLA-B*08:01",
+                                "score": 0.4,
+                                "masked": True,
+                                "mask_reason": "dna_loh",
+                                "masked_alleles": ["HLA-B*08:01"],
+                            }
+                        ],
+                    },
+                }
+            ],
+        },
+        leaked_path,
+    )
+    leaked = worker.audit_vaxrank_report(leaked_path)
+    assert leaked["masked_positive_score_leaks"] == ["HLA-B*08:01"]
+    assert worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": leaked})["passed"] is False
+
+
+def test_scheduler_auto_profile_and_ranked_csv_explicit_mhc_columns():
+    """#272: Scheduler selects balanced 6-shard ultra DAG automatically; audit_table reads explicit MHC columns."""
+    import io
+
+    assert benchmark.resolve_execution_profile("auto") == ("ultra", 6)
+    assert benchmark.resolve_execution_profile("auto", somatic_shards=4) == ("ultra", 4)
+    assert benchmark.resolve_execution_profile("auto", mode="fixture") == ("legacy", 1)
+    assert benchmark.resolve_execution_profile("legacy") == ("legacy", 1)
+    with pytest.raises(ValueError, match="somatic-shards"):
+        benchmark.resolve_execution_profile("legacy", somatic_shards=6)
+
+    ranked_csv = io.StringIO(
+        "amino_acids,active_mhc_alleles,masked_mhc_alleles\n"
+        f"X{worker.PEPTIDES[0]}X,HLA-A*01:01;HLA-B*40:02,HLA-B*08:01;HLA-C*07:06\n"
+    )
+    tbl = worker.audit_table(ranked_csv, "ranked.csv")
+    assert tbl["observed_alleles"] == ["HLA-A*01:01", "HLA-B*40:02"]
+    assert tbl["masked_alleles"] == ["HLA-B*08:01", "HLA-C*07:06"]
+
+
+def test_build_rna_fingerprint_vcf_prioritizes_hom_alt_and_preserves_fai_order(tmp_path: Path, monkeypatch):
+    """#272: RNA donor fingerprinting prioritizes 1/1 germline SNPs and sorts targets by .fai contig order."""
+    normal_vcf = tmp_path / "coding-normal.vcf"
+    normal_vcf.write_text(
+        "##fileformat=VCFv4.2\n"
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tNORMAL\n"
+        "chr10\t500\t.\tA\tG\t60\tPASS\t.\tGT\t1/1\n"
+        "chr2\t300\t.\tC\tT\t60\tPASS\t.\tGT\t1/1\n"
+        "chr2\t400\t.\tG\tA\t60\tPASS\t.\tGT\t0/1\n"
+        "chr2\t450\t.\tAT\tA\t60\tPASS\t.\tGT\t1/1\n",
         encoding="utf-8",
     )
-    leaked = worker.audit_vaxrank_dossier(leaked_path)
-    assert leaked["masked_positive_score_leaks"] == ["HLA-B*08:01"]
-    assert "HLA-B*08:01" in leaked["observed_alleles"]
-    assert worker.evaluate_colo829_audit({**base_audit, "unc-loh/dossier.json": leaked})["passed"] is False
+    ref_fa = tmp_path / "ref.fa"
+    ref_fa.write_text(">chr2\nACGT\n>chr10\nACGT\n", encoding="utf-8")
+    (tmp_path / "ref.fa.fai").write_text("chr2\t4\t6\t4\t5\nchr10\t4\t18\t4\t5\n", encoding="utf-8")
+    rna_bam = tmp_path / "rna.bam"
+    rna_bam.write_bytes(b"BAM")
+
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd, **kw):
+            captured_cmds.append([str(c) for c in cmd])
+            self.stdout = SimpleNamespace(close=lambda: None)
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(worker, "run", lambda *a, **k: captured_cmds.append([str(x) for x in a]))
+    monkeypatch.setattr(worker.subprocess, "Popen", _FakeProc)
+    monkeypatch.setattr(worker.subprocess, "check_output", lambda *a, **k: "2\n")
+
+    out_vcf = tmp_path / "fp" / "rna-fingerprint.vcf.gz"
+    info = worker.build_rna_fingerprint_vcf(normal_vcf, rna_bam, ref_fa, out_vcf, max_sites=2)
+    assert info["selected_sites"] == 2
+    assert info["hom_alt_sites"] == 2
+    assert info["called_rna_sites"] == 2
+    # Targets file must contain ONLY the two 1/1 SNPs (excluding indel and 0/1) in .fai order (chr2 before chr10)!
+    tsv_lines = (out_vcf.parent / "rna_fp_targets.tsv").read_text(encoding="utf-8").splitlines()
+    assert tsv_lines == ["chr2\t300\tC,T", "chr10\t500\tA,G"]
+    assert any("-C" in c and "alleles" in c for c in captured_cmds)
 
 
 def test_translate_fusion_junction_trims_wt_flanks_but_keeps_frameshift_tail(tmp_path: Path):

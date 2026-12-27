@@ -26,7 +26,7 @@ Replaces manual multi-command chaining (``magnetar consensus`` +
 5. Optionally invokes ``vaxrank`` while automatically preserving standalone
    **Isovar** (``isovar/<sample>.isovar.csv``), **Topiary**
    (``topiary/<sample>.epitopes.tsv``, ``topiary/<sample>.neoepitopes.csv``),
-   and **Vaxrank** (``vaxrank/`` + ``tumor_board_dossier.json``) outputs in a
+   and **Vaxrank** (``vaxrank/`` + ``tumor_board_report.yaml``) outputs in a
    single unified pass.
 """
 
@@ -1330,9 +1330,9 @@ def run_postprocess_pipeline(
             extra_list.extend(["--output-neoepitope-report", str(topiary_neoepitopes)])
         if "--output-passing-variants-csv" not in extra_list:
             extra_list.extend(["--output-passing-variants-csv", str(vx_out_dir / f"{eff_sample}.passing_variants.csv")])
-        if "--output-tumor-board-dossier" not in extra_list:
+        if "--output-tumor-board-report" not in extra_list and "--output-tumor-board-dossier" not in extra_list:
             extra_list.extend(
-                ["--output-tumor-board-dossier", str(vx_out_dir / f"{eff_sample}.tumor_board_dossier.json")]
+                ["--output-tumor-board-report", str(vx_out_dir / f"{eff_sample}.tumor_board_report.yaml")]
             )
 
     vx_cmd: tuple[str, ...] = ()

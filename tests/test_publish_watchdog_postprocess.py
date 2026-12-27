@@ -198,7 +198,7 @@ class TestUnifiedFinalizePostprocess(unittest.TestCase):
             self.assertIn("--output-isovar-csv", res.vaxrank_command)
             self.assertIn("--output-epitopes", res.vaxrank_command)
             self.assertIn("--output-neoepitope-report", res.vaxrank_command)
-            self.assertIn("--output-tumor-board-dossier", res.vaxrank_command)
+            self.assertIn("--output-tumor-board-report", res.vaxrank_command)
             self.assertIn("--mhc-predictor", res.vaxrank_command)
             self.assertTrue(Path(res.summary_path or "").is_file())
 

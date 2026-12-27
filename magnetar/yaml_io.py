@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import re
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 _INT_RE = re.compile(r"^[+-]?(?:0|[1-9][0-9]*)$")
@@ -320,7 +322,13 @@ def _format_yaml_scalar(value: Any) -> str:
         return "null"
     if isinstance(value, bool):
         return "true" if value else "false"
-    if isinstance(value, (int, float)):
+    if isinstance(value, float):
+        if math.isnan(value):
+            return ".nan"
+        if math.isinf(value):
+            return ".inf" if value > 0 else "-.inf"
+        return str(value)
+    if isinstance(value, int):
         return str(value)
     s = str(value)
     if not s:
@@ -393,3 +401,16 @@ def _emit_yaml_lines(value: Any, indent: int) -> list[str]:
 def dumps_yaml(data: Any) -> str:
     """Serialize Python primitives into clean, human-readable 2-space indented YAML."""
     return "\n".join(_emit_yaml_lines(data, 0)) + "\n"
+
+
+def read_yaml(path: str | Path) -> Any:
+    """Load YAML (or JSON, which is valid YAML) from *path*."""
+    return loads_yaml(Path(path).read_text(encoding="utf-8"))
+
+
+def write_yaml(data: Any, path: str | Path) -> Path:
+    """Write *data* as human-readable 2-space indented YAML to *path*."""
+    dst = Path(path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(dumps_yaml(data), encoding="utf-8")
+    return dst

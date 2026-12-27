@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib
-import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,7 +12,7 @@ import pytest
 from magnetar import (
     ALIGN_SCAN_SCHEMA,
     COSMIC_V34_SBS96,
-    SAMPLE_DOSSIER_SCHEMA,
+    SAMPLE_REPORT_SCHEMA,
     SBS96_CHANNELS,
     CopyNumberSegment,
     DepthBin,
@@ -22,7 +21,7 @@ from magnetar import (
     VaccineCandidateRow,
     annotate_drivers_and_biallelic,
     build_clonality_matrix_from_scan,
-    build_sample_dossier,
+    build_sample_report,
     canonicalize_sbs96_channel,
     compute_hrd_scar_scores,
     compute_variant_qc_and_tmb,
@@ -31,14 +30,15 @@ from magnetar import (
     ensure_align_profile_scan,
     extract_depth_bins_from_idxstats_and_vcf,
     extract_sbs96_spectrum_from_vcf,
-    render_sample_dossier_html,
+    render_sample_report_html,
     run_unified_tumor_profile,
     scan_alignments_single_pass,
-    write_sample_dossier,
+    write_sample_report,
     write_scan_tables_parquet,
     write_scan_tables_tsv,
 )
 from magnetar.cli import main as cli_main
+from magnetar.yaml_io import read_yaml
 
 
 def _build_synthetic_reference_and_alignments(tmp_path: Path) -> dict[str, Path]:
@@ -492,8 +492,8 @@ def test_hrd_scars_drivers_biallelic_and_persistent_gpu_context(tmp_path: Path):
     assert set(summary.policy_results) == {"all-five", "unc-loh"}
     assert summary.policy_results["all-five"].top_predictions[0]["peptide"] == "AELLLLHGGAQL"
 
-    # Unified Sample Dossier HTML (zero-JS) + JSON + CLI smoke
-    dossier = build_sample_dossier(
+    # Unified Sample Report HTML (zero-JS) + YAML + CLI smoke
+    sample_rep = build_sample_report(
         patient_id="COLO829",
         cancer_type="SKCM",
         tumor_profile=profile,
@@ -533,7 +533,7 @@ def test_hrd_scars_drivers_biallelic_and_persistent_gpu_context(tmp_path: Path):
             ],
         },
     )
-    html_str = render_sample_dossier_html(dossier)
+    html_str = render_sample_report_html(sample_rep)
     assert "<script" not in html_str.lower()
     assert "<svg" in html_str
     assert "COLO829" in html_str
@@ -541,14 +541,14 @@ def test_hrd_scars_drivers_biallelic_and_persistent_gpu_context(tmp_path: Path):
     assert "BRAF" in html_str
     assert "call_phase_shard_00" in html_str
 
-    written = write_sample_dossier(dossier, tmp_path / "dossier_out")
+    written = write_sample_report(sample_rep, tmp_path / "report_out")
     assert written["html"].is_file()
-    doc = json.loads(written["json"].read_text(encoding="utf-8"))
-    assert doc["schema"] == SAMPLE_DOSSIER_SCHEMA
+    doc = read_yaml(written["yaml"])
+    assert doc["schema"] == SAMPLE_REPORT_SCHEMA
 
-    # CLI `magnetar dossier` smoke
-    cli_out = tmp_path / "cli_dossier"
-    rc = cli_main(["dossier", "--patient", "COLO829", "--cancer-type", "SKCM", "-o", str(cli_out), "--json"])
+    # CLI `magnetar sample-report` smoke
+    cli_out = tmp_path / "cli_report"
+    rc = cli_main(["sample-report", "--patient", "COLO829", "--cancer-type", "SKCM", "-o", str(cli_out), "--json"])
     assert rc == 0
-    assert (cli_out / "sample_dossier.html").is_file()
-    assert (cli_out / "sample_dossier.json").is_file()
+    assert (cli_out / "sample_report.html").is_file()
+    assert (cli_out / "sample_report.yaml").is_file()
