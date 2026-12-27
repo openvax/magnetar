@@ -419,21 +419,24 @@ typedef struct {
     char strand;
     int mapq;
     char *cigar;
-    char *sa;
+    const char *sa;
     int has_nm;
     long nm;
-    char *rg;
+    const char *rg;
+    int split_fields_ready;
     int is_secondary;
     int is_unmapped;
     int is_supp;
 } HtsRec;
 
-static void free_hts_rec(HtsRec *r) {
-    if (r->b) bam_destroy1(r->b);
+static void reset_hts_rec_fields(HtsRec *r) {
     free(r->cigar);
-    free(r->sa);
-    free(r->rg);
-    memset(r, 0, sizeof(*r));
+    r->cigar = NULL;
+    r->sa = NULL;
+    r->rg = NULL;
+    r->has_nm = 0;
+    r->nm = 0;
+    r->split_fields_ready = 0;
 }
 
 static char *format_bam_cigar(const bam1_t *b) {
@@ -452,7 +455,6 @@ static char *format_bam_cigar(const bam1_t *b) {
 }
 
 static void init_hts_rec(HtsRec *r, const sam_hdr_t *hdr, bam1_t *b) {
-    memset(r, 0, sizeof(*r));
     r->b = b;
     r->flag = (int)b->core.flag;
     r->is_unmapped = (r->flag & BAM_FUNMAP) != 0;
@@ -461,23 +463,38 @@ static void init_hts_rec(HtsRec *r, const sam_hdr_t *hdr, bam1_t *b) {
     r->strand = (r->flag & BAM_FREVERSE) ? '-' : '+';
     r->rname = (b->core.tid >= 0) ? sam_hdr_tid2name(hdr, b->core.tid) : "*";
     if (!r->rname) r->rname = "*";
-    snprintf(r->pos_str, sizeof(r->pos_str), "%lld", (long long)(b->core.pos + 1));
+    r->pos_str[0] = '\0';
     r->mapq = (int)b->core.qual;
-    r->cigar = format_bam_cigar(b);
-    uint8_t *sa_aux = bam_aux_get(b, "SA");
-    if (sa_aux) {
-        const char *sa_s = bam_aux2Z(sa_aux);
-        if (sa_s) r->sa = xstrndup(sa_s, strlen(sa_s));
+    r->cigar = NULL;
+    r->sa = NULL;
+    r->has_nm = 0;
+    r->nm = 0;
+    r->rg = NULL;
+    r->split_fields_ready = 0;
+    if (!r->is_secondary && !r->is_unmapped) {
+        uint8_t *sa_aux = bam_aux_get(b, "SA");
+        if (sa_aux) {
+            const char *sa_s = bam_aux2Z(sa_aux);
+            if (sa_s) r->sa = sa_s;
+        }
     }
-    uint8_t *nm_aux = bam_aux_get(b, "NM");
+}
+
+/* Populate expensive ASCII CIGAR/POS/NM/RG fields lazily ONLY for split-read groups (<2% of reads). */
+static void populate_hts_split_fields(HtsRec *r) {
+    if (r->split_fields_ready) return;
+    r->split_fields_ready = 1;
+    snprintf(r->pos_str, sizeof(r->pos_str), "%lld", (long long)(r->b->core.pos + 1));
+    r->cigar = format_bam_cigar(r->b);
+    uint8_t *nm_aux = bam_aux_get(r->b, "NM");
     if (nm_aux) {
         r->has_nm = 1;
         r->nm = (long)bam_aux2i(nm_aux);
     }
-    uint8_t *rg_aux = bam_aux_get(b, "RG");
+    uint8_t *rg_aux = bam_aux_get(r->b, "RG");
     if (rg_aux) {
         const char *rg_s = bam_aux2Z(rg_aux);
-        if (rg_s) r->rg = xstrndup(rg_s, strlen(rg_s));
+        if (rg_s) r->rg = rg_s;
     }
 }
 
@@ -656,6 +673,10 @@ static int flush_hts_group(
         return 0;
     }
 
+    for (size_t i = 0; i < n_recs; i++) {
+        populate_hts_split_fields(&recs[i]);
+    }
+
     int *handled = (int *)calloc(n_recs, sizeof(int));
     int *excluded_rec = (int *)calloc(n_recs, sizeof(int));
     char **rewritten_sa = (char **)calloc(n_recs, sizeof(char *));
@@ -760,10 +781,13 @@ static int flush_hts_group(
     return rc;
 }
 
-static const char *hts_out_mode(const char *path) {
-    if (!path || strcmp(path, "-") == 0) return "w";
-    size_t n = strlen(path);
-    if (n >= 4 && strcmp(path + n - 4, ".bam") == 0) return "wb1";
+static const char *hts_out_mode(const char *path, const char *pipe_fmt) {
+    if (path && strcmp(path, "-") != 0) {
+        size_t n = strlen(path);
+        if (n >= 4 && strcmp(path + n - 4, ".bam") == 0) return "wb1";
+    }
+    if (pipe_fmt && strcmp(pipe_fmt, "bam0") == 0) return "wb0";
+    if (pipe_fmt && strcmp(pipe_fmt, "bam1") == 0) return "wb1";
     return "w";
 }
 
@@ -774,6 +798,7 @@ static int run_htslib_mode(
     const char *collated_path,
     const char *metrics_path,
     const char *qc_path,
+    const char *out_format,
     int threads,
     int no_stdout
 ) {
@@ -792,10 +817,13 @@ static int run_htslib_mode(
     }
 
     samFile *out_main = NULL;
+    const char *main_mode = NULL;
     if (bam_out_path) {
-        out_main = sam_open(bam_out_path, hts_out_mode(bam_out_path));
+        main_mode = hts_out_mode(bam_out_path, out_format);
+        out_main = sam_open(bam_out_path, main_mode);
     } else if (!no_stdout) {
-        out_main = sam_open("-", "w");
+        main_mode = hts_out_mode("-", out_format);
+        out_main = sam_open("-", main_mode);
     }
     if ((bam_out_path || !no_stdout) && !out_main) {
         fprintf(stderr, "sa_stream_fix: cannot open main output\n");
@@ -803,28 +831,30 @@ static int run_htslib_mode(
         sam_close(in);
         return 1;
     }
-    if (out_main && threads > 1 && bam_out_path) hts_set_threads(out_main, threads);
+    if (out_main && threads > 1 && main_mode && strcmp(main_mode, "wb1") == 0) hts_set_threads(out_main, threads);
     if (out_main && sam_hdr_write(out_main, hdr) < 0) return 1;
 
     samFile *out_fusion = NULL;
     if (fusion_path) {
-        out_fusion = sam_open(fusion_path, hts_out_mode(fusion_path));
+        const char *fus_mode = hts_out_mode(fusion_path, out_format);
+        out_fusion = sam_open(fusion_path, fus_mode);
         if (!out_fusion) {
             fprintf(stderr, "sa_stream_fix: cannot open %s: %s\n", fusion_path, strerror(errno));
             return 1;
         }
-        if (threads > 1 && strcmp(hts_out_mode(fusion_path), "wb1") == 0) hts_set_threads(out_fusion, threads);
+        if (threads > 1 && strcmp(fus_mode, "wb1") == 0) hts_set_threads(out_fusion, threads);
         if (sam_hdr_write(out_fusion, hdr) < 0) return 1;
     }
 
     samFile *out_collated = NULL;
     if (collated_path) {
-        out_collated = sam_open(collated_path, hts_out_mode(collated_path));
+        const char *col_mode = hts_out_mode(collated_path, out_format);
+        out_collated = sam_open(collated_path, col_mode);
         if (!out_collated) {
             fprintf(stderr, "sa_stream_fix: cannot open %s: %s\n", collated_path, strerror(errno));
             return 1;
         }
-        if (threads > 1 && strcmp(hts_out_mode(collated_path), "wb1") == 0) hts_set_threads(out_collated, threads);
+        if (threads > 1 && strcmp(col_mode, "wb1") == 0) hts_set_threads(out_collated, threads);
         if (sam_hdr_write(out_collated, hdr) < 0) return 1;
     }
 
@@ -832,37 +862,61 @@ static int run_htslib_mode(
     QcStats qc = {0};
     QcStats *qc_ptr = qc_path ? &qc : NULL;
 
-    HtsRec *group = NULL;
+    size_t cap_group = 8;
+    HtsRec *group = (HtsRec *)calloc(cap_group, sizeof(HtsRec));
+    bam1_t **slot_pool = (bam1_t **)calloc(cap_group, sizeof(bam1_t *));
+    if (!group || !slot_pool) exit(2);
+    for (size_t i = 0; i < cap_group; i++) {
+        slot_pool[i] = bam_init1();
+        if (!slot_pool[i]) exit(2);
+    }
     size_t n_group = 0;
-    size_t cap_group = 0;
     char *cur_qname = NULL;
+    size_t cur_qcap = 0;
+    size_t cur_qlen = 0;
 
     int read_rc;
-    bam1_t *b = bam_init1();
-    if (!b) exit(2);
+    bam1_t *cur_b = bam_init1();
+    if (!cur_b) exit(2);
 
-    while ((read_rc = sam_read1(in, hdr, b)) >= 0) {
-        const char *qname = bam_get_qname(b);
-        if (cur_qname && strcmp(qname, cur_qname) != 0) {
+    while ((read_rc = sam_read1(in, hdr, cur_b)) >= 0) {
+        const char *qname = bam_get_qname(cur_b);
+        size_t qlen = strlen(qname);
+        if (n_group > 0 && (qlen != cur_qlen || memcmp(qname, cur_qname, qlen) != 0)) {
             if (flush_hts_group(group, n_group, hdr, out_main, out_fusion, out_collated, &metrics, qc_ptr) != 0) {
                 return 1;
             }
-            for (size_t i = 0; i < n_group; i++) free_hts_rec(&group[i]);
+            for (size_t i = 0; i < n_group; i++) reset_hts_rec_fields(&group[i]);
             n_group = 0;
-            free(cur_qname);
-            cur_qname = NULL;
         }
-        if (!cur_qname) cur_qname = xstrndup(qname, strlen(qname));
+        if (n_group == 0) {
+            if (qlen + 1 > cur_qcap) {
+                cur_qcap = qlen + 64;
+                cur_qname = (char *)realloc(cur_qname, cur_qcap);
+                if (!cur_qname) exit(2);
+            }
+            memcpy(cur_qname, qname, qlen + 1);
+            cur_qlen = qlen;
+        }
         if (n_group == cap_group) {
-            cap_group = cap_group ? cap_group * 2 : 8;
+            size_t old_cap = cap_group;
+            cap_group *= 2;
             group = (HtsRec *)realloc(group, cap_group * sizeof(HtsRec));
-            if (!group) exit(2);
+            slot_pool = (bam1_t **)realloc(slot_pool, cap_group * sizeof(bam1_t *));
+            if (!group || !slot_pool) exit(2);
+            memset(group + old_cap, 0, (cap_group - old_cap) * sizeof(HtsRec));
+            for (size_t i = old_cap; i < cap_group; i++) {
+                slot_pool[i] = bam_init1();
+                if (!slot_pool[i]) exit(2);
+            }
         }
-        init_hts_rec(&group[n_group++], hdr, b);
-        b = bam_init1();
-        if (!b) exit(2);
+        /* Swap cur_b into reusable slot_pool[n_group] — zero per-read bam_init1/bam_destroy1 churn! */
+        bam1_t *rec_b = cur_b;
+        cur_b = slot_pool[n_group];
+        slot_pool[n_group] = rec_b;
+        init_hts_rec(&group[n_group++], hdr, rec_b);
     }
-    bam_destroy1(b);
+    bam_destroy1(cur_b);
     if (read_rc < -1) {
         fprintf(stderr, "sa_stream_fix: truncated or malformed SAM/BAM input\n");
         return 1;
@@ -871,8 +925,10 @@ static int run_htslib_mode(
         if (flush_hts_group(group, n_group, hdr, out_main, out_fusion, out_collated, &metrics, qc_ptr) != 0) {
             return 1;
         }
-        for (size_t i = 0; i < n_group; i++) free_hts_rec(&group[i]);
+        for (size_t i = 0; i < n_group; i++) reset_hts_rec_fields(&group[i]);
     }
+    for (size_t i = 0; i < cap_group; i++) bam_destroy1(slot_pool[i]);
+    free(slot_pool);
     free(group);
     free(cur_qname);
 
@@ -1354,6 +1410,7 @@ int main(int argc, char **argv) {
     const char *collated_path = NULL;
     const char *metrics_path = NULL;
     const char *qc_path = NULL;
+    const char *out_format = "sam";
     int threads = 1;
     int no_stdout = 0;
 
@@ -1377,6 +1434,12 @@ int main(int argc, char **argv) {
             metrics_path = argv[++i];
         } else if (strcmp(argv[i], "--qc-out") == 0 && i + 1 < argc) {
             qc_path = argv[++i];
+        } else if (strcmp(argv[i], "--out-format") == 0 && i + 1 < argc) {
+            out_format = argv[++i];
+            if (strcmp(out_format, "sam") != 0 && strcmp(out_format, "bam0") != 0 && strcmp(out_format, "bam1") != 0) {
+                fprintf(stderr, "sa_stream_fix: --out-format must be sam, bam0, or bam1\n");
+                return 2;
+            }
         } else if ((strcmp(argv[i], "--threads") == 0 || strcmp(argv[i], "-@") == 0) && i + 1 < argc) {
             threads = atoi(argv[++i]);
             if (threads < 1) threads = 1;
@@ -1386,7 +1449,7 @@ int main(int argc, char **argv) {
             fprintf(
                 stderr,
                 "Usage: %s [--print-mode] [--input PATH] [--bam-out PATH] [--fusion-out PATH] "
-                "[--collated-out PATH] [--metrics-out PATH] [--qc-out PATH] [--threads N] [--no-stdout]\n",
+                "[--collated-out PATH] [--metrics-out PATH] [--qc-out PATH] [--out-format sam|bam0|bam1] [--threads N] [--no-stdout]\n",
                 argv[0]
             );
             return 2;
@@ -1394,11 +1457,11 @@ int main(int argc, char **argv) {
     }
 
 #ifdef USE_HTSLIB
-    return run_htslib_mode(input_path, bam_out_path, fusion_path, collated_path, metrics_path, qc_path, threads, no_stdout);
+    return run_htslib_mode(input_path, bam_out_path, fusion_path, collated_path, metrics_path, qc_path, out_format, threads, no_stdout);
 #else
     (void)threads;
-    if (bam_out_path) {
-        fprintf(stderr, "sa_stream_fix: --bam-out requires htslib build (-DUSE_HTSLIB)\n");
+    if (bam_out_path || strcmp(out_format, "sam") != 0) {
+        fprintf(stderr, "sa_stream_fix: --bam-out and binary --out-format require htslib build (-DUSE_HTSLIB)\n");
         return 2;
     }
     return run_sam_text_mode(input_path, fusion_path, collated_path, metrics_path, qc_path, no_stdout);

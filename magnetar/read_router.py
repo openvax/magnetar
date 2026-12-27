@@ -560,6 +560,37 @@ def compute_global_alignment_stats(
 
     if measure_exact_bases:
         try:
+            from .align_scanner import count_primary_reads_with_scanner
+
+            native_counts = count_primary_reads_with_scanner(
+                p,
+                reference_fasta=reference_fasta,
+                threads=threads,
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            native_counts = None
+        if native_counts is not None:
+            return build_global_alignment_stats_from_counts(
+                p,
+                sample_id=sample_id,
+                contig_lengths={str(k): int(v) for k, v in (native_counts.get("contig_lengths") or {}).items()},
+                primary_mapped_by_contig={
+                    str(k): int(v) for k, v in (native_counts.get("mapped_by_contig") or {}).items()
+                },
+                aligned_bases_by_contig={
+                    str(k): int(v) for k, v in (native_counts.get("aligned_bases_by_contig") or {}).items()
+                },
+                primary_total=int(native_counts.get("total_primary") or 0),
+                primary_mapped_total=int(native_counts.get("mapped_primary") or 0),
+                primary_unmapped_total=int(native_counts.get("unmapped_primary") or 0),
+                supp_total=int(native_counts.get("supplementary_reads") or 0),
+                sec_total=int(native_counts.get("secondary_reads") or 0),
+                total_aligned_bases=int(native_counts.get("total_aligned_bases") or 0),
+                include_sha256=include_sha256,
+                scope=scope,
+            )
+
+        try:
             import importlib
 
             pysam: Any = importlib.import_module("pysam")

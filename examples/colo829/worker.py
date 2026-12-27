@@ -436,6 +436,40 @@ def annotation():
         if Path("ref.fa.fai").is_file()
         else None
     )
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    ref_sha = _active_identity_digest(Path(".ref-identity.json"), Path("ref.fa"))
+    gtf_sha = _active_identity_digest(Path(".gtf-identity.json"), Path("genes.gtf"))
+    if prebaked and ref_sha and gtf_sha:
+        pb_dir = Path(prebaked)
+        pb_meta = pb_dir / "annotation-cache-identity.json"
+        pb_junc = pb_dir / "junctions.bed"
+        pb_t2g = pb_dir / "transcript_to_gene.tsv"
+        pb_coding = pb_dir / "coding.bed"
+        if pb_meta.is_file() and pb_junc.is_file() and pb_t2g.is_file():
+            with suppress(OSError, json.JSONDecodeError):
+                meta = json.loads(pb_meta.read_text(encoding="utf-8"))
+                if (
+                    meta.get("schema") == "magnetar.annotation_cache.v1"
+                    and meta.get("ref_sha256") == ref_sha
+                    and meta.get("gtf_sha256") == gtf_sha
+                    and meta.get("junctions_sha256") == _file_sha256(pb_junc)
+                    and meta.get("transcript_to_gene_sha256") == _file_sha256(pb_t2g)
+                ):
+                    for dst_name, src_p in (("junctions.bed", pb_junc), ("coding.bed", pb_coding)):
+                        if src_p.is_file():
+                            dst_p = Path(dst_name)
+                            if dst_p.exists() or dst_p.is_symlink():
+                                dst_p.unlink()
+                            os.symlink(src_p, dst_p)
+                    genes_cached: dict[str, tuple[str, str]] = {}
+                    with pb_t2g.open("r", encoding="utf-8") as fh:
+                        for row in fh:
+                            parts = row.rstrip("\r\n").split("\t")
+                            if len(parts) >= 3 and parts[0]:
+                                genes_cached[parts[0]] = (parts[1], parts[2])
+                    if not Path("coding.bed").is_file():
+                        build_coding_bed_only("genes.gtf", ref_fai="ref.fa.fai", out_bed="coding.bed")
+                    return genes_cached
     exons = defaultdict(list)
     coding = defaultdict(list)
     genes = {}
@@ -766,8 +800,7 @@ def pbrun_minimap2(
         "on",
         "--gpusort",
         "--gpuwrite",
-        "--gpuwrite-deflate-algo",
-        "1",
+        *(("--gpuwrite-deflate-algo", "1") if ext == "bam" else ()),
         "--num-gpus",
         str(n),
         "--num-threads",
@@ -795,6 +828,7 @@ def pbrun_minimap2(
         cmd.append("-uf")
         if Path("junctions.bed").is_file():
             cmd.extend(["--junc-bed", "/work/junctions.bed"])
+    validate_parabricks_flags("minimap2", cmd)
     return cmd
 
 
@@ -1071,6 +1105,20 @@ def iter_reset_fastq_chunks(
                 raise RuntimeError("Chunked BAM reset or FASTQ conversion failed")
 
 
+def _rmtree_with_sudo_fallback(path: Path) -> None:
+    """Remove scratch directory, falling back to ``sudo rm -rf`` for root-owned Docker outputs."""
+    if not path.exists():
+        return
+    try:
+        shutil.rmtree(path)
+    except PermissionError:
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["sudo", "rm", "-rf", str(path)], check=False)
+    except OSError:
+        with suppress(OSError):
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def align_gpu_chunked(
     role,
     out,
@@ -1098,7 +1146,8 @@ def align_gpu_chunked(
     rna = role == "rna"
     ext = "bam" if rna else out_format
     idx_ext = "bai" if ext == "bam" else "crai"
-    rpc = reads_per_chunk if reads_per_chunk is not None else max(1, (1000 if tiny else 4_500_000) // max(1, num_chunks))
+    est_total_reads = 1000 if tiny else (17_000_000 if rna else 4_500_000)
+    rpc = reads_per_chunk if reads_per_chunk is not None else max(1, est_total_reads // max(1, num_chunks))
     reset_qc = None if tiny else (out / f"{role}.reset-qc.json")
 
     def _default_consume(idx: int, fq_path: Path) -> Path:
@@ -1124,7 +1173,7 @@ def align_gpu_chunked(
             assert docker_base is not None
             run_caller(docker_base + cmd, out, memory_log_name=f"align-gpu-part{idx:03d}-memory.jsonl")
         finally:
-            shutil.rmtree(pb_tmp, ignore_errors=True)
+            _rmtree_with_sudo_fallback(pb_tmp)
         if not Path(str(part_bam) + ".bai").is_file():
             run("samtools", "index", "-@", min(cpus, 16), part_bam)
         return part_bam
@@ -1290,37 +1339,98 @@ def align_gpu_chunked(
     return local_out, local_idx, total_reads
 
 
+def _count_primary_reads_one(
+    p: str | Path,
+    *,
+    reference_fasta: str | Path | None = None,
+    threads: int = 4,
+    scanner_bin: Path | None = None,
+) -> tuple[int, int, dict[str, int]]:
+    """Count primary reads on one BAM/CRAM using C99+htslib ``align_profile_scan`` when available."""
+    if scanner_bin is not None:
+        from magnetar.align_scanner import count_primary_reads_with_scanner
+
+        native = count_primary_reads_with_scanner(
+            p,
+            reference_fasta=reference_fasta,
+            threads=threads,
+            scanner_bin=scanner_bin,
+        )
+        if native is not None:
+            return (
+                int(native["total_primary"]),
+                int(native["unmapped_primary"]),
+                {str(k): int(v) for k, v in (native.get("mapped_by_contig") or {}).items()},
+            )
+
+    total_primary = 0
+    unmapped_primary = 0
+    mapped_by_contig: dict[str, int] = defaultdict(int)
+    cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0x900"]
+    if reference_fasta and str(p).endswith(".cram"):
+        cmd.extend(["-T", str(reference_fasta)])
+    cmd.append(str(p))
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            fields = line.split("\t", 4)
+            if len(fields) < 3:
+                continue
+            flag = int(fields[1])
+            rname = fields[2]
+            total_primary += 1
+            if (flag & 0x4) or rname == "*":
+                unmapped_primary += 1
+            else:
+                mapped_by_contig[rname] += 1
+        if proc.wait() != 0:
+            raise RuntimeError(f"samtools view failed counting primary reads on {p}")
+    return total_primary, unmapped_primary, dict(mapped_by_contig)
+
+
 def _count_primary_reads_by_contig(
     align_paths: list[str | Path],
     *,
     reference_fasta: str | Path | None = None,
     threads: int = 4,
 ) -> tuple[int, int, dict[str, int]]:
-    """Count primary reads (``-F 0x900``) returning ``(total_primary, unmapped_primary, mapped_by_contig)`` (#132)."""
+    """Count primary reads (``-F 0x900``) in parallel via C99+htslib scanner (fallback: samtools) (#132)."""
+    from magnetar.align_scanner import ensure_align_profile_scan
+
+    scanner_bin = ensure_align_profile_scan()
+    per_file_threads = max(2, min(8, threads // max(1, min(len(align_paths), 8))))
+    if len(align_paths) > 1:
+        parts = parallel(
+            *[
+                lambda path=p: _count_primary_reads_one(
+                    path,
+                    reference_fasta=reference_fasta,
+                    threads=per_file_threads,
+                    scanner_bin=scanner_bin,
+                )
+                for p in align_paths
+            ]
+        )
+    elif len(align_paths) == 1:
+        parts = [
+            _count_primary_reads_one(
+                align_paths[0],
+                reference_fasta=reference_fasta,
+                threads=max(1, threads),
+                scanner_bin=scanner_bin,
+            )
+        ]
+    else:
+        parts = []
+
     total_primary = 0
     unmapped_primary = 0
     mapped_by_contig: dict[str, int] = defaultdict(int)
-    t_str = str(max(1, threads))
-    for p in align_paths:
-        cmd = ["samtools", "view", "-@", t_str, "-F", "0x900"]
-        if reference_fasta and str(p).endswith(".cram"):
-            cmd.extend(["-T", str(reference_fasta)])
-        cmd.append(str(p))
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, bufsize=1 << 20) as proc:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                fields = line.split("\t", 4)
-                if len(fields) < 3:
-                    continue
-                flag = int(fields[1])
-                rname = fields[2]
-                total_primary += 1
-                if (flag & 0x4) or rname == "*":
-                    unmapped_primary += 1
-                else:
-                    mapped_by_contig[rname] += 1
-            if proc.wait() != 0:
-                raise RuntimeError(f"samtools view failed counting primary reads on {p}")
+    for tot, unm, by_c in parts:
+        total_primary += tot
+        unmapped_primary += unm
+        for chrom, n in by_c.items():
+            mapped_by_contig[chrom] += n
     return total_primary, unmapped_primary, dict(mapped_by_contig)
 
 
@@ -1341,6 +1451,8 @@ def reconcile_chr_shard_alignments(
     split supplementary records), and explicit accounting for unmapped and non-sharded contigs
     (e.g. chrM, decoys, viral, unplaced contigs).
     """
+    from magnetar.align_scanner import count_primary_reads_with_scanner, ensure_align_profile_scan
+
     assigned_owner: dict[str, str] = {}
     shard_chroms: dict[str, list[str]] = {}
     for sid, regions in emit_chr_shards:
@@ -1357,6 +1469,7 @@ def reconcile_chr_shard_alignments(
         shard_chroms[sid] = chroms_here
 
     idx_ext = "bai" if ext == "bam" else "crai"
+    scanner_bin = ensure_align_profile_scan()
     src_total, src_unmapped, src_by_contig = _count_primary_reads_by_contig(
         source_aligns,
         reference_fasta=reference_fasta,
@@ -1370,8 +1483,10 @@ def reconcile_chr_shard_alignments(
     expected_shard_counts: dict[str, int] = {}
     actual_shard_counts: dict[str, int] = {}
     mismatches: list[str] = []
+    shard_items = list(shard_chroms.items())
+    per_shard_threads = max(2, min(16, threads // max(1, len(shard_items))))
 
-    for sid, chroms_here in shard_chroms.items():
+    def _verify_one_shard(sid: str, chroms_here: list[str]) -> tuple[str, int, int, list[str]]:
         saln = shard_outputs.get(sid)
         if saln is None or not saln.is_file():
             raise FileNotFoundError(f"Missing emitted shard alignment for {sid}: {saln}")
@@ -1379,12 +1494,31 @@ def reconcile_chr_shard_alignments(
         if not sidx.is_file():
             raise FileNotFoundError(f"Missing companion index for shard {sid}: {sidx}")
         run("samtools", "quickcheck", "-v", saln)
-        cnt_cmd = ["samtools", "view", "-@", str(max(1, threads)), "-c", "-F", "0x900"]
-        if ext == "cram" and reference_fasta:
-            cnt_cmd.extend(["-T", str(reference_fasta)])
-        cnt_cmd.append(str(saln))
-        actual_n = int(subprocess.check_output(cnt_cmd, text=True).strip())
+        actual_n: int | None = None
+        if scanner_bin is not None:
+            native = count_primary_reads_with_scanner(
+                saln,
+                reference_fasta=reference_fasta if ext == "cram" else None,
+                threads=per_shard_threads,
+                scanner_bin=scanner_bin,
+            )
+            if native is not None:
+                actual_n = int(native["total_primary"])
+        if actual_n is None:
+            cnt_cmd = ["samtools", "view", "-@", str(per_shard_threads), "-c", "-F", "0x900"]
+            if ext == "cram" and reference_fasta:
+                cnt_cmd.extend(["-T", str(reference_fasta)])
+            cnt_cmd.append(str(saln))
+            actual_n = int(subprocess.check_output(cnt_cmd, text=True).strip())
         exp_n = sum(src_by_contig.get(c, 0) for c in chroms_here)
+        return sid, exp_n, actual_n, chroms_here
+
+    verified = (
+        parallel(*[lambda s=sid, ch=chroms_here: _verify_one_shard(s, ch) for sid, chroms_here in shard_items])
+        if len(shard_items) > 1
+        else [_verify_one_shard(sid, ch) for sid, ch in shard_items]
+    )
+    for sid, exp_n, actual_n, chroms_here in verified:
         expected_shard_counts[sid] = exp_n
         actual_shard_counts[sid] = actual_n
         if actual_n != exp_n:
@@ -1525,7 +1659,7 @@ def align_gpu(
             run_caller(docker + cmd, out)
         finally:
             in_fq.unlink(missing_ok=True)
-            shutil.rmtree(pb_tmp, ignore_errors=True)
+            _rmtree_with_sudo_fallback(pb_tmp)
         local_aln = Path(f"{role}.{local_ext}")
         local_idx = Path(f"{role}.{local_ext}.{'bai' if local_ext == 'bam' else 'crai'}")
         if not local_idx.is_file():
@@ -1538,7 +1672,7 @@ def align_gpu(
                     run("samtools", "idxstats", local_aln, stdout=handle)
             qc_calls.append(_idxstats)
         parallel(*qc_calls)
-        t_shard = max(2, min(16, cpus // max(1, len(emit_chr_shards))))
+        t_shard = max(2, min(32, cpus // max(1, len(emit_chr_shards))))
         t_split0 = time.monotonic()
 
         def _split_one(sid, regions):
@@ -1633,9 +1767,9 @@ def demux_fastq_stream(
 ) -> int:
     """Block-buffered round-robin FASTQ demultiplexer feeding parallel minimap2 workers.
 
-    Reads ``chunk_bytes`` blocks instead of per-line ``readline()`` calls (eliminating
-    tens of millions of Python loop iterations on 70-260 GiB PacBio FASTQ streams) while
-    preserving exact 4-line FASTQ record boundaries and balanced round-robin batching.
+    Scans 4-line FASTQ boundaries directly over contiguous byte buffers (avoiding
+    per-line ``splitlines()`` list allocations on 18-68M-line PacBio FASTQ streams)
+    and slices whole multi-record batches straight into each partition queue.
     Aborts immediately if ``cancel_event`` is set by a failing consumer (#149).
     """
     pieces = len(queues)
@@ -1644,7 +1778,6 @@ def demux_fastq_stream(
     in_batch = 0
     buf = bytearray()
     pending = bytearray()
-    lines_buf: list[bytes] = []
 
     while True:
         if cancel_event is not None and cancel_event.is_set():
@@ -1653,24 +1786,58 @@ def demux_fastq_stream(
         if not chunk:
             break
         pending.extend(chunk)
-        last_nl = pending.rfind(b"\n")
-        if last_nl < 0:
-            continue
-        complete = bytes(pending[: last_nl + 1])
-        del pending[: last_nl + 1]
-        lines_buf.extend(complete.splitlines(keepends=True))
-        full_recs = len(lines_buf) // 4
-        if full_recs == 0:
-            continue
-        take = full_recs * 4
-        for idx in range(0, take, 4):
-            name = lines_buf[idx]
-            qual = lines_buf[idx + 3]
+        data = bytes(pending)
+        pos = 0
+        batch_start = 0
+        n_bytes = len(data)
+        while pos < n_bytes:
+            if data[pos] != 64:  # '@'
+                raise ValueError("Partial FASTQ record")
+            nl1 = data.find(b"\n", pos)
+            if nl1 < 0:
+                break
+            nl2 = data.find(b"\n", nl1 + 1)
+            if nl2 < 0:
+                break
+            nl3 = data.find(b"\n", nl2 + 1)
+            if nl3 < 0:
+                break
+            nl4 = data.find(b"\n", nl3 + 1)
+            if nl4 < 0:
+                break
+            if nl4 == nl3 + 1:
+                raise ValueError("Partial FASTQ record")
+            pos = nl4 + 1
+            count += 1
+            in_batch += 1
+            if in_batch >= batch_records:
+                if buf:
+                    buf.extend(data[batch_start:pos])
+                    payload = bytes(buf)
+                    buf.clear()
+                else:
+                    payload = data[batch_start:pos]
+                _put_cancelable(queues[part_idx], payload, cancel_event)
+                batch_start = pos
+                in_batch = 0
+                part_idx = (part_idx + 1) % pieces
+        if pos > batch_start:
+            buf.extend(data[batch_start:pos])
+        del pending[:pos]
+
+    if pending:
+        # Allow final record without trailing newline, validating exact 4 lines.
+        lines = bytes(pending).splitlines(keepends=True)
+        if len(lines) % 4 != 0:
+            raise ValueError("Partial FASTQ record")
+        for idx in range(0, len(lines), 4):
+            name = lines[idx]
+            qual = lines[idx + 3]
             if not name.startswith(b"@") or not qual:
                 raise ValueError("Partial FASTQ record")
             buf.extend(name)
-            buf.extend(lines_buf[idx + 1])
-            buf.extend(lines_buf[idx + 2])
+            buf.extend(lines[idx + 1])
+            buf.extend(lines[idx + 2])
             buf.extend(qual)
             count += 1
             in_batch += 1
@@ -1679,28 +1846,6 @@ def demux_fastq_stream(
                 buf.clear()
                 in_batch = 0
                 part_idx = (part_idx + 1) % pieces
-        del lines_buf[:take]
-
-    if pending:
-        lines_buf.append(bytes(pending))
-    if len(lines_buf) % 4 != 0:
-        raise ValueError("Partial FASTQ record")
-    for idx in range(0, len(lines_buf), 4):
-        name = lines_buf[idx]
-        qual = lines_buf[idx + 3]
-        if not name.startswith(b"@") or not qual:
-            raise ValueError("Partial FASTQ record")
-        buf.extend(name)
-        buf.extend(lines_buf[idx + 1])
-        buf.extend(lines_buf[idx + 2])
-        buf.extend(qual)
-        count += 1
-        in_batch += 1
-        if in_batch >= batch_records:
-            _put_cancelable(queues[part_idx], bytes(buf), cancel_event)
-            buf.clear()
-            in_batch = 0
-            part_idx = (part_idx + 1) % pieces
     if buf:
         _put_cancelable(queues[part_idx], bytes(buf), cancel_event)
         buf.clear()
@@ -1726,6 +1871,44 @@ def align_sort_memory(role: str, cpus: int, *, tiny: bool) -> str:
     if cpus >= 128:
         return "4G"
     return "2G"
+
+
+def prepare_dna_parts_tmpfs(
+    *,
+    role: str,
+    available_ram_gib: float | None = None,
+    size_gib: int = 160,
+    min_available_ram_gib: float = 560.0,
+) -> Path | None:
+    """Mount a bounded tmpfs for transient DNA ``part*.bam`` intermediates on >=560 GiB hosts (#204).
+
+    Eliminates ~65 GiB of intermediate pd-ssd writes + reads during Wave 1 DNA sharding while
+    staying well below 896 GiB host RAM (16x minimap2 ~115 GiB + 16x sort ~65 GiB + 65 GiB parts).
+    """
+    avail = available_ram_gib if available_ram_gib is not None else read_meminfo_available_gib()
+    if avail is None or avail < min_available_ram_gib:
+        return None
+    target = Path(f"/mnt/magnetar-dna-parts-{role}")
+    try:
+        if not (target.is_dir() and os.path.ismount(target)):
+            run("sudo", "mkdir", "-p", target)
+            run("sudo", "mount", "-t", "tmpfs", "-o", f"size={int(size_gib)}G,noatime", "tmpfs", target)
+            run("sudo", "chmod", "a+rwx", target)
+        return target
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def cleanup_dna_parts_tmpfs(parts_dir: Path | None) -> None:
+    """Unlink transient DNA part files and unmount the bounded tmpfs when present."""
+    if parts_dir is None:
+        return
+    for p in parts_dir.glob("part*.bam*"):
+        with suppress(OSError):
+            p.unlink()
+    if parts_dir.is_dir() and os.path.ismount(parts_dir):
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(["sudo", "umount", "-l", str(parts_dir)], check=False)
 
 
 def align(
@@ -1755,12 +1938,13 @@ def align(
             gpu_align_chunks=gpu_align_chunks,
         )
     rna = role == "rna"
+    dna_parts_dir = prepare_dna_parts_tmpfs(role=role) if (emit_chr_shards and not rna and not tiny) else None
     ext = "bam" if rna else out_format
     idx_ext = "bai" if ext == "bam" else "crai"
     sample = "COLO829BL" if role == "normal" else "COLO829"
     group = "COLO829_RNA" if role == "rna" else sample
     rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
-    pieces = 2 if tiny else min(24 if rna else 16, max(1, cpus // 10))
+    pieces = 2 if tiny else (min(18, max(1, cpus // 12)) if rna else min(16, max(1, cpus // 10)))
     threads = max(1, cpus // pieces - (2 if rna else 1))
     sort_mem = align_sort_memory(role, cpus, tiny=tiny)
     preset = "splice:hq" if rna else "map-hifi"
@@ -1851,7 +2035,7 @@ def align(
                         f"PID_FUS=$!\n"
                         f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
                         f'-ax {preset} -R "$1" ref.mmi - '
-                        f"| {sa_fix_bin} --threads 2 --fusion-out fus_fifo_{i} {col_flag}"
+                        f"| {sa_fix_bin} --out-format bam0 --threads 2 --fusion-out fus_fifo_{i} {col_flag}"
                         f"--metrics-out fusion_metrics_{i}.json --qc-out align_qc_{i}.json "
                         f"| samtools sort -l 1 -@ 2 -m {sort_mem} -o part{i}.bam -\n"
                         f"wait $PID_FUS"
@@ -1884,12 +2068,14 @@ def align(
                         f"wait {col_wait}"
                     )
             else:
+                part_prefix = f"{dna_parts_dir}/part{i}" if dna_parts_dir else f"part{i}"
                 if emit_chr_shards:
                     # Index every sorted partition inline so 6 parallel whole-chromosome
                     # samtools merge -L jobs skip the monolithic 65 GiB full-BAM merge completely.
-                    sort_cmd = f"samtools sort --write-index -l 1 -@ 2 -m {sort_mem} -o part{i}.bam##idx##part{i}.bam.bai -"
+                    sort_threads = 2 if tiny else (4 if cpus >= 128 else 2)
+                    sort_cmd = f"samtools sort --write-index -l 1 -@ {sort_threads} -m {sort_mem} -o {part_prefix}.bam##idx##{part_prefix}.bam.bai -"
                 else:
-                    sort_cmd = f"samtools sort -l 1 -@ 2 -m {sort_mem} -o part{i}.bam -"
+                    sort_cmd = f"samtools sort -l 1 -@ 2 -m {sort_mem} -o {part_prefix}.bam -"
                 command = (
                     f"{minimap2_bin} -y -Y --MD --eqx --cs --secondary=no {options} -t {threads} "
                     f'-ax {preset} -R "$1" ref.mmi - | {sort_cmd}'
@@ -1913,7 +2099,7 @@ def align(
         reset_bin = ensure_bam_reset_fastq()
         reset_qc_path = None if tiny else (out / f"{role}.reset-qc.json")
         if reset_bin is not None:
-            reset_argv = [str(reset_bin), "--input", reads, "--output", "-", "--threads", str(min(12, max(2, cpus // 8)))]
+            reset_argv = [str(reset_bin), "--input", reads, "--output", "-", "--threads", str(min(24, max(4, cpus // 8)))]
             if reset_qc_path is not None:
                 reset_argv.extend(["--qc-out", str(reset_qc_path)])
         else:
@@ -2065,54 +2251,58 @@ def align(
             f"One or more alignment partitions failed {codes}" + (f": {detail}" if detail else "")
         )
     if emit_chr_shards:
-        part_bams = [f"part{i}.bam" for i in range(pieces)]
-        missing_idx = [p for p in part_bams if not Path(p + ".bai").is_file()]
-        if missing_idx:
-            parallel(*[lambda p=p: run("samtools", "index", "-@", 2, p) for p in missing_idx])
-        t_shard = max(2, min(16, cpus // max(1, len(emit_chr_shards))))
-        t_merge0 = time.monotonic()
+        try:
+            part_bams = [f"{dna_parts_dir}/part{i}.bam" if dna_parts_dir else f"part{i}.bam" for i in range(pieces)]
+            missing_idx = [p for p in part_bams if not Path(p + ".bai").is_file()]
+            if missing_idx:
+                parallel(*[lambda p=p: run("samtools", "index", "-@", 2, p) for p in missing_idx])
+            t_shard = max(2, min(32, cpus // max(1, len(emit_chr_shards))))
+            t_merge0 = time.monotonic()
 
-        def _merge_chr_shard(sid, regions):
-            bed = Path(f"shard_{sid}.bed")
-            bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
-            saln = out / f"{role}_{sid}.{ext}"
-            sidx = out / f"{role}_{sid}.{ext}.{idx_ext}"
-            fmt_args = ["-O", "cram,version=3.1", "--reference", "ref.fa"] if ext == "cram" else ["-l", "1"]
-            run(
-                "samtools",
-                "merge",
-                "--write-index",
-                "-L",
-                bed,
-                "-@",
-                t_shard,
-                *fmt_args,
-                "-o",
-                f"{saln}##idx##{sidx}",
-                *part_bams,
+            def _merge_chr_shard(sid, regions):
+                bed = Path(f"shard_{sid}.bed")
+                bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
+                saln = out / f"{role}_{sid}.{ext}"
+                sidx = out / f"{role}_{sid}.{ext}.{idx_ext}"
+                fmt_args = ["-O", "cram,version=3.1", "--reference", "ref.fa"] if ext == "cram" else ["-l", "1"]
+                run(
+                    "samtools",
+                    "merge",
+                    "--write-index",
+                    "-L",
+                    bed,
+                    "-@",
+                    t_shard,
+                    *fmt_args,
+                    "-o",
+                    f"{saln}##idx##{sidx}",
+                    *part_bams,
+                )
+                if not sidx.is_file():
+                    run("samtools", "index", "-@", t_shard, saln)
+                return sid, saln
+
+            shard_paths = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
+            # Single-pass C99+htslib parallel reconciliation verifies primary read conservation
+            # across part_bams and emitted shards without serial SAM-text parsing (#132, #161).
+            reconcil = reconcile_chr_shard_alignments(
+                part_bams,
+                shard_paths,
+                emit_chr_shards,
+                expected_input_primary=count,
+                ext=ext,
+                reference_fasta="ref.fa",
+                threads=min(cpus, 64),
             )
-            if not sidx.is_file():
-                run("samtools", "index", "-@", t_shard, saln)
-            return sid, saln
-
-        shard_paths = dict(parallel(*[lambda s=sid, r=regs: _merge_chr_shard(s, r) for sid, regs in emit_chr_shards]))
-        # Single-pass reconciliation verifies primary read conservation across part_bams and
-        # emitted shards without a redundant pre-merge counting pass (#132, #161).
-        reconcil = reconcile_chr_shard_alignments(
-            part_bams,
-            shard_paths,
-            emit_chr_shards,
-            expected_input_primary=count,
-            ext=ext,
-            reference_fasta="ref.fa",
-            threads=min(cpus, 16),
-        )
-        reconcil["merge_elapsed_s"] = round(time.monotonic() - t_merge0, 3)
-        (out / f"{role}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
-        return count
+            reconcil["merge_elapsed_s"] = round(time.monotonic() - t_merge0, 3)
+            reconcil["dna_parts_tmpfs"] = str(dna_parts_dir) if dna_parts_dir is not None else None
+            (out / f"{role}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
+            return count
+        finally:
+            cleanup_dna_parts_tmpfs(dna_parts_dir)
     bam = out / f"{role}.{ext}"
     bai = out / f"{role}.{ext}.{idx_ext}"
-    merge_threads = min(cpus, 48)
+    merge_threads = min(cpus, 128)
 
     def _merge_main():
         fmt_args = ["-O", "cram,version=3.1", "--reference", "ref.fa"] if ext == "cram" else ["-l", "1"]
@@ -2168,18 +2358,26 @@ def align(
                     agg_metrics[k] += int(v)
         (out / "fusion-input.json").write_text(json.dumps(dict(agg_metrics)) + "\n")
         qc_parts = [parse_inline_qc_json(Path(f"align_qc_{i}.json")) for i in range(pieces) if Path(f"align_qc_{i}.json").is_file()]
+        merged_qc = None
         if qc_parts:
             merged_qc = merge_inline_qc_reports(qc_parts)
             (out / f"{role}.inline-qc.json").write_text(json.dumps(merged_qc.to_dict(), indent=2) + "\n")
     else:
+        merged_qc = None
         _merge_main()
-    cnt_cmd = ["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900"]
-    if ext == "cram":
-        cnt_cmd.extend(["-T", "ref.fa"])
-    cnt_cmd.append(str(bam))
+
+    def _count_merged_primary() -> int:
+        if merged_qc is not None and merged_qc.primary_reads > 0:
+            return int(merged_qc.primary_reads)
+        cnt_cmd = ["samtools", "view", "-@", str(min(cpus, 24)), "-c", "-F", "0x900"]
+        if ext == "cram":
+            cnt_cmd.extend(["-T", "ref.fa"])
+        cnt_cmd.append(str(bam))
+        return int(subprocess.check_output(cnt_cmd))
+
     qc_calls = [
         lambda: run("samtools", "quickcheck", "-v", bam),
-        lambda: int(subprocess.check_output(cnt_cmd)),
+        _count_merged_primary,
     ]
     if not tiny:
         def _cramino():
@@ -2223,7 +2421,9 @@ def build_rna_quant_command(
                 raise ValueError(f"MAGNETAR_OARFISH_THREADS must be >= 1 (got {env_threads!r})")
             eff_threads = min(parsed, max(1, cpus))
         else:
-            eff_threads = min(128, max(8, cpus - 32)) if cpus >= 128 else min(64, max(4, cpus // 2))
+            # Cap default oarfish threads at 24 on dual-socket high-core hosts (e.g. n2d-standard-224)
+            # to avoid cross-socket NUMA and BGZF lock contention (#204 item 4).
+            eff_threads = min(24, max(4, cpus // 2)) if cpus >= 16 else max(1, cpus)
     else:
         if threads < 1:
             raise ValueError(f"oarfish threads must be >= 1 (got {threads!r})")
@@ -2598,7 +2798,7 @@ def caller_plan(
     limit = caller_memory_gib(tool, host_gib, sharded=sharded)
     partitions = streams = 1
     threads = cpu_threads_per_stream(n)
-    if (tool == "deepsomatic" or sharded) and (is_a100 or gpu in ("H100", "G4", "RTX PRO 6000")):
+    if (tool == "deepsomatic" or sharded) and (is_a100 or gpu in ("H100", "G4", "RTX PRO 6000", "L4")):
         # Keep one native caller. Extra streams multiply host-side buffers.
         # Bound CPU and RAM separately for each tested machine layout.
         if is_a100:
@@ -2615,6 +2815,9 @@ def caller_plan(
             streams = 2
             threads = min(16, max(8, (cpus - 8) // (n * streams)))
             limit = min(560, host_gib - HOST_RESERVE_GIB)
+        elif gpu == "L4":
+            if cpus and cpus >= 48:
+                threads = min(12, max(6, (cpus - 8) // max(1, streams * n)))
         else:
             if n != 8 or not cpus or cpus < 208 or host_gib < 1872:
                 raise ValueError("H100 profile requires the full eight-device A3 allocation")
@@ -2669,9 +2872,9 @@ def should_overlap_hiphase(config: dict, cpus: int) -> bool:
 
 
 def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, int]:
-    """Split host vCPUs cleanly between concurrent GPU DeepSomatic and CPU HiPhase."""
+    """Split host vCPUs ~67/33 between bottleneck GPU DeepSomatic and overlapped CPU HiPhase."""
     total = max(8, int(cpus))
-    ds_target = max(min(total - 4, max(12, 12 * max(1, min(n_gpus, 2)))), int(total * 0.55))
+    ds_target = max(min(total - 4, max(12, 12 * max(1, min(n_gpus, 2)))), round(total * 2 / 3))
     hiphase_cpus = max(4, total - ds_target)
     ds_cpus = max(4, total - hiphase_cpus)
     return ds_cpus, hiphase_cpus
@@ -2956,11 +3159,13 @@ def call(
         8,
         *opts,
         "-Oz",
+        "--write-index=tbi",
         "-o",
         vcf,
         "somatic.vcf.gz" if role in ("somatic", "somatic_shard") else "germline.vcf",
     )
-    run("tabix", "-p", "vcf", vcf)
+    if not Path(f"{vcf}.tbi").is_file():
+        run("tabix", "-p", "vcf", vcf)
     count = int(subprocess.check_output(["bcftools", "index", "-n", vcf]))
     if role == "somatic":
         fingerprint = somatic_fingerprint(vcf, count)
@@ -3188,6 +3393,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
                 genome_build="GRCh38",
                 chroms=chroms,
                 reference_fasta="ref.fa",
+                threads=min(16, max(4, cpus // 4)),
             )
             payload = {
                 "schema": "magnetar.cn_bins_shard.v1",
@@ -3255,27 +3461,29 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             reference_fasta="ref.fa",
             threads=t_threads,
         )
-        t_art = extract_full_pileup_window_sidecar(
-            "tumor.ht.bam",
-            windows,
-            out / f"tumor_transloc_{sid}.bam",
-            name=f"tumor_transloc_{sid}",
-            global_stats=tum_gstats_path,
-            pad_bp=10_000,
-            post_hiphase=True,
-            reference_fasta="ref.fa",
-            threads=t_threads,
-        )
-        n_art = extract_full_pileup_window_sidecar(
-            "normal.ht.bam",
-            windows,
-            out / f"normal_transloc_{sid}.bam",
-            name=f"normal_transloc_{sid}",
-            global_stats=norm_gstats_path,
-            pad_bp=10_000,
-            post_hiphase=True,
-            reference_fasta="ref.fa",
-            threads=t_threads,
+        t_art, n_art = parallel(
+            lambda: extract_full_pileup_window_sidecar(
+                "tumor.ht.bam",
+                windows,
+                out / f"tumor_transloc_{sid}.bam",
+                name=f"tumor_transloc_{sid}",
+                global_stats=tum_gstats_path,
+                pad_bp=10_000,
+                post_hiphase=True,
+                reference_fasta="ref.fa",
+                threads=t_threads,
+            ),
+            lambda: extract_full_pileup_window_sidecar(
+                "normal.ht.bam",
+                windows,
+                out / f"normal_transloc_{sid}.bam",
+                name=f"normal_transloc_{sid}",
+                global_stats=norm_gstats_path,
+                pad_bp=10_000,
+                post_hiphase=True,
+                reference_fasta="ref.fa",
+                threads=t_threads,
+            ),
         )
         return {
             "clusters": len(clusters),
@@ -3381,12 +3589,12 @@ def publish_shard_small_variants(out: Path, sid: str, checkpoint: dict) -> dict:
 
 
 def _gather_vcf_family(kind, shard_vcfs, out, cpus, *, pass_only=False, timing_out: dict | None = None):
-    """Stream-concatenate and coordinate-sort disjoint whole-chromosome shard VCFs via BCF pipe (#163).
+    """Stream-concatenate disjoint whole-chromosome shard VCFs (#163).
 
-    Replaces multi-pass compressed intermediates with a single uncompressed-BCF pipe
-    (`bcftools concat -a -Ou | bcftools sort -Ou [| bcftools view -f PASS -Ou] | bcftools view -Oz`)
-    under `bash -euo pipefail` so upstream failures abort cleanly and only one BGZF compression
-    and tabix pass runs per family.
+    When all shard VCFs carry companion ``.tbi``/``.csi`` indexes, ``bcftools concat -a``
+    streams records in header-contig coordinate order via htslib's synchronized reader without
+    single-threaded disk-spilling ``bcftools sort`` (with ``--write-index=tbi`` verifying sort
+    order on write). Unindexed inputs fall back safely to ``bcftools sort``.
     """
     if not shard_vcfs:
         raise ValueError(f"No {kind} shard VCFs to gather")
@@ -3396,20 +3604,38 @@ def _gather_vcf_family(kind, shard_vcfs, out, cpus, *, pass_only=False, timing_o
     threads = min(max(1, cpus // 4), 8)
     target = out / f"{kind}.vcf.gz"
     quoted_inputs = " ".join(shlex.quote(str(p)) for p in shard_vcfs)
-    sort_tmp = Path(f"{kind}_bcftools_sort_tmp")
-    sort_tmp.mkdir(exist_ok=True)
-    pipe_stages = [
-        f"bcftools concat --threads {threads} -a -Ou {quoted_inputs}",
-        f"bcftools sort -Ou -T {shlex.quote(str(sort_tmp))}",
-    ]
-    if pass_only:
-        pipe_stages.append(f"bcftools view --threads {threads} -f PASS -Ou")
-    pipe_stages.append(f"bcftools view --threads {threads} -Oz -o {shlex.quote(str(target))}")
-    try:
-        script(" | ".join(pipe_stages))
-    finally:
-        shutil.rmtree(sort_tmp, ignore_errors=True)
-    run("tabix", "-p", "vcf", target)
+    all_indexed = all(
+        Path(f"{p}.tbi").is_file() or Path(f"{p}.csi").is_file()
+        for p in shard_vcfs
+    )
+    if all_indexed:
+        if pass_only:
+            cmd = (
+                f"bcftools concat --threads {threads} -a -Ou {quoted_inputs}"
+                f" | bcftools view --threads {threads} -f PASS -Oz --write-index=tbi -o {shlex.quote(str(target))}"
+            )
+        else:
+            cmd = (
+                f"bcftools concat --threads {threads} -a -Oz --write-index=tbi"
+                f" -o {shlex.quote(str(target))} {quoted_inputs}"
+            )
+        script(cmd)
+    else:
+        sort_tmp = Path(f"{kind}_bcftools_sort_tmp")
+        sort_tmp.mkdir(exist_ok=True)
+        pipe_stages = [
+            f"bcftools concat --threads {threads} -a -Ou {quoted_inputs}",
+            f"bcftools sort -Ou -T {shlex.quote(str(sort_tmp))}",
+        ]
+        if pass_only:
+            pipe_stages.append(f"bcftools view --threads {threads} -f PASS -Ou")
+        pipe_stages.append(f"bcftools view --threads {threads} -Oz --write-index=tbi -o {shlex.quote(str(target))}")
+        try:
+            script(" | ".join(pipe_stages))
+        finally:
+            shutil.rmtree(sort_tmp, ignore_errors=True)
+    if not Path(f"{target}.tbi").is_file():
+        run("tabix", "-p", "vcf", target)
     count = int(subprocess.check_output(["bcftools", "index", "-n", target]))
     for name in (f"{kind}.vcf.gz", f"{kind}.vcf.gz.tbi"):
         dst = Path(name)
@@ -3425,12 +3651,18 @@ def _gather_vcf_family(kind, shard_vcfs, out, cpus, *, pass_only=False, timing_o
     return count
 
 
-def gather_ultra_small_variant_shards(out: Path, cpus: int, *, timings: dict | None = None) -> dict[str, int]:
+def gather_ultra_small_variant_shards(
+    out: Path,
+    cpus: int,
+    *,
+    timings: dict | None = None,
+    families: tuple[str, ...] = ("germline", "somatic", "phased"),
+) -> dict[str, int]:
     """Production gather for sharded germline, somatic, and phased VCFs (#173, #163)."""
     germline_vcfs = sorted(str(p) for p in Path.cwd().glob("germline_shard_*.vcf.gz"))
     somatic_vcfs = sorted(str(p) for p in Path.cwd().glob("somatic_shard_*.vcf.gz"))
     phased_vcfs = sorted(str(p) for p in Path.cwd().glob("phased_shard_*.vcf.gz"))
-    if not germline_vcfs or not somatic_vcfs or not phased_vcfs:
+    if ("germline" in families and not germline_vcfs) or ("somatic" in families and not somatic_vcfs) or ("phased" in families and not phased_vcfs):
         raise FileNotFoundError(
             f"Incomplete ultra small-variant shards: germline={len(germline_vcfs)}, "
             f"somatic={len(somatic_vcfs)}, phased={len(phased_vcfs)}"
@@ -3456,14 +3688,18 @@ def gather_ultra_small_variant_shards(out: Path, cpus: int, *, timings: dict | N
         run("bcftools", "view", "-r", "chr1", "-H", out / "somatic.vcf.gz", stdout=subprocess.DEVNULL)
         return cnt
 
-    g_cnt, s_cnt, p_cnt = parallel(
-        lambda: _run_family("germline", germline_vcfs),
-        _gather_somatic_fast,
-        lambda: _run_family("phased", phased_vcfs),
-    )
+    tasks: list[tuple[str, object]] = []
+    if "germline" in families:
+        tasks.append(("germline", lambda: _run_family("germline", germline_vcfs)))
+    if "somatic" in families:
+        tasks.append(("somatic", _gather_somatic_fast))
+    if "phased" in families:
+        tasks.append(("phased", lambda: _run_family("phased", phased_vcfs)))
+    results = parallel(*[fn for _, fn in tasks]) if len(tasks) > 1 else [tasks[0][1]()]
+    counts = {name: int(val) for (name, _), val in zip(tasks, results, strict=True)}
     if timings is not None:
         timings.update(family_timings)
-    return {"germline": g_cnt, "somatic": s_cnt, "phased": p_cnt}
+    return counts
 
 
 def resolve_alignment_for_tool(
@@ -3734,7 +3970,7 @@ def prepare_rank(out, config):
         "install",
         "-q",
         *(name + "==" + release for name, release in config["pins"].items()),
-        "pirlygenes==6.5.2",
+        "pirlygenes==6.5.3",
     )
     with (out / "ranking-versions.txt").open("w") as versions:
         run(sys.executable, "-m", "pip", "freeze", stdout=versions)
@@ -3945,9 +4181,16 @@ def filter_for_evidence(out):
     coding_bed_info = build_coding_bed_only("genes.gtf", ref_fai="ref.fa.fai", out_bed="coding.bed")
     coding = out / "coding.vcf.gz"
     context = out / "germline-context.vcf"
-    run("bcftools", "view", "-R", "coding.bed", "-Oz", "-o", coding, "somatic.vcf.gz")
-    run("tabix", "-p", "vcf", coding)
-    run("bcftools", "view", "-R", "coding.bed", "-f", "PASS", "-Oz", "-o", "coding-normal.vcf.gz", "phased.vcf.gz")
+
+    def _extract_coding_somatic():
+        run("bcftools", "view", "--threads", 4, "-R", "coding.bed", "-Oz", "--write-index=tbi", "-o", coding, "somatic.vcf.gz")
+        if not Path(f"{coding}.tbi").is_file():
+            run("tabix", "-p", "vcf", coding)
+
+    def _extract_coding_normal():
+        run("bcftools", "view", "--threads", 4, "-R", "coding.bed", "-f", "PASS", "-Oz", "-o", "coding-normal.vcf.gz", "phased.vcf.gz")
+
+    parallel(_extract_coding_somatic, _extract_coding_normal)
     # Pass annotation GTF so long-intron phased exons in mutated genes retain germline context (#131).
     gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
     prefilter_germline_near_somatic(
@@ -4506,6 +4749,7 @@ def gather_ultra_sv_and_translocations(
     *,
     recover_translocations: bool = False,
     shard_chrom_map: dict[str, str] | None = None,
+    severus_threads: int | None = None,
 ) -> tuple[int, dict | None]:
     """Gather sharded SV VCFs and run #102 full-pileup cross-shard Severus recovery when requested (#134, #173, #178).
 
@@ -4559,12 +4803,14 @@ def gather_ultra_sv_and_translocations(
             phasing_vcf: Path = out / "phased.vcf.gz"
             if phasing_windows > 0 and phasing_vcf.is_file():
                 scoped_phased = Path("transloc_phased.vcf.gz")
-                run("bcftools", "view", "--threads", m_threads, "-R", win_bed, "-Oz", "-o", scoped_phased, phasing_vcf)
-                run("tabix", "-p", "vcf", scoped_phased)
+                run("bcftools", "view", "--threads", m_threads, "-R", win_bed, "-Oz", "--write-index=tbi", "-o", scoped_phased, phasing_vcf)
+                if not Path(f"{scoped_phased}.tbi").is_file():
+                    run("tabix", "-p", "vcf", scoped_phased)
                 phasing_vcf = scoped_phased
             phasing_subset_s = round(time.monotonic() - t_win0, 3)
 
             t_sev0 = time.monotonic()
+            eff_sev_threads = severus_threads if severus_threads is not None else max(2, min(48, cpus // 2))
             run(
                 "severus",
                 "--target-bam",
@@ -4574,7 +4820,7 @@ def gather_ultra_sv_and_translocations(
                 "--out-dir",
                 "severus_transloc",
                 "--threads",
-                max(2, min(48, cpus // 2)),
+                eff_sev_threads,
                 "--phasing-vcf",
                 phasing_vcf,
             )
@@ -4637,9 +4883,11 @@ def gather_ultra_sv_and_translocations(
 def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = None):
     """Single-worker RNA extraction + all-five scoring + zero-inference unc-loh replay.
 
-    In ultra sharded mode, overlaps #102 cross-shard Severus translocation recovery,
-    holistic Sleuth QC, and copy-number/HLA/Parakeet tumor profiling behind Vaxrank so
-    Wave 3 wall time equals max(vaxrank, severus_transloc) instead of their sum.
+    In ultra sharded mode, gathers ``somatic`` and ``phased`` shards up front while overlapping
+    ``germline`` shard archival gather, holistic Sleuth QC, copy-number/HLA/Parakeet tumor
+    profiling, and TMB/SBS96 extraction behind Vaxrank. When ``include_sv_fusion_candidates``
+    or ``rna_antigen_subset`` is enabled, awaits #102 cross-shard Severus translocation recovery
+    at full host CPU before feeding sanitized SVs and translated fusions into Vaxrank.
     Persists durable line-buffered step timings in ``out / "step-timings.jsonl"`` (#165).
     """
     from magnetar.sleuth import run_holistic_sleuth
@@ -4650,18 +4898,23 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
     callset_counts: dict | None = None
     gather_timings: dict = {}
     has_ultra_shards = not Path("somatic.vcf.gz").is_file() and bool(sorted(Path.cwd().glob("somatic_shard_*.vcf.gz")))
+    defer_germline_gather = has_ultra_shards and bool(sorted(Path.cwd().glob("germline_shard_*.vcf.gz")))
     if has_ultra_shards:
-        shard_in_bytes = sum(
-            p.stat().st_size
-            for pat in ("germline_shard_*.vcf.gz", "somatic_shard_*.vcf.gz", "phased_shard_*.vcf.gz")
-            for p in Path.cwd().glob(pat)
+        active_pats = ("somatic_shard_*.vcf.gz", "phased_shard_*.vcf.gz") if defer_germline_gather else (
+            "germline_shard_*.vcf.gz", "somatic_shard_*.vcf.gz", "phased_shard_*.vcf.gz"
         )
+        shard_in_bytes = sum(p.stat().st_size for pat in active_pats for p in Path.cwd().glob(pat))
         with tlog.step("gather_small_variants", input_bytes=shard_in_bytes) as st:
-            callset_counts = gather_ultra_small_variant_shards(out, cpus, timings=gather_timings)
-            st["output_bytes"] = sum(
-                (out / f"{k}.vcf.gz").stat().st_size for k in ("germline", "somatic", "phased") if (out / f"{k}.vcf.gz").is_file()
+            callset_counts = gather_ultra_small_variant_shards(
+                out,
+                cpus,
+                timings=gather_timings,
+                families=("somatic", "phased") if defer_germline_gather else ("germline", "somatic", "phased"),
             )
-            st["details"] = {"families": gather_timings}
+            st["output_bytes"] = sum(
+                (out / f"{k}.vcf.gz").stat().st_size for k in callset_counts if (out / f"{k}.vcf.gz").is_file()
+            )
+            st["details"] = {"families": dict(gather_timings)}
 
     with tlog.step("filter_for_evidence") as st:
         coding_bed_info = filter_for_evidence(out)
@@ -4783,7 +5036,24 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                 side_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
         except Exception as exc:  # noqa: BLE001
             side_audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
-        return side_audit, cn_res
+        # Overlap somatic TMB/QC and SBS96 mutational signature extraction with Vaxrank.
+        vqc_pre = None
+        sigs_pre = None
+        try:
+            from magnetar.genomics_interpretation import (
+                compute_variant_qc_and_tmb,
+                decompose_mutational_signatures,
+                extract_sbs96_spectrum_from_vcf,
+            )
+
+            if Path("somatic.vcf.gz").is_file():
+                vqc_pre = compute_variant_qc_and_tmb("somatic.vcf.gz", coding_vcf=coding)
+                if Path("ref.fa").is_file():
+                    c96, _n_snv, uv_dbs = extract_sbs96_spectrum_from_vcf("somatic.vcf.gz", "ref.fa")
+                    sigs_pre = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
+        except Exception as exc:  # noqa: BLE001
+            side_audit["variant_qc_note"] = f"{type(exc).__name__}: {exc}"
+        return side_audit, cn_res, vqc_pre, sigs_pre
 
     vaxrank_rna_bam: str | Path = "rna.bam"
     rna_subset_summary: dict | None = None
@@ -4794,26 +5064,42 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
     include_sv_fusion = bool(config.get("include_sv_fusion_candidates"))
     retain_rna_subset = bool(config.get("retain_rna_subset"))
     strict_rna_subset = bool(config.get("strict_rna_subset"))
+    sv_blocks_vaxrank = bool((want_rna_subset or include_sv_fusion) and has_ultra_shards)
 
     sv_resolved: tuple[int, dict | None] | None = None
-    with ThreadPoolExecutor(max_workers=2) as side_pool:
+    with ThreadPoolExecutor(max_workers=3) as side_pool:
         def _timed_sv_gather():
             with tlog.step("gather_sv_and_translocations") as st:
+                sev_t = max(4, cpus - 4) if sv_blocks_vaxrank else max(2, min(48, cpus // 2))
                 res = gather_ultra_sv_and_translocations(
                     out,
                     cpus,
                     recover_translocations=recover_transloc,
                     shard_chrom_map=shard_chrom_map,
+                    severus_threads=sev_t,
                 )
                 if (out / "sv.vcf.gz").is_file():
                     st["output_bytes"] = (out / "sv.vcf.gz").stat().st_size
                 return res
+
+        def _timed_germline_gather():
+            with tlog.step("gather_germline_archive") as st:
+                g_counts = gather_ultra_small_variant_shards(
+                    out,
+                    max(4, cpus // 4),
+                    timings=gather_timings,
+                    families=("germline",),
+                )
+                if (out / "germline.vcf.gz").is_file():
+                    st["output_bytes"] = (out / "germline.vcf.gz").stat().st_size
+                return g_counts
 
         def _timed_sleuth_and_profiler():
             with tlog.step("sleuth_and_profiler"):
                 return _run_sleuth_and_profiler()
 
         sv_future = side_pool.submit(_timed_sv_gather) if has_ultra_shards else None
+        germline_future = side_pool.submit(_timed_germline_gather) if defer_germline_gather else None
         side_future = side_pool.submit(_timed_sleuth_and_profiler)
 
         # Deterministic barrier (#130, #129): wait for SV gather BEFORE building RNA subset or SV candidates!
@@ -5064,7 +5350,11 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             callset_counts["sv"] = sv_cnt
             if transloc_stats is not None:
                 callset_counts["translocation_recovery"] = transloc_stats
-        side_audit, cn_result = side_future.result()
+        if germline_future is not None:
+            g_counts = germline_future.result()
+            assert callset_counts is not None
+            callset_counts.update(g_counts)
+        side_audit, cn_result, vqc_pre, sigs_pre = side_future.result()
 
     audit = {}
     if callset_counts is not None:
@@ -5127,9 +5417,13 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             extract_sbs96_spectrum_from_vcf,
         )
 
-        vqc = compute_variant_qc_and_tmb("somatic.vcf.gz", coding_vcf=coding) if Path("somatic.vcf.gz").is_file() else None
-        sigs = None
-        if Path("somatic.vcf.gz").is_file() and Path("ref.fa").is_file():
+        vqc = (
+            vqc_pre
+            if vqc_pre is not None
+            else (compute_variant_qc_and_tmb("somatic.vcf.gz", coding_vcf=coding) if Path("somatic.vcf.gz").is_file() else None)
+        )
+        sigs = sigs_pre
+        if sigs is None and Path("somatic.vcf.gz").is_file() and Path("ref.fa").is_file():
             c96, _n_snv, uv_dbs = extract_sbs96_spectrum_from_vcf("somatic.vcf.gz", "ref.fa")
             sigs = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
         cn_segs = getattr(cn_result, "segments", ()) if cn_result is not None else ()

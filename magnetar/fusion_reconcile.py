@@ -983,6 +983,9 @@ def load_gtf_coding_transcripts(
     gene_filter = {strip_ensembl_version(g).upper() for g in target_genes if clean_fusion_text(g)} if target_genes else None
     tx_filter = {strip_ensembl_version(t).upper() for t in target_transcripts if clean_fusion_text(t)} if target_transcripts else None
     chrom_filter = {canonical_chrom(c) for c in target_chroms if clean_fusion_text(c)} if target_chroms else None
+    raw_needles: tuple[str, ...] | None = None
+    if gene_filter is not None or tx_filter is not None:
+        raw_needles = tuple(sorted((gene_filter or set()) | (tx_filter or set())))
 
     cds_by_tx: dict[str, list[tuple[int, int, int]]] = {}
     exons_by_tx: dict[str, list[tuple[int, int]]] = {}
@@ -1004,7 +1007,12 @@ def load_gtf_coding_transcripts(
             strand = cols[6]
             if strand not in ("+", "-"):
                 continue
-            attrs = dict(_GTF_ATTR_RE.findall(cols[8]))
+            attr_raw = cols[8]
+            if raw_needles is not None:
+                attr_upper = attr_raw.upper()
+                if not any(tok in attr_upper for tok in raw_needles):
+                    continue
+            attrs = dict(_GTF_ATTR_RE.findall(attr_raw))
             tx_id = clean_fusion_text(attrs.get("transcript_id"))
             if not tx_id:
                 continue

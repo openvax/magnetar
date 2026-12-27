@@ -167,7 +167,20 @@ static uint32_t qc_n50(ResetQc *q) {
     return q->lengths[q->n_lengths - 1];
 }
 
-static void write_aux_tag(FILE *out, const bam1_t *b, const char tag[2]) {
+static char U8_COMMA_STR[256][5];
+static uint8_t U8_COMMA_LEN[256];
+static int U8_LUT_READY = 0;
+
+static void init_u8_comma_lut(void) {
+    if (U8_LUT_READY) return;
+    for (int v = 0; v < 256; v++) {
+        int n = snprintf(U8_COMMA_STR[v], sizeof(U8_COMMA_STR[v]), ",%d", v);
+        U8_COMMA_LEN[v] = (uint8_t)n;
+    }
+    U8_LUT_READY = 1;
+}
+
+static void write_aux_tag(FILE *out, const bam1_t *b, const char tag[2], char **aux_buf, size_t *aux_cap) {
     const uint8_t *aux = bam_aux_get(b, tag);
     if (!aux) return;
     char type = (char)aux[0];
@@ -177,11 +190,41 @@ static void write_aux_tag(FILE *out, const bam1_t *b, const char tag[2]) {
     } else if (type == 'B') {
         char subtype = (char)aux[1];
         uint32_t n = bam_auxB_len(aux);
-        fprintf(out, "\t%c%c:B:%c", tag[0], tag[1], subtype);
-        if (subtype == 'f') {
-            for (uint32_t i = 0; i < n; i++) fprintf(out, ",%g", bam_auxB2f(aux, i));
+        if (subtype == 'C') {
+            /* Fast uint8 lookup-table pack for PacBio 5mC ML:B:C,... arrays (avoids ~1B fprintf calls). */
+            size_t need = 8 + (size_t)n * 4;
+            if (need > *aux_cap) {
+                size_t nc = *aux_cap ? *aux_cap * 2 : 4096;
+                while (nc < need) nc *= 2;
+                char *nb = (char *)realloc(*aux_buf, nc);
+                if (!nb) exit(2);
+                *aux_buf = nb;
+                *aux_cap = nc;
+            }
+            char *dst = *aux_buf;
+            dst[0] = '\t';
+            dst[1] = tag[0];
+            dst[2] = tag[1];
+            dst[3] = ':';
+            dst[4] = 'B';
+            dst[5] = ':';
+            dst[6] = 'C';
+            size_t pos = 7;
+            const uint8_t *vals = aux + 6;
+            for (uint32_t i = 0; i < n; i++) {
+                uint8_t v = vals[i];
+                uint8_t clen = U8_COMMA_LEN[v];
+                memcpy(dst + pos, U8_COMMA_STR[v], clen);
+                pos += clen;
+            }
+            fwrite(dst, 1, pos, out);
         } else {
-            for (uint32_t i = 0; i < n; i++) fprintf(out, ",%lld", (long long)bam_auxB2i(aux, i));
+            fprintf(out, "\t%c%c:B:%c", tag[0], tag[1], subtype);
+            if (subtype == 'f') {
+                for (uint32_t i = 0; i < n; i++) fprintf(out, ",%g", bam_auxB2f(aux, i));
+            } else {
+                for (uint32_t i = 0; i < n; i++) fprintf(out, ",%lld", (long long)bam_auxB2i(aux, i));
+            }
         }
     } else if (type == 'i' || type == 'I' || type == 's' || type == 'S' || type == 'c' || type == 'C') {
         fprintf(out, "\t%c%c:i:%lld", tag[0], tag[1], (long long)bam_aux2i(aux));
@@ -334,9 +377,12 @@ int main(int argc, char **argv) {
     bam1_t *b = bam_init1();
     if (!b) return 2;
 
+    init_u8_comma_lut();
     char *seq_buf = NULL;
     char *qual_buf = NULL;
+    char *aux_buf = NULL;
     size_t buf_cap = 0;
+    size_t aux_cap = 0;
 
     int rc;
     while ((rc = sam_read1(in, hdr, b)) >= 0) {
@@ -426,10 +472,10 @@ int main(int argc, char **argv) {
         /* Emit @QNAME + preserved base-modification tags (matching samtools fastq -T MM,ML,Mm,Ml) */
         fputc('@', out);
         fputs(bam_get_qname(b), out);
-        write_aux_tag(out, b, "MM");
-        write_aux_tag(out, b, "ML");
-        write_aux_tag(out, b, "Mm");
-        write_aux_tag(out, b, "Ml");
+        write_aux_tag(out, b, "MM", &aux_buf, &aux_cap);
+        write_aux_tag(out, b, "ML", &aux_buf, &aux_cap);
+        write_aux_tag(out, b, "Mm", &aux_buf, &aux_cap);
+        write_aux_tag(out, b, "Ml", &aux_buf, &aux_cap);
         fputc('\n', out);
         fwrite(seq_buf, 1, (size_t)l_qseq, out);
         fwrite("\n+\n", 1, 3, out);
@@ -440,6 +486,7 @@ int main(int argc, char **argv) {
     bam_destroy1(b);
     free(seq_buf);
     free(qual_buf);
+    free(aux_buf);
     sam_hdr_destroy(hdr);
     sam_close(in);
     advise_dontneed_path(input_path);

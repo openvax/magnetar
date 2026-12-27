@@ -174,7 +174,7 @@ def _load_fasta_sequences(fasta_path: str | Path) -> dict[str, str]:
 
 
 class _IndexedFastaReader:
-    """Random-access ``.fai`` FASTA reader (falls back to in-memory load if no ``.fai`` exists)."""
+    """Contig-cached ``.fai`` FASTA reader (avoids per-SNV 1-byte seek/read syscalls)."""
 
     def __init__(self, fasta_path: str | Path) -> None:
         self.fasta_path = Path(fasta_path)
@@ -182,6 +182,8 @@ class _IndexedFastaReader:
         self._index: dict[str, tuple[int, int, int, int]] = {}
         self._fh: Any = None
         self._mem: dict[str, str] | None = None
+        self._cached_chrom: str | None = None
+        self._cached_seq: str | None = None
         if self.fai_path.is_file():
             for line in self.fai_path.read_text(encoding="utf-8").splitlines():
                 parts = line.split("\t")
@@ -191,34 +193,43 @@ class _IndexedFastaReader:
         else:
             self._mem = _load_fasta_sequences(self.fasta_path)
 
+    def _load_contig(self, chrom: str) -> str | None:
+        if self._cached_chrom == chrom:
+            return self._cached_seq
+        info = self._index.get(chrom)
+        if info is None or self._fh is None:
+            return None
+        clen, offset, line_blen, line_len = info
+        if clen <= 0 or line_blen <= 0:
+            return None
+        full_lines, rem = divmod(clen, line_blen)
+        total_bytes = full_lines * line_len + rem
+        self._fh.seek(offset)
+        raw = self._fh.read(total_bytes)
+        seq = raw.replace(b"\r", b"").replace(b"\n", b"").decode("ascii", errors="ignore").upper()
+        self._cached_chrom = chrom
+        self._cached_seq = seq
+        return seq
+
     def fetch_trinuc(self, chrom: str, pos1: int) -> str | None:
         pos0 = pos1 - 1
         if pos0 <= 0:
             return None
         if self._mem is not None:
             seq = self._mem.get(chrom)
-            if seq is None or pos0 + 1 >= len(seq):
-                return None
-            return seq[pos0 - 1 : pos0 + 2]
-        info = self._index.get(chrom)
-        if info is None:
+        else:
+            seq = self._load_contig(chrom)
+        if seq is None or pos0 + 1 >= len(seq):
             return None
-        clen, offset, line_blen, line_len = info
-        if pos0 + 1 >= clen or line_blen <= 0:
-            return None
-        bases: list[str] = []
-        for p in (pos0 - 1, pos0, pos0 + 1):
-            line_idx, col_idx = divmod(p, line_blen)
-            byte_off = offset + line_idx * line_len + col_idx
-            self._fh.seek(byte_off)
-            ch = self._fh.read(1).decode("ascii", errors="ignore").upper()
-            bases.append(ch)
-        return "".join(bases) if len(bases) == 3 else None
+        tri = seq[pos0 - 1 : pos0 + 2]
+        return tri if len(tri) == 3 else None
 
     def close(self) -> None:
         if self._fh is not None:
             self._fh.close()
             self._fh = None
+        self._cached_chrom = None
+        self._cached_seq = None
 
 
 def extract_sbs96_spectrum_from_vcf(

@@ -636,9 +636,9 @@ def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
     )
     assert len(benchmark.gcp_sites_for_stage("rank_unified", fast_args)) == 1
 
-    # 3. Oarfish scales up to 128 threads on 224-vCPU hosts; ramdisk only activates for high-RAM RNA.
+    # 3. Oarfish caps default threads at 24 on dual-socket high-core hosts (NUMA-safe, #204); ramdisk only activates for high-RAM RNA.
     qcmd = worker.build_rna_quant_command(Path("."), 224)
-    assert qcmd[qcmd.index("--threads") + 1] == "128"
+    assert qcmd[qcmd.index("--threads") + 1] == "24"
     assert worker.prepare_ramdisk_scratch(256, role="rna") is None
     assert worker.prepare_ramdisk_scratch(896, role="normal") is None
 

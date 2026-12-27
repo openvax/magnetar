@@ -151,19 +151,48 @@ class CrossShardBreakendCluster:
         return asdict(self)
 
 
+def _count_indexed_alignment_records(
+    align_path: Path,
+    *,
+    is_cram: bool = False,
+    reference_fasta: str | Path | None = None,
+    threads: int = 4,
+) -> int:
+    """Count total records in an indexed BAM via O(1) ``samtools idxstats``, falling back to ``view -c`` for CRAM."""
+    if not is_cram and Path(f"{align_path}.bai").is_file():
+        idx_out = subprocess.check_output(["samtools", "idxstats", str(align_path)], text=True)
+        total = 0
+        for row in idx_out.splitlines():
+            parts = row.split("\t")
+            if len(parts) >= 4:
+                total += int(parts[2]) + int(parts[3])
+        return total
+    cnt_cmd = ["samtools", "view", "-@", str(max(1, threads)), "-c"]
+    if is_cram and reference_fasta:
+        cnt_cmd.extend(["-T", str(reference_fasta)])
+    cnt_cmd.append(str(align_path))
+    return int(subprocess.check_output(cnt_cmd, text=True).strip())
+
+
 def _iter_cross_shard_sa_hits(
     tumor_align: str | Path,
     shard_chroms: set[str],
     *,
     reference_fasta: str | Path | None = None,
     threads: int = 4,
+    min_mapq: int = 10,
 ) -> list[tuple[str, int, str]]:
     """Return deduplicated ``(chrom, breakend_pos0, mate_chrom)`` hits for cross-shard ``SA:Z:`` reads (#133).
 
-    Anchors each hit at the clipped/split breakend coordinate inferred from CIGAR extent,
-    strand, and mate query ordering rather than read alignment start ``POS``.
+    Uses htslib-level ``-e '[SA]'`` filtering (skipping ~98% of non-split reads inside C) and
+    optional ``-q <min_mapq>`` (default ``10``, matching Severus's ``--min-mapq 10`` default)
+    to avoid emitting multi-GB MAPQ=0 repeat-cluster sidecars. Anchors each hit at the clipped/split
+    breakend coordinate inferred from CIGAR extent, strand, and mate query ordering rather than
+    read alignment start ``POS``.
     """
-    cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0x104"]
+    cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0x104", "-e", "[SA]"]
+    if min_mapq > 0:
+        cmd.extend(["-q", str(int(min_mapq))])
     if reference_fasta:
         cmd.extend(["-T", str(reference_fasta)])
     cmd.append(str(tumor_align))
@@ -223,6 +252,7 @@ def discover_cross_shard_breakend_windows(
     reference_fasta: str | Path | None = None,
     contig_lengths: Mapping[str, int] | None = None,
     threads: int = 4,
+    min_mapq: int = 10,
 ) -> tuple[tuple[CrossShardBreakendCluster, ...], tuple[tuple[str, int, int], ...]]:
     """Discover and pad cross-shard translocation candidate windows from a shard's haplotagged BAM/CRAM.
 
@@ -236,6 +266,7 @@ def discover_cross_shard_breakend_windows(
         shard_set,
         reference_fasta=reference_fasta,
         threads=threads,
+        min_mapq=min_mapq,
     )
     if not raw_hits:
         return (), ()
@@ -338,12 +369,12 @@ def extract_full_pileup_window_sidecar(
         if not idx_p.is_file():
             subprocess.run(["samtools", "index", "-@", str(max(1, threads)), str(out_p)], check=True)
         subprocess.run(["samtools", "quickcheck", "-v", str(out_p)], check=True)
-
-        cnt_cmd = ["samtools", "view", "-@", str(max(1, threads)), "-c"]
-        if is_cram:
-            cnt_cmd.extend(["-T", str(reference_fasta)])
-        cnt_cmd.append(str(out_p))
-        read_count = int(subprocess.check_output(cnt_cmd, text=True).strip())
+        read_count = _count_indexed_alignment_records(
+            out_p,
+            is_cram=is_cram,
+            reference_fasta=reference_fasta,
+            threads=threads,
+        )
 
     gstats_path = str(global_stats) if isinstance(global_stats, (str, Path)) else None
     return EmittedPartitionArtifact(
@@ -397,11 +428,12 @@ def merge_translocation_sidecar_bams(
             subprocess.run(["samtools", "index", "-@", str(max(1, threads)), str(out_p)], check=True)
 
     subprocess.run(["samtools", "quickcheck", "-v", str(out_p)], check=True)
-    cnt_cmd = ["samtools", "view", "-@", str(max(1, threads)), "-c"]
-    if is_cram:
-        cnt_cmd.extend(["-T", str(reference_fasta)])
-    cnt_cmd.append(str(out_p))
-    read_count = int(subprocess.check_output(cnt_cmd, text=True).strip())
+    read_count = _count_indexed_alignment_records(
+        out_p,
+        is_cram=is_cram,
+        reference_fasta=reference_fasta,
+        threads=threads,
+    )
     return out_p, read_count
 
 
