@@ -871,6 +871,9 @@ out_dir.mkdir(parents=True, exist_ok=True)
         f"""#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
+if "--help" in sys.argv:
+    print("usage: vaxrank --vcf VCF --output-dir DIR --mhc-predictor PRED --vaccine-type peptide mrna")
+    raise SystemExit(0)
 Path({str(vaxrank_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
 out = Path(sys.argv[sys.argv.index("--output-dir") + 1])
 out.mkdir(parents=True, exist_ok=True)

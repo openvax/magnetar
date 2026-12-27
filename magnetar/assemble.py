@@ -1817,7 +1817,12 @@ def _extract_predictor_args(extra_args: Sequence[str], default_predictor: str | 
     return tuple(dict.fromkeys(predictors))
 
 
-def _check_predictor_availability(predictors: Sequence[str], extra_args: Sequence[str]) -> None:
+def _check_predictor_availability(
+    predictors: Sequence[str],
+    extra_args: Sequence[str],
+    *,
+    check_python_imports: bool = True,
+) -> None:
     """Validate predictor names against mhctools/Vaxrank and check runtime availability."""
     import importlib.util
 
@@ -1857,7 +1862,7 @@ def _check_predictor_availability(predictors: Sequence[str], extra_args: Sequenc
         if pred == "random":
             continue
         if pred.startswith("mhcflurry"):
-            if importlib.util.find_spec("mhcflurry") is None:
+            if check_python_imports and importlib.util.find_spec("mhcflurry") is None:
                 raise RuntimeError(
                     f"Vaxrank predictor {pred!r} requested, but `mhcflurry` is not installed in this environment."
                 )
@@ -1955,7 +1960,11 @@ def validate_vaxrank_installation(
                 f"Vaxrank executable {resolved_exe!r} is missing required CLI flag(s): {', '.join(missing_req)}"
             )
 
-    _check_predictor_availability(predictors, extra_tokens)
+    _check_predictor_availability(
+        predictors,
+        extra_tokens,
+        check_python_imports=(in_process_entry or known_opts is not None),
+    )
     return {
         "executable": resolved_exe or f"{sys.executable} -m vaxrank.cli.entry_point",
         "in_process": in_process_entry,
