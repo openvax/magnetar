@@ -4042,14 +4042,13 @@ def preflight_host_execution(plan: PipelinePlan) -> None:
     elif plan.backend == "ssh":
         if shutil.which("ssh") is None:
             raise FileNotFoundError("SSH backend requires `ssh` executable on PATH.")
-    elif plan.backend == "slurm":
-        if not plan.worker_image:
-            unbundled = unbundled_remote_tools(plan.tool_names, use_gpu=plan.inputs.use_gpu)
-            if unbundled and shutil.which("sbatch") is None and shutil.which("ssh") is None:
-                raise ValueError(
-                    "Slurm host preflight: neither `sbatch` nor `ssh` is on PATH and no --worker-image was supplied for: "
-                    + ", ".join(unbundled)
-                )
+    elif plan.backend == "slurm" and not plan.worker_image:
+        unbundled = unbundled_remote_tools(plan.tool_names, use_gpu=plan.inputs.use_gpu)
+        if unbundled and shutil.which("sbatch") is None and shutil.which("ssh") is None:
+            raise ValueError(
+                "Slurm host preflight: neither `sbatch` nor `ssh` is on PATH and no --worker-image was supplied for: "
+                + ", ".join(unbundled)
+            )
 
 
 def run_pipeline(
