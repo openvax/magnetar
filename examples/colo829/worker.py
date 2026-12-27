@@ -3788,7 +3788,14 @@ def audit_table(handle, name):
 
 
 def audit_vaxrank_dossier(path: str | Path) -> dict:
-    """Extract allele masking provenance and observed presenting alleles from Vaxrank dossier.json (#268)."""
+    """Extract allele masking provenance and active presenting alleles from Vaxrank dossier.json (#268).
+
+    Vaxrank retains masked LOH epitopes in ``top_epitopes`` with ``score == 0.0``
+    for tumor-board audit transparency; only positive-score (or unscored)
+    epitopes count as active presenting alleles in ``observed_alleles``, while
+    zero-score masked entries are counted separately and positive-score masked
+    entries are recorded in ``masked_positive_score_leaks``.
+    """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise TypeError(f"Expected JSON object in {path}")
@@ -3799,27 +3806,48 @@ def audit_vaxrank_dossier(path: str | Path) -> dict:
         if isinstance(src, list):
             masked.update(str(a).strip() for a in src if str(a).strip())
     observed: set[str] = set()
+    masked_zero_score_epitopes = 0
+    masked_positive_score_leaks: set[str] = set()
     candidates = data.get("candidates") or []
     if isinstance(candidates, list):
         for cand in candidates:
             if not isinstance(cand, dict):
                 continue
+            cand_score = cand.get("target_epitope_score")
+            if cand_score is None:
+                cand_score = cand.get("combined_score")
+            cand_active = cand_score is None or float(cand_score) > 0.0
             ig = cand.get("immunogenicity_and_geometry") or {}
             if isinstance(ig, dict):
                 best = ig.get("best_allele")
-                if isinstance(best, str) and best.strip():
-                    observed.add(best.strip())
+                if isinstance(best, str) and best.strip() and cand_active:
+                    best_s = best.strip()
+                    observed.add(best_s)
+                    if best_s in masked:
+                        masked_positive_score_leaks.add(best_s)
                 top_eps = ig.get("top_epitopes") or []
                 if isinstance(top_eps, list):
                     for ep in top_eps:
-                        if isinstance(ep, dict):
-                            ep_al = ep.get("best_allele") or ep.get("allele")
-                            if isinstance(ep_al, str) and ep_al.strip():
-                                observed.add(ep_al.strip())
+                        if not isinstance(ep, dict):
+                            continue
+                        ep_al = ep.get("best_allele") or ep.get("allele")
+                        if not isinstance(ep_al, str) or not ep_al.strip():
+                            continue
+                        ep_al_s = ep_al.strip()
+                        ep_score = ep.get("score")
+                        if ep_score is not None and float(ep_score) <= 0.0:
+                            if ep_al_s in masked:
+                                masked_zero_score_epitopes += 1
+                            continue
+                        observed.add(ep_al_s)
+                        if ep_al_s in masked:
+                            masked_positive_score_leaks.add(ep_al_s)
     return {
         "candidate_count": int(data.get("candidate_count", len(candidates) if isinstance(candidates, list) else 0)),
         "masked_alleles": sorted(masked),
         "observed_alleles": sorted(observed),
+        "masked_zero_score_epitopes": masked_zero_score_epitopes,
+        "masked_positive_score_leaks": sorted(masked_positive_score_leaks),
         "vaxrank_version": data.get("vaxrank_version"),
     }
 
@@ -5004,7 +5032,10 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             if (all_five / "epitopes.tsv.gz").is_file():
                 st["output_bytes"] = (all_five / "epitopes.tsv.gz").stat().st_size
 
-        # Replay unc-loh directly from the verified all-five epitope predictions (~15s vs ~20m).
+        # Replay unc-loh directly from the verified all-five epitope predictions (~10s vs ~20m).
+        # Omit --output-dir on the LOH comparison replay so Vaxrank writes ranked.csv + dossier.json
+        # without re-running duplicate peptide/mRNA construct design and weasyprint PDF rendering
+        # (all-five already emits complete constructs and PDF).
         unc_loh = out / "unc-loh"
         unc_loh.mkdir()
         replay_args = [
@@ -5013,7 +5044,6 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             "--external-policy", "keep",
             "--mhc-loh-alleles", "HLA-B*08:01,HLA-C*07:06",
             "--genome", "GRCh38",
-            "--output-dir", unc_loh,
             "--output-patient-id", "COLO829_UNC_LOH",
             "--output-csv", unc_loh / "ranked.csv",
             "--output-tumor-board-dossier", unc_loh / "dossier.json",
