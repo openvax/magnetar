@@ -968,7 +968,7 @@ def test_sharded_fast_worker_runtime_slice_gather_and_rank_unified(tmp_path, mon
         monkeypatch.setattr(worker, "filter_for_evidence", fake_filter)
     monkeypatch.setattr(worker, "run", fake_rank_run)
     monkeypatch.setattr(sleuth_mod, "run_holistic_sleuth", lambda **kw: SimpleNamespace(verdict="PASS"))
-    rows = worker.rank_unified(rank_out, {"cpus": 24}, {})
+    rows = worker.rank_unified(rank_out, {"cpus": 24, "allow_failed_correctness_gates": True}, {})
     assert rows == 1
     assert len(invocations) == 2
     assert "--num-workers" in invocations[0] and invocations[0][invocations[0].index("--num-workers") + 1] == "12"
