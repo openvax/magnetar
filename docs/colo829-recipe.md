@@ -33,11 +33,11 @@ with samtools, minimap2, and `runplz==5.25.18` for the paired test.
   for full WGS runs: balanced whole-chromosome sharded alignment -> 6
   `call_phase_shard_*` workers (DeepVariant + DeepSomatic + HiPhase + Severus +
   CN bins + `±10 kb` translocation sidecars, with early small-variant
-  checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==3.161.0` pass +
+  checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==3.161.1` pass +
   native LOH replay + Sleuth with paired DNA/RNA donor fingerprinting + YAML
   reports & audit).
 - `--pipeline-profile fast` runs whole-genome alignment + sharded `DeepSomatic`
-  -> `somatic_gather` -> single-GPU `rank_unified` (`vaxrank==3.161.0`).
+  -> `somatic_gather` -> single-GPU `rank_unified` (`vaxrank==3.161.1`).
 - `--pipeline-profile legacy` preserves the historical Dec 20 split CPU
   `evidence` -> concurrent dual-GPU `rank_all5` / `rank_loh` parity baseline
   (`vaxrank==3.134.0`).
@@ -300,7 +300,7 @@ uses name collation, oarfish genome projection and pbfusion, in parallel
 with DNA processing. Coding ±25 and nearby phased germline ±10 kb filtering precede ranking:
 `legacy` runs split CPU evidence extraction followed by concurrent dual-GPU
 `rank_all5` and `rank_loh` passes (`vaxrank==3.134.0`), whereas `fast` and
-`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==3.161.0`)
+`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==3.161.1`)
 using a single primary `all-five` pass plus native `unc-loh` replay. Active
 workers use Parabricks `4.8.0-1` (`worker.py:IMAGE`; historical Dec 18–20
 runs used Parabricks `4.6.0-1`). See the
