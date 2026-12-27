@@ -189,15 +189,19 @@ def resolve_execution_profile(
     *,
     mode: str = "full",
     somatic_shards: int | None = None,
+    subset_contigs: tuple[str, ...] | list[str] | str | None = None,
 ) -> tuple[str, int]:
     """Resolve scheduler-chosen execution topology and shard count (#272).
 
     When ``pipeline_profile`` is ``"auto"`` (the default), the scheduler selects the
     balanced 6-shard ``ultra`` DAG automatically on full WGS runs so users do not need
-    to pass manual profile/sharding knobs to reach sub-hour wall clock.
+    to pass manual profile/sharding knobs to reach sub-hour wall clock. When
+    ``subset_contigs`` is supplied (e.g., ``chr20`` for full-depth smoke validation),
+    whole-chromosome ``ultra`` shard count is bounded by ``len(subset_contigs)``.
     """
     if mode == "fixture":
         return "legacy", 1
+    parsed_subset = sharding.parse_subset_contigs(subset_contigs)
     raw = (pipeline_profile or "auto").strip().lower()
     resolved = "ultra" if raw == "auto" else raw
     if resolved not in ("ultra", "fast", "legacy"):
@@ -210,6 +214,8 @@ def resolve_execution_profile(
         raise ValueError("--somatic-shards > 1 requires an auto/fast/ultra execution plan")
     if shards < 1:
         raise ValueError("somatic_shards must be >= 1")
+    if parsed_subset and resolved == "ultra":
+        shards = min(shards, len(parsed_subset))
     return resolved, shards
 
 
@@ -773,7 +779,7 @@ def source(uri):
     }
 
 
-def verify_sources(path, dest, *, scratch_dest: str | None = None):
+def verify_sources(path, dest, *, scratch_dest: str | None = None, require_bai: bool = False):
     manifest = load_patient_manifest(path)
     if manifest.patient_id != "COLO829" or len(manifest.assays) != 3:
         raise ValueError("This benchmark only supports the three COLO829 v7 inputs")
@@ -781,6 +787,13 @@ def verify_sources(path, dest, *, scratch_dest: str | None = None):
     if set(reads) != set(ALIGN) or any(not a.realign for a in manifest.assays):
         raise ValueError("Expected normal, tumor and RNA with explicit realignment")
     data = {**reads, "ref": manifest.reference_fasta, "gtf": manifest.annotation_gtf}
+    if require_bai:
+        for role_name, read_uri in reads.items():
+            if not str(read_uri).endswith(".bam"):
+                raise ValueError(
+                    f"--subset-contigs requires indexed .bam inputs; {role_name} is {read_uri!r}"
+                )
+            data[f"{role_name}_bai"] = f"{read_uri}.bai"
     if getattr(manifest, "transcriptome_fasta", None):
         data["transcriptome"] = manifest.transcriptome_fasta
     dest_uris = [dest, *( [scratch_dest] if scratch_dest else [] )]
@@ -813,6 +826,9 @@ def stage_external_inputs(role: str, data: dict, *, local: bool, remote: bool) -
         inputs["ref"] = data["ref"]
     if role in ALIGN and role in data:
         inputs["reads"] = data[role]
+        bai_key = f"{role}_bai"
+        if bai_key in data:
+            inputs["reads_bai"] = data[bai_key]
     if role not in ("verify", "probe", "somatic_gather") and "ref" in data:
         inputs["ref"] = data["ref"]
     if not local and role in ("rna", "evidence", "rank_unified") and "gtf" in data:
@@ -835,6 +851,14 @@ def validate_colo829_options(args, *, roles: tuple[str, ...] | list[str] | None 
             "--use-gds requires --gpu-align: Parabricks 4.8 documents --use-gds only for pbrun minimap2 "
             "(with --gpuwrite), not deepvariant or deepsomatic (#144)"
         )
+    subset_contigs = sharding.parse_subset_contigs(getattr(args, "subset_contigs", None))
+    if subset_contigs:
+        if getattr(args, "mode", None) == "fixture":
+            raise ValueError("--subset-contigs is not supported in local --mode fixture")
+        if getattr(args, "stream_reads", False):
+            raise ValueError(
+                "--subset-contigs uses BAI-guided range slicing and cannot be combined with --stream-reads"
+            )
     if getattr(args, "coding_first_shard", False):
         profile = getattr(args, "pipeline_profile", "legacy")
         shard_roles = [r for r in (roles or ()) if is_somatic_shard(r)]
@@ -861,12 +885,21 @@ def build(root, roles, args, metadata):
     fast = profile in ("fast", "ultra") and not local
     ultra = profile == "ultra" and not local
     coding_intervals = validate_colo829_options(args, roles=roles)
+    subset_contigs = sharding.parse_subset_contigs(getattr(args, "subset_contigs", None))
+    subset_lengths = (
+        {c: sharding.GRCH38_CONTIG_LENGTHS[c] for c in subset_contigs}
+        if subset_contigs
+        else None
+    )
+    if subset_contigs:
+        metadata = {**metadata, "subset_contigs": list(subset_contigs)}
     shard_roles = [r for r in roles if is_somatic_shard(r)]
     call_phase_roles = [r for r in roles if is_call_phase_shard(r)]
     shard_map = {}
     if shard_roles:
         shards = sharding.somatic_shards(
             len(shard_roles),
+            contig_lengths=subset_lengths,
             coding_intervals=coding_intervals,
             coding_first=bool(getattr(args, "coding_first_shard", False)),
         )
@@ -874,7 +907,7 @@ def build(root, roles, args, metadata):
     call_phase_map = {}
     chr_shards = ()
     if call_phase_roles:
-        chr_shards = sharding.whole_chromosome_shards(len(call_phase_roles))
+        chr_shards = sharding.whole_chromosome_shards(len(call_phase_roles), contig_lengths=subset_lengths)
         call_phase_map = dict(zip(call_phase_roles, chr_shards, strict=True))
     scratch_base = getattr(args, "scratch_storage", None) or args.storage
     prefix = "/workspace/published" if local else scratch_base.rstrip("/") + "/scratch"
@@ -1049,6 +1082,8 @@ def build(root, roles, args, metadata):
             )
         if role == "germline" and not local:
             params["max_partitions"] = str(getattr(args, "deepvariant_max_partitions", worker.DEFAULT_DV_PARTITIONS))
+        if subset_contigs and role not in ("verify", "probe"):
+            params["subset_contigs_json"] = json.dumps(list(subset_contigs))
         stages.append(
             StageSpec(
                 role,
@@ -2147,6 +2182,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         config["emit_chr_shards"] = json.loads(stage.params["emit_chr_shards_json"])
     if "shard_chrom_map_json" in stage.params:
         config["shard_chrom_map"] = json.loads(stage.params["shard_chrom_map_json"])
+    if "subset_contigs_json" in stage.params:
+        config["subset_contigs"] = json.loads(stage.params["subset_contigs_json"])
     if role in ("rank", "evidence", "rank_unified") or (role == "probe" and has_native):
         use_latest = getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
         config["pins"] = evidence.LATEST_PINS if use_latest else evidence.PINS
@@ -2696,6 +2733,11 @@ def main():
         help="Opt-in (#104): HPRC minigraph pangenome GFA path or GCS URI for Q3/Q4 & minisv Tier 2/3 refinement.",
     )
     parser.add_argument(
+        "--subset-contigs",
+        default=None,
+        help="Optional comma-separated GRCh38 contigs (e.g. 'chr20' or 'chr7,chr20') for fast full-depth BAI-sliced end-to-end smoke validation.",
+    )
+    parser.add_argument(
         "--stream-reads",
         action="store_true",
         help="Read generation-pinned ranges into samtools reset with whole-object verification.",
@@ -2708,8 +2750,12 @@ def main():
     args = parser.parse_args()
     local = args.mode == "fixture"
     try:
+        subset_contigs = sharding.parse_subset_contigs(args.subset_contigs)
         resolved_profile, somatic_shards = resolve_execution_profile(
-            args.pipeline_profile, mode=args.mode, somatic_shards=args.somatic_shards
+            args.pipeline_profile,
+            mode=args.mode,
+            somatic_shards=args.somatic_shards,
+            subset_contigs=subset_contigs,
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -2765,7 +2811,12 @@ def main():
         )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))
-        data = verify_sources(args.manifest, args.storage, scratch_dest=args.scratch_storage)
+        data = verify_sources(
+            args.manifest,
+            args.storage,
+            scratch_dest=args.scratch_storage,
+            require_bai=bool(subset_contigs),
+        )
         if args.stream_reads and any(not data[role]["crc32c"] for role in ALIGN):
             raise ValueError("Streaming requires CRC32C on every BAM")
         if args.mode != "plan":

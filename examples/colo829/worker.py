@@ -4317,33 +4317,52 @@ def evaluate_colo829_audit(
     loh_excluded_alleles: tuple[str, ...] = ("HLA-B*08:01", "HLA-C*07:06"),
     expected_cancer_type: str = "SKCM",
     isovar_shared_replay: bool = True,
+    subset_contigs: tuple[str, ...] | list[str] | None = None,
 ) -> dict:
-    """Evaluate machine-checkable COLO829 correctness gates across both HLA conditions (#140, #268, #272)."""
+    """Evaluate machine-checkable COLO829 correctness gates across both HLA conditions (#140, #268, #272).
+
+    When ``subset_contigs`` is supplied (e.g. ``("chr20",)`` for fast full-depth smoke validation),
+    whole-genome multi-chromosome control peptide recovery and whole-transcriptome ``SKCM``/driver
+    classification are scoped to ``subset_contigs`` (requiring non-empty ranked/isovar/epitope tables
+    instead), while explicit LOH allele masking, paired DNA/RNA donor fingerprinting (``sample_swap``),
+    and vaccine design deliverable verification remain strictly enforced.
+    """
     checks: dict[str, dict] = {}
     failed_gates: list[str] = []
+    subset_scope = tuple(str(c) for c in (subset_contigs or ()) if str(c).strip())
 
     def _rec(name: str, ok: bool, detail: str) -> None:
         checks[name] = {"passed": ok, "detail": detail}
         if not ok:
             failed_gates.append(name)
 
-    for tbl_key in ("all-five/ranked.csv", "all-five/isovar.csv", "all-five/epitopes.tsv", "unc-loh/ranked.csv"):
-        tbl = audit.get(tbl_key) or {}
-        found = tbl.get("peptides") or []
-        ok = len(found) >= expected_min_peptides
-        _rec(
-            f"control_recovery:{tbl_key}",
-            ok,
-            f"recovered {len(found)}/{expected_min_peptides} required controls ({found})",
-        )
+    if subset_scope:
+        for tbl_key in ("all-five/ranked.csv", "all-five/isovar.csv", "all-five/epitopes.tsv", "unc-loh/ranked.csv"):
+            tbl = audit.get(tbl_key) or {}
+            row_count = int(tbl.get("rows", 0))
+            _rec(
+                f"subset_nonempty:{tbl_key}",
+                row_count > 0,
+                f"subset {list(subset_scope)} produced {row_count} row(s)",
+            )
+    else:
+        for tbl_key in ("all-five/ranked.csv", "all-five/isovar.csv", "all-five/epitopes.tsv", "unc-loh/ranked.csv"):
+            tbl = audit.get(tbl_key) or {}
+            found = tbl.get("peptides") or []
+            ok = len(found) >= expected_min_peptides
+            _rec(
+                f"control_recovery:{tbl_key}",
+                ok,
+                f"recovered {len(found)}/{expected_min_peptides} required controls ({found})",
+            )
 
-    iso = audit.get("all-five/isovar.csv") or {}
-    pred_found = iso.get("predicted_effect_peptides") or []
-    _rec(
-        "predicted_effect_controls:all-five/isovar.csv",
-        len(pred_found) >= expected_min_predicted_peptides,
-        f"recovered {len(pred_found)}/{expected_min_predicted_peptides} predicted controls ({pred_found})",
-    )
+        iso = audit.get("all-five/isovar.csv") or {}
+        pred_found = iso.get("predicted_effect_peptides") or []
+        _rec(
+            "predicted_effect_controls:all-five/isovar.csv",
+            len(pred_found) >= expected_min_predicted_peptides,
+            f"recovered {len(pred_found)}/{expected_min_predicted_peptides} predicted controls ({pred_found})",
+        )
 
     unc_ranked = audit.get("unc-loh/ranked.csv") or {}
     unc_report = audit.get("unc-loh/tumor_board_report.yaml") or {}
@@ -4404,30 +4423,47 @@ def evaluate_colo829_audit(
         if isinstance(f, dict) and f.get("severity") == "ALERT"
     ]
     sleuth_failures: list[str] = []
-    if sleuth_verdict not in ("PASS", "WARN"):
-        sleuth_failures.append(f"verdict={sleuth_verdict!r} not in ('PASS', 'WARN')")
-    if rna_status not in ("passed", "warn"):
-        sleuth_failures.append(f"rna_expression status={rna_status!r}")
-    if expected_cancer_type and inferred_ct != expected_cancer_type:
-        sleuth_failures.append(
-            f"inferred_cancer_type={inferred_ct!r} != expected {expected_cancer_type!r}"
-        )
-    if identity_status != "passed":
-        sleuth_failures.append(f"sample_swap status={identity_status!r} != 'passed'")
-    if driver_status not in ("passed", "warn"):
-        sleuth_failures.append(f"somatic_drivers status={driver_status!r}")
-    if sleuth_alerts:
-        sleuth_failures.append(f"{len(sleuth_alerts)} ALERT finding(s)")
+    if subset_scope:
+        if identity_status != "passed":
+            sleuth_failures.append(f"sample_swap status={identity_status!r} != 'passed'")
+        swap_alerts = [
+            f
+            for f in sleuth_alerts
+            if str(f.get("category") or f.get("check") or f.get("code") or "").lower().find("swap") >= 0
+            or str(f.get("category") or f.get("check") or "").lower().find("identity") >= 0
+        ]
+        if swap_alerts:
+            sleuth_failures.append(f"{len(swap_alerts)} sample identity ALERT finding(s)")
+    else:
+        if sleuth_verdict not in ("PASS", "WARN"):
+            sleuth_failures.append(f"verdict={sleuth_verdict!r} not in ('PASS', 'WARN')")
+        if rna_status not in ("passed", "warn"):
+            sleuth_failures.append(f"rna_expression status={rna_status!r}")
+        if expected_cancer_type and inferred_ct != expected_cancer_type:
+            sleuth_failures.append(
+                f"inferred_cancer_type={inferred_ct!r} != expected {expected_cancer_type!r}"
+            )
+        if identity_status != "passed":
+            sleuth_failures.append(f"sample_swap status={identity_status!r} != 'passed'")
+        if driver_status not in ("passed", "warn"):
+            sleuth_failures.append(f"somatic_drivers status={driver_status!r}")
+        if sleuth_alerts:
+            sleuth_failures.append(f"{len(sleuth_alerts)} ALERT finding(s)")
     sleuth_ok = len(sleuth_failures) == 0
     checks["sleuth_qc"] = {
         "passed": sleuth_ok,
+        "scope": "subset_contigs" if subset_scope else "whole_genome",
         "verdict": sleuth_verdict,
         "rna_expression_status": rna_status,
         "inferred_cancer_type": inferred_ct,
         "paired_identity_status": identity_status,
         "somatic_drivers_status": driver_status,
         "detail": (
-            f"verdict={sleuth_verdict}, cancer_type={inferred_ct}, paired_identity={identity_status}"
+            (
+                f"subset {list(subset_scope)}: paired_identity={identity_status}"
+                if subset_scope
+                else f"verdict={sleuth_verdict}, cancer_type={inferred_ct}, paired_identity={identity_status}"
+            )
             if sleuth_ok
             else "; ".join(sleuth_failures)
         ),
@@ -4449,12 +4485,16 @@ def evaluate_colo829_audit(
             ),
         )
 
-    return {
+    result = {
         "passed": len(failed_gates) == 0,
+        "scope": "subset_contigs" if subset_scope else "whole_genome",
         "failed_gates": failed_gates,
         "isovar_shared_from_all_five": isovar_shared_replay,
         "checks": checks,
     }
+    if subset_scope:
+        result["subset_contigs"] = list(subset_scope)
+    return result
 
 
 def filter_for_evidence(out):
@@ -4536,6 +4576,7 @@ def load_and_validate_shard_cn_bins(
     *,
     expected_chroms: list[str] | None = None,
     genome_build: str = "GRCh38",
+    require_chr6p_mhc: bool = True,
 ) -> tuple[list, dict]:
     """Load per-shard CN bins and validate completeness, resolution, and chr6p coverage (#137)."""
     from magnetar.tumor_profiler import DepthBin, validate_cn_depth_bins
@@ -4570,7 +4611,7 @@ def load_and_validate_shard_cn_bins(
         depth_bins,
         expected_chroms=exp_c,
         max_bin_size_bp=2_000_000,
-        require_chr6p_mhc=True,
+        require_chr6p_mhc=require_chr6p_mhc,
         genome_build=genome_build,
     )
     all_issues = [*shard_errors, *val["issues"]]
@@ -5088,7 +5129,7 @@ def gather_ultra_sv_and_translocations(
         phasing_windows = 0
         phasing_subset_s = 0.0
         severus_transloc_s = 0.0
-        if t_reads > 0:
+        if t_reads > 0 and len(sv_vcfs) > 1:
             t_win0 = time.monotonic()
             win_bed = Path("transloc_phasing_windows.bed")
             phasing_windows = build_sidecar_phasing_windows_bed(
@@ -5137,7 +5178,11 @@ def gather_ultra_sv_and_translocations(
                 pass_only=True,
                 require_transloc_vcf=False,
             )
-            merge_stats["cross_shard_bnd_scope"] = "recovered_zero_candidate_sidecar_reads"
+            merge_stats["cross_shard_bnd_scope"] = (
+                "single_shard_no_cross_shard_boundaries"
+                if len(sv_vcfs) <= 1
+                else "recovered_zero_candidate_sidecar_reads"
+            )
         for name in ("sv.vcf.gz", "sv.vcf.gz.tbi"):
             dst = Path(name)
             if (out / name).is_file() and not dst.exists():
@@ -5283,10 +5328,12 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             prof_dir = out / "tumor_profile"
             cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
             expected_cn_chroms = list((shard_chrom_map or {}).keys()) or None
+            subset_contigs_cfg = tuple(config.get("subset_contigs") or ())
             depth_bins, cn_val = load_and_validate_shard_cn_bins(
                 cn_bin_files,
                 expected_chroms=expected_cn_chroms,
                 genome_build="GRCh38",
+                require_chr6p_mhc=(not subset_contigs_cfg or "chr6" in subset_contigs_cfg),
             )
             if cn_val["valid"]:
                 cn_res = profile_copy_number_and_loh(
@@ -5733,7 +5780,14 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
     }
     audit.update(side_audit)
     audit["unc-loh/isovar.csv"]["copied_from"] = "all-five/isovar.csv"
-    audit["correctness_gates"] = evaluate_colo829_audit(audit, isovar_shared_replay=True)
+    subset_contigs_cfg = tuple(config.get("subset_contigs") or ())
+    if subset_contigs_cfg:
+        audit["subset_contigs"] = list(subset_contigs_cfg)
+    audit["correctness_gates"] = evaluate_colo829_audit(
+        audit,
+        isovar_shared_replay=True,
+        subset_contigs=subset_contigs_cfg or None,
+    )
 
     # Emit static zero-JS HTML/SVG + YAML 'Make Sense of the Sample' Report (#95 §4, #139, #272)
     try:
@@ -5845,6 +5899,98 @@ def run_batch(
             devices=devices,
             log=log,
         )
+
+
+def slice_remote_input_bam(
+    item: dict,
+    bai_item: dict | None,
+    regions: list[tuple[str, int, int]] | tuple[tuple[str, int, int], ...],
+    target: str | Path,
+    *,
+    cpus: int = 8,
+) -> dict:
+    """Fetch only the BAI-guided BGZF byte ranges for ``regions`` and filter strictly to those intervals.
+
+    Used by ``--subset-contigs`` (e.g. ``chr20``) so Wave 1 downloads ~2% of a remote WGS/RNA BAM
+    at full native sequencing depth and feeds the exact same alignment/calling/ranking stages.
+    """
+    t0 = time.monotonic()
+    try:
+        import sharding as _sharding
+    except ImportError:
+        from examples.colo829 import sharding as _sharding
+
+    target_p = Path(target)
+    work_dir = target_p.parent
+    work_dir.mkdir(parents=True, exist_ok=True)
+    bai_path = work_dir / f"{target_p.name}.source.bai"
+    raw_slice = work_dir / f"{target_p.name}.raw_slice.bam"
+    bed_path = work_dir / f"{target_p.name}.subset.bed"
+
+    if "uri" not in item:
+        local_raw = Path(item["local"])
+        local_bam = local_raw if local_raw.is_absolute() else (BASE / local_raw)
+        if bai_item and "local" in bai_item:
+            bai_raw = Path(bai_item["local"])
+            local_bai = bai_raw if bai_raw.is_absolute() else (BASE / bai_raw)
+        else:
+            local_bai = Path(f"{local_bam}.bai")
+        if not local_bai.is_file():
+            raise FileNotFoundError(f"Missing BAI index required for --subset-contigs: {local_bai}")
+        bai_bytes = local_bai.read_bytes()
+        source_size = int(item.get("size") or local_bam.stat().st_size)
+
+        def read_at(offset: int, length: int, _p: Path = local_bam) -> bytes:
+            with _p.open("rb") as src:
+                src.seek(offset)
+                return src.read(length)
+    else:
+        from runplz import storage
+        from runplz.storage.errors import StorageTransientError
+
+        if bai_item is not None:
+            checked_fetch(bai_item, bai_path)
+        else:
+            bai_ref = storage.ref(f"{item['uri']}.bai", kind="file")
+            with bai_ref.open("rb") as src, bai_path.open("wb") as dst:
+                shutil.copyfileobj(src, dst)
+        bai_bytes = bai_path.read_bytes()
+        source_size = int(item["size"])
+        bam_ref = storage.ref(item["uri"], version=item.get("version"), kind="file")
+
+        def read_at(offset: int, length: int, _ref=bam_ref) -> bytes:
+            for attempt in range(3):
+                try:
+                    with _ref.open("rb", offset=offset, length=length) as src:
+                        return src.read(length)
+                except (StorageTransientError, ConnectionError, TimeoutError):
+                    if attempt == 2:
+                        raise
+                    time.sleep(2**attempt)
+            raise RuntimeError("Unreachable BAI slice retry exit")
+
+    try:
+        slice_stats = _sharding.slice_bam_by_bai(read_at, source_size, bai_bytes, list(regions), raw_slice)
+        bed_path.write_text(
+            "".join(f"{chrom}\t{int(start)}\t{int(end)}\n" for chrom, start, end in regions),
+            encoding="utf-8",
+        )
+        view_threads = max(2, min(16, cpus // 2))
+        run("samtools", "view", "-b", "-@", view_threads, "-L", bed_path, "-o", target_p, raw_slice)
+        run("samtools", "quickcheck", "-v", target_p)
+        sliced_bytes = target_p.stat().st_size
+        if sliced_bytes == 0:
+            raise RuntimeError(f"Subset BAM slice is empty for regions={list(regions)}")
+        return {
+            **slice_stats,
+            "subset_contigs": [str(r[0]) for r in regions],
+            "source_bytes": source_size,
+            "sliced_bytes": sliced_bytes,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+    finally:
+        for tmp_p in (bai_path, raw_slice, bed_path):
+            tmp_p.unlink(missing_ok=True)
 
 
 def slice_shard_bams(bindings, regions, dest_dir: Path, *, cpus: int = 8) -> dict:
@@ -6125,7 +6271,8 @@ def execute(config, bindings):
     n = config["devices"]
     cpus = config["cpus"]
     inputs = config["inputs"]
-    stream = inputs["reads"] if config.get("stream_reads") else None
+    subset_contigs = tuple(config.get("subset_contigs") or ())
+    stream = inputs["reads"] if (config.get("stream_reads") and not subset_contigs) else None
     prebaked = bool(config.get("native_prebaked"))
     if prebaked and not tiny:
         _activate_prebaked_environment()
@@ -6264,9 +6411,37 @@ def execute(config, bindings):
                 )
             tasks["tools-reference"] = Task(prepare_reference, 6, 12, 32, 1, priority=2)
             if "reads" in inputs and not stream:
-                tasks["reads"] = Task(
-                    lambda _: checked_fetch(inputs["reads"], "input.bam"), 2, 4, (inputs["reads"].get("size", 0) >> 30) + 1, 1,
-                )
+                if subset_contigs and role in ("normal", "tumor", "rna"):
+                    try:
+                        import sharding as _sharding
+                    except ImportError:
+                        from examples.colo829 import sharding as _sharding
+
+                    subset_regions = _sharding.subset_contig_regions(subset_contigs)
+                    tasks["reads"] = Task(
+                        lambda _: record.setdefault(
+                            "subset_slice_stats",
+                            slice_remote_input_bam(
+                                inputs["reads"],
+                                inputs.get("reads_bai"),
+                                subset_regions,
+                                "input.bam",
+                                cpus=cpus,
+                            ),
+                        ),
+                        4,
+                        8,
+                        16,
+                        1,
+                    )
+                else:
+                    tasks["reads"] = Task(
+                        lambda _: checked_fetch(inputs["reads"], "input.bam"),
+                        2,
+                        4,
+                        (inputs["reads"].get("size", 0) >> 30) + 1,
+                        1,
+                    )
             if "gtf" in inputs and role != "probe":
                 tasks["annotation"] = Task(
                     lambda _: prepare_gtf_input(inputs["gtf"], prebaked=prebaked),

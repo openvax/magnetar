@@ -8,6 +8,7 @@ for full backwards compatibility.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -248,6 +249,49 @@ def whole_chromosome_shards(
     return tuple(shards)
 
 
+def parse_subset_contigs(
+    raw: str | Sequence[str] | None,
+    *,
+    contig_lengths: dict[str, int] | None = None,
+) -> tuple[str, ...]:
+    """Parse and validate a comma-separated or sequence subset of primary contigs.
+
+    Fails early on unknown contig names or empty tokens so typos never provision
+    cloud workers. Preserves user order while removing duplicate entries.
+    """
+    if raw is None:
+        return ()
+    lengths = contig_lengths or GRCH38_CONTIG_LENGTHS
+    tokens = [raw] if isinstance(raw, str) else list(raw)
+    parsed: list[str] = []
+    seen: set[str] = set()
+    for item in tokens:
+        for piece in str(item).split(","):
+            contig = piece.strip()
+            if not contig:
+                raise ValueError(f"Empty contig name in subset_contigs={raw!r}")
+            if contig not in lengths:
+                allowed = ", ".join(lengths.keys())
+                raise ValueError(
+                    f"Unknown subset contig {contig!r}; expected one of: {allowed}"
+                )
+            if contig not in seen:
+                seen.add(contig)
+                parsed.append(contig)
+    return tuple(parsed)
+
+
+def subset_contig_regions(
+    contigs: Sequence[str],
+    *,
+    contig_lengths: dict[str, int] | None = None,
+) -> tuple[tuple[str, int, int], ...]:
+    """Return full-length 0-based half-open ``(chrom, 0, length)`` intervals for ``contigs``."""
+    lengths = contig_lengths or GRCH38_CONTIG_LENGTHS
+    validated = parse_subset_contigs(contigs, contig_lengths=lengths)
+    return tuple((chrom, 0, int(lengths[chrom])) for chrom in validated)
+
+
 def write_shard_bed(shard: SomaticShard, path: str | Path, *, padded: bool = False) -> Path:
     """Write a shard's 0-based half-open intervals to a BED file for Parabricks ``--interval-file``."""
     target = Path(path)
@@ -273,8 +317,10 @@ __all__ = [
     "bgzf_block_size",
     "merge_intervals",
     "parse_bai",
+    "parse_subset_contigs",
     "slice_bam_by_bai",
     "somatic_shards",
+    "subset_contig_regions",
     "subtract_intervals",
     "whole_chromosome_shards",
     "write_shard_bed",
