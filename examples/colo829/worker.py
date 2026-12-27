@@ -621,6 +621,33 @@ def build_coding_bed_only(
     }
 
 
+def resolve_prebaked_gene_spans_bed(gtf_path: str | Path = "genes.gtf") -> Path | None:
+    """Return verified pre-baked ``genes_spans.bed`` when ref/GTF/BED digests match (#163, #220)."""
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    if not prebaked:
+        return None
+    gtf_p = Path(gtf_path)
+    ref_sha = _active_identity_digest(Path(".ref-identity.json"), Path("ref.fa"))
+    gtf_sha = _active_identity_digest(Path(".gtf-identity.json"), gtf_p)
+    if not ref_sha or not gtf_sha:
+        return None
+    pb_dir = Path(prebaked)
+    pb_meta = pb_dir / "annotation-cache-identity.json"
+    pb_gspans = pb_dir / "genes_spans.bed"
+    if not (pb_meta.is_file() and pb_gspans.is_file()):
+        return None
+    with suppress(OSError, json.JSONDecodeError):
+        meta = json.loads(pb_meta.read_text(encoding="utf-8"))
+        if (
+            meta.get("schema") == "magnetar.annotation_cache.v1"
+            and meta.get("ref_sha256") == ref_sha
+            and meta.get("gtf_sha256") == gtf_sha
+            and meta.get("genes_spans_sha256") == _file_sha256(pb_gspans)
+        ):
+            return pb_gspans
+    return None
+
+
 def ordered_ranges(read_at, size, *, block_size=8 << 20, workers=4):
     """Bound the read-ahead window even if the first range or consumer stalls."""
     if min(size, block_size, workers) < 1:
@@ -4446,15 +4473,23 @@ def filter_for_evidence(out):
         run("bcftools", "view", "--threads", 4, "-R", "coding.bed", "-f", "PASS", "-Oz", "-o", "coding-normal.vcf.gz", "phased.vcf.gz")
 
     parallel(_extract_coding_somatic, _extract_coding_normal)
-    # Pass annotation GTF so long-intron phased exons in mutated genes retain germline context (#131).
+    # Reuse SHA-256 verified prebaked genes_spans.bed when available (#163, #220); otherwise
+    # fall back to genes.gtf so long-intron phased exons in mutated genes retain germline context (#131).
+    prebaked_gene_spans = resolve_prebaked_gene_spans_bed("genes.gtf")
     gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
     prefilter_germline_near_somatic(
         "coding-normal.vcf.gz",
         coding,
         context,
-        annotation_gtf=gtf_path,
+        annotation_gtf=None if prebaked_gene_spans is not None else gtf_path,
+        gene_spans_bed=prebaked_gene_spans,
         pad_bp=10000,
     )
+    coding_bed_info = {
+        **coding_bed_info,
+        "gene_spans_bed_reused": prebaked_gene_spans is not None,
+        "gene_spans_bed_source": str(prebaked_gene_spans) if prebaked_gene_spans is not None else None,
+    }
     if not int(subprocess.check_output(["bcftools", "index", "-n", coding])):
         raise RuntimeError("No coding somatic variants")
     return coding_bed_info

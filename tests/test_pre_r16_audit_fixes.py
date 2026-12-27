@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -959,3 +960,69 @@ def test_translate_fusion_junction_trims_wt_flanks_but_keeps_frameshift_tail(tmp
     res_full, _ = translate_fusion_junction(inframe_j, txs, reader, flank_aa=None)
     assert res_full is not None and res_full.junction_position == 80
     assert res_full.source_protein_completeness == "complete"
+
+
+def test_filter_for_evidence_reuses_verified_prebaked_gene_spans_bed(tmp_path: Path, monkeypatch):
+    """#163/#220: filter_for_evidence reuses verified prebaked genes_spans.bed and falls back on digest mismatch."""
+    pb_dir = tmp_path / "prebaked"
+    work_dir = tmp_path / "work"
+    pb_dir.mkdir()
+    work_dir.mkdir()
+    monkeypatch.chdir(work_dir)
+    monkeypatch.setenv("MAGNETAR_PREBAKED_DIR", str(pb_dir))
+
+    ref_fa = work_dir / "ref.fa"
+    ref_fa.write_text(">chr1\nACGTACGT\n", encoding="utf-8")
+    genes_gtf = work_dir / "genes.gtf"
+    genes_gtf.write_text('chr1\t.\tgene\t100\t50000\t.\t+\t.\tgene_id "ENSG0001";\n', encoding="utf-8")
+    pb_gspans = pb_dir / "genes_spans.bed"
+    pb_gspans.write_text("chr1\t99\t50000\tENSG0001\n", encoding="utf-8")
+
+    ref_sha = worker._file_sha256(ref_fa)
+    gtf_sha = worker._file_sha256(genes_gtf)
+    gspans_sha = worker._file_sha256(pb_gspans)
+    (pb_dir / "annotation-cache-identity.json").write_text(
+        json.dumps(
+            {
+                "schema": "magnetar.annotation_cache.v1",
+                "ref_sha256": ref_sha,
+                "gtf_sha256": gtf_sha,
+                "genes_spans_sha256": gspans_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert worker.resolve_prebaked_gene_spans_bed("genes.gtf") == pb_gspans
+
+    captured: list[dict] = []
+    monkeypatch.setattr(
+        worker,
+        "build_coding_bed_only",
+        lambda *_a, **_kw: {"reused": True, "source": str(pb_dir / "coding.bed"), "intervals": 1, "elapsed_s": 0.0},
+    )
+    monkeypatch.setattr(worker, "run", lambda *_a, **_kw: None)
+    monkeypatch.setattr(worker.subprocess, "check_output", lambda *_a, **_kw: b"1\n")
+    import magnetar.postprocess as mp
+
+    def _fake_prefilter(germ, som, out_vcf, **kwargs):
+        captured.append({"germ": germ, "som": som, "out_vcf": out_vcf, **kwargs})
+
+    monkeypatch.setattr(mp, "prefilter_germline_near_somatic", _fake_prefilter)
+
+    out_dir = work_dir / "out"
+    out_dir.mkdir()
+    info = worker.filter_for_evidence(out_dir)
+    assert info["gene_spans_bed_reused"] is True
+    assert info["gene_spans_bed_source"] == str(pb_gspans)
+    assert captured[-1]["gene_spans_bed"] == pb_gspans
+    assert captured[-1]["annotation_gtf"] is None
+
+    # Tampered prebaked genes_spans.bed must NOT be trusted and must fall back cleanly to genes.gtf.
+    pb_gspans.write_text("chr1\t99\t60000\tENSG0001\n", encoding="utf-8")
+    assert worker.resolve_prebaked_gene_spans_bed("genes.gtf") is None
+    info_fallback = worker.filter_for_evidence(out_dir)
+    assert info_fallback["gene_spans_bed_reused"] is False
+    assert info_fallback["gene_spans_bed_source"] is None
+    assert captured[-1]["gene_spans_bed"] is None
+    assert captured[-1]["annotation_gtf"] == Path("genes.gtf")
