@@ -79,6 +79,67 @@ _TOOL_BINARIES: dict[str, tuple[tuple[str, bool], ...]] = {
     "trufflepig": (("trufflepig", False),),
 }
 
+_RUST_CARGO_BUILT_TOOLS: dict[str, tuple[str, ...]] = {
+    "chopper": ("chopper",),
+    "cramino": ("cramino",),
+    "piscem": ("piscem", "piscem-infer"),
+    "oarfish": ("oarfish",),
+}
+
+# System binaries provisioned automatically by the preset runner's default apt/pip worker image.
+_PRESET_IMAGE_PROVISIONED_BINARIES: frozenset[str] = frozenset({
+    "samtools",
+    "bcftools",
+    "tabix",
+    "java",
+    "git",
+    "make",
+    "python2",
+    "bedtools",
+    "cargo",
+    "severus",
+    "savana",
+    "nanomonsv",
+    "sniffles",
+    "trufflepig",
+    "tcrsift",
+})
+
+
+def default_tool_binaries() -> dict[str, tuple[str, ...]]:
+    """Return the shared tool -> executable name map used by doctor, runner, and compiled workflows."""
+    return {
+        tool: tuple(bin_name for bin_name, _ in specs)
+        for tool, specs in _TOOL_BINARIES.items()
+    }
+
+
+def unbundled_remote_tools(tools: Sequence[str], *, use_gpu: bool = False) -> tuple[str, ...]:
+    """Derive tools requiring a custom ``--worker-image`` directly from ``_TOOL_BINARIES`` (#210).
+
+    Parameters
+    ----------
+    tools
+        Planned tool names for a preset worker run.
+    use_gpu
+        Whether GPU execution is enabled (Parabricks supplies DeepSomatic when GPU is active).
+
+    Returns
+    -------
+    tuple of str
+        Sorted tool names that require strict binaries not installed by the default apt/pip image.
+    """
+    missing: list[str] = []
+    for tool in dict.fromkeys(tools):
+        specs = _TOOL_BINARIES.get(tool, ())
+        strict_bins = [name for name, auto_fetched in specs if not auto_fetched]
+        if tool == "deepsomatic" and use_gpu:
+            strict_bins = ["pbrun" if b == "run_deepsomatic" else b for b in strict_bins]
+        if any(b not in _PRESET_IMAGE_PROVISIONED_BINARIES for b in strict_bins):
+            missing.append(tool)
+    return tuple(sorted(missing))
+
+
 def worker_binaries(tools: Sequence[str], *, use_gpu: bool = False) -> dict[str, list[str]]:
     """List commands that a preset worker must supply before it transfers inputs.
 
@@ -97,12 +158,14 @@ def worker_binaries(tools: Sequence[str], *, use_gpu: bool = False) -> dict[str,
     required = {}
     for tool in tools:
         commands = [name for name, fetched in _TOOL_BINARIES.get(tool, ()) if not fetched]
-        if tool == "deepsomatic" and use_gpu:
+        if tool == "deepsomatic" and use_gpu and "run_deepsomatic" in commands:
             commands[commands.index("run_deepsomatic")] = "pbrun|run_deepsomatic"
         if tool == "longcallr":
             commands = ["longcallR|longcallr"]
+        for rust_bin in _RUST_CARGO_BUILT_TOOLS.get(tool, ()):
+            commands.append(f"{rust_bin}|cargo")
         if commands:
-            required[tool] = commands
+            required[tool] = list(dict.fromkeys(commands))
     return required
 
 

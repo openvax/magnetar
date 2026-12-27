@@ -198,6 +198,8 @@ import sys
 from pathlib import Path
 if len(sys.argv) >= 3 and sys.argv[1] == "index":
     Path(sys.argv[-1] + ".bai").write_bytes(b"bai")
+elif len(sys.argv) >= 2 and sys.argv[1] == "view" and "-H" in sys.argv:
+    print("@SQ\\tSN:chr1\\tLN:1000")
 """,
         encoding="utf-8",
     )

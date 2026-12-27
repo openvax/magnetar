@@ -541,11 +541,14 @@ def test_two_tumors_two_timepoints_technical_replicates_and_concurrent_dag(tmp_p
 
     assert len(seen_purple_dirs) == 3
 
-    # Independent callers and RNA stages run concurrently in Wave 0 alongside AMBER & COBALT
+    # Independent RNA & alignment-QC stages run concurrently in Wave 0 alongside AMBER & COBALT;
+    # DNA somatic callers wait on their specimen's pre-call alignment QC stage in Wave 1.
     assert wave_index["star_lung_t0_rna"] == 0
     assert wave_index["piscem_lung_t0_rna"] == 0
-    assert wave_index["snv_illumina_wgs_lung_t0_repa"] == 0
-    assert wave_index["sv_manta_illumina_wgs_liver_t1_sorted"] == 0
+    assert wave_index["qc_alignment_illumina_wgs_lung_t0_repa"] == 0
+    assert wave_index["qc_alignment_illumina_wgs_liver_t1_sorted"] == 0
+    assert wave_index["snv_illumina_wgs_lung_t0_repa"] == 1
+    assert wave_index["sv_manta_illumina_wgs_liver_t1_sorted"] == 1
 
     # Handoff plan & rendered runplz script are 100% valid with zero collisions!
     links = plan_handoff(

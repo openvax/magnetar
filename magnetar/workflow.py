@@ -47,6 +47,7 @@ from .dispatch import (
     quota_release_confirmed,
     stage_resource_request,
 )
+from .doctor import default_tool_binaries
 from .execution import native_environment, thread_budget
 from .hmf import (
     HmfBundleManifest,
@@ -65,10 +66,9 @@ from .io import DataURI, named_run_metadata
 from .manifest import AssayInput, PatientManifest, load_patient_manifest
 from .preflight import AlignmentHeaderSummary, resolve_manifest_patterns
 from .registry import (
-    OARFISH_INSTALL,
     TOOL_CONTAINER_IMAGES,
+    TOOL_IMAGE_LAYERS,
     TOOL_RESOURCE_URLS,
-    TRUFFLEPIG_REQUIREMENT,
     VALID_BACKENDS,
     tool_target,
 )
@@ -85,6 +85,142 @@ DEFAULT_HUMAN_CHROMOSOMES: tuple[str, ...] = (
 )
 
 _SLURM_RUNTIMES = ("apptainer", "singularity", "docker")
+
+
+_COMPILED_EXTRA_BINARIES: dict[str, tuple[str, ...]] = {
+    "amber": ("AMBER",),
+    "cobalt": ("COBALT",),
+    "purple": ("PURPLE",),
+    "lilac": ("LILAC",),
+    "samtools": ("samtools",),
+    "assemble": ("magnetar",),
+}
+
+
+def stage_required_binaries(stage: StageSpec) -> tuple[str, ...]:
+    """Derive required executables for a compiled stage from the shared tool-binary map (#210).
+
+    Only checks binaries that the stage's rendered command or shell actually invokes so
+    synthetic test stages (e.g. invoking ``python3`` or ``cat``) are unaffected while every
+    compiled bioinformatics stage fails before input transfer when its tool binary is missing.
+    """
+    shared = default_tool_binaries()
+    candidates = list(shared.get(stage.tool, ()))
+    for extra in _COMPILED_EXTRA_BINARIES.get(stage.tool, ()):
+        if extra not in candidates:
+            candidates.append(extra)
+    body = stage.shell or " ".join(stage.command_template)
+    if not body:
+        return ()
+    required: list[str] = []
+    for bin_name in candidates:
+        if re.search(r"(?<![\w/.-])" + re.escape(bin_name) + r"(?![\w.-])", body):
+            required.append("longcallR|longcallr" if bin_name == "longcallR" else bin_name)
+    if stage.stage_id.startswith("qc_alignment_") and "bcftools" in body and "bcftools" not in required:
+        required.append("bcftools")
+    return tuple(dict.fromkeys(required))
+
+
+def _render_stage_image(stage: StageSpec) -> str:
+    """Render the runplz ``Image`` expression for a stage, attaching curated install layers (#210)."""
+    image = f"Image.from_registry({stage.container_image!r})"
+    layer = TOOL_IMAGE_LAYERS.get(stage.tool)
+    if layer and stage.container_image == TOOL_CONTAINER_IMAGES.get(stage.tool):
+        apt_pkgs = layer.get("apt") or ()
+        if apt_pkgs:
+            image += ".apt_install(" + ", ".join(repr(p) for p in apt_pkgs) + ")"
+        pip_pkgs = layer.get("pip") or ()
+        if pip_pkgs:
+            image += ".pip_install(" + ", ".join(repr(p) for p in pip_pkgs) + ")"
+        for cmd in layer.get("run_commands") or ():
+            image += f".run_commands({cmd!r})"
+    return image
+
+
+def _build_alignment_qc_stage(
+    *,
+    stage_id: str,
+    modality: str,
+    tumor_bam: str,
+    normal_bam: str | None,
+    ref_fa: str,
+    fingerprint_panel_vcf: str | None,
+    output_json: str,
+    depends_on: tuple[str, ...],
+) -> StageSpec:
+    """Build a pre-call alignment, coverage, and optional SNP-fingerprint QC stage (#219)."""
+    inputs: dict[str, str] = {"tumor_bam": tumor_bam, "ref": ref_fa}
+    if normal_bam:
+        inputs["normal_bam"] = normal_bam
+    has_panel = bool(fingerprint_panel_vcf and normal_bam)
+    if has_panel and fingerprint_panel_vcf:
+        inputs["fingerprint_panel"] = fingerprint_panel_vcf
+
+    lines = [
+        'mkdir -p "$MAGNETAR_SCRATCH_DIR/qc"',
+        "samtools quickcheck -v {tumor_bam}",
+        "samtools view -H {tumor_bam} > \"$MAGNETAR_SCRATCH_DIR/qc/tumor.hdr\"",
+        "samtools flagstat -@ {extra_threads} {tumor_bam} > \"$MAGNETAR_SCRATCH_DIR/qc/tumor.flagstat\"",
+        "tum_mapped=$(awk '/ mapped \\(/ && !/primary mapped/ && !/mate mapped/ {print $1; exit}' \"$MAGNETAR_SCRATCH_DIR/qc/tumor.flagstat\")",
+        'test "${tum_mapped:-0}" -gt 0',
+    ]
+    if normal_bam:
+        lines.extend([
+            "samtools quickcheck -v {normal_bam}",
+            "samtools view -H {normal_bam} > \"$MAGNETAR_SCRATCH_DIR/qc/normal.hdr\"",
+            "samtools flagstat -@ {extra_threads} {normal_bam} > \"$MAGNETAR_SCRATCH_DIR/qc/normal.flagstat\"",
+            "norm_mapped=$(awk '/ mapped \\(/ && !/primary mapped/ && !/mate mapped/ {print $1; exit}' \"$MAGNETAR_SCRATCH_DIR/qc/normal.flagstat\")",
+            'test "${norm_mapped:-0}" -gt 0',
+            "grep '^@SQ' \"$MAGNETAR_SCRATCH_DIR/qc/tumor.hdr\" | sort > \"$MAGNETAR_SCRATCH_DIR/qc/tumor.sq\"",
+            "grep '^@SQ' \"$MAGNETAR_SCRATCH_DIR/qc/normal.hdr\" | sort > \"$MAGNETAR_SCRATCH_DIR/qc/normal.sq\"",
+            "test -s \"$MAGNETAR_SCRATCH_DIR/qc/tumor.sq\" && cmp -s \"$MAGNETAR_SCRATCH_DIR/qc/tumor.sq\" \"$MAGNETAR_SCRATCH_DIR/qc/normal.sq\"",
+        ])
+    if has_panel:
+        lines.extend([
+            (
+                "bcftools mpileup --ignore-RG -f {ref} -R {fingerprint_panel} -Ou {normal_bam} {tumor_bam} "
+                '| bcftools call -mv -Ov -o "$MAGNETAR_SCRATCH_DIR/qc/fingerprint.vcf"'
+            ),
+            (
+                "fp_stats=$(awk '!/^#/ && ($7==\"PASS\" || $7==\".\") && $4~/^[ACGT]$/ && $5~/^[ACGT]$/ {"
+                "split($9,f,\":\"); gi=0; for(i=1;i<=length(f);i++) if(f[i]==\"GT\") gi=i; if(!gi) next;"
+                "split($10,a,\":\"); split($11,b,\":\"); ga=a[gi]; gb=b[gi]; gsub(/\\|/,\"/\",ga); gsub(/\\|/,\"/\",gb);"
+                "if(ga~/^[01]\\/[01]$/ && gb~/^[01]\\/[01]$/) {"
+                "if(ga==\"1/0\") ga=\"0/1\"; if(gb==\"1/0\") gb=\"0/1\"; shared++; if(ga==gb) match_n++;}"
+                "} END {printf \"%d %d\", shared+0, match_n+0}' \"$MAGNETAR_SCRATCH_DIR/qc/fingerprint.vcf\")"
+            ),
+            "fp_shared=$(echo \"$fp_stats\" | awk '{print $1}')",
+            "fp_match=$(echo \"$fp_stats\" | awk '{print $2}')",
+            "fp_status=$(awk -v s=\"$fp_shared\" -v m=\"$fp_match\" 'BEGIN {if(s<5) print \"LOW_OVERLAP\"; else if(m/s<0.75) print \"POSSIBLE_SAMPLE_SWAP\"; else if(m/s<0.90) print \"BORDERLINE\"; else print \"MATCH\"}')",
+            (
+                'printf \'{"status":"ok","alignments":{"tumor":{"mapped_segments":%s},"normal":{"mapped_segments":%s}},"dna_pair":{"shared_snps":%s,"matching_snps":%s,"status":"%s"}}\\n\' '
+                '"${tum_mapped:-0}" "${norm_mapped:-0}" "$fp_shared" "$fp_match" "$fp_status" > {qc_json}'
+            ),
+            'test "$fp_status" != "LOW_OVERLAP" && test "$fp_status" != "POSSIBLE_SAMPLE_SWAP"',
+        ])
+    elif normal_bam:
+        lines.append(
+            'printf \'{"status":"ok","alignments":{"tumor":{"mapped_segments":%s},"normal":{"mapped_segments":%s}},"dna_pair":{"status":"not_assessed"}}\\n\' '
+            '"${tum_mapped:-0}" "${norm_mapped:-0}" > {qc_json}'
+        )
+    else:
+        lines.append(
+            'printf \'{"status":"ok","alignments":{"tumor":{"mapped_segments":%s}},"dna_pair":{"status":"not_assessed"}}\\n\' '
+            '"${tum_mapped:-0}" > {qc_json}'
+        )
+
+    return StageSpec(
+        stage_id=stage_id,
+        tool="samtools",
+        modality=modality,
+        container_image=_container_for("samtools"),
+        resources=ResourceProfile(min_cpu=4, min_memory_gb=8, timeout_seconds=3600),
+        depends_on=depends_on,
+        inputs=inputs,
+        outputs={"qc_json": output_json},
+        shell="\n".join(lines),
+        notes="Pre-call alignment integrity, coverage/mapped-read check, reference compatibility, and SNP fingerprint QC.",
+    )
 
 
 def _slug_id(raw: str) -> str:
@@ -1481,12 +1617,13 @@ def dna_alignment_stage(
             if assay.realign:
                 prep += f"samtools collate -u -O {source} | "
                 source = "-"
-            interleaved = prep + f"samtools fastq -T RG -n {source} | "
-            reads = ['"$MAGNETAR_STAGE_TMP/r1.fq.gz"', '"$MAGNETAR_STAGE_TMP/r2.fq.gz"']
+            interleaved = prep + f"samtools fastq -F 0x900 -T RG -n {source} | "
+            reads = ['"$MAGNETAR_SCRATCH_DIR/r1.fq.gz"', '"$MAGNETAR_SCRATCH_DIR/r2.fq.gz"']
             prep += (
-                f"samtools fastq -T RG -n -1 {reads[0]} -2 {reads[1]} "
-                '-s "$MAGNETAR_STAGE_TMP/unpaired.fq" -0 "$MAGNETAR_STAGE_TMP/unpaired.fq" '
-                + source + '\ntest ! -s "$MAGNETAR_STAGE_TMP/unpaired.fq"\n'
+                f"samtools fastq -F 0x900 -T RG -n -1 {reads[0]} -2 {reads[1]} "
+                '-s "$MAGNETAR_SCRATCH_DIR/singleton.fq" -0 "$MAGNETAR_SCRATCH_DIR/unpaired.fq" '
+                + source
+                + '\ntest ! -s "$MAGNETAR_SCRATCH_DIR/singleton.fq" && test ! -s "$MAGNETAR_SCRATCH_DIR/unpaired.fq"\n'
             )
         else:
             if not assay.all_fastq_1 or (assay.all_fastq_2 and len(assay.all_fastq_1) != len(assay.all_fastq_2)):
@@ -1499,7 +1636,7 @@ def dna_alignment_stage(
                 token = "{" + key + "}"
                 if len(paths) > 1:
                     file_lists[key] = paths
-                    merged = f'"$MAGNETAR_STAGE_TMP/r{mate}.fq"'
+                    merged = f'"$MAGNETAR_SCRATCH_DIR/r{mate}.fq"'
                     prep += f"gzip -cdf {token} > {merged}\n"
                     token = merged
                 reads.append(token)
@@ -1513,8 +1650,9 @@ def dna_alignment_stage(
                 + "| samtools sort -l 1 -@ {sort_extra} -o " + bam + " -\n" + index
             )
         gpu_command = (
-            "pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", *reads, "--bwa-options", "-Y -K 100000000",
-            "--fix-mate", *gds, "--out-bam", bam,
+            "pbrun", "fq2bam", "--ref", "{ref}", "--in-fq", *reads,
+            "--read-group-sm", group, "--read-group-id-prefix", group,
+            "--bwa-options", "-Y -K 100000000", "--fix-mate", *gds, "--out-bam", bam,
         )
     gpu_shell = prep + " ".join("'-Y -K 100000000'" if arg == "-Y -K 100000000" else arg for arg in gpu_command)
     gpu_shell += "\n" + index
@@ -1610,6 +1748,10 @@ def single_cell_stages(
         raise ValueError(f"Missing paired GEX reads for {rna.assay_id}")
     sc_id = f"{sc_quant}_{mod_slug}"
     if sc_quant == "starsolo":
+        if not manifest.star_index:
+            raise ValueError(f"STARsolo requires manifest.star_index for {rna.assay_id}")
+        if not rna.barcode_whitelist:
+            raise ValueError(f"STARsolo requires barcode_whitelist for {rna.assay_id}")
         solo_bam = f"{mod_slug}/Aligned.sortedByCoord.out.bam"
         solo_mex = f"{mod_slug}/Solo.out/Gene/filtered"
         stages.append(
@@ -1617,7 +1759,7 @@ def single_cell_stages(
                 stage_id=sc_id, tool="starsolo", modality=rna.modality_key,
                 container_image=_container_for("starsolo"),
                 resources=ResourceProfile(min_cpu=16, min_memory_gb=36, local_nvme_gb=250, timeout_seconds=10800),
-                inputs={**reads, "index": manifest.star_index or "", "whitelist": rna.barcode_whitelist or ""},
+                inputs={**reads, "index": manifest.star_index, "whitelist": rna.barcode_whitelist},
                 params={"chemistry": rna.chemistry or "10xv3"},
                 outputs={
                     "scrna_bam": solo_bam, "bai": solo_bam + ".bai", "matrix": f"{solo_mex}/matrix.mtx",
@@ -1859,6 +2001,20 @@ def compile_manifest_to_workflow(
         stages.extend(alignments)
         aln_deps = tuple(stage.stage_id for stage in alignments)
         tum_bam_ref, norm_bam_ref = paths["tumor"], paths.get("normal", "")
+        qc_aln_id = f"qc_alignment_{mod_slug}"
+        stages.append(
+            _build_alignment_qc_stage(
+                stage_id=qc_aln_id,
+                modality=mod_key,
+                tumor_bam=tum_bam_ref,
+                normal_bam=norm_bam_ref or None,
+                ref_fa=ref_fa,
+                fingerprint_panel_vcf=manifest.fingerprint_panel_vcf,
+                output_json=f"{mod_slug}/alignment_qc.json",
+                depends_on=aln_deps,
+            )
+        )
+        call_deps = (*aln_deps, qc_aln_id)
         if manifest.species == "human" and norm and norm.assay_id not in typed_normals:
             dependencies = tuple(s.stage_id for s in alignments if norm_bam_ref in s.outputs.values())
             typing = normal_typing_stage(norm, norm_bam_ref, ref_fa, manifest.genome_build, dependencies)
@@ -1890,7 +2046,7 @@ def compile_manifest_to_workflow(
                         modality=mod_key,
                         container_image=_container_for("mutect2"),
                         resources=ResourceProfile(min_cpu=4, min_memory_gb=16, timeout_seconds=14400),
-                        depends_on=aln_deps,
+                        depends_on=call_deps,
                         inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
                         outputs={"somatic_vcf": f"{mod_slug}/mutect2.{{chromosome}}.vcf.gz"},
                         scatter_by="chromosome",
@@ -1904,7 +2060,7 @@ def compile_manifest_to_workflow(
                     )
                 )
             else:
-                pb_ds_mode = "shortread"
+                pb_ds_mode = "wes" if tum.assay_type == "wes" else "shortread"
                 if rt.use_parabricks_callers:
                     pb_ds_illumina_cmd: tuple[str, ...] = (
                         "pbrun",
@@ -2023,7 +2179,7 @@ def compile_manifest_to_workflow(
                         cpu_impl=cpu_snv_impl,
                         prefer_gpu=rt.use_gpu,
                         policy=snv_pol,
-                        depends_on=aln_deps,
+                        depends_on=call_deps,
                         inputs={"tumor_bam": tum_bam_ref, **({"normal_bam": norm_bam_ref} if norm else {}), "ref": ref_fa},
                     )
                 )
@@ -2039,7 +2195,7 @@ def compile_manifest_to_workflow(
                     modality=mod_key,
                     container_image=_container_for("manta"),
                     resources=ResourceProfile(min_cpu=16, min_memory_gb=16, timeout_seconds=10800),
-                    depends_on=aln_deps,
+                    depends_on=call_deps,
                     inputs={"tumor_bam": tum_bam_ref, **({"normal_bam": norm_bam_ref} if norm else {}), "ref": ref_fa},
                     outputs={"sv_vcf": f"{mod_slug}/manta.somaticSV.vcf.gz"},
                     command_template=("configManta.py", "--tumorBam", "{tumor_bam}", "--referenceFasta", "{ref}"),
@@ -2047,10 +2203,11 @@ def compile_manifest_to_workflow(
                         'configManta.py --tumorBam {tumor_bam} --referenceFasta {ref} '
                         + ("--normalBam {normal_bam} " if norm else "")
                         + ("--exome " if tum.assay_type == "wes" else "")
-                        + '--runDir "$MAGNETAR_STAGE_TMP/manta"\n'
-                        '"$MAGNETAR_STAGE_TMP/manta/runWorkflow.py" -m local -j {cpus}\n'
-                        'cp "$MAGNETAR_STAGE_TMP/manta/results/variants/'
-                        + ("somaticSV" if norm else "tumorSV") + '.vcf.gz" {sv_vcf}'
+                        + '--runDir "$MAGNETAR_SCRATCH_DIR/manta"\n'
+                        '"$MAGNETAR_SCRATCH_DIR/manta/runWorkflow.py" -m local -j {cpus}\n'
+                        'cp "$MAGNETAR_SCRATCH_DIR/manta/results/variants/'
+                        + ("somaticSV" if norm else "tumorSV") + '.vcf.gz" {sv_vcf}\n'
+                        'tabix -f -p vcf {sv_vcf}'
                     ),
                     notes="Short-read Manta somatic SV calling (feeds Arriba -d and cross-modality SV merge).",
                 )
@@ -2259,7 +2416,7 @@ def compile_manifest_to_workflow(
                     stage_id=snv_id, tool="deepsomatic", modality=mod_key,
                     container_image=_container_for("deepsomatic"),
                     resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=43200),
-                    depends_on=aln_deps, inputs={"tumor_bam": tum_bam_ref, "ref": ref_fa},
+                    depends_on=call_deps, inputs={"tumor_bam": tum_bam_ref, "ref": ref_fa},
                     outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
                     command_template=("run_deepsomatic", f"--model_type={model}", "--ref={ref}",
                                       "--reads_tumor={tumor_bam}", "--output_vcf={somatic_vcf}", "--num_shards={cpus}"),
@@ -2269,7 +2426,29 @@ def compile_manifest_to_workflow(
                 leaf_stage_ids.append(snv_id)
                 continue
             if tum.platform == "ont":
-                clairs_cmd = ("run_clairs", "-T", "{tumor_bam}", "-N", "{normal_bam}", "-R", "{ref}")
+                clairs_cmd = (
+                    "run_clairs",
+                    "--tumor_bam_fn", "{tumor_bam}",
+                    "--normal_bam_fn", "{normal_bam}",
+                    "--ref_fn", "{ref}",
+                    "--threads", "{cpus}",
+                    "--platform", "ont_r10_dorado_sup_5khz",
+                    "--enable_indel_calling",
+                )
+                clairs_shell = (
+                    'mkdir -p "$MAGNETAR_SCRATCH_DIR/clairs"\n'
+                    'run_clairs --tumor_bam_fn {tumor_bam} --normal_bam_fn {normal_bam} --ref_fn {ref} '
+                    '--threads {cpus} --platform ont_r10_dorado_sup_5khz --enable_indel_calling '
+                    '--output_dir "$MAGNETAR_SCRATCH_DIR/clairs"\n'
+                    'if [ -f "$MAGNETAR_SCRATCH_DIR/clairs/output.vcf.gz" ]; then\n'
+                    '  cp "$MAGNETAR_SCRATCH_DIR/clairs/output.vcf.gz" {somatic_vcf}\n'
+                    'elif [ -f "$MAGNETAR_SCRATCH_DIR/clairs/snv.vcf.gz" ] && [ -f "$MAGNETAR_SCRATCH_DIR/clairs/indel.vcf.gz" ]; then\n'
+                    '  bcftools concat -a -Oz -o {somatic_vcf} "$MAGNETAR_SCRATCH_DIR/clairs/snv.vcf.gz" "$MAGNETAR_SCRATCH_DIR/clairs/indel.vcf.gz"\n'
+                    'else\n'
+                    '  cp "$MAGNETAR_SCRATCH_DIR/clairs/snv.vcf.gz" {somatic_vcf}\n'
+                    'fi\n'
+                    'tabix -f -p vcf {somatic_vcf}'
+                )
                 stages.append(
                     _build_dual_stage(
                         stage_id=snv_id,
@@ -2285,6 +2464,7 @@ def compile_manifest_to_workflow(
                             canonical=True,
                             output_semantics="Canonical ClairS ONT somatic model; identical call semantics to CPU ClairS.",
                             command_template=clairs_cmd,
+                            shell=clairs_shell,
                             estimated_duration_s=900.0,
                             max_shards=4,
                             notes="ONT somatic SNV/indel calling (EPI2ME production standard, GPU).",
@@ -2298,13 +2478,14 @@ def compile_manifest_to_workflow(
                             canonical=True,
                             output_semantics="Canonical ClairS ONT somatic model on CPU (identical output semantics, higher latency).",
                             command_template=clairs_cmd,
+                            shell=clairs_shell,
                             estimated_duration_s=4800.0,
                             max_shards=4,
                             notes="ONT somatic SNV/indel calling (EPI2ME production standard, CPU).",
                         ),
                         prefer_gpu=rt.use_gpu,
                         policy=lr_snv_pol,
-                        depends_on=aln_deps,
+                        depends_on=call_deps,
                         inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
                         outputs={"somatic_vcf": f"{mod_slug}/clairs.somatic.vcf.gz"},
                     )
@@ -2378,7 +2559,7 @@ def compile_manifest_to_workflow(
                         ),
                         prefer_gpu=rt.use_gpu,
                         policy=lr_snv_pol,
-                        depends_on=aln_deps,
+                        depends_on=call_deps,
                         inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref, "ref": ref_fa},
                         outputs={"somatic_vcf": f"{mod_slug}/deepsomatic.somatic.vcf.gz"},
                     )
@@ -2389,9 +2570,9 @@ def compile_manifest_to_workflow(
             # Long-read somatic SVs: Severus (~20-36 min, ~23 GB RAM on COLO829)
             sv_id = f"sv_severus_{mod_slug}"
             sev_shell = (
-                "mkdir -p \"$MAGNETAR_STAGE_TMP/severus\"\n"
-                "severus --target-bam {tumor_bam} --control-bam {normal_bam} -t {cpus} --out-dir \"$MAGNETAR_STAGE_TMP/severus\"\n"
-                "bcftools view -f PASS -Oz -o {sv_vcf} \"$MAGNETAR_STAGE_TMP/severus/somatic_SVs/severus_somatic.vcf\"\n"
+                "mkdir -p \"$MAGNETAR_SCRATCH_DIR/severus\"\n"
+                "severus --target-bam {tumor_bam} --control-bam {normal_bam} -t {cpus} --out-dir \"$MAGNETAR_SCRATCH_DIR/severus\"\n"
+                "bcftools view -f PASS -Oz -o {sv_vcf} \"$MAGNETAR_SCRATCH_DIR/severus/somatic_SVs/severus_somatic.vcf\"\n"
                 "tabix -p vcf {sv_vcf}"
             )
             stages.append(
@@ -2401,7 +2582,7 @@ def compile_manifest_to_workflow(
                     modality=mod_key,
                     container_image=_container_for("severus"),
                     resources=ResourceProfile(min_cpu=16, min_memory_gb=32, timeout_seconds=7200),
-                    depends_on=aln_deps,
+                    depends_on=call_deps,
                     inputs={"tumor_bam": tum_bam_ref, "normal_bam": norm_bam_ref},
                     outputs={"sv_vcf": f"{mod_slug}/severus.somatic_sv.vcf.gz"},
                     command_template=("severus", "--target-bam", "{tumor_bam}", "--control-bam", "{normal_bam}"),
@@ -2451,10 +2632,33 @@ def compile_manifest_to_workflow(
 
             # Optional Heng Li personal normal hifiasm + minisv filter (vg-free!)
             hifiasm_stage_id: str | None = None
-            norm_raw_reads = (norm.fastq_1 or norm.ubam) if norm else None
-            if (include_hifiasm_minisv or rt.personal_normal_refine) and norm and norm_raw_reads:
+            norm_raw_ubams = norm.all_ubams if norm else ()
+            norm_raw_fqs = norm.all_fastq_1 if norm else ()
+            if (include_hifiasm_minisv or rt.personal_normal_refine) and norm and (norm_raw_ubams or norm_raw_fqs):
                 asm_id = f"hifiasm_normal_{mod_slug}"
                 hifiasm_stage_id = asm_id
+                ont_flag = " --ont" if norm.platform == "ont" else ""
+                if norm_raw_ubams:
+                    hf_inputs = {"normal_ubams": " ".join(norm_raw_ubams)}
+                    hf_lists = {"normal_ubams": norm_raw_ubams}
+                    hf_prep = (
+                        'samtools cat {normal_ubams} | samtools fastq -@ {extra_threads} - > "$MAGNETAR_SCRATCH_DIR/normal.fq"\n'
+                        if len(norm_raw_ubams) > 1
+                        else 'samtools fastq -@ {extra_threads} {normal_ubams} > "$MAGNETAR_SCRATCH_DIR/normal.fq"\n'
+                    )
+                    hf_read_arg = '"$MAGNETAR_SCRATCH_DIR/normal.fq"'
+                else:
+                    hf_inputs = {"normal_fq": " ".join(norm_raw_fqs)}
+                    hf_lists = {"normal_fq": norm_raw_fqs} if len(norm_raw_fqs) > 1 else {}
+                    hf_prep = ""
+                    hf_read_arg = "{normal_fq}"
+                hf_shell = (
+                    hf_prep
+                    + f'hifiasm{ont_flag} -t {{cpus}} -o "$MAGNETAR_SCRATCH_DIR/normal.asm" {hf_read_arg}\n'
+                    'awk \'/^S/{print ">"$2; print $3}\' "$MAGNETAR_SCRATCH_DIR/normal.asm.bp.hap1.p_ctg.gfa" > {hap1_fa}\n'
+                    'awk \'/^S/{print ">"$2; print $3}\' "$MAGNETAR_SCRATCH_DIR/normal.asm.bp.hap2.p_ctg.gfa" > {hap2_fa}\n'
+                    'test -s {hap1_fa} && test -s {hap2_fa}'
+                )
                 stages.append(
                     StageSpec(
                         stage_id=asm_id,
@@ -2462,14 +2666,77 @@ def compile_manifest_to_workflow(
                         modality=mod_key,
                         container_image=_container_for("hifiasm"),
                         resources=ResourceProfile(min_cpu=24, min_memory_gb=64, local_nvme_gb=250, timeout_seconds=28800),
-                        inputs={"normal_fq": norm_raw_reads},
+                        inputs=hf_inputs,
+                        file_lists=hf_lists,
                         outputs={"hap1_fa": f"{mod_slug}/normal.hap1.fa", "hap2_fa": f"{mod_slug}/normal.hap2.fa"},
-                        command_template=("hifiasm", "-t", "{cpus}", "-o", "normal.asm", "{normal_fq}"),
+                        command_template=("hifiasm", "-t", "{cpus}", "-o", "normal.asm", "{normal_ubams}" if norm_raw_ubams else "{normal_fq}"),
+                        shell=hf_shell,
                         notes="Heng Li hifiasm diploid personal matched-normal assembly on 100% of normal reads (vg-free).",
                     )
                 )
             if include_hifiasm_minisv and hifiasm_stage_id is not None:
                 msv_id = f"minisv_{mod_slug}"
+                msv_inputs: dict[str, str] = {
+                    "ref": ref_fa,
+                    "normal_hap1": f"{mod_slug}/normal.hap1.fa",
+                    "normal_hap2": f"{mod_slug}/normal.hap2.fa",
+                }
+                msv_lists: dict[str, tuple[str, ...]] = {}
+                msv_prep_lines: list[str] = [
+                    'mkdir -p "$MAGNETAR_SCRATCH_DIR/minisv"',
+                    'cat {normal_hap1} {normal_hap2} > "$MAGNETAR_SCRATCH_DIR/minisv/normal.diploid.fa"',
+                ]
+                if tum.all_ubams:
+                    msv_inputs["tumor_ubams"] = " ".join(tum.all_ubams)
+                    msv_lists["tumor_ubams"] = tum.all_ubams
+                    cat_cmd = "samtools cat {tumor_ubams} | samtools fastq -@ {extra_threads} -" if len(tum.all_ubams) > 1 else "samtools fastq -@ {extra_threads} {tumor_ubams}"
+                    msv_prep_lines.append(f'{cat_cmd} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/tumor.fq.gz"')
+                    tum_fq_ref = '"$MAGNETAR_SCRATCH_DIR/minisv/tumor.fq.gz"'
+                elif tum.all_fastq_1:
+                    msv_inputs["tumor_fq"] = " ".join(tum.all_fastq_1)
+                    if len(tum.all_fastq_1) > 1:
+                        msv_lists["tumor_fq"] = tum.all_fastq_1
+                        msv_prep_lines.append('gzip -cdf {tumor_fq} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/tumor.fq.gz"')
+                        tum_fq_ref = '"$MAGNETAR_SCRATCH_DIR/minisv/tumor.fq.gz"'
+                    else:
+                        tum_fq_ref = "{tumor_fq}"
+                else:
+                    msv_inputs["tumor_bam"] = tum_bam_ref
+                    msv_prep_lines.append('samtools fastq -F 0x900 -@ {extra_threads} {tumor_bam} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/tumor.fq.gz"')
+                    tum_fq_ref = '"$MAGNETAR_SCRATCH_DIR/minisv/tumor.fq.gz"'
+
+                if norm and norm.all_ubams:
+                    msv_inputs["normal_ubams"] = " ".join(norm.all_ubams)
+                    msv_lists["normal_ubams"] = norm.all_ubams
+                    ncat_cmd = "samtools cat {normal_ubams} | samtools fastq -@ {extra_threads} -" if len(norm.all_ubams) > 1 else "samtools fastq -@ {extra_threads} {normal_ubams}"
+                    msv_prep_lines.append(f'{ncat_cmd} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/normal.fq.gz"')
+                    norm_fq_ref = '"$MAGNETAR_SCRATCH_DIR/minisv/normal.fq.gz"'
+                elif norm and norm.all_fastq_1:
+                    msv_inputs["normal_fq"] = " ".join(norm.all_fastq_1)
+                    if len(norm.all_fastq_1) > 1:
+                        msv_lists["normal_fq"] = norm.all_fastq_1
+                        msv_prep_lines.append('gzip -cdf {normal_fq} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/normal.fq.gz"')
+                        norm_fq_ref = '"$MAGNETAR_SCRATCH_DIR/minisv/normal.fq.gz"'
+                    else:
+                        norm_fq_ref = "{normal_fq}"
+                else:
+                    msv_inputs["normal_bam"] = norm_bam_ref
+                    msv_prep_lines.append('samtools fastq -F 0x900 -@ {extra_threads} {normal_bam} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/normal.fq.gz"')
+                    norm_fq_ref = '"$MAGNETAR_SCRATCH_DIR/minisv/normal.fq.gz"'
+
+                mm_p = tum.minimap2_preset
+                msv_shell = "\n".join([
+                    *msv_prep_lines,
+                    f'minimap2 -cx {mm_p} --ds -t {{extra_threads}} {{ref}} {tum_fq_ref} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/tum.ref.paf.gz"',
+                    f'minimap2 -cx {mm_p} --ds -t {{extra_threads}} {{ref}} {norm_fq_ref} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/norm.ref.paf.gz"',
+                    f'minimap2 -cx {mm_p} --ds -t {{extra_threads}} "$MAGNETAR_SCRATCH_DIR/minisv/normal.diploid.fa" {tum_fq_ref} | gzip -c > "$MAGNETAR_SCRATCH_DIR/minisv/tum.self.paf.gz"',
+                    'k8 "$(command -v minisv.js)" e -c "k8 $(command -v minisv.js)" -n tumor "$MAGNETAR_SCRATCH_DIR/minisv/tum.ref.paf.gz" "$MAGNETAR_SCRATCH_DIR/minisv/tum.self.paf.gz" | bash > "$MAGNETAR_SCRATCH_DIR/minisv/tum.rsv"',
+                    'k8 "$(command -v minisv.js)" extract -n normal "$MAGNETAR_SCRATCH_DIR/minisv/norm.ref.paf.gz" > "$MAGNETAR_SCRATCH_DIR/minisv/norm.rsv"',
+                    'sort -k1,1 -k2,2n -S2G "$MAGNETAR_SCRATCH_DIR/minisv/tum.rsv" "$MAGNETAR_SCRATCH_DIR/minisv/norm.rsv" | k8 "$(command -v minisv.js)" merge - | grep tumor | grep -v normal > "$MAGNETAR_SCRATCH_DIR/minisv/paired.msv" || true',
+                    'k8 "$(command -v minisv.js)" genvcf "$MAGNETAR_SCRATCH_DIR/minisv/paired.msv" > "$MAGNETAR_SCRATCH_DIR/minisv/somatic.vcf"',
+                    'bcftools view -Oz -o {sv_vcf} "$MAGNETAR_SCRATCH_DIR/minisv/somatic.vcf"',
+                    'tabix -f -p vcf {sv_vcf}',
+                ])
                 stages.append(
                     StageSpec(
                         stage_id=msv_id,
@@ -2477,10 +2744,12 @@ def compile_manifest_to_workflow(
                         modality=mod_key,
                         container_image=_container_for("minisv"),
                         resources=ResourceProfile(min_cpu=8, min_memory_gb=12, timeout_seconds=7200),
-                        depends_on=(*aln_deps, hifiasm_stage_id),
-                        inputs={"tumor_fq": tum.fastq_1 or "", "normal_hap1": f"{mod_slug}/normal.hap1.fa"},
+                        depends_on=(*call_deps, hifiasm_stage_id),
+                        inputs=msv_inputs,
+                        file_lists=msv_lists,
                         outputs={"sv_vcf": f"{mod_slug}/minisv.somatic_sv.vcf.gz"},
                         command_template=("k8", "minisv.js", "merge"),
+                        shell=msv_shell,
                         notes="Heng Li lh3/minisv multi-reference + personal normal somatic SV filter.",
                     )
                 )
@@ -2560,6 +2829,49 @@ def compile_manifest_to_workflow(
                     if rna_r2_in
                     else ("--in-se-fq", "{rna_r1}")
                 )
+                gpu_rna_cmd = (
+                    "pbrun", "rna_fq2bam",
+                    *rna_fq_args,
+                    "--ref", "{ref}",
+                    "--genome-lib-dir", "{star_index}",
+                    "--output-dir", "{rna_out_dir}",
+                    "--out-bam", "{rna_bam}",
+                    "--two-pass-mode", "Basic",
+                    "--min-chim-segment", "12",
+                    "--min-chim-overhang", "10",
+                    "--max-chim-multimap", "50",
+                    "--out-chim-type", "WithinBAM_SoftClip",
+                    "--gpusort",
+                    "--gpuwrite",
+                    *(("--use-gds",) if rt.use_gds else ()),
+                )
+                gds_opt = " --use-gds" if rt.use_gds else ""
+                if len(rna.all_fastq_1) > 1:
+                    if rna_r2_in:
+                        gpu_lane_prep = (
+                            "IFS=',' read -r -a _r1s <<< {rna_r1}\n"
+                            "IFS=',' read -r -a _r2s <<< {rna_r2}\n"
+                            "_fq_args=()\n"
+                            'for _i in "${!_r1s[@]}"; do _fq_args+=(--in-fq "${_r1s[$_i]}" "${_r2s[$_i]}"); done\n'
+                        )
+                    else:
+                        gpu_lane_prep = (
+                            "IFS=',' read -r -a _r1s <<< {rna_r1}\n"
+                            "_fq_args=()\n"
+                            'for _i in "${!_r1s[@]}"; do _fq_args+=(--in-se-fq "${_r1s[$_i]}"); done\n'
+                        )
+                    gpu_fq_expr = '"${_fq_args[@]}"'
+                else:
+                    gpu_lane_prep = ""
+                    gpu_fq_expr = "--in-fq {rna_r1} {rna_r2}" if rna_r2_in else "--in-se-fq {rna_r1}"
+                gpu_rna_shell = (
+                    gpu_lane_prep
+                    + f'pbrun rna_fq2bam {gpu_fq_expr} --ref {{ref}} --genome-lib-dir {{star_index}} '
+                    '--output-dir "$MAGNETAR_SCRATCH_DIR/rna_fq2bam" --out-bam {rna_bam} '
+                    '--two-pass-mode Basic --min-chim-segment 12 --min-chim-overhang 10 --max-chim-multimap 50 '
+                    f'--out-chim-type WithinBAM_SoftClip --gpusort --gpuwrite{gds_opt}\n'
+                    'samtools index -@ {extra_threads} {rna_bam} {rna_bam_index}'
+                )
                 gpu_rna_impl = StageImplementation(
                     impl_id="parabricks_rna_fq2bam",
                     tool="parabricks",
@@ -2583,22 +2895,8 @@ def compile_manifest_to_workflow(
                         "star_index": star_idx_ref,
                     },
                     params={"rna_out_dir": f"{mod_slug}/rna_fq2bam"},
-                    command_template=(
-                        "pbrun", "rna_fq2bam",
-                        *rna_fq_args,
-                        "--ref", "{ref}",
-                        "--genome-lib-dir", "{star_index}",
-                        "--output-dir", "{rna_out_dir}",
-                        "--out-bam", "{rna_bam}",
-                        "--two-pass-mode", "Basic",
-                        "--min-chim-segment", "12",
-                        "--min-chim-overhang", "10",
-                        "--max-chim-multimap", "50",
-                        "--out-chim-type", "WithinBAM_SoftClip",
-                        "--gpusort",
-                        "--gpuwrite",
-                        *(("--use-gds",) if rt.use_gds else ()),
-                    ),
+                    command_template=gpu_rna_cmd,
+                    shell=gpu_rna_shell,
                     estimated_duration_s=300.0,
                     throughput_gb_per_min=15.0,
                     notes="GPU-accelerated Parabricks rna_fq2bam (2-pass CUDA STAR + Arriba-compatible chimeric reads + GPU sort/write).",
@@ -2644,9 +2942,9 @@ def compile_manifest_to_workflow(
                 cpu_rna_impl = replace(
                     cpu_rna_impl,
                     shell=" ".join(cpu_rna_impl.command_template)
-                    + ' --outFileNamePrefix "$MAGNETAR_STAGE_TMP/star."\n'
-                      'mv "$MAGNETAR_STAGE_TMP/star.Aligned.sortedByCoord.out.bam" {rna_bam}\n'
-                      'samtools index {rna_bam}',
+                    + ' --outFileNamePrefix "$MAGNETAR_SCRATCH_DIR/star."\n'
+                      'mv "$MAGNETAR_SCRATCH_DIR/star.Aligned.sortedByCoord.out.bam" {rna_bam}\n'
+                      'samtools index -@ {extra_threads} {rna_bam} {rna_bam_index}',
                 )
                 stages.append(
                     _build_dual_stage(
@@ -2656,7 +2954,7 @@ def compile_manifest_to_workflow(
                         cpu_impl=cpu_rna_impl,
                         prefer_gpu=rt.use_gpu,
                         policy=rna_pol,
-                        outputs={"rna_bam": rna_bam_ref},
+                        outputs={"rna_bam": rna_bam_ref, "rna_bam_index": f"{rna_bam_ref}.bai"},
                     )
                 )
             # DNA support must come from the same specimen and visit.
@@ -2740,6 +3038,15 @@ def compile_manifest_to_workflow(
             lr_aligned_bam = rna.bam or f"{mod_slug}/isoseq.aligned.bam"
             lr_quant_reads = rna.fastq_1 or rna.ubam or rna.bam or ""
             if rna.is_single_cell and rna.platform == "pacbio_hifi":
+                adapters = rna.kinnex_adapters or manifest.kinnex_adapters
+                primers = rna.isoseq_primers or manifest.isoseq_primers
+                whitelist = rna.barcode_whitelist
+                if not adapters:
+                    raise ValueError(f"PacBio Kinnex scRNA {rna.assay_id!r} requires kinnex_adapters")
+                if not primers:
+                    raise ValueError(f"PacBio Kinnex scRNA {rna.assay_id!r} requires isoseq_primers")
+                if not whitelist:
+                    raise ValueError(f"PacBio Kinnex scRNA {rna.assay_id!r} requires barcode_whitelist")
                 skera_id = f"skera_{mod_slug}"
                 skera_bam = f"{mod_slug}/skera.segmented.bam"
                 stages.append(
@@ -2749,14 +3056,25 @@ def compile_manifest_to_workflow(
                         modality=rna.modality_key,
                         container_image=_container_for("skera"),
                         resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=7200),
-                        inputs={"input_reads": rna.ubam or rna.bam or rna.fastq_1 or ""},
+                        inputs={"input_reads": rna.ubam or rna.bam or rna.fastq_1 or "", "adapters": adapters},
                         outputs={"segmented_bam": skera_bam},
                         temp_outputs=(skera_bam,),
-                        command_template=("skera", "split", "{input_reads}", "mas_adapters.fasta", "{segmented_bam}"),
+                        command_template=("skera", "split", "{input_reads}", "{adapters}", "{segmented_bam}"),
                         notes="PacBio Kinnex S-read splitting ahead of lima/isoseq (auto-cleaned intermediate).",
                     )
                 )
                 iso_id = f"isoseq_{mod_slug}"
+                iso_shell = (
+                    'lima --isoseq --per-read -j {cpus} {segmented_bam} {primers} "$MAGNETAR_SCRATCH_DIR/fl.bam"\n'
+                    'isoseq tag --design T-12U-16B -j {cpus} "$MAGNETAR_SCRATCH_DIR/fl.bam" "$MAGNETAR_SCRATCH_DIR/flt.bam"\n'
+                    'isoseq refine --require-polya -j {cpus} "$MAGNETAR_SCRATCH_DIR/flt.bam" {primers} "$MAGNETAR_SCRATCH_DIR/fltnc.bam"\n'
+                    'isoseq correct --barcodes {whitelist} -j {cpus} "$MAGNETAR_SCRATCH_DIR/fltnc.bam" "$MAGNETAR_SCRATCH_DIR/corrected.bam"\n'
+                    'samtools sort -t CB -@ {sort_extra} -o "$MAGNETAR_SCRATCH_DIR/corrected.sorted.bam" "$MAGNETAR_SCRATCH_DIR/corrected.bam"\n'
+                    'isoseq groupdedup -j {cpus} "$MAGNETAR_SCRATCH_DIR/corrected.sorted.bam" {dedup_bam}\n'
+                    'samtools fastq -T CB,XM,UB,XU {dedup_bam} | minimap2 -y -Y --MD --eqx -ax splice:hq -uf --secondary=no -t {map_threads} {ref} - '
+                    '| samtools sort -l 1 -@ {sort_extra} -o {aligned_bam} -\n'
+                    'samtools index -@ {extra_threads} {aligned_bam} {aligned_bam_index}'
+                )
                 stages.append(
                     StageSpec(
                         stage_id=iso_id,
@@ -2765,9 +3083,13 @@ def compile_manifest_to_workflow(
                         container_image=_container_for("isoseq"),
                         resources=ResourceProfile(min_cpu=16, min_memory_gb=80, local_nvme_gb=200, timeout_seconds=28800),
                         depends_on=(skera_id,),
-                        inputs={"segmented_bam": skera_bam, "ref": ref_fa},
-                        outputs={"dedup_bam": f"{mod_slug}/isoseq.dedup.bam", "aligned_bam": lr_aligned_bam},
-                        command_template=("isoseq", "correct", "--barcodes", rna.barcode_whitelist or "whitelist.txt"),
+                        inputs={"segmented_bam": skera_bam, "primers": primers, "whitelist": whitelist, "ref": ref_fa},
+                        outputs={
+                            "dedup_bam": f"{mod_slug}/isoseq.dedup.bam",
+                            "aligned_bam": lr_aligned_bam,
+                            "aligned_bam_index": f"{lr_aligned_bam}.bai",
+                        },
+                        shell=iso_shell,
                         notes="Isolated high-RAM PacBio Kinnex scRNA lima -> tag -> refine -> correct -> groupdedup + splice:hq align.",
                     )
                 )
@@ -2809,7 +3131,7 @@ def compile_manifest_to_workflow(
                     "barcodes": f"{mod_slug}/oarfish.barcodes.txt",
                 }
                 oar_shell = (
-                    'samtools fastq -T CB {reads} | minimap2 -y -ax map-hifi -N 100 -t {map_threads} '
+                    'samtools fastq -T CB,XM,UB,XU {reads} | minimap2 -y -ax map-hifi -N 100 -t {map_threads} '
                     '{transcripts} - | samtools sort -n -t CB -@ {sort_extra} -o "$MAGNETAR_SCRATCH_DIR/cells.bam" -\n'
                     'oarfish --alignments "$MAGNETAR_SCRATCH_DIR/cells.bam" --single-cell '
                     '--model-coverage --threads {cpus} --output "$MAGNETAR_SCRATCH_DIR/cells"\n'
@@ -2975,6 +3297,47 @@ def compile_manifest_to_workflow(
                         )
                     )
                 else:
+                    if not vdj_assay.all_fastq_1:
+                        raise ValueError(f"Missing V(D)J reads for {vdj_assay.assay_id}")
+                    if vdj_assay.all_fastq_2 and len(vdj_assay.all_fastq_1) != len(vdj_assay.all_fastq_2):
+                        raise ValueError(f"Mismatched V(D)J R1/R2 lane counts for {vdj_assay.assay_id}")
+                    t4_inputs: dict[str, str] = {"vdj_r1": " ".join(vdj_assay.all_fastq_1)}
+                    t4_lists: dict[str, tuple[str, ...]] = {}
+                    t4_prep = ""
+                    if len(vdj_assay.all_fastq_1) > 1:
+                        t4_lists["vdj_r1"] = vdj_assay.all_fastq_1
+                        t4_prep += 'gzip -cdf {vdj_r1} | gzip -c > "$MAGNETAR_SCRATCH_DIR/vdj_r1.fq.gz"\n'
+                        t4_r1_tok = '"$MAGNETAR_SCRATCH_DIR/vdj_r1.fq.gz"'
+                    else:
+                        t4_r1_tok = "{vdj_r1}"
+                    if vdj_assay.all_fastq_2:
+                        t4_inputs["vdj_r2"] = " ".join(vdj_assay.all_fastq_2)
+                        if len(vdj_assay.all_fastq_2) > 1:
+                            t4_lists["vdj_r2"] = vdj_assay.all_fastq_2
+                            t4_prep += 'gzip -cdf {vdj_r2} | gzip -c > "$MAGNETAR_SCRATCH_DIR/vdj_r2.fq.gz"\n'
+                            t4_r2_tok = '"$MAGNETAR_SCRATCH_DIR/vdj_r2.fq.gz"'
+                        else:
+                            t4_r2_tok = "{vdj_r2}"
+                        t4_read_flags = f"-1 {t4_r1_tok} -2 {t4_r2_tok}"
+                    else:
+                        t4_read_flags = f"-u {t4_r1_tok}"
+                    t4_ref_flag = ""
+                    if manifest.vdj_reference:
+                        t4_inputs["vdj_reference"] = manifest.vdj_reference
+                        t4_ref_flag = " -f {vdj_reference}"
+                    t4_shell = (
+                        t4_prep
+                        + 'mkdir -p "$MAGNETAR_SCRATCH_DIR/trust4"\n'
+                        + f'run-trust4 -t {{cpus}}{t4_ref_flag} {t4_read_flags} -o "$MAGNETAR_SCRATCH_DIR/trust4/trust4"\n'
+                        'if [ -f "$MAGNETAR_SCRATCH_DIR/trust4/filtered_contig_annotations.csv" ]; then\n'
+                        '  cp "$MAGNETAR_SCRATCH_DIR/trust4/filtered_contig_annotations.csv" {contigs_csv}\n'
+                        'elif [ -f "$MAGNETAR_SCRATCH_DIR/trust4/trust4_barcode_report.tsv" ]; then\n'
+                        '  cp "$MAGNETAR_SCRATCH_DIR/trust4/trust4_barcode_report.tsv" {contigs_csv}\n'
+                        'else\n'
+                        '  cp "$MAGNETAR_SCRATCH_DIR/trust4/trust4_report.tsv" {contigs_csv}\n'
+                        'fi\n'
+                        'test -s {contigs_csv}'
+                    )
                     stages.append(
                         StageSpec(
                             stage_id=vdj_stage_id,
@@ -2982,9 +3345,11 @@ def compile_manifest_to_workflow(
                             modality=vdj_assay.modality_key,
                             container_image=_container_for("trust4"),
                             resources=ResourceProfile(min_cpu=8, min_memory_gb=16, timeout_seconds=7200),
-                            inputs={"vdj_r1": vdj_assay.fastq_1 or "", "vdj_r2": vdj_assay.fastq_2 or ""},
-                            outputs={"vdj_dir": vdj_out_dir, "contigs_csv": f"{vdj_out_dir}/filtered_contig_annotations.csv"},
-                            command_template=("run-trust4", "-t", "{cpus}", "-1", "{vdj_r1}", "-2", "{vdj_r2}", "-o", "{vdj_dir}"),
+                            inputs=t4_inputs,
+                            file_lists=t4_lists,
+                            outputs={"contigs_csv": f"{vdj_out_dir}/filtered_contig_annotations.csv"},
+                            command_template=("run-trust4", "-t", "{cpus}", "-1", "{vdj_r1}", *(("-2", "{vdj_r2}") if vdj_assay.all_fastq_2 else ()), "-o", vdj_out_dir),
+                            shell=t4_shell,
                             notes="Open-source TRUST4 10x barcode-aware TCR V(D)J assembly feeding tcrsift.",
                         )
                     )
@@ -2993,6 +3358,8 @@ def compile_manifest_to_workflow(
             if not vdj_assay.vdj_dir and vdj_tool == "cellranger-vdj":
                 tcrsift_inputs[f"vdj_dir_{idx}"] = f"{vdj_out_dir}/filtered_contig_annotations.csv"
                 tcrsift_inputs[f"vdj_seq_{idx}"] = f"{vdj_out_dir}/filtered_contig.fasta"
+            elif not vdj_assay.vdj_dir and vdj_tool == "trust4":
+                tcrsift_inputs[f"vdj_dir_{idx}"] = f"{vdj_out_dir}/filtered_contig_annotations.csv"
             else:
                 tcrsift_inputs[f"vdj_dir_{idx}"] = vdj_out_dir
             if vdj_assay.gex_dir:
@@ -3100,6 +3467,37 @@ def compile_manifest_to_workflow(
             )
             stages[i] = replace(stage, shell=command + "\ntest -s {lilac_tsv}\ntest -s {lilac_qc_tsv}")
 
+    assay_tumor_purities = tuple(
+        dict.fromkeys(a.tumor_purity for a in manifest.assays if a.role == "tumor" and a.tumor_purity is not None)
+    )
+    assay_suspected_purities = tuple(
+        dict.fromkeys(
+            a.suspected_purity for a in manifest.assays if a.role == "tumor" and a.suspected_purity is not None
+        )
+    )
+    assay_suspected_cancers = tuple(
+        dict.fromkeys(
+            a.suspected_cancer_type
+            for a in manifest.assays
+            if a.role == "tumor" and a.suspected_cancer_type
+        )
+    )
+    eff_wf_tumor_purity = (
+        manifest.tumor_purity
+        if manifest.tumor_purity is not None
+        else (assay_tumor_purities[0] if len(assay_tumor_purities) == 1 else None)
+    )
+    eff_wf_suspected_purity = (
+        manifest.suspected_purity
+        if manifest.suspected_purity is not None
+        else (assay_suspected_purities[0] if len(assay_suspected_purities) == 1 else None)
+    )
+    eff_wf_suspected_cancer = (
+        manifest.suspected_cancer_type
+        if manifest.suspected_cancer_type
+        else (assay_suspected_cancers[0] if len(assay_suspected_cancers) == 1 else None)
+    )
+
     return WorkflowSpec(
         name=f"magnetar-{_slug_id(manifest.patient_id)}",
         patient_id=manifest.patient_id,
@@ -3111,6 +3509,10 @@ def compile_manifest_to_workflow(
             **run,
             "modalities": list(manifest.modalities()),
             "cancer_type": manifest.cancer_type,
+            "tumor_purity": eff_wf_tumor_purity,
+            "suspected_purity": eff_wf_suspected_purity,
+            "suspected_cancer_type": eff_wf_suspected_cancer,
+            "allow_rna_purity_proxy": manifest.allow_rna_purity_proxy,
             "specimen_type": manifest.effective_tumor_specimen_type,
             "normal_specimen_types": list(manifest.normal_specimen_types),
             "mirror": eff_mirror,
@@ -3152,6 +3554,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
     app_slug = re.sub(r"[^a-z0-9-]+", "-", spec.name.lower()).strip("-") or "magnetar-workflow"
     spec_json = json.dumps(spec.to_dict(), indent=2, sort_keys=True)
     target_versions = {st.stage_id: rt.tool_checks.get(st.tool, {}).get("version", st.target_version) for st in spec.stages}
+    stage_binaries = {st.stage_id: list(stage_required_binaries(st)) for st in spec.stages}
 
     config_imports = ["App", "Image"]
     config_kwargs: list[str] = []
@@ -3230,17 +3633,7 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
                 rendered_opts.append(f"workload=Workload({wl_parts})")
         else:
             rendered_opts = [f"{key}={value!r}" for key, value in st.resources.runplz_options().items()]
-        image = f"Image.from_registry({st.container_image!r})"
-        if st.tool == "tcrsift" and st.container_image == TOOL_CONTAINER_IMAGES["tcrsift"]:
-            image += ".pip_install('tcrsift>=3.46.9,<4')"
-        if st.tool == "t1k-dna" and st.container_image == TOOL_CONTAINER_IMAGES["t1k-dna"]:
-            image += ".apt_install('git', 'ca-certificates', 'samtools', 'build-essential', 'zlib1g-dev', 'perl')"
-            image += ".pip_install('datacache>=2,<3', 'mhcgnomes>=3.107,<4')"
-        if st.tool == "trufflepig" and st.container_image == TOOL_CONTAINER_IMAGES["trufflepig"]:
-            image += f".pip_install({TRUFFLEPIG_REQUIREMENT!r})"
-        if st.tool == "oarfish" and st.container_image == TOOL_CONTAINER_IMAGES["oarfish"]:
-            image += ".apt_install('ca-certificates', 'curl', 'xz-utils', 'samtools', 'minimap2')"
-            image += f".run_commands({OARFISH_INSTALL!r})"
+        image = _render_stage_image(st)
         dec_args = [f"image={image}", *rendered_opts]
         if st.retries > 0:
             dec_args.append(f"retries=Retries({st.retries!r}, memory_multiplier=2.0, timeout_multiplier=1.5)")
@@ -3290,9 +3683,16 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
         stage_file_lists=stage_lists,
         handoff_paths={"fetched" if links or external else "None"},
         handoff_metrics={"transfer" if links else "None"},
+        verified_version=prechecked_version,
     )'''
+        precheck_block = f'''    dry_run = os.environ.get("MAGNETAR_DRY_RUN", "").strip().lower() in ("1", "true", "yes")
+    stage_contract = WORKFLOW_SPEC["runtime"]["tool_checks"].get(stage_meta["tool"])
+    prechecked_version = None if dry_run else check_binary(
+        stage_meta["tool"], stage_contract, STAGE_REQUIRED_BINARIES.get({st.stage_id!r}, ())
+    )
+'''
         if links or external:
-            setup = """    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNPLZ_SCRATCH")) as tmp:
+            setup = precheck_block + """    with tempfile.TemporaryDirectory(dir=os.environ.get("RUNPLZ_SCRATCH")) as tmp:
         fetched = {}
         transfer = {}
         slots = min(int(base_ctx["cpus"]), WORKFLOW_SPEC["runtime"]["handoff_concurrency"])
@@ -3302,13 +3702,15 @@ def render_multicontainer_runplz_script(spec: WorkflowSpec) -> str:
             fetched = fetch_handoff(handoff_files, Path(tmp), slots, metrics=transfer)
 """
             if external:
-                setup += """        if not os.environ.get("MAGNETAR_DRY_RUN", "").lower() in ("1", "true", "yes"):
+                setup += """        if not dry_run:
             fetched.update(fetch_external(
                 stage_meta, WORKFLOW_SPEC["metadata"]["external_inputs"], Path(tmp) / "external",
                 slots, WORKFLOW_SPEC["runtime"].get("s3_endpoint_url"),
             ))
 """
             execution = setup + textwrap.indent(execution, "    ")
+        else:
+            execution = precheck_block + execution
         fn_blocks.append(f'''
 @app.function(
     {dec_block},
@@ -3364,6 +3766,7 @@ from runplz import {", ".join(sorted(set(config_imports)))}
 {storage_import_line}{output_endpoint_line}
 WORKFLOW_SPEC = json.loads({spec_json!r})
 TARGET_VERSIONS = {target_versions!r}
+STAGE_REQUIRED_BINARIES = {stage_binaries!r}
 STAGE_BY_ID = {{st["stage_id"]: st for st in WORKFLOW_SPEC["stages"]}}
 _PLACEHOLDER_RE = re.compile(r"(?<!\\$)\\{{([A-Za-z_][A-Za-z0-9_]*)\\}}")
 
@@ -3494,6 +3897,7 @@ def execute_stage_command(
     stage_file_lists: dict[str, list[str]] | None = None,
     handoff_paths: dict[str, str] | None = None,
     handoff_metrics: dict | None = None,
+    verified_version: str | None = None,
 ) -> dict:
     """Run one stage with content-hash caching, atomic staging, and peak RSS telemetry."""
     t0 = time.time()
@@ -3517,11 +3921,14 @@ def execute_stage_command(
     available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     budget = thread_budget(meta["resources"], available, meta.get("shell") or "")
     contract = WORKFLOW_SPEC["runtime"]["tool_checks"].get(meta["tool"])
-    verified_version = None if dry_run else check_binary(meta["tool"], contract)
+    if verified_version is None and not dry_run:
+        verified_version = check_binary(meta["tool"], contract, STAGE_REQUIRED_BINARIES.get(stage_id, ()))
     store = StageStore(out_dir, WORKFLOW_SPEC["runtime"], WORKFLOW_SPEC["metadata"].get("run_id"), meta, shard, exp)
     def resolve_input(value):
         if handoff_paths and value in handoff_paths:
             return handoff_paths[value]
+        if handoff_paths and "," in value and all(part in handoff_paths for part in value.split(",")):
+            return ",".join(handoff_paths[part] for part in value.split(","))
         if _is_uri_or_abs(value):
             return value
         if (out_dir / value).exists() or value in ALL_STAGE_OUTPUTS:
@@ -3531,7 +3938,14 @@ def execute_stage_command(
     declared = stage_inputs if stage_inputs is not None else meta["inputs"]
     lists = stage_file_lists if stage_file_lists is not None else meta.get("file_lists", {{}})
     # A DSL list also has a space-joined placeholder. Only its members are files.
-    paths = [p for k, p in declared.items() if k not in lists]
+    paths = []
+    for k, p in declared.items():
+        if k in lists:
+            continue
+        if k in ("rna_r1", "rna_r2") and "," in p:
+            paths.extend(p.split(","))
+        else:
+            paths.append(p)
     paths.extend(p for group in lists.values() for p in group)
     # Hash implicit indexes too. Neither a receipt nor a cache key should
     # depend on the randomly allocated worker staging directory.

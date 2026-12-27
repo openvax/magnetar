@@ -495,17 +495,41 @@ def build_plan(
 
         spec_preset = get_preset(effective_preset)
         preset_tool_list = list(spec_preset.tools)
-        # Support mixed short-read DNA + long-read RNA (e.g. Illumina DNA + PacBio Kinnex RNA; #151).
-        if rna_is_long and has_rna_reads and effective_preset in ("openvax", "openvax-gpu", "openvax-bwa"):
+
+        def _insert_before_consumers(tool_list: list[str], additions: Sequence[str], consumers: tuple[str, ...]) -> None:
+            """Insert substituted RNA tools ahead of downstream RNA consumers (t1k-rna/trufflepig; #211)."""
+            anchor = min(
+                (tool_list.index(c) for c in consumers if c in tool_list),
+                default=len(tool_list),
+            )
+            for offset, add_tool in enumerate(t for t in additions if t not in tool_list):
+                tool_list.insert(anchor + offset, add_tool)
+
+        # Map ONT DNA onto ONT-native phasing/SNV callers (longphase + paired clairs) instead of PacBio-only hiphase (#211).
+        dna_is_ont = bool(
+            inputs.dna_platform == "ont"
+            or (
+                dna_is_long
+                and inputs.dna_platform is None
+                and inputs.minimap2_preset == "map-ont"
+            )
+        )
+        has_matched_normal_dna = bool(available & {"normal_dna_bam", "normal_dna_fastq_1", "normal_dna_ubam"})
+        if dna_is_ont and effective_preset == "openvax-longread":
+            preset_tool_list = [
+                "longphase" if t == "hiphase" else ("clairs" if t == "deepsomatic" and has_matched_normal_dna else t)
+                for t in preset_tool_list
+            ]
+
+        # Support mixed short-read DNA + long-read RNA (e.g. Illumina DNA + PacBio Kinnex RNA; #151, #211).
+        if rna_is_long and has_rna_reads and effective_preset in ("openvax", "openvax-clinical", "openvax-gpu", "openvax-bwa"):
             preset_tool_list = [t for t in preset_tool_list if t not in ("star", "arriba", "piscem")]
             lr_rna_tools = ("minimap2", "pbfusion", "oarfish") if rna_is_pacbio else ("minimap2", "oarfish")
-            for lr_rna_tool in lr_rna_tools:
-                if lr_rna_tool not in preset_tool_list:
-                    preset_tool_list.append(lr_rna_tool)
+            _insert_before_consumers(preset_tool_list, lr_rna_tools, ("t1k-rna", "trufflepig"))
 
         if has_rna and not rna_is_long and effective_preset == "openvax-longread":
             preset_tool_list = [t for t in preset_tool_list if t not in ("pbfusion", "oarfish", "skera", "isoseq")]
-            preset_tool_list.extend(["star", "arriba", "piscem"])
+            _insert_before_consumers(preset_tool_list, ("star", "arriba", "piscem"), ("t1k-rna", "trufflepig"))
 
         if inputs.rna_assay_type == "scrna":
             preset_tool_list = [

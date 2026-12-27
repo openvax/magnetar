@@ -35,7 +35,7 @@ import shutil
 import struct
 import subprocess
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -306,23 +306,8 @@ def resolve_manifest_patterns(
         ubams = _expand_seq(a.all_ubams, f"{a.assay_id}.ubam")
         validate_paired_read_lockstep(r1, r2, assay_id=a.assay_id)
         new_assays.append(
-            AssayInput(
-                assay_id=a.assay_id,
-                platform=a.platform,
-                assay_type=a.assay_type,
-                role=a.role,
-                specimen_id=a.specimen_id,
-                aliquot_id=a.aliquot_id,
-                specimen_type=a.specimen_type,
-                site=a.site,
-                timepoint=a.timepoint,
-                collection_order=a.collection_order,
-                fraction=a.fraction,
-                library_id=a.library_id,
-                source_run_id=a.source_run_id,
-                matched_normal_id=a.matched_normal_id,
-                cancer_type=a.cancer_type,
-                tumor_purity=a.tumor_purity,
+            replace(
+                a,
                 fastq_1=r1[0] if r1 else None,
                 fastq_2=r2[0] if r2 else None,
                 bam=bams[0] if bams else None,
@@ -331,52 +316,14 @@ def resolve_manifest_patterns(
                 additional_fastq_2=tuple(r2[1:]),
                 additional_bams=tuple(bams[1:]),
                 additional_ubams=tuple(ubams[1:]),
-                realign=a.realign,
-                reference_build=a.reference_build,
-                sra_url=a.sra_url,
-                vdj_dir=a.vdj_dir,
-                gex_dir=a.gex_dir,
-                tcr_context=a.tcr_context,
-                chemistry=a.chemistry,
-                target_bed=a.target_bed,
-                barcode_whitelist=a.barcode_whitelist,
                 mirrors=dict(a.mirrors),
-                notes=a.notes,
             )
         )
 
-    frozen = PatientManifest(
-        patient_id=manifest.patient_id,
-        species=manifest.species,
-        genome_build=manifest.genome_build,
-        cancer_type=manifest.cancer_type,
-        sex=manifest.sex,
-        specimen_type=manifest.specimen_type,
+    frozen = replace(
+        manifest,
         assays=tuple(new_assays),
         storage_mirrors=dict(manifest.storage_mirrors),
-        reference_fasta=manifest.reference_fasta,
-        transcriptome_fasta=manifest.transcriptome_fasta,
-        annotation_gtf=manifest.annotation_gtf,
-        star_index=manifest.star_index,
-        snp_panel_vcf=manifest.snp_panel_vcf,
-        fingerprint_panel_vcf=manifest.fingerprint_panel_vcf,
-        simpleaf_index=manifest.simpleaf_index,
-        vdj_reference=manifest.vdj_reference,
-        truth_somatic_vcf=manifest.truth_somatic_vcf,
-        truth_sv_vcf=manifest.truth_sv_vcf,
-        truth_regions_bed=manifest.truth_regions_bed,
-        existing_vcf=manifest.existing_vcf,
-        existing_sv_vcf=manifest.existing_sv_vcf,
-        existing_germline_vcf=manifest.existing_germline_vcf,
-        existing_fusions=manifest.existing_fusions,
-        existing_mhc_alleles=manifest.existing_mhc_alleles,
-        existing_mhc_status=manifest.existing_mhc_status,
-        existing_gene_expression=manifest.existing_gene_expression,
-        existing_clonality_input=manifest.existing_clonality_input,
-        existing_cn_segments=manifest.existing_cn_segments,
-        existing_purity_evidence=manifest.existing_purity_evidence,
-        tumor_purity=manifest.tumor_purity,
-        allow_rna_purity_proxy=manifest.allow_rna_purity_proxy,
     )
     return ResolvedManifestResult(manifest=frozen, expanded_fields=expanded_counts, warnings=tuple(warnings))
 

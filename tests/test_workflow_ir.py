@@ -127,6 +127,9 @@ def _igi_multimodal_manifest() -> PatientManifest:
                 assay_type="scrna",
                 role="tumor",
                 bam="gs://igi/kinnex_scrna.bam",
+                kinnex_adapters="gs://igi-refs/mas_adapters.fasta",
+                isoseq_primers="gs://igi-refs/isoseq_primers.fasta",
+                barcode_whitelist="gs://igi-refs/3M-february-2018.txt",
             ),
         ),
     )

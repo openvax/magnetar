@@ -79,7 +79,7 @@ from .purity import (
     PurityUncertainty,
     SpecimenIdentity,
 )
-from .sleuth import HolisticSleuthReport, run_holistic_sleuth
+from .sleuth import HolisticSleuthReport, SleuthFinding, resolve_cancer_type_code, run_holistic_sleuth
 
 POSTPROCESS_SUMMARY_SCHEMA = "magnetar.postprocess_summary.v1"
 PATIENT_RECONCILIATION_SCHEMA = "magnetar.patient_reconciliation.v1"
@@ -530,6 +530,7 @@ def prefilter_germline_near_somatic(
     *,
     coding_bed: str | Path | None = None,
     annotation_gtf: str | Path | None = None,
+    gene_spans_bed: str | Path | None = None,
     pad_bp: int = 10_000,
     pass_only: bool = True,
     drop_somatic_overlaps: bool = True,
@@ -538,11 +539,12 @@ def prefilter_germline_near_somatic(
 ) -> GermlinePrefilterResult:
     """Scope a phased germline VCF to windows around somatic calls with allele-specific deduplication.
 
-    When ``annotation_gtf`` is supplied, somatic windows are expanded across the full genomic
-    span of every overlapping GTF ``gene`` feature (plus ``±pad_bp``) so adjacent coding exons
-    separated by long (>10 kb) introns preserve phased germline context (#131). Without
-    ``annotation_gtf``, scoping is restricted to ``±pad_bp`` around each somatic locus (which
-    does not cover cis-phased exons separated by introns larger than ``pad_bp``).
+    When ``gene_spans_bed`` is supplied, somatic windows are expanded across overlapping 0-based
+    half-open gene intervals in that prebaked BED (plus ``±pad_bp``) without scanning a full GTF
+    (#220). Otherwise, when ``annotation_gtf`` is supplied, somatic windows are expanded across
+    the full genomic span of every overlapping GTF ``gene`` feature (plus ``±pad_bp``) so adjacent
+    coding exons separated by long (>10 kb) introns preserve phased germline context (#131). Without
+    either, scoping is restricted to ``±pad_bp`` around each somatic locus.
 
     For multiallelic germline sites overlapping a somatic variant, only the matching ALT allele
     is removed while independent germline alleles, phasing separators (``|``/``/``), and
@@ -575,15 +577,60 @@ def prefilter_germline_near_somatic(
             for alt in parts[4].split(","):
                 som_keys.add(_normalize_vcf_allele(chrom, pos, ref, alt))
 
-    # Optionally expand somatic windows to full GTF gene spans so long-intron phased exons are kept (#131).
+    # Optionally expand somatic windows to full gene spans from prebaked gene_spans_bed (#220)
+    # or from annotation_gtf (#131) so long-intron phased exons are kept.
     scope_mode = "fixed_window"
-    if annotation_gtf is not None and Path(annotation_gtf).expanduser().is_file():
+    if gene_spans_bed is not None:
+        bed_p = Path(gene_spans_bed).expanduser().resolve()
+        if not bed_p.is_file():
+            raise FileNotFoundError(f"Requested gene_spans_bed not found: {bed_p}")
         scope_mode = "gene_span_plus_pad"
         base_merged: dict[str, tuple[list[int], list[int]]] = {}
         for chrom, ivs in raw_windows.items():
             ivs_s = sorted(ivs)
             st_b: list[int] = []
             en_b: list[int] = []
+            for s, e in ivs_s:
+                if st_b and s <= en_b[-1]:
+                    en_b[-1] = max(en_b[-1], e)
+                else:
+                    st_b.append(s)
+                    en_b.append(e)
+            base_merged[chrom] = (st_b, en_b)
+
+        with _open_vcf_text(bed_p) as bed_fh:
+            for line_no, line in enumerate(bed_fh, start=1):
+                if not line.strip() or line.startswith(("#", "track", "browser")):
+                    continue
+                cols = line.rstrip("\r\n").split("\t")
+                if len(cols) < 3:
+                    raise ValueError(f"Malformed gene_spans_bed line {line_no} in {bed_p}: expected >=3 columns")
+                try:
+                    g_s = int(cols[1])
+                    g_e = int(cols[2])
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid gene_spans_bed coordinates at line {line_no} in {bed_p}: {cols[1]!r}, {cols[2]!r}"
+                    ) from exc
+                if g_s < 0 or g_e <= g_s:
+                    raise ValueError(
+                        f"Invalid gene_spans_bed interval [{g_s}, {g_e}) at line {line_no} in {bed_p}"
+                    )
+                c = canonical_chrom(cols[0])
+                pair = base_merged.get(c)
+                if pair is None:
+                    continue
+                st_b, en_b = pair
+                idx = bisect.bisect_left(st_b, g_e) - 1
+                if idx >= 0 and en_b[idx] > g_s:
+                    raw_windows[c].append((max(0, g_s - pad_bp), g_e + pad_bp))
+    elif annotation_gtf is not None and Path(annotation_gtf).expanduser().is_file():
+        scope_mode = "gene_span_plus_pad"
+        base_merged = {}
+        for chrom, ivs in raw_windows.items():
+            ivs_s = sorted(ivs)
+            st_b = []
+            en_b = []
             for s, e in ivs_s:
                 if st_b and s <= en_b[-1]:
                     en_b[-1] = max(en_b[-1], e)
@@ -870,6 +917,8 @@ def evaluate_sample(
     inputs: PipelineInputs,
     *,
     specimen_type: str = "tissue",
+    normal_specimen_type: str | None = None,
+    site_vcfs: Mapping[str, str | Path] | None = None,
     for_ranking: bool = False,
 ) -> HolisticSleuthReport:
     """Review one specimen using the same inputs as downstream ranking.
@@ -880,6 +929,10 @@ def evaluate_sample(
         Current artifacts and their selected patient inputs.
     specimen_type
         Tissue or other recorded specimen type.
+    normal_specimen_type
+        Optional matched-normal specimen type (e.g. ``lcl``, ``whole_blood``).
+    site_vcfs
+        Optional mapping of anatomic site / timepoint labels to somatic VCFs.
     for_ranking
         Stop on a QC alert or inconclusive assessment after writing diagnostics.
 
@@ -905,8 +958,10 @@ def evaluate_sample(
         sample=assembled.sample,
         annotated_cancer_type=inputs.cancer_type,
         specimen_type=specimen_type,
+        normal_specimen_type=normal_specimen_type,
         germline_vcfs={str(p.relative_to(root)): p for p in fingerprints} or None,
         assay_somatic_vcfs={str(p.relative_to(root)): p for p in somatic} or None,
+        site_vcfs=site_vcfs,
         gene_expression_tsv=assembled.gene_expression_table_path,
         trufflepig_path=root / context[0] if context else None,
     )
@@ -914,23 +969,132 @@ def evaluate_sample(
     prior = inputs.suspected_purity
     manifest = root / "magnetar_manifest.json"
     worker = json.loads(manifest.read_text()) if manifest.exists() else {}
+    alignment_qc = worker.get("alignment_qc")
+    if alignment_qc is None:
+        qc_candidates = sorted(root.rglob("alignment_qc.json"))
+        if qc_candidates:
+            try:
+                alignment_qc = json.loads(qc_candidates[0].read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                alignment_qc = None
+    if not isinstance(alignment_qc, dict):
+        alignment_qc = {"status": "not_assessed"}
+
+    extra_findings = list(report.findings)
+    verdict = report.verdict
+
+    # Compare suspected_cancer_type vs inferred_cancer_type (#220)
+    suspected_ct_code = resolve_cancer_type_code(inputs.suspected_cancer_type) if inputs.suspected_cancer_type else None
+    inferred_ct_code = resolve_cancer_type_code(report.inferred_cancer_type) if report.inferred_cancer_type else None
+    if suspected_ct_code and inferred_ct_code:
+        if suspected_ct_code == inferred_ct_code:
+            suspected_vs_inferred_ct = "match"
+        else:
+            suspected_vs_inferred_ct = "mismatch"
+            extra_findings.append(
+                SleuthFinding(
+                    severity="WARN",
+                    category="cancer_type",
+                    code="SUSPECTED_CANCER_TYPE_MISMATCH",
+                    summary=(
+                        f"Suspected cancer type {inputs.suspected_cancer_type!r} ({suspected_ct_code}) "
+                        f"disagrees with RNA-inferred lineage {report.inferred_cancer_type!r} ({inferred_ct_code})."
+                    ),
+                    detail="Review pathology and RNA lineage markers before downstream ranking.",
+                )
+            )
+            if verdict == "PASS":
+                verdict = "WARN"
+    else:
+        suspected_vs_inferred_ct = "not_assessed"
+
+    # Surface fixed-vs-measured purity conflict status explicitly (#220)
+    if inputs.tumor_purity is not None and measured is not None:
+        fixed_measured_delta = round(float(measured) - float(inputs.tumor_purity), 4)
+        fixed_measured_status = "conflict" if abs(fixed_measured_delta) >= 0.15 else "concordant"
+        if fixed_measured_status == "conflict":
+            extra_findings.append(
+                SleuthFinding(
+                    severity="WARN",
+                    category="purity",
+                    code="FIXED_VS_MEASURED_PURITY_CONFLICT",
+                    summary=(
+                        f"Fixed tumor_purity={inputs.tumor_purity:.3f} conflicts with measured purity="
+                        f"{measured:.3f} (delta={fixed_measured_delta:+.3f})."
+                    ),
+                    detail="Confirm whether the fixed purity override matches the sequenced DNA aliquot.",
+                )
+            )
+            if verdict == "PASS":
+                verdict = "WARN"
+    else:
+        fixed_measured_delta = None
+        fixed_measured_status = "not_assessed"
+    fixed_vs_measured_purity = {
+        "status": fixed_measured_status,
+        "fixed": inputs.tumor_purity,
+        "measured": measured,
+        "delta": fixed_measured_delta,
+    }
+
     evidence = {
-        "alignment_qc": worker.get("alignment_qc", {"status": "not_assessed"}),
-        "specimen": inputs.specimen_id, "site": inputs.site, "timepoint": inputs.timepoint,
-        "purity": {"fixed": inputs.tumor_purity, "suspected": prior, "measured": measured,
-                   "selected": assembled.tumor_purity, "sources": assembled.purity_evidence_paths,
-                   "difference_from_prior": measured - prior if measured is not None and prior is not None else None},
-        "cancer_type": {"annotated": inputs.cancer_type, "suspected": inputs.suspected_cancer_type,
-                        "inferred": report.inferred_cancer_type},
+        "alignment_qc": alignment_qc,
+        "specimen": inputs.specimen_id,
+        "site": inputs.site,
+        "timepoint": inputs.timepoint,
+        "purity": {
+            "fixed": inputs.tumor_purity,
+            "suspected": prior,
+            "measured": measured,
+            "selected": assembled.tumor_purity,
+            "sources": assembled.purity_evidence_paths,
+            "difference_from_prior": round(measured - prior, 4) if measured is not None and prior is not None else None,
+            "fixed_vs_measured_conflict": fixed_vs_measured_purity,
+        },
+        "fixed_vs_measured_purity_conflict": fixed_vs_measured_purity,
+        "cancer_type": {
+            "annotated": inputs.cancer_type,
+            "suspected": inputs.suspected_cancer_type,
+            "inferred": report.inferred_cancer_type,
+            "suspected_vs_inferred": suspected_vs_inferred_ct,
+        },
+        "suspected_vs_inferred_cancer_type": suspected_vs_inferred_ct,
         "unresolved_hla": assembled.unresolved_hla_loci,
     }
-    panel_status = evidence["alignment_qc"].get("dna_pair", {}).get("status", "not_assessed")
-    verdict = report.verdict
-    if evidence["alignment_qc"]["status"] == "failed" or panel_status in ("POSSIBLE_SAMPLE_SWAP", "LOW_OVERLAP"):
+    dna_pair_info = alignment_qc.get("dna_pair")
+    panel_status = dna_pair_info.get("status", "not_assessed") if isinstance(dna_pair_info, dict) else "not_assessed"
+    aln_status = str(alignment_qc.get("status") or "not_assessed")
+    if aln_status == "failed" or panel_status in ("POSSIBLE_SAMPLE_SWAP", "LOW_OVERLAP"):
         verdict = "ALERT"
     elif panel_status == "BORDERLINE" and verdict == "PASS":
         verdict = "WARN"
-    report = replace(report, verdict=verdict, sample_evidence=evidence)
+
+    # Do not silently pass paired tumor/normal DNA runs when both sample-swap and alignment QC were unassessed (#219).
+    paired_dna_expected = bool(
+        inputs.normal_dna_bam
+        or inputs.normal_dna_fastq_1
+        or inputs.normal_dna_ubam
+        or inputs.normal_assay_id
+        or (assembled.germline_vcf_path and assembled.vcf_paths)
+    )
+    swap_status = report.check_statuses.get("sample_swap", {}).get("status", "skipped")
+    if paired_dna_expected and swap_status == "skipped" and aln_status == "not_assessed" and panel_status == "not_assessed":
+        extra_findings.append(
+            SleuthFinding(
+                severity="WARN",
+                category="sample_identity",
+                code="PAIRED_IDENTITY_UNASSESSED",
+                summary=(
+                    "Paired germline/DNA evidence is expected, but both sample_swap QC and pre-call alignment QC "
+                    "were skipped/not_assessed."
+                ),
+                detail="Run pre-call alignment/fingerprint QC or supply >=2 germline VCFs before clearing for ranking.",
+            )
+        )
+        if verdict == "PASS":
+            verdict = "INCONCLUSIVE"
+
+    report = replace(report, verdict=verdict, findings=tuple(extra_findings), sample_evidence=evidence)
     dest.mkdir(exist_ok=True, parents=True)
     (dest / f"{assembled.sample}.sleuth.json").write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
     (dest / f"{assembled.sample}.sleuth.md").write_text(report.render_markdown(), encoding="utf-8")
@@ -952,12 +1116,17 @@ def run_postprocess_pipeline(
     specimen_type: str | None = None,
     mhc_alleles: Sequence[str] = (),
     tumor_purity: float | None = None,
+    suspected_purity: float | None = None,
+    suspected_cancer_type: str | None = None,
+    allow_rna_purity_proxy: bool = False,
+    site_vcfs: Mapping[str, str | Path] | None = None,
     truth_somatic_vcf: str | Path | None = None,
     truth_sv_vcf: str | Path | None = None,
     truth_regions_bed: str | Path | None = None,
     reconcile_vcfs: bool = True,
     run_sleuth: bool = True,
     execute_vaxrank: bool = False,
+    design_vaccine: bool = True,
     preserve_isovar_topiary: bool = True,
     vaxrank_bin: str | None = None,
     vaxrank_output_dir: str | Path | None = None,
@@ -980,8 +1149,14 @@ def run_postprocess_pipeline(
     eff_sample = sample or (pm.patient_id if pm is not None else "patient")
     eff_cancer = cancer_type or (pm.cancer_type if pm is not None else None)
     eff_specimen = specimen_type or (pm.specimen_type if pm is not None else None)
+    eff_normal_specimen = pm.normal_specimen_types[0] if (pm is not None and pm.normal_specimen_types) else None
     eff_alleles = tuple(mhc_alleles) or (pm.existing_mhc_alleles if pm is not None else ())
     eff_purity = tumor_purity if tumor_purity is not None else (pm.tumor_purity if pm is not None else None)
+    eff_suspected_purity = (
+        suspected_purity if suspected_purity is not None else (pm.suspected_purity if pm is not None else None)
+    )
+    eff_suspected_cancer = suspected_cancer_type or (pm.suspected_cancer_type if pm is not None else None)
+    eff_allow_rna_proxy = bool(allow_rna_purity_proxy or (pm.allow_rna_purity_proxy if pm is not None else False))
     eff_truth_snv = truth_somatic_vcf or (pm.truth_somatic_vcf if pm is not None else None)
     eff_truth_sv = truth_sv_vcf or (pm.truth_sv_vcf if pm is not None else None)
     eff_truth_bed = truth_regions_bed or (pm.truth_regions_bed if pm is not None else None)
@@ -991,16 +1166,29 @@ def run_postprocess_pipeline(
         base_inputs = pm.to_pipeline_inputs()
         if tumor_purity is None:
             eff_purity = base_inputs.tumor_purity
+        if suspected_purity is None and base_inputs.suspected_purity is not None:
+            eff_suspected_purity = base_inputs.suspected_purity
+        if suspected_cancer_type is None and base_inputs.suspected_cancer_type:
+            eff_suspected_cancer = base_inputs.suspected_cancer_type
         eff_cancer = cancer_type or base_inputs.cancer_type
         existing = replace(
-            base_inputs, sample=eff_sample, cancer_type=eff_cancer,
-            tumor_purity=eff_purity, existing_mhc_alleles=eff_alleles,
+            base_inputs,
+            sample=eff_sample,
+            cancer_type=eff_cancer,
+            tumor_purity=eff_purity,
+            suspected_purity=eff_suspected_purity,
+            suspected_cancer_type=eff_suspected_cancer,
+            allow_rna_purity_proxy=eff_allow_rna_proxy,
+            existing_mhc_alleles=eff_alleles,
         )
     else:
         existing = PipelineInputs(
             sample=eff_sample,
             cancer_type=eff_cancer,
             tumor_purity=eff_purity,
+            suspected_purity=eff_suspected_purity,
+            suspected_cancer_type=eff_suspected_cancer,
+            allow_rna_purity_proxy=eff_allow_rna_proxy,
             existing_mhc_alleles=eff_alleles,
         )
 
@@ -1010,6 +1198,7 @@ def run_postprocess_pipeline(
         sample=eff_sample,
         existing_inputs=existing,
         tumor_purity=eff_purity,
+        allow_rna_purity_proxy=eff_allow_rna_proxy,
         cancer_type=eff_cancer,
         reconcile_multi_assay=reconcile_vcfs,
         assay_platforms={a.assay_id: a.platform for a in pm.assays if a.is_dna and a.role == "tumor"} if pm else None,
@@ -1025,7 +1214,14 @@ def run_postprocess_pipeline(
     sleuth_md_path: str | None = None
     if run_sleuth or execute_vaxrank:
         try:
-            report = evaluate_sample(assembled, existing, specimen_type=eff_specimen or "tissue", for_ranking=execute_vaxrank)
+            report = evaluate_sample(
+                assembled,
+                existing,
+                specimen_type=eff_specimen or "tissue",
+                normal_specimen_type=eff_normal_specimen,
+                site_vcfs=site_vcfs,
+                for_ranking=execute_vaxrank,
+            )
             sleuth_verdict = report.verdict
             sleuth_json_path = str(root / "sleuth" / f"{eff_sample}.sleuth.json")
             sleuth_md_path = str(root / "sleuth" / f"{eff_sample}.sleuth.md")
@@ -1141,12 +1337,14 @@ def run_postprocess_pipeline(
 
     vx_cmd: tuple[str, ...] = ()
     vx_executed = False
+    effective_design = design_vaccine and "--no-vaccine-design" not in extra_list
     if assembled.recommended_vaxrank_flags:
         vx_cmd = build_vaxrank_command(
             assembled,
             vaxrank_bin=vaxrank_bin,
             output_dir=vx_out_dir,
             extra_args=extra_list,
+            design_vaccine=effective_design,
         )
         if execute_vaxrank:
             isovar_csv.parent.mkdir(parents=True, exist_ok=True)
@@ -1157,6 +1355,7 @@ def run_postprocess_pipeline(
                 vaxrank_bin=vaxrank_bin,
                 output_dir=vx_out_dir,
                 extra_args=extra_list,
+                design_vaccine=effective_design,
                 check=True,
             )
             vx_executed = True

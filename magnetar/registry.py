@@ -39,6 +39,110 @@ OARFISH_INSTALL = (
 )
 TRUFFLEPIG_REQUIREMENT = "pirl-trufflepig==1.33.5"
 
+# Declarative container build layers for tools backed by base OS/Python images so compiled
+# multi-container workflows never execute bare ubuntu:22.04/python:3.12-slim without the tool (#210).
+TOOL_IMAGE_LAYERS: dict[str, dict[str, tuple[str, ...]]] = {
+    "tcrsift": {
+        "pip": ("tcrsift>=3.46.9,<4",),
+    },
+    "t1k-dna": {
+        "apt": ("git", "ca-certificates", "samtools", "build-essential", "zlib1g-dev", "perl"),
+        "pip": ("datacache>=2,<3", "mhcgnomes>=3.107,<4"),
+    },
+    "t1k-rna": {
+        "apt": ("git", "ca-certificates", "samtools", "build-essential", "zlib1g-dev", "perl"),
+        "pip": ("datacache>=2,<3", "mhcgnomes>=3.107,<4"),
+    },
+    "trufflepig": {
+        "pip": (TRUFFLEPIG_REQUIREMENT,),
+    },
+    "oarfish": {
+        "apt": ("ca-certificates", "curl", "xz-utils", "samtools", "minimap2"),
+        "run_commands": (OARFISH_INSTALL,),
+    },
+    "piscem": {
+        "apt": (
+            "ca-certificates", "curl", "git", "build-essential", "cmake", "pkg-config",
+            "libssl-dev", "zlib1g-dev", "cargo", "rustc", "samtools", "python3",
+        ),
+        "run_commands": (
+            (
+                "set -eu; cargo install --locked --git https://github.com/COMBINE-lab/piscem.git; "
+                "cargo install --locked --git https://github.com/COMBINE-lab/piscem-infer.git; "
+                "ln -sf /root/.cargo/bin/piscem /usr/local/bin/piscem; "
+                "ln -sf /root/.cargo/bin/piscem-infer /usr/local/bin/piscem-infer"
+            ),
+        ),
+    },
+    "cramino": {
+        "apt": ("ca-certificates", "curl", "cargo", "rustc"),
+        "run_commands": (
+            (
+                "set -eu; cargo install --locked cramino; "
+                "ln -sf /root/.cargo/bin/cramino /usr/local/bin/cramino"
+            ),
+        ),
+    },
+    "chopper": {
+        "apt": ("ca-certificates", "curl", "cargo", "rustc"),
+        "run_commands": (
+            (
+                "set -eu; cargo install --locked chopper; "
+                "ln -sf /root/.cargo/bin/chopper /usr/local/bin/chopper"
+            ),
+        ),
+    },
+    "pbstarphase": {
+        "apt": ("ca-certificates", "curl", "samtools"),
+        "run_commands": (
+            (
+                "set -eu; curl -fsSL https://github.com/PacificBiosciences/pb-StarPhase/releases/download/v2.3.0/"
+                "pbstarphase-v2.3.0-x86_64-unknown-linux-gnu.tar.gz -o /tmp/pbstarphase.tar.gz; "
+                "tar -xzf /tmp/pbstarphase.tar.gz -C /usr/local/bin; rm -f /tmp/pbstarphase.tar.gz"
+            ),
+        ),
+    },
+    "mhc-baf": {
+        "apt": ("samtools", "bcftools", "tabix"),
+        "pip": ("pysam",),
+    },
+    "minibwa": {
+        "apt": ("ca-certificates", "git", "build-essential", "zlib1g-dev", "samtools"),
+        "run_commands": (
+            (
+                "set -eu; git clone --depth 1 https://github.com/lh3/minibwa.git /tmp/minibwa; "
+                "make -C /tmp/minibwa -j; install -m 0755 /tmp/minibwa/minibwa /usr/local/bin/minibwa; "
+                "rm -rf /tmp/minibwa"
+            ),
+        ),
+    },
+    "modkit": {
+        "apt": ("ca-certificates", "curl"),
+        "run_commands": (
+            (
+                "set -eu; curl -fsSL https://github.com/nanoporetech/modkit/releases/download/v0.4.1/"
+                "modkit_v0.4.1_u16_x86_64.tar.gz -o /tmp/modkit.tar.gz; "
+                "tar -xzf /tmp/modkit.tar.gz --strip-components=1 -C /usr/local/bin; rm -f /tmp/modkit.tar.gz"
+            ),
+        ),
+    },
+    "minisv": {
+        "apt": ("ca-certificates", "curl", "git", "bzip2", "bcftools", "tabix", "samtools", "minimap2"),
+        "run_commands": (
+            (
+                "set -eu; curl -fsSL 'https://zenodo.org/records/11357203/files/k8-1.2.tar.bz2?download=1' -o /tmp/k8.tar.bz2; "
+                "tar -xjf /tmp/k8.tar.bz2 -C /tmp; install -m 0755 /tmp/k8-1.2/k8-x86_64-Linux /usr/local/bin/k8; "
+                "git clone --depth 1 https://github.com/lh3/minisv.git /opt/minisv; "
+                "ln -sf /opt/minisv/minisv.js /usr/local/bin/minisv.js; rm -rf /tmp/k8.tar.bz2 /tmp/k8-1.2"
+            ),
+        ),
+    },
+    "assemble": {
+        "apt": ("samtools", "bcftools", "tabix"),
+        "pip": ("magnetar",),
+    },
+}
+
 VALID_BACKENDS = ("colab", "brev", "gcp", "aws", "modal", "slurm", "ssh", "local")
 VALID_GENOME_BUILDS = ("GRCh37", "GRCh38")
 
@@ -814,8 +918,8 @@ TOOLS: dict[str, ToolSpec] = {
         display_name="T1K RNA (v1.0.10)",
         category="mhc_rna_expression",
         produces=("mhc_alleles", "mhc_allele_status"),
-        requires_any=(("rna_fastq_1",), ("rna_sra_url",), ("rna_bam",)),
-        preferred_inputs=("rna_fastq_1", "rna_fastq_2"),
+        requires_any=(("rna_fastq_1",), ("rna_ubam",), ("rna_sra_url",), ("rna_bam",)),
+        preferred_inputs=("rna_fastq_1", "rna_fastq_2", "rna_ubam"),
         species_support="cross_species",
         default_in_auto=True,
         execution_order=38,

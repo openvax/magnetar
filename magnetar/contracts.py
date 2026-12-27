@@ -1,6 +1,7 @@
 """Optional executable contract checks, embedded in each generated driver."""
 
 import re
+import shutil
 import subprocess
 
 
@@ -21,8 +22,22 @@ def validate_contract(tool, contract):
         raise ValueError(f"{tool}: specify help_argv and required_options together")
 
 
-def check_binary(tool, contract):
-    """Reject mismatches before reading a restart receipt or invoking the scientific tool."""
+def check_required_binaries(tool, required_binaries):
+    """Fail before input transfer when any required stage executable is missing on PATH."""
+    if not required_binaries:
+        return
+    missing = [
+        spec for spec in required_binaries
+        if not any(shutil.which(candidate) for candidate in str(spec).split("|"))
+    ]
+    if missing:
+        raise RuntimeError(f"{tool}: missing required executable(s) before input transfer: {', '.join(missing)}")
+
+
+def check_binary(tool, contract, required_binaries=()):
+    """Reject missing executables or contract mismatches before transferring inputs or invoking the tool."""
+    if required_binaries:
+        check_required_binaries(tool, required_binaries)
     if not contract:
         return None
     validate_contract(tool, contract)

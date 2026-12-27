@@ -264,7 +264,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-high-mem", action="store_true")
     p_run.add_argument("--force", action="store_true", help="Re-run stages instead of resuming completed outputs.")
     p_run.add_argument("--fail-fast", action="store_true", help="Stop immediately on the first stage failure.")
+    p_run.add_argument(
+        "--allow-realign",
+        action="store_true",
+        help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true`.",
+    )
     p_run.add_argument("--run-vaxrank", action="store_true", help="Execute Vaxrank automatically on assembled outputs after pipeline completion.")
+    p_run.add_argument("--no-vaccine-design", dest="design_vaccine", action="store_false", default=True, help="Run Vaxrank ranking only without vaccine construct design.")
     p_run.add_argument("--vaxrank-bin", default=None, help="Optional explicit path to the vaxrank executable.")
     p_run.add_argument("--vaxrank-output-dir", default=None, help="Output directory for Vaxrank when --run-vaxrank is set.")
     p_run.add_argument("--vaxrank-arg", action="append", default=None, metavar="ARG", help="Extra flag/value forwarded to Vaxrank (repeatable).")
@@ -316,9 +322,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_fin.add_argument("--specimen-type", default=None, help="Specimen type (e.g. cell_line, fresh_frozen, ffpe).")
     p_fin.add_argument("--mhc-alleles", default=None, help="Comma-separated patient HLA alleles.")
     p_fin.add_argument("--tumor-purity", type=float, default=None, help="Tumor purity in [0, 1].")
+    p_fin.add_argument("--suspected-purity", type=float, default=None, help="Suspected prior tumor purity in [0, 1] for QC comparison.")
+    p_fin.add_argument("--suspected-cancer-type", default=None, help="Suspected cancer type for independent RNA lineage comparison.")
+    p_fin.add_argument(
+        "--allow-rna-purity-proxy",
+        action="store_true",
+        help="Explicitly authorize RNA-derived purity proxy fallback for Vaxrank direct DNA CCF.",
+    )
     p_fin.add_argument("--no-reconcile", dest="reconcile_vcfs", action="store_false", default=True)
     p_fin.add_argument("--no-sleuth", dest="run_sleuth", action="store_false", default=True)
     p_fin.add_argument("--run-vaxrank", action="store_true", help="Execute Vaxrank directly (preserving isovar/ and topiary/ outputs).")
+    p_fin.add_argument("--no-vaccine-design", dest="design_vaccine", action="store_false", default=True, help="Run Vaxrank ranking only without vaccine construct design.")
     p_fin.add_argument("--vaxrank-bin", default=None)
     p_fin.add_argument("--vaxrank-output-dir", default=None)
     p_fin.add_argument("--mhc-predictor", default=None, help="MHC predictor for Vaxrank (default: mhcflurry).")
@@ -1408,9 +1422,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 specimen_type=args.specimen_type,
                 mhc_alleles=alleles_t,
                 tumor_purity=args.tumor_purity,
+                suspected_purity=args.suspected_purity,
+                suspected_cancer_type=args.suspected_cancer_type,
+                allow_rna_purity_proxy=bool(args.allow_rna_purity_proxy),
                 reconcile_vcfs=bool(args.reconcile_vcfs),
                 run_sleuth=bool(args.run_sleuth),
                 execute_vaxrank=bool(args.run_vaxrank),
+                design_vaccine=bool(args.design_vaccine),
                 vaxrank_bin=args.vaxrank_bin,
                 vaxrank_output_dir=args.vaxrank_output_dir,
                 vaxrank_extra_args=args.vaxrank_arg or (),
@@ -1445,9 +1463,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     specimen_id=args.specimen_id, site=args.site, timepoint=args.timepoint,
                 )
                 if not args.dry_run:
-                    checks = run_preflight_checks(patient_manifest, allow_realign=True)
+                    checks = run_preflight_checks(patient_manifest, allow_realign=bool(args.allow_realign))
                     if checks.errors:
                         raise ValueError(checks.render_markdown())
+                elif any(a.realign for a in patient_manifest.assays) and not args.allow_realign:
+                    raise ValueError(
+                        "Manifest requests realignment of existing aligned BAM/CRAM (`realign: true`). "
+                        "Pass `--allow-realign` to explicitly authorize realignment."
+                    )
                 projected = patient_manifest.to_pipeline_inputs(
                     dna_modality=args.dna_modality,
                     rna_modality=args.rna_modality,
@@ -1538,6 +1561,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 resume=not args.force,
                 fail_fast=args.fail_fast,
                 execute_vaxrank=args.run_vaxrank,
+                design_vaccine=bool(args.design_vaccine),
                 vaxrank_bin=args.vaxrank_bin,
                 vaxrank_output_dir=args.vaxrank_output_dir,
                 vaxrank_extra_args=args.vaxrank_arg or (),

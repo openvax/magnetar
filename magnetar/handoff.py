@@ -2,9 +2,30 @@
 
 import hashlib
 import json
+import os
 import re
 from importlib import import_module
 from pathlib import Path
+
+
+def _resolve_object_endpoint(uri, endpoint=None):
+    """Resolve an S3/R2 endpoint URL, falling back to standard env vars for r2:// and s3:// URIs."""
+    if endpoint:
+        return endpoint
+    low = str(uri or "").lower()
+    if low.startswith("r2://"):
+        for key in ("MAGNETAR_R2_ENDPOINT_URL", "R2_ENDPOINT_URL", "MAGNETAR_S3_ENDPOINT_URL", "AWS_ENDPOINT_URL"):
+            val = os.environ.get(key, "").strip()
+            if val:
+                return val
+        acct = (os.environ.get("CLOUDFLARE_ACCOUNT_ID") or os.environ.get("R2_ACCOUNT_ID") or "").strip()
+        return f"https://{acct}.r2.cloudflarestorage.com" if acct else None
+    if low.startswith("s3://"):
+        for key in ("MAGNETAR_S3_ENDPOINT_URL", "AWS_ENDPOINT_URL"):
+            val = os.environ.get(key, "").strip()
+            if val:
+                return val
+    return None
 
 
 def _expand(stage, shard, paths):
@@ -21,8 +42,8 @@ def plan_handoff(stages, root, run_id):
         return {}
     if not run_id or not re.fullmatch(r"[a-zA-Z0-9-]+", run_id):
         raise ValueError("handoff_root requires a named workflow")
-    if not (Path(root).is_absolute() or re.fullmatch(r"(?:gs|s3)://[A-Za-z0-9._-]+(?:/[A-Za-z0-9_./-]*)?", root)):
-        raise ValueError("handoff_root must be a worker-visible absolute path, gs:// or s3:// prefix")
+    if not (Path(root).is_absolute() or re.fullmatch(r"(?:gs|s3|r2)://[A-Za-z0-9._-]+(?:/[A-Za-z0-9_./-]*)?", root)):
+        raise ValueError("handoff_root must be a worker-visible absolute path, gs://, s3:// or r2:// prefix")
     if ".." in Path(root).parts:
         raise ValueError("Unsafe handoff_root")
     available = {}
@@ -181,7 +202,7 @@ def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
         if digest is None:
             with path.open("rb") as stream:
                 digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-        if path.stat().st_size != item["size"] or digest != item["sha256"]:
+        if (item.get("size") is not None and path.stat().st_size != item["size"]) or digest != item["sha256"]:
             raise ValueError("Incorrect handoff checksum")
         return rel, str(path), result
 
@@ -189,7 +210,7 @@ def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
         results = list(map(fetch, bindings))
     else:
         # Largest transfers first. Record wall time once, including verification.
-        ordered = sorted(bindings, key=lambda name: -bindings[name]["size"])
+        ordered = sorted(bindings, key=lambda name: -int(bindings[name].get("size") or 0))
         with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
             results = list(pool.map(fetch, ordered))
     if metrics is not None and results:
@@ -199,7 +220,7 @@ def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
             at=finished_wall,
             elapsed_s=round(time.monotonic() - started, 6),
             files=len(results),
-            verified_bytes=sum(item["size"] for item in bindings.values()),
+            verified_bytes=sum(int(item.get("size") or 0) for item in bindings.values()),
             transfers=min(workers, len(results)),
         )
         # Preserve unknowns, especially local disk reads with no network counters.
@@ -260,22 +281,29 @@ def combine_handoff_metrics(batches: dict[str, dict]) -> dict:
 def external_files(stage):
     """Enumerate source files, keeping paired lanes and implicit indexes separate."""
     lists = stage.get("file_lists", {})
+    all_values = set(stage["inputs"].values())
+    for group in lists.values():
+        all_values.update(group)
     for key, value in stage["inputs"].items():
         paths = lists.get(key) or (value.split(",") if key in ("rna_r1", "rna_r2") else [value])
         for uri in paths:
             if "://" not in uri:
                 continue
             yield uri, uri
-            if key in ("ref", "reference", "ref_fa") and uri.lower().endswith((".fa", ".fasta", ".fna")):
+            low = uri.lower()
+            if key in ("ref", "reference", "ref_fa") and low.endswith((".fa", ".fasta", ".fna")):
                 yield uri, uri + ".fai"
-            if "bam" in key and "ubam" not in key and uri.lower().endswith((".bam", ".cram")):
-                yield uri, uri + (".bai" if uri.lower().endswith(".bam") else ".crai")
+            if "bam" in key and "ubam" not in key and low.endswith((".bam", ".cram")):
+                yield uri, uri + (".bai" if low.endswith(".bam") else ".crai")
+            if low.endswith(".vcf.gz"):
+                yield uri, uri + (".csi" if (uri + ".csi") in all_values else ".tbi")
 
 
 def describe_external(uri, endpoint=None):
     """Identify a readable single file without fetching the payload on the driver."""
     storage = import_module("runplz.storage")
-    kwargs = {"endpoint_url": endpoint} if uri.startswith(("s3://", "r2://")) and endpoint else {}
+    eff_endpoint = _resolve_object_endpoint(uri, endpoint)
+    kwargs = {"endpoint_url": eff_endpoint} if uri.startswith(("s3://", "r2://")) and eff_endpoint else {}
     ref = storage.ref(uri, kind="file", **kwargs)
     info = ref.stat()
     if info.is_dir or not info.size or not (info.digest or info.version or info.etag):
@@ -291,24 +319,30 @@ def fetch_external(stage, registry, directory, workers, endpoint=None):
     storage = import_module("runplz.storage")
     paths = {}
     for parent, uri in external_files(stage):
-        name = Path(urlsplit(uri).path).name
+        target_uri = uri
+        if target_uri not in registry and target_uri.lower().endswith(".vcf.gz.tbi"):
+            alt_csi = target_uri[:-4] + ".csi"
+            if alt_csi in registry:
+                target_uri = alt_csi
+        name = Path(urlsplit(target_uri).path).name
         if not name or name in (".", ".."):
             raise ValueError("Expected a single input object")
         # A sibling index must share a directory with its data file. Equally
         # named objects in different buckets must never overwrite one another.
         path = directory / hashlib.sha256(parent.encode()).hexdigest() / name
-        paths[uri] = path
+        paths[target_uri] = path
 
     def fetch(uri):
         identity = registry[uri]
-        options = {"endpoint_url": endpoint} if uri.startswith(("s3://", "r2://")) and endpoint else {}
+        eff_endpoint = _resolve_object_endpoint(uri, endpoint)
+        options = {"endpoint_url": eff_endpoint} if uri.startswith(("s3://", "r2://")) and eff_endpoint else {}
         ref = storage.ref(uri, kind="file", version=identity["version"], digest=identity["digest"], **options)
         dest = paths[uri]
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if not identity["version"] and not identity["digest"] and describe_external(uri, endpoint) != identity:
+        if not identity["version"] and not identity["digest"] and describe_external(uri, eff_endpoint) != identity:
             raise ValueError("Input changed after preflight")
         ref.materialize(dest, verify_digest=True)
-        if dest.stat().st_size != identity["size"] or describe_external(uri, endpoint) != identity:
+        if dest.stat().st_size != identity["size"] or describe_external(uri, eff_endpoint) != identity:
             raise ValueError("Input changed during materialization")
         return uri, str(dest)
 
