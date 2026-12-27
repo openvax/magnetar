@@ -169,6 +169,7 @@ def test_multimodal_manifest_workflow_scrna_kinnex_and_til_tcrsift(tmp_path):
         cancer_type="SKCM",
         reference_fasta="/ref/GRCh38.fa",
         annotation_gtf="/ref/gencode.v46.gtf",
+        star_index="/ref/star_index",
         assays=(
             AssayInput(
                 assay_id="ilmn_wgs_t",
@@ -192,6 +193,7 @@ def test_multimodal_manifest_workflow_scrna_kinnex_and_til_tcrsift(tmp_path):
                 fastq_1="/data/tumor_10x_R1.fq.gz",
                 fastq_2="/data/tumor_10x_R2.fq.gz",
                 chemistry="10xv3",
+                barcode_whitelist="/ref/3M-february-2018.txt",
             ),
             AssayInput(
                 assay_id="kinnex_scrna",
@@ -199,6 +201,8 @@ def test_multimodal_manifest_workflow_scrna_kinnex_and_til_tcrsift(tmp_path):
                 assay_type="scrna",
                 role="tumor",
                 bam="/data/kinnex_hifi.bam",
+                kinnex_adapters="/ref/mas_adapters.fasta",
+                isoseq_primers="/ref/isoseq_primers.fasta",
                 barcode_whitelist="/ref/3M-february-2018.txt",
             ),
             AssayInput(
@@ -210,6 +214,7 @@ def test_multimodal_manifest_workflow_scrna_kinnex_and_til_tcrsift(tmp_path):
                 fastq_1="/data/til_gex_R1.fq.gz",
                 fastq_2="/data/til_gex_R2.fq.gz",
                 chemistry="5prime",
+                barcode_whitelist="/ref/3M-february-2018.txt",
             ),
             AssayInput(
                 assay_id="til_10x_vdj",
@@ -354,6 +359,15 @@ import gzip
 assert "--genotype" in args and "-b" in args
 with gzip.open(out_d / "cellSNP.cells.vcf.gz", "wt") as f:
     f.write("#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO\\tFORMAT\\tAAACCCAAGAAACACT-1\\n")
+(out_d / "cellSNP.cells.vcf.gz.tbi").write_bytes(b"TBI")
+""",
+    )
+    _make_shim(
+        bin_dir,
+        "tabix",
+        """
+import pathlib, sys
+pathlib.Path(sys.argv[-1] + ".tbi").write_bytes(b"TBI")
 """,
     )
     _make_shim(
@@ -383,6 +397,7 @@ assert "vdj_dir:" in sheet_txt and "gex_dir:" in sheet_txt, sheet_txt
 out_d = pathlib.Path(args[args.index("-o") + 1])
 (out_d / "data").mkdir(parents=True, exist_ok=True)
 (out_d / "candidate_clones.csv").write_text("clonotype_id,cdr3_beta,tier\\n1,CASSLGQAYEQYF,tier1\\n")
+(out_d / "candidate_constructs.csv").write_text("clonotype_id,construct_name\\n1,TCR1\\n")
 (out_d / "data" / "full_sequences.csv").write_text("clonotype_id,full_nt\\n1,ATGCCC\\n")
 """,
     )

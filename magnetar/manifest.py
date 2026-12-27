@@ -267,6 +267,8 @@ class AssayInput:
     matched_normal_id: str | None = None
     cancer_type: str | None = None
     tumor_purity: float | None = None
+    suspected_purity: float | None = None
+    suspected_cancer_type: str | None = None
     fastq_1: str | None = None
     fastq_2: str | None = None
     bam: str | None = None
@@ -284,6 +286,8 @@ class AssayInput:
     chemistry: str | None = None
     target_bed: str | None = None
     barcode_whitelist: str | None = None
+    kinnex_adapters: str | None = None
+    isoseq_primers: str | None = None
     mirrors: dict[str, str] = field(default_factory=dict)
     notes: str = ""
 
@@ -301,13 +305,29 @@ class AssayInput:
             raise ValueError(
                 f"Assay {self.assay_id!r} collection_order must be a non-negative integer; got {self.collection_order!r}"
             )
-        for opt_field in ("specimen_id", "aliquot_id", "site", "timepoint", "fraction", "library_id", "source_run_id", "matched_normal_id"):
+        for opt_field in (
+            "specimen_id",
+            "aliquot_id",
+            "site",
+            "timepoint",
+            "fraction",
+            "library_id",
+            "source_run_id",
+            "matched_normal_id",
+            "suspected_cancer_type",
+            "kinnex_adapters",
+            "isoseq_primers",
+        ):
             raw_opt = getattr(self, opt_field)
             if raw_opt is not None:
                 cleaned_opt = str(raw_opt).strip()
                 object.__setattr__(self, opt_field, cleaned_opt or None)
         if self.tumor_purity is not None and not (0.0 <= float(self.tumor_purity) <= 1.0):
             raise ValueError(f"Assay {self.assay_id!r} tumor_purity must be in [0.0, 1.0]; got {self.tumor_purity!r}")
+        if self.suspected_purity is not None and not (0.0 <= float(self.suspected_purity) <= 1.0):
+            raise ValueError(
+                f"Assay {self.assay_id!r} suspected_purity must be in [0.0, 1.0]; got {self.suspected_purity!r}"
+            )
         if self.reference_build:
             b_map = {"grch37": "GRCh37", "hg19": "GRCh37", "b37": "GRCh37", "grch38": "GRCh38", "hg38": "GRCh38"}
             raw_b = str(self.reference_build).strip()
@@ -461,6 +481,8 @@ class AssayInput:
             matched_normal_id=payload.get("matched_normal_id"),
             cancer_type=payload.get("cancer_type"),
             tumor_purity=payload.get("tumor_purity"),
+            suspected_purity=payload.get("suspected_purity"),
+            suspected_cancer_type=payload.get("suspected_cancer_type"),
             fastq_1=f1,
             fastq_2=f2,
             bam=bm,
@@ -478,6 +500,8 @@ class AssayInput:
             chemistry=payload.get("chemistry"),
             target_bed=payload.get("target_bed"),
             barcode_whitelist=payload.get("barcode_whitelist"),
+            kinnex_adapters=payload.get("kinnex_adapters"),
+            isoseq_primers=payload.get("isoseq_primers"),
             mirrors=dict(payload.get("mirrors") or {}),
             notes=str(payload.get("notes") or ""),
         )
@@ -503,6 +527,8 @@ class PatientManifest:
     fingerprint_panel_vcf: str | None = None
     simpleaf_index: str | None = None
     vdj_reference: str | None = None
+    kinnex_adapters: str | None = None
+    isoseq_primers: str | None = None
     truth_somatic_vcf: str | None = None
     truth_sv_vcf: str | None = None
     truth_regions_bed: str | None = None
@@ -611,6 +637,13 @@ class PatientManifest:
                     )
                     if shared:
                         raise ValueError(f"Tumor {tum.assay_id} and normal {matched_norm.assay_id} share input reads")
+                    tum_eff_build = self.genome_build if tum.realign else tum.reference_build
+                    norm_eff_build = self.genome_build if matched_norm.realign else matched_norm.reference_build
+                    if tum_eff_build and norm_eff_build and tum_eff_build != norm_eff_build:
+                        raise ValueError(
+                            f"Incompatible reference_build between tumor {tum.assay_id!r} ({tum.reference_build}) "
+                            f"and matched normal {matched_norm.assay_id!r} ({matched_norm.reference_build})."
+                        )
                 pairs.append((mod_key, tum, matched_norm))
         return tuple(pairs)
 
@@ -772,23 +805,8 @@ class PatientManifest:
                 else:
                     f1 = ov
             rewritten_assays.append(
-                AssayInput(
-                    assay_id=a.assay_id,
-                    platform=a.platform,
-                    assay_type=a.assay_type,
-                    role=a.role,
-                    specimen_id=a.specimen_id,
-                    aliquot_id=a.aliquot_id,
-                    specimen_type=a.specimen_type,
-                    site=a.site,
-                    timepoint=a.timepoint,
-                    collection_order=a.collection_order,
-                    fraction=a.fraction,
-                    library_id=a.library_id,
-                    source_run_id=a.source_run_id,
-                    matched_normal_id=a.matched_normal_id,
-                    cancer_type=a.cancer_type,
-                    tumor_purity=a.tumor_purity,
+                replace(
+                    a,
                     fastq_1=f1,
                     fastq_2=f2,
                     bam=bm,
@@ -797,26 +815,17 @@ class PatientManifest:
                     additional_fastq_2=f2_extra,
                     additional_bams=bm_extra,
                     additional_ubams=ub_extra,
-                    realign=a.realign,
-                    reference_build=a.reference_build,
-                    sra_url=a.sra_url,
                     vdj_dir=_rw(a.vdj_dir),
                     gex_dir=_rw(a.gex_dir),
-                    tcr_context=a.tcr_context,
-                    chemistry=a.chemistry,
                     target_bed=_rw(a.target_bed),
                     barcode_whitelist=_rw(a.barcode_whitelist),
+                    kinnex_adapters=_rw(a.kinnex_adapters),
+                    isoseq_primers=_rw(a.isoseq_primers),
                     mirrors=dict(a.mirrors),
-                    notes=a.notes,
                 )
             )
-        return PatientManifest(
-            patient_id=self.patient_id,
-            species=self.species,
-            genome_build=self.genome_build,
-            cancer_type=self.cancer_type,
-            sex=self.sex,
-            specimen_type=self.specimen_type,
+        return replace(
+            self,
             assays=tuple(rewritten_assays),
             storage_mirrors=dict(self.storage_mirrors),
             reference_fasta=_rw(self.reference_fasta),
@@ -827,6 +836,8 @@ class PatientManifest:
             fingerprint_panel_vcf=_rw(self.fingerprint_panel_vcf),
             simpleaf_index=_rw(self.simpleaf_index),
             vdj_reference=_rw(self.vdj_reference),
+            kinnex_adapters=_rw(self.kinnex_adapters),
+            isoseq_primers=_rw(self.isoseq_primers),
             truth_somatic_vcf=_rw(self.truth_somatic_vcf),
             truth_sv_vcf=_rw(self.truth_sv_vcf),
             truth_regions_bed=_rw(self.truth_regions_bed),
@@ -834,16 +845,11 @@ class PatientManifest:
             existing_sv_vcf=_rw(self.existing_sv_vcf),
             existing_germline_vcf=_rw(self.existing_germline_vcf),
             existing_fusions=_rw(self.existing_fusions),
-            existing_mhc_alleles=self.existing_mhc_alleles,
             existing_mhc_status=_rw(self.existing_mhc_status),
             existing_gene_expression=_rw(self.existing_gene_expression),
             existing_clonality_input=_rw(self.existing_clonality_input),
             existing_cn_segments=_rw(self.existing_cn_segments),
             existing_purity_evidence=_rw(self.existing_purity_evidence),
-            tumor_purity=self.tumor_purity,
-            suspected_purity=self.suspected_purity,
-            suspected_cancer_type=self.suspected_cancer_type,
-            allow_rna_purity_proxy=self.allow_rna_purity_proxy,
         )
 
     def to_pipeline_inputs(
@@ -853,12 +859,15 @@ class PatientManifest:
         rna_modality: str | None = None,
         resolve_patterns: bool = True,
         specimen_id: str | None = None,
+        site: str | None = None,
+        timepoint: str | None = None,
     ) -> PipelineInputs:
         """Project one DNA modality + one RNA modality into single-assay :class:`PipelineInputs`.
 
         Expands brace/lane patterns before projection (#150), propagates uBAM inputs and
         selected tumor purity (#123), keeps V(D)J/RNA matched to the selected tumor specimen/site,
-        and records consumed vs excluded assays in ``projection_notes``.
+        fails on ambiguous multi-specimen same-modality DNA ties or ambiguous normal-only DNA
+        selection (#207), and records consumed vs excluded assays in ``projection_notes``.
         """
         if resolve_patterns:
             from .preflight import resolve_manifest_patterns
@@ -872,40 +881,100 @@ class PatientManifest:
 
         chosen_tum_dna: AssayInput | None = None
         chosen_norm_dna: AssayInput | None = None
-        pairs = src.dna_pairs()
+        all_pairs = list(src.dna_pairs())
+        pairs = list(all_pairs)
         if specimen_id is not None:
-            filtered_pairs = [p for p in pairs if p[1].specimen_id == specimen_id or p[1].assay_id == specimen_id]
-            if not filtered_pairs:
+            pairs = [p for p in pairs if p[1].specimen_id == specimen_id or p[1].assay_id == specimen_id]
+            if not pairs and all_pairs:
                 raise ValueError(f"Specimen {specimen_id!r} not found in manifest for {src.patient_id!r}")
-            pairs = filtered_pairs
+        if site is not None:
+            pairs = [p for p in pairs if p[1].site == site]
+            if not pairs and all_pairs:
+                raise ValueError(f"Site {site!r} not found in manifest for {src.patient_id!r}")
+        if timepoint is not None:
+            pairs = [p for p in pairs if p[1].timepoint == timepoint]
+            if not pairs and all_pairs:
+                raise ValueError(f"Timepoint {timepoint!r} not found in manifest for {src.patient_id!r}")
+
         if dna_modality is not None:
-            for mod_key, tum, norm in pairs:
-                if mod_key == dna_modality:
-                    chosen_tum_dna, chosen_norm_dna = tum, norm
-                    break
-            if chosen_tum_dna is None:
-                raise ValueError(f"DNA modality {dna_modality!r} not found in manifest for {src.patient_id!r}")
+            matching_pairs = [p for p in pairs if p[0] == dna_modality]
+            if matching_pairs:
+                if len(matching_pairs) > 1:
+                    ids = ", ".join(sorted(p[1].assay_id for p in matching_pairs))
+                    raise ValueError(
+                        f"Ambiguous multi-specimen DNA selection for modality {dna_modality!r} ({ids}). "
+                        "Select one specimen with --specimen-id, --site, or --timepoint."
+                    )
+                _, chosen_tum_dna, chosen_norm_dna = matching_pairs[0]
+            else:
+                norm_only = [a for a in src.assays_by(role="normal") if a.is_dna and a.modality_key == dna_modality]
+                if not all_pairs and len(norm_only) == 1:
+                    chosen_norm_dna = norm_only[0]
+                elif not all_pairs and len(norm_only) > 1:
+                    ids = ", ".join(sorted(a.assay_id for a in norm_only))
+                    raise ValueError(
+                        f"Ambiguous normal-only DNA selection for modality {dna_modality!r} ({ids}). "
+                        "Select one with --specimen-id, --site, or --timepoint."
+                    )
+                else:
+                    raise ValueError(f"DNA modality {dna_modality!r} not found in manifest for {src.patient_id!r}")
         elif pairs:
             ranked = sorted(
                 pairs,
-                key=lambda item: dna_priority.index(item[0]) if item[0] in dna_priority else len(dna_priority),
+                key=lambda item: (
+                    dna_priority.index(item[0]) if item[0] in dna_priority else len(dna_priority),
+                    item[1].specimen_id or "",
+                    item[1].site or "",
+                    item[1].timepoint or "",
+                    item[1].assay_id,
+                ),
             )
+            top_mod = ranked[0][0]
+            top_tied = [p for p in ranked if p[0] == top_mod]
+            if len(top_tied) > 1:
+                ids = ", ".join(p[1].assay_id for p in top_tied)
+                raise ValueError(
+                    f"Ambiguous multi-specimen DNA tie for modality {top_mod!r} ({ids}). "
+                    "Select one specimen with --specimen-id, --site, or --timepoint "
+                    "(or use `magnetar workflow build` for multi-specimen runs)."
+                )
             _, chosen_tum_dna, chosen_norm_dna = ranked[0]
-            if len(ranked) > 1:
-                excluded_dna = [p[1].assay_id for p in ranked[1:]]
+        else:
+            norm_only = src.assays_by(role="normal")
+            dna_norms = [a for a in norm_only if a.is_dna]
+            if specimen_id is not None:
+                dna_norms = [a for a in dna_norms if a.specimen_id == specimen_id or a.assay_id == specimen_id]
+            if site is not None:
+                dna_norms = [a for a in dna_norms if a.site == site]
+            if timepoint is not None:
+                dna_norms = [a for a in dna_norms if a.timepoint == timepoint]
+            if len(dna_norms) > 1:
+                ids = ", ".join(sorted(a.assay_id for a in dna_norms))
+                raise ValueError(
+                    f"Ambiguous normal-only DNA selection ({ids}). "
+                    "Specify --dna-modality, --specimen-id, --site, or --timepoint."
+                )
+            if dna_norms:
+                chosen_norm_dna = dna_norms[0]
+
+        if chosen_tum_dna is not None:
+            excluded_dna = [p[1].assay_id for p in all_pairs if p[1].assay_id != chosen_tum_dna.assay_id]
+            if excluded_dna:
                 notes.append(
                     f"Single-assay projection selected DNA pair {chosen_tum_dna.assay_id}"
                     + (f"+{chosen_norm_dna.assay_id}" if chosen_norm_dna else "")
                     + f"; excluded additional DNA assay(s): {', '.join(excluded_dna)} (use `magnetar workflow build` for multi-modality/multisite runs)."
                 )
-        else:
-            norm_only = src.assays_by(role="normal")
-            dna_norms = [a for a in norm_only if a.is_dna]
-            if dna_norms:
-                chosen_norm_dna = dna_norms[0]
+        elif chosen_norm_dna is not None:
+            all_dna_norms = [a.assay_id for a in src.assays_by(role="normal") if a.is_dna and a.assay_id != chosen_norm_dna.assay_id]
+            if all_dna_norms:
+                notes.append(
+                    f"Single-assay projection selected normal DNA {chosen_norm_dna.assay_id}; "
+                    f"excluded additional normal DNA assay(s): {', '.join(all_dna_norms)}."
+                )
 
-        chosen_site = chosen_tum_dna.site if chosen_tum_dna else None
-        chosen_timepoint = chosen_tum_dna.timepoint if chosen_tum_dna else None
+        chosen_site = chosen_tum_dna.site if chosen_tum_dna else site
+        chosen_timepoint = chosen_tum_dna.timepoint if chosen_tum_dna else timepoint
         chosen_spec = chosen_tum_dna.specimen_id if chosen_tum_dna else specimen_id
 
         rnas = [a for a in src.rna_assays() if (
@@ -964,6 +1033,20 @@ class PatientManifest:
         eff_purity = chosen_tum_dna.tumor_purity if chosen_tum_dna else None
         if eff_purity is None:
             eff_purity = src.tumor_purity
+        eff_suspected_purity = (
+            chosen_tum_dna.suspected_purity
+            if (chosen_tum_dna and chosen_tum_dna.suspected_purity is not None)
+            else (
+                chosen_rna.suspected_purity
+                if (chosen_rna and chosen_rna.suspected_purity is not None)
+                else src.suspected_purity
+            )
+        )
+        eff_suspected_cancer = (
+            (chosen_tum_dna.suspected_cancer_type if chosen_tum_dna else None)
+            or (chosen_rna.suspected_cancer_type if chosen_rna else None)
+            or src.suspected_cancer_type
+        )
         dna = chosen_tum_dna or chosen_norm_dna
 
         return PipelineInputs(
@@ -1031,13 +1114,15 @@ class PatientManifest:
             existing_cn_segments=src.existing_cn_segments,
             existing_purity_evidence=src.existing_purity_evidence,
             tumor_purity=eff_purity,
-            suspected_purity=src.suspected_purity,
-            suspected_cancer_type=src.suspected_cancer_type,
+            suspected_purity=eff_suspected_purity,
+            suspected_cancer_type=eff_suspected_cancer,
             purity_aliquot_id=chosen_tum_dna.aliquot_id if chosen_tum_dna else None,
             allow_rna_purity_proxy=src.allow_rna_purity_proxy,
             cancer_type=(chosen_tum_dna.cancer_type if chosen_tum_dna else None) or src.cancer_type,
             scrna_chemistry=chosen_rna.chemistry if chosen_rna else None,
             barcode_whitelist=chosen_rna.barcode_whitelist if chosen_rna else None,
+            kinnex_adapters=(chosen_rna.kinnex_adapters if chosen_rna else None) or src.kinnex_adapters,
+            isoseq_primers=(chosen_rna.isoseq_primers if chosen_rna else None) or src.isoseq_primers,
             vdj_assay_id=chosen_vdj.assay_id if chosen_vdj else None,
             vdj_gex_assay_id=chosen_til_gex.assay_id if chosen_til_gex else None,
             vdj_fastq_1_lanes=chosen_vdj.all_fastq_1 if chosen_vdj and chosen_vdj.is_vdj else (),
@@ -1078,6 +1163,8 @@ class PatientManifest:
             "fingerprint_panel_vcf": self.fingerprint_panel_vcf,
             "simpleaf_index": self.simpleaf_index,
             "vdj_reference": self.vdj_reference,
+            "kinnex_adapters": self.kinnex_adapters,
+            "isoseq_primers": self.isoseq_primers,
             "truth_somatic_vcf": self.truth_somatic_vcf,
             "truth_sv_vcf": self.truth_sv_vcf,
             "truth_regions_bed": self.truth_regions_bed,
@@ -1143,6 +1230,8 @@ class PatientManifest:
             fingerprint_panel_vcf=payload.get("fingerprint_panel_vcf"),
             simpleaf_index=payload.get("simpleaf_index"),
             vdj_reference=payload.get("vdj_reference"),
+            kinnex_adapters=payload.get("kinnex_adapters"),
+            isoseq_primers=payload.get("isoseq_primers"),
             truth_somatic_vcf=payload.get("truth_somatic_vcf"),
             truth_sv_vcf=payload.get("truth_sv_vcf"),
             truth_regions_bed=payload.get("truth_regions_bed"),
@@ -1311,6 +1400,10 @@ class PatientManifest:
                             str(item["histology"]).strip() if item.get("histology") else None
                         ),
                         "tumor_purity": item.get("tumor_purity"),
+                        "suspected_purity": item.get("suspected_purity"),
+                        "suspected_cancer_type": str(item["suspected_cancer_type"]).strip()
+                        if item.get("suspected_cancer_type")
+                        else None,
                         "f1": ([f1_p] if f1_p else []) + list(f1_ex),
                         "f2": ([f2_p] if f2_p else []) + list(f2_ex),
                         "bam": ([bm_p] if bm_p else []) + list(bm_ex),
@@ -1324,6 +1417,8 @@ class PatientManifest:
                         "chemistry": item.get("chemistry"),
                         "target_bed": item.get("target_bed") or ref.get("capture_kit_coverage_file"),
                         "barcode_whitelist": item.get("barcode_whitelist"),
+                        "kinnex_adapters": item.get("kinnex_adapters"),
+                        "isoseq_primers": item.get("isoseq_primers"),
                         "mirrors": dict(item.get("mirrors") or {}),
                         "notes": str(item.get("notes") or ""),
                         "no_merge": not can_merge,
@@ -1358,6 +1453,8 @@ class PatientManifest:
                     matched_normal_id=bucket["matched_normal_id"],
                     cancer_type=bucket["cancer_type"],
                     tumor_purity=bucket["tumor_purity"],
+                    suspected_purity=bucket["suspected_purity"],
+                    suspected_cancer_type=bucket["suspected_cancer_type"],
                     fastq_1=f1_list[0] if f1_list else None,
                     fastq_2=f2_list[0] if f2_list else None,
                     bam=bm_list[0] if bm_list else None,
@@ -1375,6 +1472,8 @@ class PatientManifest:
                     chemistry=bucket["chemistry"],
                     target_bed=bucket["target_bed"],
                     barcode_whitelist=bucket["barcode_whitelist"],
+                    kinnex_adapters=bucket["kinnex_adapters"],
+                    isoseq_primers=bucket["isoseq_primers"],
                     mirrors=bucket["mirrors"],
                     notes=bucket["notes"],
                 )
@@ -1405,6 +1504,8 @@ class PatientManifest:
             fingerprint_panel_vcf=ref.get("fingerprint_panel_vcf"),
             simpleaf_index=ref.get("simpleaf_index"),
             vdj_reference=ref.get("vdj_reference"),
+            kinnex_adapters=ref.get("kinnex_adapters"),
+            isoseq_primers=ref.get("isoseq_primers"),
             truth_somatic_vcf=truth.get("somatic_vcf") or truth.get("somatic"),
             truth_sv_vcf=truth.get("sv_vcf") or truth.get("sv"),
             truth_regions_bed=truth.get("regions_bed") or truth.get("highconf_bed"),
@@ -1483,6 +1584,10 @@ class PatientManifest:
                 row["cancer_type"] = a.cancer_type
             if a.tumor_purity is not None:
                 row["tumor_purity"] = a.tumor_purity
+            if a.suspected_purity is not None:
+                row["suspected_purity"] = a.suspected_purity
+            if a.suspected_cancer_type:
+                row["suspected_cancer_type"] = a.suspected_cancer_type
             row["platform"] = a.platform
             row["assay"] = a.assay_type
             if a.all_fastq_1:
@@ -1514,6 +1619,10 @@ class PatientManifest:
                 row["target_bed"] = a.target_bed
             if a.barcode_whitelist:
                 row["barcode_whitelist"] = a.barcode_whitelist
+            if a.kinnex_adapters:
+                row["kinnex_adapters"] = a.kinnex_adapters
+            if a.isoseq_primers:
+                row["isoseq_primers"] = a.isoseq_primers
             if a.mirrors:
                 row["mirrors"] = dict(a.mirrors)
             if a.notes:
@@ -1547,6 +1656,10 @@ class PatientManifest:
             ref_sec["simpleaf_index"] = self.simpleaf_index
         if self.vdj_reference:
             ref_sec["vdj_reference"] = self.vdj_reference
+        if self.kinnex_adapters:
+            ref_sec["kinnex_adapters"] = self.kinnex_adapters
+        if self.isoseq_primers:
+            ref_sec["isoseq_primers"] = self.isoseq_primers
         if self.fingerprint_panel_vcf:
             ref_sec["fingerprint_panel_vcf"] = self.fingerprint_panel_vcf
         if self.snp_panel_vcf:
@@ -1725,7 +1838,15 @@ def validate_manifest_uris(manifest: PatientManifest) -> tuple[str, ...]:
             *assay.all_bams,
             *assay.all_ubams,
         ]
-        for field_name in ("sra_url", "vdj_dir", "gex_dir", "target_bed", "barcode_whitelist"):
+        for field_name in (
+            "sra_url",
+            "vdj_dir",
+            "gex_dir",
+            "target_bed",
+            "barcode_whitelist",
+            "kinnex_adapters",
+            "isoseq_primers",
+        ):
             val = getattr(assay, field_name)
             if val:
                 uris_to_check.append(val)

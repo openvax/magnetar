@@ -137,10 +137,13 @@ elif sub == "MergeMutectStats":
 elif sub == "LearnReadOrientationModel":
     Path(sys.argv[sys.argv.index("-O") + 1]).write_text("ro_model", encoding="utf-8")
 elif sub == "FilterMutectCalls":
-    Path(sys.argv[sys.argv.index("-O") + 1]).write_text(
+    out_p = Path(sys.argv[sys.argv.index("-O") + 1])
+    out_p.write_text(
         "##fileformat=VCFv4.2\\n#CHROM\\tPOS\\tID\\tREF\\tALT\\tQUAL\\tFILTER\\tINFO\\nchr1\\t100\\t.\\tA\\tT\\t.\\tPASS\\t.\\n",
         encoding="utf-8",
     )
+    if str(out_p).endswith(".vcf.gz"):
+        Path(str(out_p) + ".tbi").write_bytes(b"TBI")
 """,
         encoding="utf-8",
     )
@@ -148,6 +151,7 @@ elif sub == "FilterMutectCalls":
         """#!/usr/bin/env python3
 import sys
 if sys.argv[1] == "view" and "-H" in sys.argv:
+    print("@SQ\\tSN:chr1\\tLN:1000")
     print("@RG\\tID:N\\tSM:SAMPLE_N")
 """,
         encoding="utf-8",
@@ -235,8 +239,15 @@ out_d = Path(sys.argv[sys.argv.index("--output_dir") + 1])
         encoding="utf-8",
     )
     (bin_dir / "bcftools").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
-    (bin_dir / "tabix").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
-    (bin_dir / "samtools").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+    (bin_dir / "tabix").write_text(
+        "#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\nPath(sys.argv[-1] + '.tbi').write_bytes(b'TBI')\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "samtools").write_text(
+        "#!/usr/bin/env python3\nimport sys\nif len(sys.argv) >= 2 and sys.argv[1] == 'view' and '-H' in sys.argv:\n    print('@SQ\\tSN:chr1\\tLN:1000')\n",
+        encoding="utf-8",
+    )
+    (bin_dir / "nvidia-smi").write_text("#!/bin/sh\necho 'GPU 0: Fake GPU'\n", encoding="utf-8")
     for exe in bin_dir.iterdir():
         exe.chmod(0o755)
     monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", ""))

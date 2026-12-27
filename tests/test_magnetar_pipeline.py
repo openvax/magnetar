@@ -871,6 +871,9 @@ out_dir.mkdir(parents=True, exist_ok=True)
         f"""#!/usr/bin/env python3
 import json, sys
 from pathlib import Path
+if "--help" in sys.argv:
+    print("usage: vaxrank --vcf VCF --output-dir DIR --mhc-predictor PRED --vaccine-type peptide mrna")
+    raise SystemExit(0)
 Path({str(vaxrank_args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
 out = Path(sys.argv[sys.argv.index("--output-dir") + 1])
 out.mkdir(parents=True, exist_ok=True)
@@ -1115,6 +1118,8 @@ import sys
 from pathlib import Path
 if len(sys.argv) >= 3 and sys.argv[1] == "faidx":
     Path(sys.argv[2] + ".fai").write_text("chr1\\t100\\t6\\t50\\t51\\n", encoding="utf-8")
+elif len(sys.argv) >= 2 and sys.argv[1] == "view" and "-H" in sys.argv:
+    print("@SQ\\tSN:chr1\\tLN:1000")
 """,
         encoding="utf-8",
     )

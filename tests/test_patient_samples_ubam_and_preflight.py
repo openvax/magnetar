@@ -401,7 +401,7 @@ def test_cram_native_dna_chain_ubam_methylation_preservation_and_lcl_ffpe_sleuth
     assert pb_aln.stage_id not in normal.depends_on
     for caller in ("snv_pacbio_hifi_wgs", "sv_severus_pacbio_hifi_wgs"):
         assert stages[caller].inputs["normal_bam"] == normal.outputs["normal_bam"]
-        assert set(stages[caller].depends_on) == {pb_aln.stage_id, normal.stage_id}
+        assert set(stages[caller].depends_on) == {pb_aln.stage_id, normal.stage_id, "qc_alignment_pacbio_hifi_wgs"}
 
     # Long-read PacBio RNA CRAM auto-inserts temporary CRAM->BAM shim feeding pbfusion + longcallR
     assert "cram_to_bam_pb_rna" in stages

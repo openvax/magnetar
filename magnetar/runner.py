@@ -38,7 +38,7 @@ from .assemble import (
     run_vaxrank,
     validate_vaxrank_installation,
 )
-from .doctor import worker_binaries
+from .doctor import default_tool_binaries, unbundled_remote_tools, worker_binaries
 from .hmf import (
     HMF_OUTPUT_MANIFEST_SCHEMA,
     HMF_RUN_RECEIPT_SCHEMA,
@@ -59,7 +59,7 @@ from .hmf import (
 from .io import resolve_s3_endpoint_url
 from .planner import PipelinePlan
 from .postprocess import evaluate_sample
-from .registry import TOOL_RESOURCE_URLS, TRUFFLEPIG_REQUIREMENT, VALID_BACKENDS
+from .registry import TOOL_RESOURCE_URLS, TRUFFLEPIG_REQUIREMENT, VALID_BACKENDS, get_tool
 from .version import __version__
 
 logger = logging.getLogger(__name__)
@@ -534,24 +534,25 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
 ''')
 
     blocks.append("""
-    # Use alignment metadata immediately, while an identity alert can still stop calling.
-    if inputs.get("dna_assay_id") or inputs.get("fingerprint_panel_vcf"):
-        libraries = {role: path for role, path in (
-            ("normal", norm_full_bam), ("tumor", tum_full_bam), ("rna", rna_bam_path)
-        ) if path is not None}
-        panel = inputs.get("fingerprint_panel_vcf")
-        if libraries or panel:
-            qc_path = out_dir / "alignment_qc.json"
-            try:
-                manifest["alignment_qc"] = check_alignments(
-                    libraries, qc_path, fetch_local(panel, work_dir) if panel else None,
-                    ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir) if panel else None,
-                )
-            except Exception as exc:
-                record_stage_error("alignment_qc", exc)
-                manifest["status"] = "failed"
-                manifest_path.write_text(json.dumps(manifest, indent=2))
-                raise
+    # Check alignment integrity, mapped reads, and optional SNP fingerprint whenever alignments exist (#219).
+    libraries = {role: path for role, path in (
+        ("normal", norm_full_bam),
+        ("tumor", tum_full_bam),
+        ("rna", None if ("skera" in stages or "isoseq" in stages) else rna_bam_path),
+    ) if path is not None}
+    panel = inputs.get("fingerprint_panel_vcf")
+    if libraries or panel:
+        qc_path = out_dir / "alignment_qc.json"
+        try:
+            manifest["alignment_qc"] = check_alignments(
+                libraries, qc_path, fetch_local(panel, work_dir) if panel else None,
+                ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir) if panel else None,
+            )
+        except Exception as exc:
+            record_stage_error("alignment_qc", exc)
+            manifest["status"] = "failed"
+            manifest_path.write_text(json.dumps(manifest, indent=2))
+            raise
 """)
     if "pbstarphase" in tools:
         blocks.append("""
@@ -738,8 +739,10 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     raise RuntimeError(
                         "Neither run_deepsomatic nor pbrun found on PATH. Check the selected Google DeepSomatic or NVIDIA Parabricks environment."
                     )
-                if out_vcf.is_file() and not Path(str(out_vcf) + ".tbi").is_file() and shutil.which("tabix"):
-                    run_cmd(["tabix", "-p", "vcf", str(out_vcf)])
+                if out_vcf.is_file() and shutil.which("tabix"):
+                    tbi = Path(str(out_vcf) + ".tbi")
+                    if not tbi.is_file() or tbi.stat().st_mtime_ns < out_vcf.stat().st_mtime_ns:
+                        run_cmd(["tabix", "-f", "-p", "vcf", str(out_vcf)])
                 somatic_vcf_path = out_vcf
                 manifest["stages"]["deepsomatic"] = {
                     "status": "ok",
@@ -894,8 +897,15 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 cs_out.mkdir(exist_ok=True)
                 platform = inputs.get("clairs_platform")
                 if not platform:
+                    dna_plat = inputs.get("dna_platform")
                     tum_low = str(tum_full_bam).lower()
-                    if inputs.get("minimap2_preset") == "map-hifi" or any(tok in tum_low for tok in ("pacbio", "hifi", "pbmm2", "revio")):
+                    if dna_plat == "pacbio_hifi":
+                        platform = "hifi_revio"
+                    elif dna_plat == "ont":
+                        platform = "ont_r10_dorado_sup_5khz"
+                    elif dna_plat == "illumina":
+                        platform = "ilmn"
+                    elif inputs.get("minimap2_preset") == "map-hifi" or any(tok in tum_low for tok in ("pacbio", "hifi", "pbmm2", "revio")):
                         platform = "hifi_revio"
                     elif inputs.get("minimap2_preset") == "map-ont" or inputs.get("long_reads") or any(tok in tum_low for tok in ("ont", "nanopore", "promethion", "dorado")):
                         platform = "ont_r10_dorado_sup_5khz"
@@ -921,13 +931,19 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     shutil.copy2(combined, out_vcf)
                     if Path(str(combined) + ".tbi").is_file():
                         shutil.copy2(Path(str(combined) + ".tbi"), Path(str(out_vcf) + ".tbi"))
+                    elif shutil.which("tabix"):
+                        run_cmd(["tabix", "-f", "-p", "vcf", str(out_vcf)])
                 elif snv_v.is_file() and indel_v.is_file():
                     run_cmd(
                         f"bcftools concat -a -Oz -o {shlex.quote(str(out_vcf))} {shlex.quote(str(snv_v))} {shlex.quote(str(indel_v))} "
-                        f"&& tabix -p vcf {shlex.quote(str(out_vcf))}"
+                        f"&& tabix -f -p vcf {shlex.quote(str(out_vcf))}"
                     )
                 elif snv_v.is_file():
                     shutil.copy2(snv_v, out_vcf)
+                    if Path(str(snv_v) + ".tbi").is_file():
+                        shutil.copy2(Path(str(snv_v) + ".tbi"), Path(str(out_vcf) + ".tbi"))
+                    elif shutil.which("tabix"):
+                        run_cmd(["tabix", "-f", "-p", "vcf", str(out_vcf)])
                 else:
                     raise RuntimeError(f"ClairS produced no somatic VCF under {cs_work}")
                 if somatic_vcf_path is None:
@@ -962,6 +978,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     cfg_script = next(p for p in work_dir.rglob("configureStrelkaSomaticWorkflow.py") if p.is_file())
                 strelka_run = work_dir / "strelka2_run"
                 cmd = ["python2", str(cfg_script), "--normalBam", str(norm_full_bam), "--tumorBam", str(tum_full_bam), "--referenceFasta", str(ref_fa), "--runDir", str(strelka_run)]
+                if inputs.get("dna_assay_type") == "wes":
+                    cmd.append("--exome")
                 manta_indels = work_dir / "manta_run" / "results" / "variants" / "candidateSmallIndels.vcf.gz"
                 if manta_indels.is_file():
                     cmd.extend(["--indelCandidates", str(manta_indels)])
@@ -1088,11 +1106,16 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     raise RuntimeError("longphase not found on PATH; install LongPhase or use container ajslee/longphase:2.0.1.")
                 lp_out = out_dir / "longphase"
                 lp_out.mkdir(exist_ok=True)
+                dna_plat = inputs.get("dna_platform")
                 bam_low = str(norm_full_bam).lower()
-                lp_platform = "--pb" if (
-                    inputs.get("minimap2_preset") == "map-hifi"
-                    or any(tok in bam_low for tok in ("pacbio", "hifi", "pbmm2", "revio"))
-                ) else "--ont"
+                if dna_plat == "pacbio_hifi":
+                    lp_platform = "--pb"
+                elif dna_plat == "ont":
+                    lp_platform = "--ont"
+                elif inputs.get("minimap2_preset") == "map-hifi" or any(tok in bam_low for tok in ("pacbio", "hifi", "pbmm2", "revio")):
+                    lp_platform = "--pb"
+                else:
+                    lp_platform = "--ont"
                 phase_pref = lp_out / f"{sample}.normal.longphase"
                 run_cmd([
                     lp_bin, "phase", "-s", str(germline_vcf_path), "-b", str(norm_full_bam),
@@ -1146,6 +1169,8 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     cfg_manta = next(p for p in work_dir.rglob("configManta.py") if p.is_file())
                 manta_run = work_dir / "manta_run"
                 cmd = ["python2", str(cfg_manta), "--tumorBam", str(tum_full_bam), "--referenceFasta", str(ref_fa), "--runDir", str(manta_run)]
+                if inputs.get("dna_assay_type") == "wes":
+                    cmd.append("--exome")
                 if norm_full_bam is not None:
                     cmd.extend(["--normalBam", str(norm_full_bam)])
                 run_cmd(cmd)
@@ -1358,8 +1383,18 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 sav_run.mkdir(exist_ok=True)
                 sav_out = out_dir / "savana"
                 sav_out.mkdir(exist_ok=True)
+                dna_plat = inputs.get("dna_platform")
                 tum_low = str(tum_full_bam).lower()
-                platform_flag = "--pb" if any(tok in tum_low for tok in ("pbmm2", "pacbio", "hifi")) else "--ont"
+                if dna_plat == "pacbio_hifi":
+                    platform_flag = "--pb"
+                elif dna_plat == "ont":
+                    platform_flag = "--ont"
+                elif inputs.get("minimap2_preset") == "map-hifi":
+                    platform_flag = "--pb"
+                elif inputs.get("minimap2_preset") == "map-ont":
+                    platform_flag = "--ont"
+                else:
+                    platform_flag = "--pb" if any(tok in tum_low for tok in ("pbmm2", "pacbio", "hifi")) else "--ont"
                 run_cmd([
                     sav_bin, "--tumour", str(tum_full_bam), "--normal", str(norm_full_bam),
                     "--ref", str(ref_fa), "--outdir", str(sav_run), "--sample", sample,
@@ -2074,6 +2109,15 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     run_cmd(cmd)
                 rna_bam_path = star_out / f"{sample}.Aligned.sortedByCoord.out.bam"
                 run_cmd(["samtools", "index", "-@", str(ncpu), str(rna_bam_path)])
+                rna_qc_summary = alignment_summary(rna_bam_path)
+                qc_doc = manifest.get("alignment_qc")
+                if not isinstance(qc_doc, dict):
+                    qc_doc = {"status": "ok", "alignments": {}, "dna_pair": {"status": "not_assessed"}}
+                qc_doc.setdefault("alignments", {})["rna"] = {
+                    k: v for k, v in rna_qc_summary.items() if k != "lengths"
+                }
+                manifest["alignment_qc"] = qc_doc
+                (out_dir / "alignment_qc.json").write_text(json.dumps(qc_doc, indent=2) + "\\n", encoding="utf-8")
                 manifest["stages"]["star"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "input_mode": star_input_mode, "outputs": [str(rna_bam_path.relative_to(out_dir))]}
             except Exception as exc:
                 record_stage_error("star", exc)
@@ -2519,6 +2563,16 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             dest.parent.mkdir(exist_ok=True)
             single_cell_worker("cellsnp-lite", str(work_dir), str(bam_in), str(barcodes), str(somatic_vcf_path),
                                str(ncpu), str(dest))
+            if dest.is_file() and shutil.which("tabix"):
+                tbi = Path(str(dest) + ".tbi")
+                csi = Path(str(dest) + ".csi")
+                dest_mtime = dest.stat().st_mtime_ns
+                idx_fresh = (
+                    (tbi.is_file() and tbi.stat().st_mtime_ns >= dest_mtime)
+                    or (csi.is_file() and csi.stat().st_mtime_ns >= dest_mtime)
+                )
+                if not idx_fresh:
+                    run_cmd(["tabix", "-f", "-p", "vcf", str(dest)], check=False)
             manifest["stages"]["cellsnp-lite"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1),
                                                    "outputs": [str(dest.relative_to(out_dir))]}
         except Exception as exc:
@@ -2582,8 +2636,28 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 raise RuntimeError("run-trust4 not found on PATH; run inside quay.io/biocontainers/trust4:1.1.5--h5ca1c30_0.")
             t4_dir = out_dir / "trust4"
             t4_dir.mkdir(exist_ok=True)
-            v1 = fetch_local(inputs["vdj_fastq_1"], work_dir) if inputs.get("vdj_fastq_1") else rna_r1
-            v2 = fetch_local(inputs["vdj_fastq_2"], work_dir) if inputs.get("vdj_fastq_2") else rna_r2
+            v1_lanes = tuple(inputs.get("vdj_fastq_1_lanes") or ())
+            v2_lanes = tuple(inputs.get("vdj_fastq_2_lanes") or ())
+            if len(v1_lanes) > 1:
+                v1_files = [fetch_local(src, work_dir) for src in v1_lanes]
+                v1 = work_dir / "trust4_vdj_r1.fastq.gz"
+                merge_fastq_lanes(v1_files, v1)
+            elif v1_lanes:
+                v1 = fetch_local(v1_lanes[0], work_dir)
+            elif inputs.get("vdj_fastq_1"):
+                v1 = fetch_local(inputs["vdj_fastq_1"], work_dir)
+            else:
+                v1 = rna_r1
+            if len(v2_lanes) > 1:
+                v2_files = [fetch_local(src, work_dir) for src in v2_lanes]
+                v2 = work_dir / "trust4_vdj_r2.fastq.gz"
+                merge_fastq_lanes(v2_files, v2)
+            elif v2_lanes:
+                v2 = fetch_local(v2_lanes[0], work_dir)
+            elif inputs.get("vdj_fastq_2"):
+                v2 = fetch_local(inputs["vdj_fastq_2"], work_dir)
+            else:
+                v2 = rna_r2
             cmd = [t4_bin, "-t", str(ncpu), "-o", str(t4_dir / sample)]
             if inputs.get("vdj_reference"):
                 cmd.extend(["-f", str(fetch_local(inputs["vdj_reference"], work_dir))])
@@ -2620,15 +2694,29 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                     gex = fetch_local(inputs["gex_dir"], work_dir)
                 elif inputs.get("vdj_gex_assay_id") != inputs.get("rna_assay_id"):
                     gex = None
-            if gex is None and inputs.get("tcrsift_context") != "stimulated":
+            ctx = inputs.get("tcrsift_context") or "solid-tumor"
+            if gex is None and ctx != "stimulated":
                 raise ValueError("TCRsift prioritize requires paired GEX")
             entry = TcrSiftSampleEntry(sample=inputs.get("vdj_assay_id") or sample, vdj_dir=str(vdj_out_dir),
                                        gex_dir=str(gex) if gex else None)
             write_tcrsift_sample_sheet([entry], sheet_path)
             run_cmd(list(build_tcrsift_command(
-                sheet_path, tcr_dir, context=inputs.get("tcrsift_context") or "solid-tumor",
+                sheet_path, tcr_dir, context=ctx,
                 species=inputs.get("species") or "human",
             )))
+            expected_tcr = (
+                ("data/clonotypes.csv", "data/full_sequences.csv")
+                if ctx == "stimulated"
+                else ("candidate_clones.csv", "candidate_constructs.csv")
+            )
+            missing_tcr = [
+                rel for rel in expected_tcr
+                if not (tcr_dir / rel).is_file() or not (tcr_dir / rel).stat().st_size
+            ]
+            if missing_tcr:
+                raise RuntimeError(
+                    f"tcrsift ({ctx}) did not produce required non-empty output(s): {', '.join(missing_tcr)}"
+                )
             produced = [str(p.relative_to(out_dir)) for p in sorted(tcr_dir.rglob("*")) if p.is_file()]
             manifest["stages"]["tcrsift"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
         except Exception as exc:
@@ -2719,6 +2807,26 @@ def render_runplz_script(
     binaries = worker_binaries(plan.tool_names, use_gpu=plan.inputs.use_gpu)
     if plan.inputs.fingerprint_panel_vcf:
         binaries["alignment_qc"] = ["samtools", "bcftools"]
+    shared_bins = default_tool_binaries()
+    stage_binary_probes: dict[str, list[str]] = {
+        name: list(dict.fromkeys(shared_bins.get(name, ()))) for name in plan.tool_names
+    }
+    # Derive upstream producer -> downstream consumer edges across planned stages (#227).
+    slot_producers: dict[str, list[str]] = {}
+    stage_upstreams: dict[str, list[str]] = {}
+    for st in plan.stages:
+        spec = get_tool(st.tool)
+        needed_slots = set(st.inputs_used) | set(spec.preferred_inputs) | {
+            slot for combo in spec.requires_any for slot in combo
+        }
+        ups: list[str] = []
+        for slot in sorted(needed_slots):
+            for producer in slot_producers.get(slot, ()):
+                if producer != st.tool and producer not in ups:
+                    ups.append(producer)
+        stage_upstreams[st.tool] = ups
+        for provided in set(spec.provides_slots) | set(spec.produces):
+            slot_producers.setdefault(provided, []).append(st.tool)
     stage_code = _stage_blocks_for_plan(tools)
     hmf_helper_code = ""
     if tools & {"purple", "lilac"}:
@@ -3478,6 +3586,21 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
         manifest_path.write_text(json.dumps({{"status": "failed", "sample": sample, "stages": {{}}, "error": error}}))
         raise RuntimeError(error)
 
+    if inputs.get("use_gpu") or PLAN.get("runtime_profile") == "gpu":
+        nvidia_smi = shutil.which("nvidia-smi")
+        gpu_ok = False
+        if nvidia_smi:
+            try:
+                gpu_ok = subprocess.run(
+                    [nvidia_smi, "-L"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10, check=False
+                ).returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                gpu_ok = False
+        if not gpu_ok:
+            error = "GPU requested (use_gpu=True) but nvidia-smi probe failed before input transfer."
+            manifest_path.write_text(json.dumps({{"status": "failed", "sample": sample, "stages": {{}}, "error": error}}))
+            raise RuntimeError(error)
+
     # Cache one identity per original input, before rewriting any paths.
     originals = dict(inputs)
     local_ids = {{}}
@@ -3493,7 +3616,47 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
             elif Path(item).is_dir():
                 mutable_inputs = True
 
+    stage_upstreams = {stage_upstreams!r}
+    stage_binary_probes = {stage_binary_probes!r}
+
+    def _binary_signature(bin_name: str) -> dict | None:
+        resolved = shutil.which(bin_name)
+        if not resolved:
+            return None
+        bp = Path(resolved)
+        try:
+            st_info = bp.stat()
+        except OSError:
+            return {{"path": resolved}}
+        sig = {{"path": str(bp.resolve()), "size": st_info.st_size, "mtime_ns": st_info.st_mtime_ns}}
+        if st_info.st_size <= 8 * 1024 * 1024:
+            try:
+                sig["sha256"] = file_identity(bp)
+            except OSError:
+                pass
+        return sig
+
+    def _stage_binary_signatures(stage_name: str) -> dict[str, dict | None]:
+        return {{name: _binary_signature(name) for name in stage_binary_probes.get(stage_name, ())}}
+
+    def _stage_output_hashes(stage_name: str) -> dict[str, str]:
+        detail = manifest["stages"].get(stage_name)
+        if not isinstance(detail, dict) or detail.get("status") != "ok":
+            return {{}}
+        existing_hashes = detail.get("output_hashes")
+        if isinstance(existing_hashes, dict) and existing_hashes:
+            return existing_hashes
+        computed = receipt_files(out_dir, detail.get("outputs") or [])
+        if computed:
+            detail["output_hashes"] = computed
+        return computed
+
     def _stage_input_fingerprint(stage_name: str) -> str:
+        upstream_outputs = {{
+            up: _stage_output_hashes(up)
+            for up in stage_upstreams.get(stage_name, ())
+            if manifest["stages"].get(up, {{}}).get("status") == "ok"
+        }}
         payload = {{
             "stage": stage_name,
             "sample": sample,
@@ -3501,6 +3664,8 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
             "preset": PLAN["preset"],
             "inputs": originals,
             "input_content": local_ids,
+            "upstream_outputs": upstream_outputs,
+            "binary_signatures": _stage_binary_signatures(stage_name),
             "tools": stages,
             "worker_image": PLAN.get("worker_image"),
             "resources": RESOURCE_URLS,
@@ -3530,6 +3695,10 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
     def stage_already_done(stage_name: str) -> bool:
         if not resume or not prior_identity_ok:
             return False
+        for up in stage_upstreams.get(stage_name, ()):
+            up_state = manifest["stages"].get(up)
+            if isinstance(up_state, dict) and not up_state.get("resumed", False):
+                return False
         prev = prior_stages.get(stage_name)
         if not isinstance(prev, dict) or prev.get("status") != "ok":
             return False
@@ -3587,6 +3756,8 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
         inputs, work_dir, ncpu, fetch_local,
         lambda: ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir),
     )
+    if inputs.get("library_inventory"):
+        manifest["library_inventory"] = inputs["library_inventory"]
     need_full_dna = bool(inputs.get("fingerprint_panel_vcf")) or any(t in stages for t in ("pbstarphase", "cramino", "deepsomatic", "mutect2", "clairs", "strelka2", "bcftools-germline", "hiphase", "longphase", "manta", "delly", "severus", "minisv", "savana", "nanomonsv", "sniffles2", "modkit", "trgt", "facets", "sequenza", "purple"))
     norm_full_bam: Path | None = fetch_local(inputs["normal_dna_bam"], work_dir) if (need_full_dna and inputs.get("normal_dna_bam")) else None
     tum_full_bam: Path | None = fetch_local(inputs["tumor_dna_bam"], work_dir) if (need_full_dna and inputs.get("tumor_dna_bam")) else None
@@ -3653,9 +3824,18 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
             if not outputs or any(not (out_dir / name).exists() for name in outputs):
                 record_stage_error(stage, RuntimeError("Missing declared output from planned stage"))
                 continue
+            if not detail.get("resumed"):
+                verified_hashes = receipt_files(out_dir, outputs)
+                if not verified_hashes:
+                    record_stage_error(
+                        stage,
+                        RuntimeError(
+                            f"Stage {{stage}} produced empty output or missing/stale companion index for {{outputs}}"
+                        ),
+                    )
+                    continue
+                detail["output_hashes"] = verified_hashes
             detail["input_fingerprint"] = _stage_input_fingerprint(stage)
-            if not detail.get("resumed") and not mutable_inputs:
-                detail["output_hashes"] = receipt_files(out_dir, detail["outputs"])
     manifest["elapsed_s"] = round(time.time() - t0, 1)
     manifest["peak_rss_mb"] = _peak_rss_mb()
     if failed_stages:
@@ -3711,8 +3891,23 @@ if __name__ == "__main__":
 _EXCLUDED_PUBLISH_DIRS = frozenset({"_work", "_staging", "_tmp", ".tmp", ".runplz", "__pycache__"})
 
 
-def collect_curated_publication_inventory(staging_dir: str | Path) -> list[str]:
-    """Return relative paths of curated outputs to publish, excluding ``_work`` and ``_staging`` (#128)."""
+def _is_intermediate_dna_alignment(rel_path: str) -> bool:
+    """Return True for bulky intermediate WGS/WES DNA alignments under ``dna_bam/`` (#228)."""
+    parts = Path(rel_path).parts
+    low = rel_path.lower()
+    return (
+        bool(parts)
+        and parts[0].lower() == "dna_bam"
+        and low.endswith((".bam", ".bam.bai", ".bam.csi", ".cram", ".cram.crai"))
+    )
+
+
+def collect_curated_publication_inventory(
+    staging_dir: str | Path,
+    *,
+    include_alignments: bool = False,
+) -> list[str]:
+    """Return relative paths of curated outputs to publish, excluding ``_work`` and ``_staging`` (#128, #228)."""
     root = Path(staging_dir).expanduser().resolve()
     items: list[str] = []
     if not root.is_dir():
@@ -3725,14 +3920,17 @@ def collect_curated_publication_inventory(staging_dir: str | Path) -> list[str]:
         parts = p.relative_to(root).parts
         if any(tok in _EXCLUDED_PUBLISH_DIRS or tok.startswith(("_staging", "failed_")) for tok in parts):
             continue
-        items.append(p.relative_to(root).as_posix())
+        rel_posix = p.relative_to(root).as_posix()
+        if not include_alignments and _is_intermediate_dna_alignment(rel_posix):
+            continue
+        items.append(rel_posix)
     return items
 
 
-def publication_snapshot(root: Path) -> dict[str, tuple[int, int, int]]:
+def publication_snapshot(root: Path, *, include_alignments: bool = False) -> dict[str, tuple[int, int, int]]:
     """Track which postprocessing outputs were written during this invocation."""
     snapshot = {}
-    for name in collect_curated_publication_inventory(root):
+    for name in collect_curated_publication_inventory(root, include_alignments=include_alignments):
         stat = (root / name).stat()
         snapshot[name] = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
     return snapshot
@@ -3744,13 +3942,15 @@ def publish_curated_outputs_to_cloud(
     *,
     sink_dir: str | Path | None = None,
     before_postprocessing: Mapping[str, tuple[int, int, int]] | None = None,
+    include_alignments: bool = False,
 ) -> dict[str, Any]:
-    """Publish one verified runplz inventory after QC, including resumed stage outputs."""
+    """Publish one verified runplz inventory after QC, excluding bulky ``dna_bam/*`` intermediates by default (#228)."""
     root = Path(staging_dir).expanduser().resolve()
     receipt_path = root / "publication_receipt.json"
     receipt_path.unlink(missing_ok=True)
-    current = publication_snapshot(root)
+    current = publication_snapshot(root, include_alignments=include_alignments)
     inventory = sorted(current)
+    excluded_alignments: list[str] = []
     manifest = root / "magnetar_manifest.json"
     if manifest.exists():
         run = json.loads(manifest.read_text())
@@ -3763,6 +3963,9 @@ def publish_curated_outputs_to_cloud(
             if stage.get("status") != "ok":
                 raise ValueError("Cannot publish unsuccessful stages")
             for name in stage["outputs"]:
+                if not include_alignments and _is_intermediate_dna_alignment(name):
+                    excluded_alignments.append(name)
+                    continue
                 path = root / name
                 if path.is_dir():
                     declared.update(n for n in current if n.startswith(name.rstrip("/") + "/"))
@@ -3801,12 +4004,51 @@ def publish_curated_outputs_to_cloud(
         "destination": status.target_uri,
         "published_files": verified,
         "excluded_dirs": sorted(_EXCLUDED_PUBLISH_DIRS),
+        "excluded_alignments": sorted(set(excluded_alignments)),
         "publication": result.to_dict(),
     }
     receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
     if not ok:
         raise RuntimeError(f"Delivery verification failed. See {receipt_path}")
     return receipt
+
+
+def preflight_host_execution(plan: PipelinePlan) -> None:
+    """Validate local/host prerequisites before submitting or starting ``slurm``/``ssh``/``local`` runs (#210)."""
+    if plan.backend == "local":
+        req = worker_binaries(plan.tool_names, use_gpu=plan.inputs.use_gpu)
+        if plan.inputs.fingerprint_panel_vcf:
+            req["alignment_qc"] = ["samtools", "bcftools"]
+        missing = [
+            f"{stage} ({binary})"
+            for stage, commands in req.items()
+            for binary in commands
+            if not any(shutil.which(name) for name in binary.split("|"))
+        ]
+        if missing:
+            raise RuntimeError("Missing local host commands before execution: " + ", ".join(missing))
+        if plan.inputs.use_gpu or plan.runtime_profile == "gpu":
+            nvidia_smi = shutil.which("nvidia-smi")
+            gpu_ok = False
+            if nvidia_smi:
+                try:
+                    gpu_ok = subprocess.run(
+                        [nvidia_smi, "-L"], capture_output=True, timeout=10, check=False
+                    ).returncode == 0
+                except (OSError, subprocess.SubprocessError):
+                    gpu_ok = False
+            if not gpu_ok:
+                raise RuntimeError("GPU requested (use_gpu=True) but nvidia-smi probe failed on local host.")
+    elif plan.backend == "ssh":
+        if shutil.which("ssh") is None:
+            raise FileNotFoundError("SSH backend requires `ssh` executable on PATH.")
+    elif plan.backend == "slurm" and not plan.worker_image:
+        unbundled = unbundled_remote_tools(plan.tool_names, use_gpu=plan.inputs.use_gpu)
+        if unbundled and shutil.which("sbatch") is None and shutil.which("ssh") is None:
+            raise ValueError(
+                "Slurm host preflight: neither `sbatch` nor `ssh` is on PATH and no --worker-image was supplied for: "
+                + ", ".join(unbundled)
+            )
 
 
 def run_pipeline(
@@ -3817,9 +4059,11 @@ def run_pipeline(
     resume: bool = True,
     fail_fast: bool = False,
     execute_vaxrank: bool = False,
+    design_vaccine: bool = True,
     vaxrank_bin: str | None = None,
     vaxrank_output_dir: str | Path | None = None,
     vaxrank_extra_args: Sequence[str] = (),
+    include_alignments: bool = False,
     genome=None,
 ) -> PipelineRunResult:
     """Write ``magnetar_plan.json`` and ``magnetar_pipeline.py`` and optionally run it."""
@@ -3868,7 +4112,7 @@ def run_pipeline(
             raise RuntimeError("Install magnetar[runplz] for verified cloud publication") from exc
         (staging / "publication_receipt.json").unlink(missing_ok=True)
     if execute_vaxrank:
-        validate_vaxrank_installation(vaxrank_bin)
+        validate_vaxrank_installation(vaxrank_bin, extra_args=vaxrank_extra_args)
     if plan.backend != "local":
         resolved_exe = shutil.which(cmd[0]) if not Path(cmd[0]).is_file() else cmd[0]
         if resolved_exe is None:
@@ -3878,15 +4122,14 @@ def run_pipeline(
                 f"run `{shlex.join(cmd)}` from an environment with runplz."
             )
 
-    if plan.backend in ("gcp", "aws", "modal", "brev") and not plan.worker_image:
-        unbundled = set(plan.tool_names).intersection({
-            "parabricks", "deepsomatic", "clairs", "hiphase", "longphase", "modkit", "trgt",
-            "pbfusion", "skera", "isoseq", "simpleaf", "cellsnp-lite", "longcallr", "cellranger-vdj", "trust4",
-        })
+    if plan.backend in ("gcp", "aws", "modal", "brev", "colab") and not plan.worker_image:
+        unbundled = unbundled_remote_tools(plan.tool_names, use_gpu=plan.inputs.use_gpu)
         if unbundled:
             raise ValueError(
-                "Supply --worker-image with the required tools before submitting: " + ", ".join(sorted(unbundled))
+                "Supply --worker-image with the required tools before submitting: " + ", ".join(unbundled)
             )
+    if plan.backend in ("local", "slurm", "ssh"):
+        preflight_host_execution(plan)
 
     proc = subprocess.run(list(cmd), check=False)
     if proc.returncode != 0:
@@ -3894,7 +4137,9 @@ def run_pipeline(
 
     if not (staging / "magnetar_manifest.json").is_file():
         raise RuntimeError("Worker returned without a pipeline manifest")
-    before_postprocessing = publication_snapshot(staging) if plan.output.cloud_uri else None
+    before_postprocessing = (
+        publication_snapshot(staging, include_alignments=include_alignments) if plan.output.cloud_uri else None
+    )
     assembled = assemble_vaxrank_inputs(
         staging,
         sample=plan.inputs.sample,
@@ -3910,6 +4155,7 @@ def run_pipeline(
     evaluate_sample(assembled, plan.inputs, specimen_type=plan.inputs.specimen_type, for_ranking=execute_vaxrank)
     vaxrank_cmd: tuple[str, ...] | None = None
     vaxrank_rc: int | None = None
+    effective_design = design_vaccine and "--no-vaccine-design" not in vaxrank_extra_args
     if execute_vaxrank:
         vr_out = vaxrank_output_dir or (staging / "vaxrank_out")
         vaxrank_cmd = build_vaxrank_command(
@@ -3917,20 +4163,25 @@ def run_pipeline(
             vaxrank_bin=vaxrank_bin,
             output_dir=vr_out,
             extra_args=vaxrank_extra_args,
+            design_vaccine=effective_design,
         )
         vr_proc = run_vaxrank(
             assembled,
             vaxrank_bin=vaxrank_bin,
             output_dir=vr_out,
             extra_args=vaxrank_extra_args,
+            design_vaccine=effective_design,
             check=True,
         )
         vaxrank_rc = vr_proc.returncode
 
-    # Publish final curated outputs (including vaxrank_inputs.json & optional Vaxrank outputs) excluding _work/_staging (#128).
+    # Publish final curated outputs (including vaxrank_inputs.json & optional Vaxrank outputs) excluding _work/_staging (#128, #228).
     if plan.output.cloud_uri:
         publish_curated_outputs_to_cloud(
-            staging, plan.output.to_dict(), before_postprocessing=before_postprocessing
+            staging,
+            plan.output.to_dict(),
+            before_postprocessing=before_postprocessing,
+            include_alignments=include_alignments,
         )
 
     return PipelineRunResult(

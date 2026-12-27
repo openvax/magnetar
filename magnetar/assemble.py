@@ -53,9 +53,10 @@ from .purity import (
 
 __all__ = [
     "AssembledVaxrankInputs", "assemble_vaxrank_inputs", "build_vaxrank_command", "discover_outputs",
-    "inspect_fusion_file_translatability", "normalize_ensembl_id", "requested_design_files",
-    "resolve_callset_provenance", "rollup_gencode_quant_to_gene_tsv", "rollup_oarfish_gencode_to_gene_tsv",
-    "rollup_oarfish_quant_to_gene_tsv", "run_vaxrank", "validate_vaxrank_installation",
+    "inspect_fusion_file_translatability", "is_zero_eligible_design_manifest", "normalize_ensembl_id",
+    "requested_design_files", "resolve_callset_provenance", "rollup_gencode_quant_to_gene_tsv",
+    "rollup_oarfish_gencode_to_gene_tsv", "rollup_oarfish_quant_to_gene_tsv", "run_vaxrank",
+    "validate_vaxrank_installation", "verify_vaxrank_design_outputs",
 ]
 
 if TYPE_CHECKING:
@@ -505,6 +506,7 @@ class AssembledVaxrankInputs:
     purity_evidence_paths: tuple[str, ...] = field(default_factory=tuple)
     tumor_purity: float | None = None
     measured_purity: float | None = None
+    fixed_vs_measured_purity_conflict: dict[str, Any] | None = None
     cancer_type: str | None = None
     mhc_alleles_path: str | None = None
     mhc_allele_status_path: str | None = None
@@ -572,8 +574,9 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         "tcrsift": [],
         "qc": [],
     }
-    # Scope discovery to committed outputs when a pipeline manifest records successful stages (#127, #141).
+    # Scope discovery to committed outputs when a pipeline manifest records successful stages (#127, #141, #246).
     committed_files: set[Path] | None = None
+    stage_by_path: dict[Path, tuple[str, dict[str, Any]]] = {}
     manifest_file = root / "magnetar_manifest.json"
     if manifest_file.is_file():
         data = json.loads(manifest_file.read_text(encoding="utf-8"))
@@ -582,7 +585,7 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
         committed_files = set()
         if data.get("status") != "ok":
             return found
-        for receipt in data["stages"].values():
+        for stage_name, receipt in data["stages"].items():
             if isinstance(receipt, dict) and receipt.get("status") == "ok":
                 for rel in receipt.get("outputs") or ():
                     cand = (root / rel).resolve()
@@ -590,6 +593,7 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
                         raise ValueError("Stage output escapes patient directory")
                     if cand.is_file():
                         committed_files.add(cand)
+                        stage_by_path[cand] = (str(stage_name).lower(), receipt)
 
     _EXCLUDED_DIRS = frozenset({"_work", "_staging", "_tmp", ".tmp"})
     for path in sorted(root.rglob("*")):
@@ -613,7 +617,9 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
             found["lohhla"].append(path)
         elif name_l.endswith(".quant.tsv") and "arcas" in rel_l:
             found["arcashla"].append(path)
-        elif name_l in ("gene_expression.tsv", "gene_expression.csv", "expression.tsv", "gene-expression.tsv"):
+        elif name_l in ("gene_expression.tsv", "gene_expression.csv", "expression.tsv", "gene-expression.tsv") or name_l.endswith(
+            (".gene_expression.tsv", ".gene_expression.csv", "_gene_expression.tsv", "_gene_expression.csv")
+        ):
             found["gene_expression"].append(path)
         elif name_l.endswith(("_genotype.tsv", "_expression.tsv")):
             found["t1k_dna" if "dna" in rel_l else "t1k_rna"].append(path)
@@ -646,8 +652,45 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
             elif name_l in ("somatic.vcf", "somatic.vcf.gz", "coding.vcf", "coding.vcf.gz") or any(tok in rel_l for tok in ("mutect2", "strelka2", "deepsomatic", "clairs", "somatic_snv", "somatic.snvs", "somatic.indels", "consensus")):
                 found["somatic_vcf"].append(path)
         elif name_l.endswith((".bam", ".cram")):
+            parent_parts_l = tuple(p.lower() for p in rel_parts[:-1])
+            is_single_cell_bam = (
+                any(
+                    part in ("starsolo", "isoseq", "skera", "solo.out", "scrna", "kinnex_scrna")
+                    or part.startswith(("starsolo_", "isoseq_", "skera_"))
+                    for part in parent_parts_l
+                )
+                or name_l.endswith((".isoseq.aligned.bam", ".isoseq.dedup.bam"))
+                or name_l in ("isoseq.aligned.bam", "isoseq.dedup.bam", "skera.segmented.bam")
+            )
+            if is_single_cell_bam:
+                continue
+            stage_info = stage_by_path.get(path.resolve())
+            if stage_info is not None:
+                st_name, st_rec = stage_info
+                st_role = str(st_rec.get("role") or st_rec.get("modality") or "").lower()
+                if st_name in ("starsolo", "isoseq", "skera", "simpleaf", "cellsnp-lite") or "scrna" in st_role:
+                    continue
+                if st_name in ("parabricks", "minibwa", "bwa-mem2", "hiphase", "longphase", "pbstarphase"):
+                    continue
+                if st_name == "star" or st_name.startswith("star_") or "bulk_rna" in st_role:
+                    found["rna_bam"].append(path)
+                    continue
+                if st_name == "minimap2" and (
+                    "rna_bam" in parent_parts_l
+                    or name_l.endswith(".rna.splice.bam")
+                    or name_l in ("rna.bam", "rna.cram", "rna.splice.bam", "rna.from_cram.bam")
+                ):
+                    found["rna_bam"].append(path)
+                    continue
+                continue
+            if any(part in ("dna_bam", "pbstarphase", "hiphase", "longphase") for part in parent_parts_l):
+                continue
+            has_star_component = any(part == "star" or part.startswith("star_") for part in parent_parts_l)
             if (
-                "star" in rel_l or name_l.endswith((".isoseq.aligned.bam", ".rna.splice.bam", ".aligned.sortedbycoord.out.bam")) or "tumor_rna" in name_l or name_l in ("rna.bam", "rna.cram", "rna.splice.bam", "rna.from_cram.bam")
+                has_star_component
+                or name_l.endswith((".rna.splice.bam", ".aligned.sortedbycoord.out.bam"))
+                or "tumor_rna" in name_l
+                or name_l in ("rna.bam", "rna.cram", "rna.splice.bam", "rna.from_cram.bam")
             ):
                 found["rna_bam"].append(path)
         elif name_l.endswith((".breakpoints.groups.bed", ".breakpoints.groups.bed.gz")):
@@ -1439,6 +1482,24 @@ def assemble_vaxrank_inputs(
                     resolved_purity = purity_selection.selected_purity
                 warnings_list.extend(purity_selection.warnings)
 
+    measured_purity_val = purity_selection.selected_purity if purity_selection is not None else None
+    fixed_vs_measured_conflict: dict[str, Any] | None = None
+    if effective_purity_arg is not None and measured_purity_val is not None:
+        purity_delta = round(float(measured_purity_val) - float(effective_purity_arg), 4)
+        conflict_status = "conflict" if abs(purity_delta) >= 0.15 else "concordant"
+        fixed_vs_measured_conflict = {
+            "fixed": float(effective_purity_arg),
+            "measured": float(measured_purity_val),
+            "delta": purity_delta,
+            "status": conflict_status,
+        }
+        if conflict_status == "conflict":
+            warnings_list.append(
+                f"Fixed tumor_purity={effective_purity_arg:.3f} conflicts with measured purity="
+                f"{measured_purity_val:.3f} (delta={purity_delta:+.3f}); passing --tumor-purity override "
+                "while preserving measured purity evidence for review."
+            )
+
     flags: list[str] = []
     emitted_vcfs: list[str] = []
     for vp in (*vcf_paths, *vaxrank_sv_vcf_paths):
@@ -1559,7 +1620,8 @@ def assemble_vaxrank_inputs(
         purity_evidence_path=purity_evidence_path,
         purity_evidence_paths=tuple(purity_evidence_paths_list),
         tumor_purity=resolved_purity,
-        measured_purity=purity_selection.selected_purity if purity_selection is not None else None,
+        measured_purity=measured_purity_val,
+        fixed_vs_measured_purity_conflict=fixed_vs_measured_conflict,
         cancer_type=effective_cancer_type,
         mhc_alleles_path=str(mhc_alleles_path) if mhc_alleles_path else None,
         mhc_allele_status_path=str(mhc_status_path) if mhc_status_path else None,
@@ -1586,30 +1648,56 @@ def build_vaxrank_command(
     vaxrank_bin: str | None = None,
     output_dir: str | Path | None = None,
     extra_args: Sequence[str] = (),
+    design_vaccine: bool = True,
 ) -> tuple[str, ...]:
     """Build the executable argv tuple to invoke Vaxrank from assembled inputs."""
     exe = vaxrank_bin or os.environ.get("MAGNETAR_VAXRANK_BIN") or shutil.which("vaxrank")
     cmd: list[str] = [exe] if exe else [sys.executable, "-m", "vaxrank.cli.entry_point"]
     cmd.extend(assembled.recommended_vaxrank_flags)
-    extra_list = [str(tok) for tok in extra_args if str(tok)]
+    raw_extra = [str(tok) for tok in extra_args if str(tok)]
+    effective_design = design_vaccine and "--no-vaccine-design" not in raw_extra
+    extra_list = [tok for tok in raw_extra if tok != "--no-vaccine-design"]
     options = {arg.split("=", 1)[0] for arg in cmd + extra_list}
     if not options.intersection({"--predictor", "--mhc-predictor"}):
         cmd.extend(["--mhc-predictor", "mhcflurry"])
-    if output_dir is not None and "--output-dir" not in options:
+    if effective_design and output_dir is not None and "--output-dir" not in options:
         cmd.extend(["--output-dir", str(Path(output_dir).expanduser().resolve())])
     cmd.extend(extra_list)
     return tuple(cmd)
 
 
-def requested_design_files(arguments: Sequence[str]) -> tuple[Path, ...]:
-    """Resolve expected Vaxrank files for single and mixed vaccine output directories."""
+def requested_design_files(
+    arguments: Sequence[str],
+    *,
+    design_vaccine: bool = True,
+) -> tuple[Path, ...]:
+    """Resolve expected Vaxrank files for single and mixed vaccine output directories.
+
+    Supports ranking-only runs (``design_vaccine=False`` or ``--no-vaccine-design``),
+    ``--no-peptide-design``, and repeated ``--vaccine-type`` options (#215).
+    """
+    arg_list = [str(tok) for tok in arguments]
+    if not design_vaccine or "--no-vaccine-design" in arg_list:
+        return ()
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    parser.add_argument("--vaccine-type", nargs="+", choices=("peptide", "mrna"), default=("peptide", "mrna"))
+    parser.add_argument("--vaccine-type", action="append", nargs="+", choices=("peptide", "mrna"), default=None)
+    parser.add_argument("--no-peptide-design", action="store_true", default=False)
+    parser.add_argument("--no-mrna-design", action="store_true", default=False)
     parser.add_argument("--output-dir", type=Path)
-    opts, _ = parser.parse_known_args(arguments)
+    opts, _ = parser.parse_known_args(arg_list)
     if opts.output_dir is None:
         return ()
-    modalities = tuple(dict.fromkeys(opts.vaccine_type))
+    if opts.vaccine_type is None:
+        raw_modalities = ["peptide", "mrna"]
+    else:
+        raw_modalities = [item for group in opts.vaccine_type for item in group]
+    modalities = list(dict.fromkeys(raw_modalities))
+    if opts.no_peptide_design:
+        modalities = [m for m in modalities if m != "peptide"]
+    if opts.no_mrna_design:
+        modalities = [m for m in modalities if m != "mrna"]
+    if not modalities:
+        return ()
     expected = []
     for kind in modalities:
         folder = opts.output_dir / kind if len(modalities) > 1 else opts.output_dir
@@ -1620,18 +1708,269 @@ def requested_design_files(arguments: Sequence[str]) -> tuple[Path, ...]:
     return tuple(expected)
 
 
-def validate_vaxrank_installation(vaxrank_bin: str | None) -> None:
-    """Resolve the requested executable before committing to upstream compute."""
+def is_zero_eligible_design_manifest(manifest: Mapping[str, Any]) -> bool:
+    """Return True when a Vaxrank design manifest explicitly records zero eligible constructs (#215)."""
+    if manifest.get("zero_eligible") is True:
+        return True
+    status = str(manifest.get("status") or "").strip().lower()
+    if status in {
+        "empty",
+        "no_eligible_variants",
+        "no_eligible_candidates",
+        "no_candidates",
+        "zero_eligible",
+        "no_constructs",
+    }:
+        return True
+    for count_key in (
+        "construct_count",
+        "num_constructs",
+        "n_constructs",
+        "designed_constructs",
+        "eligible_variant_count",
+        "num_eligible_variants",
+        "n_candidates",
+    ):
+        val = manifest.get(count_key)
+        if isinstance(val, int) and not isinstance(val, bool) and val == 0:
+            return True
+    for list_key in ("constructs", "designs", "peptides", "mrna_constructs"):
+        val = manifest.get(list_key)
+        if isinstance(val, list) and len(val) == 0:
+            return True
+    return False
+
+
+def verify_vaxrank_design_outputs(
+    expected: Sequence[Path],
+    *,
+    previous_mtimes: Mapping[Path, int] | None = None,
+) -> tuple[Path, ...]:
+    """Verify requested Vaxrank design manifests and construct deliverables.
+
+    Accepts explicit zero-eligible-design receipts when ``manifest.json`` is freshly written
+    and declares zero eligible candidates/constructs, while rejecting missing, empty, or stale
+    construct FASTAs and CSVs otherwise (#215).
+    """
+    if not expected:
+        return ()
+    prev = previous_mtimes or {}
+    by_folder: dict[Path, list[Path]] = {}
+    for path in expected:
+        by_folder.setdefault(path.parent, []).append(path)
+
+    verified: list[Path] = []
+    for paths in by_folder.values():
+        manifest_path = next((p for p in paths if p.name == "manifest.json"), None)
+        zero_eligible = False
+        if manifest_path is not None:
+            if (
+                not manifest_path.is_file()
+                or not manifest_path.stat().st_size
+                or prev.get(manifest_path) == manifest_path.stat().st_mtime_ns
+            ):
+                raise RuntimeError(f"Missing, empty or stale Vaxrank design output {manifest_path}")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict) or not manifest:
+                raise ValueError(f"Invalid design manifest {manifest_path}")
+            verified.append(manifest_path)
+            zero_eligible = is_zero_eligible_design_manifest(manifest)
+
+        if zero_eligible:
+            continue
+
+        for path in paths:
+            if path == manifest_path:
+                continue
+            if not path.is_file() or not path.stat().st_size or prev.get(path) == path.stat().st_mtime_ns:
+                raise RuntimeError(f"Missing, empty or stale Vaxrank design output {path}")
+            if path.suffix == ".fasta":
+                with path.open(encoding="utf-8") as handle:
+                    if not handle.readline().startswith(">") or not any(
+                        line.strip() and not line.startswith(">") for line in handle
+                    ):
+                        raise ValueError(f"Missing design sequence in {path}")
+            verified.append(path)
+    return tuple(verified)
+
+
+def _extract_predictor_args(extra_args: Sequence[str], default_predictor: str | None = None) -> tuple[str, ...]:
+    """Extract requested MHC predictor name(s) from Vaxrank CLI arguments."""
+    predictors: list[str] = []
+    tokens = [str(t) for t in extra_args]
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in ("--mhc-predictor", "--predictor"):
+            idx += 1
+            while idx < len(tokens) and not tokens[idx].startswith("-"):
+                predictors.append(tokens[idx].strip().lower())
+                idx += 1
+            continue
+        if tok.startswith(("--mhc-predictor=", "--predictor=")):
+            val = tok.split("=", 1)[1].strip().lower()
+            if val:
+                predictors.append(val)
+        idx += 1
+    if not predictors:
+        predictors.append((default_predictor or "mhcflurry").strip().lower())
+    return tuple(dict.fromkeys(predictors))
+
+
+def _check_predictor_availability(
+    predictors: Sequence[str],
+    extra_args: Sequence[str],
+    *,
+    check_python_imports: bool = True,
+) -> None:
+    """Validate predictor names against mhctools/Vaxrank and check runtime availability."""
+    import importlib.util
+
+    valid_names: set[str] | None = None
+    try:
+        mhc_args = importlib.import_module("mhctools.cli.args")
+        fn = getattr(mhc_args, "_predictor_names", None)
+        if callable(fn):
+            valid_names = {str(n).strip().lower() for n in fn()}
+    except ImportError:
+        valid_names = None
+
+    has_explicit_path = any(
+        tok.split("=", 1)[0] in ("--mhc-predictor-path", "--predictor-path")
+        for tok in extra_args
+    )
+    external_bin_map = {
+        "netmhcpan": ("netMHCpan",),
+        "netmhcpan4": ("netMHCpan",),
+        "netmhcpan41": ("netMHCpan",),
+        "netmhcpan42": ("netMHCpan",),
+        "netmhciipan": ("netMHCIIpan",),
+        "netmhciipan4": ("netMHCIIpan",),
+        "netmhciipan43": ("netMHCIIpan",),
+        "netmhcstabpan": ("netMHCstabpan",),
+        "mixmhcpred": ("MixMHCpred",),
+        "mixmhc2pred": ("MixMHC2pred",),
+    }
+
+    for pred in predictors:
+        if not pred:
+            continue
+        if valid_names is not None and pred not in valid_names:
+            raise ValueError(
+                f"Unknown Vaxrank MHC predictor {pred!r}; check available mhctools predictors."
+            )
+        if pred == "random":
+            continue
+        if pred.startswith("mhcflurry"):
+            if check_python_imports and importlib.util.find_spec("mhcflurry") is None:
+                raise RuntimeError(
+                    f"Vaxrank predictor {pred!r} requested, but `mhcflurry` is not installed in this environment."
+                )
+        elif pred in external_bin_map and not has_explicit_path:
+            candidates = external_bin_map[pred]
+            if not any(shutil.which(bin_name) for bin_name in candidates):
+                raise RuntimeError(
+                    f"Vaxrank predictor {pred!r} requested, but required executable {candidates[0]!r} was not found on PATH."
+                )
+
+
+def validate_vaxrank_installation(
+    vaxrank_bin: str | None = None,
+    *,
+    extra_args: Sequence[str] = (),
+    mhc_predictor: str | None = None,
+    required_flags: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Validate Vaxrank installation, CLI flags, ``extra_args``, and predictor availability before compute (#215)."""
     exe = vaxrank_bin or os.environ.get("MAGNETAR_VAXRANK_BIN") or "vaxrank"
-    if shutil.which(exe):
-        return
-    if not vaxrank_bin and not os.environ.get("MAGNETAR_VAXRANK_BIN"):
-        try:
-            importlib.import_module("vaxrank.cli.entry_point")
-            return
-        except ImportError as exc:
-            raise FileNotFoundError("Install Vaxrank or supply --vaxrank-bin before running the pipeline.") from exc
-    raise FileNotFoundError(f"Vaxrank executable not found or not executable: {exe!r}")
+    resolved_exe = shutil.which(exe)
+    in_process_entry = False
+    if resolved_exe is None:
+        if not vaxrank_bin and not os.environ.get("MAGNETAR_VAXRANK_BIN"):
+            try:
+                importlib.import_module("vaxrank.cli.entry_point")
+                in_process_entry = True
+            except ImportError as exc:
+                raise FileNotFoundError("Install Vaxrank or supply --vaxrank-bin before running the pipeline.") from exc
+        else:
+            raise FileNotFoundError(f"Vaxrank executable not found or not executable: {exe!r}")
+
+    req_flags = tuple(required_flags) or ("--vcf", "--output-dir", "--mhc-predictor", "--vaccine-type")
+    extra_tokens = [str(tok) for tok in extra_args if str(tok)]
+    predictors = _extract_predictor_args(extra_tokens, default_predictor=mhc_predictor)
+
+    known_opts: set[str] | None = None
+    try:
+        arg_parser_mod = importlib.import_module("vaxrank.cli.arg_parser")
+        make_parser = getattr(arg_parser_mod, "make_vaxrank_arg_parser", None)
+        if callable(make_parser):
+            parser = make_parser()
+            known_opts = {opt for action in parser._actions for opt in action.option_strings}
+    except ImportError:
+        known_opts = None
+
+    if known_opts is not None:
+        missing_req = [flag for flag in req_flags if flag not in known_opts]
+        if missing_req:
+            raise RuntimeError(
+                f"Installed Vaxrank parser is missing required CLI flag(s): {', '.join(missing_req)}"
+            )
+        magnetar_intercepted = {"--no-vaccine-design", "--no-peptide-design", "--no-mrna-design"}
+        unknown_extra = [
+            tok.split("=", 1)[0]
+            for tok in extra_tokens
+            if tok.startswith("-")
+            and tok.split("=", 1)[0] not in known_opts
+            and tok.split("=", 1)[0] not in magnetar_intercepted
+        ]
+        if unknown_extra:
+            raise ValueError(
+                f"Unsupported Vaxrank CLI flag(s) in vaxrank_extra_args: {', '.join(dict.fromkeys(unknown_extra))}"
+            )
+        # Validate --vaccine-type values up front before spending NGS compute.
+        vt_idx = 0
+        while vt_idx < len(extra_tokens):
+            tok = extra_tokens[vt_idx]
+            if tok == "--vaccine-type":
+                vt_idx += 1
+                while vt_idx < len(extra_tokens) and not extra_tokens[vt_idx].startswith("-"):
+                    if extra_tokens[vt_idx] not in ("peptide", "mrna"):
+                        raise ValueError(f"Invalid --vaccine-type {extra_tokens[vt_idx]!r}; choose 'peptide' or 'mrna'.")
+                    vt_idx += 1
+                continue
+            if tok.startswith("--vaccine-type="):
+                vt_val = tok.split("=", 1)[1]
+                if vt_val not in ("peptide", "mrna"):
+                    raise ValueError(f"Invalid --vaccine-type {vt_val!r}; choose 'peptide' or 'mrna'.")
+            vt_idx += 1
+    elif resolved_exe is not None:
+        proc = subprocess.run(
+            [resolved_exe, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if proc.returncode != 0:
+            raise RuntimeError(f"Vaxrank --help probe failed (rc={proc.returncode}): {help_text.strip()}")
+        missing_req = [flag for flag in req_flags if flag not in help_text]
+        if missing_req:
+            raise RuntimeError(
+                f"Vaxrank executable {resolved_exe!r} is missing required CLI flag(s): {', '.join(missing_req)}"
+            )
+
+    _check_predictor_availability(
+        predictors,
+        extra_tokens,
+        check_python_imports=(in_process_entry or known_opts is not None),
+    )
+    return {
+        "executable": resolved_exe or f"{sys.executable} -m vaxrank.cli.entry_point",
+        "in_process": in_process_entry,
+        "predictors": list(predictors),
+        "validated_flags": list(req_flags),
+    }
 
 
 def run_vaxrank(
@@ -1640,6 +1979,7 @@ def run_vaxrank(
     vaxrank_bin: str | None = None,
     output_dir: str | Path | None = None,
     extra_args: Sequence[str] = (),
+    design_vaccine: bool = True,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
     """Execute Vaxrank directly on ``assembled`` pipeline outputs."""
@@ -1647,30 +1987,20 @@ def run_vaxrank(
         raise ValueError(f"Resolve HLA evidence before ranking: {', '.join(assembled.unresolved_hla_loci)}")
     if not assembled.recommended_vaxrank_flags:
         raise ValueError("Cannot run Vaxrank: no assembled input flags were produced.")
+    effective_design = design_vaccine and "--no-vaccine-design" not in extra_args
     cmd = build_vaxrank_command(
         assembled,
         vaxrank_bin=vaxrank_bin,
         output_dir=output_dir,
         extra_args=extra_args,
+        design_vaccine=effective_design,
     )
-    validate_vaxrank_installation(vaxrank_bin)
-    expected = requested_design_files(cmd[1:])
+    validate_vaxrank_installation(vaxrank_bin, extra_args=extra_args)
+    expected = requested_design_files(cmd[1:], design_vaccine=effective_design)
     previous = {p: p.stat().st_mtime_ns for p in expected if p.is_file()}
     proc = subprocess.run(list(cmd), text=True, check=False)
     if check and proc.returncode != 0:
         raise RuntimeError(f"Vaxrank exited with code {proc.returncode}: {' '.join(cmd)}")
-    if check:
-        for path in expected:
-            if not path.is_file() or not path.stat().st_size or previous.get(path) == path.stat().st_mtime_ns:
-                raise RuntimeError(f"Missing, empty or stale Vaxrank design output {path}")
-            if path.suffix == ".json":
-                manifest = json.loads(path.read_text())
-                if not isinstance(manifest, dict) or not manifest:
-                    raise ValueError(f"Invalid design manifest {path}")
-            if path.suffix == ".fasta":
-                with path.open() as handle:
-                    if not handle.readline().startswith(">") or not any(
-                        line.strip() and not line.startswith(">") for line in handle
-                    ):
-                        raise ValueError(f"Missing design sequence in {path}")
+    if check and expected:
+        verify_vaxrank_design_outputs(expected, previous_mtimes=previous)
     return proc
