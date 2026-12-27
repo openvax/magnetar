@@ -498,8 +498,21 @@ def test_coding_bed_reuse_and_streamed_vcf_gather(tmp_path: Path, monkeypatch: p
     assert "bcftools concat" in seen_scripts[0] and "-Ou" in seen_scripts[0]
     assert "| bcftools sort -Ou" in seen_scripts[0]
     assert "| bcftools view" in seen_scripts[0] and "-f PASS -Ou" in seen_scripts[0]
-    assert "-Oz -o" in seen_scripts[0]
+    assert "-Oz --write-index=tbi -o" in seen_scripts[0]
     assert "somatic" in timings and timings["somatic"]["records"] == 42
+
+    # 4. Indexed whole-chromosome shards stream directly through bcftools concat -a without bcftools sort!
+    seen_scripts.clear()
+    s0 = tmp_path / "somatic_shard_00.vcf.gz"
+    s1 = tmp_path / "somatic_shard_01.vcf.gz"
+    for p in (s0, s1):
+        p.write_bytes(b"bgzf")
+        Path(f"{p}.tbi").write_bytes(b"tbi")
+    cnt_idx = worker._gather_vcf_family("somatic", [str(s0), str(s1)], out_dir, cpus=8, pass_only=True)
+    assert cnt_idx == 42
+    assert len(seen_scripts) == 1
+    assert "bcftools sort" not in seen_scripts[0]
+    assert "bcftools concat" in seen_scripts[0] and "--write-index=tbi" in seen_scripts[0]
 
 
 # ---------------------------------------------------------------------------

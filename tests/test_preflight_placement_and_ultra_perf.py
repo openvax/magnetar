@@ -334,12 +334,12 @@ def test_ultra_perf_sort_mem_oarfish_threads_no_redundant_shard_checkpoint_and_s
     assert worker.align_sort_memory("normal", 128, tiny=False) == "4G"
     assert worker.align_sort_memory("rna", 224, tiny=True) == "2G"
 
-    # 2. Oarfish preserves 128 default on 224 vCPU and supports explicit/env override capped at host cpus.
+    # 2. Oarfish uses NUMA-safe 24-thread default on 224 vCPU (#204 item 4) and supports explicit/env overrides capped at host cpus.
     monkeypatch.delenv("MAGNETAR_OARFISH_THREADS", raising=False)
     cmd_default = worker.build_rna_quant_command(tmp_path, 224)
-    assert cmd_default[cmd_default.index("--threads") + 1] == "128"
-    cmd_explicit = worker.build_rna_quant_command(tmp_path, 224, threads=24)
-    assert cmd_explicit[cmd_explicit.index("--threads") + 1] == "24"
+    assert cmd_default[cmd_default.index("--threads") + 1] == "24"
+    cmd_explicit = worker.build_rna_quant_command(tmp_path, 224, threads=48)
+    assert cmd_explicit[cmd_explicit.index("--threads") + 1] == "48"
     monkeypatch.setenv("MAGNETAR_OARFISH_THREADS", "32")
     cmd_env = worker.build_rna_quant_command(tmp_path, 224)
     assert cmd_env[cmd_env.index("--threads") + 1] == "32"

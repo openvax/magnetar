@@ -500,7 +500,160 @@ static void write_sample_stats_json(FILE *fp, const SampleStats *st) {
     fputs("}}", fp);
 }
 
+static int run_count_primary_contigs(
+    const char *align_path,
+    const char *ref_fa,
+    int threads,
+    const char *out_path
+) {
+    samFile *fp = sam_open(align_path, "r");
+    if (!fp) {
+        fprintf(stderr, "align_profile_scan: cannot open %s: %s\n", align_path, strerror(errno));
+        return 1;
+    }
+    if (ref_fa && ref_fa[0]) {
+        (void)hts_set_fai_filename(fp, ref_fa);
+    }
+    if (threads > 1) hts_set_threads(fp, threads);
+
+    sam_hdr_t *hdr = sam_hdr_read(fp);
+    if (!hdr) {
+        fprintf(stderr, "align_profile_scan: failed reading header of %s\n", align_path);
+        sam_close(fp);
+        return 1;
+    }
+
+    int n_tids = sam_hdr_nref(hdr);
+    uint64_t *mapped_by_tid = (uint64_t *)xcalloc((size_t)(n_tids > 0 ? n_tids : 1), sizeof(uint64_t));
+    uint64_t *bases_by_tid = (uint64_t *)xcalloc((size_t)(n_tids > 0 ? n_tids : 1), sizeof(uint64_t));
+    uint64_t total_primary = 0;
+    uint64_t mapped_primary = 0;
+    uint64_t unmapped_primary = 0;
+    uint64_t secondary_reads = 0;
+    uint64_t supplementary_reads = 0;
+    uint64_t total_aligned_bases = 0;
+
+    bam1_t *b = bam_init1();
+    if (!b) exit(2);
+
+    int rc;
+    while ((rc = sam_read1(fp, hdr, b)) >= 0) {
+        uint16_t flag = b->core.flag;
+        if (flag & BAM_FSECONDARY) {
+            secondary_reads++;
+            continue;
+        }
+        if (flag & BAM_FSUPPLEMENTARY) {
+            supplementary_reads++;
+            continue;
+        }
+        total_primary++;
+        int32_t tid = b->core.tid;
+        if ((flag & BAM_FUNMAP) || tid < 0 || tid >= n_tids) {
+            unmapped_primary++;
+            continue;
+        }
+        mapped_primary++;
+        mapped_by_tid[tid]++;
+        const uint32_t *cigar = bam_get_cigar(b);
+        uint32_t n_cigar = b->core.n_cigar;
+        uint64_t aln_bp = 0;
+        for (uint32_t ci = 0; ci < n_cigar; ci++) {
+            uint32_t op = bam_cigar_op(cigar[ci]);
+            if (op == BAM_CMATCH || op == BAM_CDEL || op == BAM_CEQUAL || op == BAM_CDIFF) {
+                aln_bp += (uint64_t)bam_cigar_oplen(cigar[ci]);
+            }
+        }
+        bases_by_tid[tid] += aln_bp;
+        total_aligned_bases += aln_bp;
+    }
+
+    bam_destroy1(b);
+    sam_close(fp);
+    advise_dontneed_path(align_path);
+
+    if (rc < -1) {
+        fprintf(stderr, "align_profile_scan: truncated or malformed alignment %s\n", align_path);
+        free(mapped_by_tid);
+        free(bases_by_tid);
+        sam_hdr_destroy(hdr);
+        return 1;
+    }
+
+    FILE *out = stdout;
+    if (out_path && out_path[0] && strcmp(out_path, "-") != 0) {
+        out = fopen(out_path, "w");
+        if (!out) {
+            fprintf(stderr, "align_profile_scan: cannot write %s: %s\n", out_path, strerror(errno));
+            free(mapped_by_tid);
+            free(bases_by_tid);
+            sam_hdr_destroy(hdr);
+            return 1;
+        }
+    }
+
+    fprintf(
+        out,
+        "{\n"
+        "  \"schema\": \"magnetar.primary_counts.v1\",\n"
+        "  \"tool\": \"align_profile_scan\",\n"
+        "  \"io_mode\": \"htslib\",\n"
+        "  \"total_primary\": %llu,\n"
+        "  \"mapped_primary\": %llu,\n"
+        "  \"unmapped_primary\": %llu,\n"
+        "  \"secondary_reads\": %llu,\n"
+        "  \"supplementary_reads\": %llu,\n"
+        "  \"total_aligned_bases\": %llu,\n"
+        "  \"mapped_by_contig\": {",
+        (unsigned long long)total_primary,
+        (unsigned long long)mapped_primary,
+        (unsigned long long)unmapped_primary,
+        (unsigned long long)secondary_reads,
+        (unsigned long long)supplementary_reads,
+        (unsigned long long)total_aligned_bases
+    );
+    int first = 1;
+    for (int t = 0; t < n_tids; t++) {
+        if (mapped_by_tid[t] == 0) continue;
+        if (!first) fputc(',', out);
+        first = 0;
+        write_json_str(out, sam_hdr_tid2name(hdr, t));
+        fprintf(out, ":%llu", (unsigned long long)mapped_by_tid[t]);
+    }
+    fputs("},\n  \"aligned_bases_by_contig\": {", out);
+    first = 1;
+    for (int t = 0; t < n_tids; t++) {
+        if (bases_by_tid[t] == 0) continue;
+        if (!first) fputc(',', out);
+        first = 0;
+        write_json_str(out, sam_hdr_tid2name(hdr, t));
+        fprintf(out, ":%llu", (unsigned long long)bases_by_tid[t]);
+    }
+    fputs("},\n  \"contig_lengths\": {", out);
+    first = 1;
+    for (int t = 0; t < n_tids; t++) {
+        int64_t clen = sam_hdr_tid2len(hdr, t);
+        if (clen <= 0) continue;
+        if (!first) fputc(',', out);
+        first = 0;
+        write_json_str(out, sam_hdr_tid2name(hdr, t));
+        fprintf(out, ":%lld", (long long)clen);
+    }
+    fputs("}\n}\n", out);
+
+    int close_rc = (out != stdout) ? fclose(out) : fflush(out);
+    free(mapped_by_tid);
+    free(bases_by_tid);
+    sam_hdr_destroy(hdr);
+    if (close_rc != 0) {
+        fprintf(stderr, "align_profile_scan: failed writing primary counts JSON\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
+    const char *count_path = NULL;
     const char *tumor_path = NULL;
     const char *normal_path = NULL;
     const char *rna_path = NULL;
@@ -516,6 +669,8 @@ int main(int argc, char **argv) {
         if (strcmp(argv[i], "--print-mode") == 0) {
             puts("htslib");
             return 0;
+        } else if (strcmp(argv[i], "--count-primary-contigs") == 0 && i + 1 < argc) {
+            count_path = argv[++i];
         } else if (strcmp(argv[i], "--tumor") == 0 && i + 1 < argc) {
             tumor_path = argv[++i];
         } else if (strcmp(argv[i], "--normal") == 0 && i + 1 < argc) {
@@ -540,6 +695,9 @@ int main(int argc, char **argv) {
             fprintf(stderr, "Usage: align_profile_scan --tumor <bam|cram> [--normal <bam|cram>] [--rna <bam|cram>] [--reference <ref.fa>] [--het-snps <tsv>] [--somatic-snvs <tsv>] [--bin-size N] [--chroms csv] [--threads N] --out <json>\n");
             return 2;
         }
+    }
+    if (count_path && count_path[0]) {
+        return run_count_primary_contigs(count_path, ref_fa, threads, out_path);
     }
     if (!tumor_path || !out_path || bin_size <= 0) {
         fprintf(stderr, "align_profile_scan: --tumor, --out, and positive --bin-size are required\n");

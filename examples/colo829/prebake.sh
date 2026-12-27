@@ -549,14 +549,21 @@ PY
     fi
     ( pbfusion gff-cache --gtf "$PREBAKED_DIR/genes.gtf" --gtf-out "$PREBAKED_DIR/genes.bin" ) >/tmp/prebake-job-pbfusion.log 2>&1 &
     PID_PBFUSION=$!
-    # Pre-generate validated coding.bed (+ identity manifest) so rank workers reuse it without re-parsing GTF (#163).
+    # Pre-generate validated coding.bed, junctions.bed, transcript_to_gene.tsv, and genes_spans.bed (#163).
     if [[ -f "$PREBAKED_DIR/ref.fa" && -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
-      /usr/bin/python3 - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/ref.fa" "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR/coding.bed" "$PREBAKED_DIR/coding-bed-identity.json" <<'PY'
-import hashlib, json, sys
+      /usr/bin/python3 - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/ref.fa" "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR" <<'PY'
+import hashlib, itertools, json, re, sys
 from collections import defaultdict
 from pathlib import Path
 
-gtf_p, ref_p, fai_p, bed_p, meta_p = map(Path, sys.argv[1:6])
+gtf_p, ref_p, fai_p, out_dir = map(Path, sys.argv[1:5])
+bed_p = out_dir / "coding.bed"
+meta_p = out_dir / "coding-bed-identity.json"
+junc_p = out_dir / "junctions.bed"
+t2g_p = out_dir / "transcript_to_gene.tsv"
+gspans_p = out_dir / "genes_spans.bed"
+ann_meta_p = out_dir / "annotation-cache-identity.json"
+ATTR_RE = re.compile(r'(\w+) "([^"]*)"')
 
 
 def sha256_file(p: Path) -> str:
@@ -569,18 +576,39 @@ def sha256_file(p: Path) -> str:
 
 ref_contigs = {ln.split()[0] for ln in fai_p.read_text(encoding="utf-8").splitlines() if ln.strip()}
 coding = defaultdict(list)
+exons = defaultdict(list)
+genes = {}
+gene_spans = {}
 pad_bp = 25
 with gtf_p.open("r", encoding="utf-8") as fh:
     for row in fh:
         if not row or row[0] == "#":
             continue
-        fields = row.split("\t", 6)
-        if len(fields) < 6:
+        fields = row.rstrip("\r\n").split("\t")
+        if len(fields) != 9:
             continue
-        chrom, _, kind, start_s, end_s = fields[0], fields[1], fields[2], fields[3], fields[4]
+        chrom, _, kind, start_s, end_s, _, strand, _, tags = fields
         assert chrom in ref_contigs, f"GTF contig {chrom!r} missing from ref.fa.fai"
         if kind in ("CDS", "start_codon", "stop_codon"):
             coding[chrom].append((max(0, int(start_s) - 1 - pad_bp), int(end_s) + pad_bp))
+        elif kind == "gene":
+            s0, e0 = max(0, int(start_s) - 1), int(end_s)
+            attrs = dict(ATTR_RE.findall(tags))
+            gid = attrs.get("gene_id", "")
+            if gid:
+                prev = gene_spans.get(gid)
+                gene_spans[gid] = (chrom, min(prev[1], s0), max(prev[2], e0)) if prev else (chrom, s0, e0)
+        elif kind in ("exon", "transcript"):
+            attrs = dict(ATTR_RE.findall(tags))
+            tx = attrs.get("transcript_id")
+            if not tx:
+                continue
+            if kind == "exon":
+                exons[(chrom, strand, tx)].append((int(start_s) - 1, int(end_s)))
+            else:
+                raw_gid = attrs.get("gene_id", "")
+                gid_norm = raw_gid.split(".")[0] if ("." in raw_gid and "_PAR_Y" not in raw_gid) else raw_gid
+                genes[tx] = (gid_norm, attrs.get("gene_name", ""))
 
 intervals = 0
 with bed_p.open("w", encoding="utf-8") as out:
@@ -597,12 +625,34 @@ with bed_p.open("w", encoding="utf-8") as out:
         out.write(f"{chrom}\t{a}\t{b}\n")
         intervals += 1
 
+junctions = set()
+for (chrom, strand, _), spans in exons.items():
+    spans.sort()
+    for (_, left), (right, _) in itertools.pairwise(spans):
+        if right > left:
+            junctions.add((chrom, left, right, strand))
+with junc_p.open("w", encoding="utf-8") as out:
+    for i, (chrom, start, end, strand) in enumerate(sorted(junctions)):
+        a, b = max(0, start - 1), end + 1
+        out.write(f"{chrom}\t{a}\t{b}\tj{i}\t0\t{strand}\t{a}\t{b}\t0\t2\t1,1\t0,{b - a - 1}\n")
+
+with t2g_p.open("w", encoding="utf-8") as out:
+    for tx in sorted(genes):
+        gid, gname = genes[tx]
+        out.write(f"{tx}\t{gid}\t{gname}\n")
+
+with gspans_p.open("w", encoding="utf-8") as out:
+    for gid, (chrom, s0, e0) in sorted(gene_spans.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[1][2])):
+        out.write(f"{chrom}\t{s0}\t{e0}\t{gid}\n")
+
+ref_sha = sha256_file(ref_p)
+gtf_sha = sha256_file(gtf_p)
 meta_p.write_text(
     json.dumps(
         {
             "schema": "magnetar.coding_bed.v1",
-            "ref_sha256": sha256_file(ref_p),
-            "gtf_sha256": sha256_file(gtf_p),
+            "ref_sha256": ref_sha,
+            "gtf_sha256": gtf_sha,
             "bed_sha256": sha256_file(bed_p),
             "pad_bp": pad_bp,
             "intervals": intervals,
@@ -613,7 +663,26 @@ meta_p.write_text(
     + "\n",
     encoding="utf-8",
 )
-print(f"Pre-baked validated coding.bed ({intervals} intervals).")
+ann_meta_p.write_text(
+    json.dumps(
+        {
+            "schema": "magnetar.annotation_cache.v1",
+            "ref_sha256": ref_sha,
+            "gtf_sha256": gtf_sha,
+            "junctions_sha256": sha256_file(junc_p),
+            "transcript_to_gene_sha256": sha256_file(t2g_p),
+            "genes_spans_sha256": sha256_file(gspans_p),
+            "junctions": len(junctions),
+            "transcripts": len(genes),
+            "genes": len(gene_spans),
+        },
+        indent=2,
+        sort_keys=True,
+    )
+    + "\n",
+    encoding="utf-8",
+)
+print(f"Pre-baked coding.bed ({intervals}), junctions.bed ({len(junctions)}), transcript_to_gene.tsv ({len(genes)}), genes_spans.bed ({len(gene_spans)}).")
 PY
     fi
   fi

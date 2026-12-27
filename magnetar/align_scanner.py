@@ -238,6 +238,44 @@ def ensure_align_profile_scan(
         return None
 
 
+def count_primary_reads_with_scanner(
+    align_path: str | Path,
+    *,
+    reference_fasta: str | Path | None = None,
+    threads: int = 4,
+    scanner_bin: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Count primary reads and aligned bases per contig via compiled ``align_profile_scan`` C99+htslib.
+
+    Returns parsed JSON dict (schema ``magnetar.primary_counts.v1``) or ``None`` if the
+    native binary is unavailable or predates ``--count-primary-contigs``.
+    """
+    binary = Path(scanner_bin) if scanner_bin is not None else ensure_align_profile_scan()
+    if binary is None or not binary.is_file():
+        return None
+    cmd = [
+        str(binary),
+        "--count-primary-contigs",
+        str(align_path),
+        "--threads",
+        str(max(1, int(threads))),
+        "--out",
+        "-",
+    ]
+    if reference_fasta:
+        cmd.extend(["--reference", str(reference_fasta)])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    try:
+        payload = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or payload.get("schema") != "magnetar.primary_counts.v1":
+        return None
+    return payload
+
+
 def extract_het_snps_tsv(
     germline_vcf: str | Path,
     out_tsv: str | Path,
