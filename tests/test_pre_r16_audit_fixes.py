@@ -833,14 +833,21 @@ def test_build_rna_fingerprint_vcf_prioritizes_hom_alt_and_preserves_fai_order(t
     monkeypatch.setattr(worker.subprocess, "check_output", lambda *a, **k: "2\n")
 
     out_vcf = tmp_path / "fp" / "rna-fingerprint.vcf.gz"
-    info = worker.build_rna_fingerprint_vcf(normal_vcf, rna_bam, ref_fa, out_vcf, max_sites=2)
+    scratch_dir = tmp_path / "fp_scratch"
+    info = worker.build_rna_fingerprint_vcf(
+        normal_vcf, rna_bam, ref_fa, out_vcf, max_sites=2, scratch_dir=scratch_dir,
+    )
     assert info["selected_sites"] == 2
     assert info["hom_alt_sites"] == 2
     assert info["called_rna_sites"] == 2
-    # Targets file must contain ONLY the two 1/1 SNPs (excluding indel and 0/1) in .fai order (chr2 before chr10)!
-    tsv_lines = (out_vcf.parent / "rna_fp_targets.tsv").read_text(encoding="utf-8").splitlines()
+    # Scratch targets stay out of out_vcf.parent (no GCS publication pollution!) and match .fai order.
+    assert not (out_vcf.parent / "rna_fp_targets.tsv").exists()
+    tsv_lines = (scratch_dir / "rna_fp_targets.tsv").read_text(encoding="utf-8").splitlines()
     assert tsv_lines == ["chr2\t300\tC,T", "chr10\t500\tA,G"]
     assert any("-C" in c and "alleles" in c for c in captured_cmds)
+    mpileup_calls = [c for c in captured_cmds if "mpileup" in c]
+    assert mpileup_calls and "-B" in mpileup_calls[0] and "-I" in mpileup_calls[0]
+    assert "--max-BQ" in mpileup_calls[0] and "30" in mpileup_calls[0]
 
 
 def test_translate_fusion_junction_trims_wt_flanks_but_keeps_frameshift_tail(tmp_path: Path):

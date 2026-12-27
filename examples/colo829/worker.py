@@ -4143,8 +4143,10 @@ def build_rna_fingerprint_vcf(
     ref_fa: str | Path,
     out_vcf: str | Path,
     *,
-    max_sites: int = 500,
+    max_sites: int = 1000,
     min_dp: int = 10,
+    threads: int = 4,
+    scratch_dir: str | Path | None = None,
 ) -> dict:
     """Genotype coding germline SNPs in tumor RNA for paired DNA/RNA donor-identity verification (#272).
 
@@ -4152,11 +4154,16 @@ def build_rna_fingerprint_vcf(
     VCF so tumor LOH or monoallelic RNA expression never triggers false sample-swap alerts,
     while constrained-allele calling (``bcftools call -C alleles -T``) preserves homozygous-REF
     (``0/0``) calls so genuine RNA sample swaps surface as clear genotype mismatches.
+    Uses PacBio/Kinnex-safe mpileup flags (``-B`` no-BAQ, ``-I`` skip-indels, ``--max-BQ 30``
+    so Revio Q93 single-read RT errors never flip ``1/1`` into ``0/1``, ``-d 250``, ``--threads``).
     """
+    import tempfile
+
     from magnetar.consensus import _open_vcf_text
 
     hom_alt_sites: list[tuple[str, int, str, str]] = []
     het_sites: list[tuple[str, int, str, str]] = []
+    seen_pos: set[tuple[str, int]] = set()
     with _open_vcf_text(Path(normal_vcf)) as fh:
         for line in fh:
             if not line or line.startswith("#"):
@@ -4164,7 +4171,9 @@ def build_rna_fingerprint_vcf(
             cols = line.rstrip("\r\n").split("\t")
             if len(cols) < 10 or cols[6] not in ("PASS", "."):
                 continue
-            ref, alt = cols[3].upper(), cols[4].split(",")[0].upper()
+            if "," in cols[4]:
+                continue
+            ref, alt = cols[3].upper(), cols[4].upper()
             if len(ref) != 1 or len(alt) != 1 or ref not in "ACGT" or alt not in "ACGT":
                 continue
             fmt_keys = cols[8].split(":")
@@ -4177,6 +4186,10 @@ def build_rna_fingerprint_vcf(
                 pos = int(cols[1])
             except ValueError:
                 continue
+            pos_key = (cols[0], pos)
+            if pos_key in seen_pos:
+                continue
+            seen_pos.add(pos_key)
             if gt_raw == "1/1":
                 hom_alt_sites.append((cols[0], pos, ref, alt))
             else:
@@ -4203,56 +4216,70 @@ def build_rna_fingerprint_vcf(
 
     out_path = Path(out_vcf)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    bed_path = out_path.parent / "rna_fp_targets.bed"
-    tsv_raw = out_path.parent / "rna_fp_targets.tsv"
-    tsv_gz = out_path.parent / "rna_fp_targets.tsv.gz"
-    bed_path.write_text(
-        "".join(f"{c}\t{p - 1}\t{p}\n" for c, p, _, _ in selected),
-        encoding="utf-8",
-    )
-    tsv_raw.write_text(
-        "".join(f"{c}\t{p}\t{r},{a}\n" for c, p, r, a in selected),
-        encoding="utf-8",
-    )
-    run("bgzip", "-f", tsv_raw)
-    run("tabix", "-f", "-s", "1", "-b", "2", "-e", "2", tsv_gz)
-    mpileup_cmd = [
-        "bcftools", "mpileup",
-        "-R", str(bed_path),
-        "-f", str(ref_fa),
-        "-q", "20", "-Q", "20",
-        "-a", "FORMAT/DP",
-        "-Ou", str(rna_bam),
-    ]
-    call_cmd = [
-        "bcftools", "call",
-        "-m", "-C", "alleles",
-        "-T", str(tsv_gz),
-        "-Ou",
-    ]
-    view_cmd = [
-        "bcftools", "view",
-        "-i", f"FORMAT/DP>={int(min_dp)}",
-        "-Oz", "-o", str(out_path),
-    ]
-    p1 = subprocess.Popen(mpileup_cmd, stdout=subprocess.PIPE)
-    p2 = subprocess.Popen(call_cmd, stdin=p1.stdout, stdout=subprocess.PIPE)
-    assert p1.stdout is not None
-    p1.stdout.close()
-    p3 = subprocess.Popen(view_cmd, stdin=p2.stdout)
-    assert p2.stdout is not None
-    p2.stdout.close()
-    rc3, rc2, rc1 = p3.wait(), p2.wait(), p1.wait()
-    if rc1 != 0 or rc2 != 0 or rc3 != 0:
-        raise RuntimeError(f"RNA fingerprint genotyping pipeline failed (rc={rc1},{rc2},{rc3})")
-    run("tabix", "-f", "-p", "vcf", out_path)
-    called_n = int(subprocess.check_output(["bcftools", "index", "-n", str(out_path)], text=True).strip() or "0")
-    return {
-        "selected_sites": len(selected),
-        "hom_alt_sites": min(len(hom_alt_sites), len(selected)),
-        "called_rna_sites": called_n,
-        "vcf_path": str(out_path),
-    }
+    tmp_ctx = None if scratch_dir is not None else tempfile.TemporaryDirectory(prefix="magnetar_rna_fp_")
+    work_dir = Path(scratch_dir) if scratch_dir is not None else Path(tmp_ctx.name)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        bed_path = work_dir / "rna_fp_targets.bed"
+        tsv_raw = work_dir / "rna_fp_targets.tsv"
+        tsv_gz = work_dir / "rna_fp_targets.tsv.gz"
+        bed_path.write_text(
+            "".join(f"{c}\t{p - 1}\t{p}\n" for c, p, _, _ in selected),
+            encoding="utf-8",
+        )
+        tsv_raw.write_text(
+            "".join(f"{c}\t{p}\t{r},{a}\n" for c, p, r, a in selected),
+            encoding="utf-8",
+        )
+        run("bgzip", "-f", tsv_raw)
+        run("tabix", "-f", "-s", "1", "-b", "2", "-e", "2", tsv_gz)
+        eff_threads = str(max(1, int(threads)))
+        mpileup_cmd = [
+            "bcftools", "mpileup",
+            "--threads", eff_threads,
+            "-B", "-I",
+            "--max-BQ", "30",
+            "-d", "250",
+            "-R", str(bed_path),
+            "-f", str(ref_fa),
+            "-q", "20", "-Q", "15",
+            "-a", "FORMAT/DP",
+            "-Ou", str(rna_bam),
+        ]
+        call_cmd = [
+            "bcftools", "call",
+            "--threads", eff_threads,
+            "-m", "-C", "alleles",
+            "-T", str(tsv_gz),
+            "-Ou",
+        ]
+        view_cmd = [
+            "bcftools", "view",
+            "--threads", eff_threads,
+            "-i", f"FORMAT/DP>={int(min_dp)}",
+            "-Oz", "-o", str(out_path),
+        ]
+        p1 = subprocess.Popen(mpileup_cmd, stdout=subprocess.PIPE)
+        p2 = subprocess.Popen(call_cmd, stdin=p1.stdout, stdout=subprocess.PIPE)
+        assert p1.stdout is not None
+        p1.stdout.close()
+        p3 = subprocess.Popen(view_cmd, stdin=p2.stdout)
+        assert p2.stdout is not None
+        p2.stdout.close()
+        rc3, rc2, rc1 = p3.wait(), p2.wait(), p1.wait()
+        if rc1 != 0 or rc2 != 0 or rc3 != 0:
+            raise RuntimeError(f"RNA fingerprint genotyping pipeline failed (rc={rc1},{rc2},{rc3})")
+        run("tabix", "-f", "-p", "vcf", out_path)
+        called_n = int(subprocess.check_output(["bcftools", "index", "-n", str(out_path)], text=True).strip() or "0")
+        return {
+            "selected_sites": len(selected),
+            "hom_alt_sites": min(len(hom_alt_sites), len(selected)),
+            "called_rna_sites": called_n,
+            "vcf_path": str(out_path),
+        }
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 def evaluate_colo829_audit(
@@ -4380,6 +4407,20 @@ def evaluate_colo829_audit(
     }
     if not sleuth_ok:
         failed_gates.append("sleuth_qc")
+
+    design_audit = audit.get("vaccine_design")
+    if isinstance(design_audit, dict):
+        missing_design = list(design_audit.get("missing_or_empty") or ())
+        design_ok = bool(design_audit.get("verified")) and not missing_design
+        _rec(
+            "vaccine_design_deliverables:all-five",
+            design_ok,
+            (
+                f"verified {len(design_audit.get('files') or ())} vaccine design deliverable(s)"
+                if design_ok
+                else f"missing or empty vaccine design deliverable(s): {missing_design}"
+            ),
+        )
 
     return {
         "passed": len(failed_gates) == 0,
@@ -5639,6 +5680,22 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         rpath = out / report_key
         if rpath.is_file():
             audit[report_key] = audit_vaxrank_report(rpath)
+    from magnetar.assemble import requested_design_files
+
+    expected_design = requested_design_files([str(tok) for tok in all_five_args[len(vaxrank_cmd) :]])
+    design_files: dict[str, int] = {}
+    missing_design: list[str] = []
+    for dpath in expected_design:
+        rel = str(dpath.relative_to(out))
+        if dpath.is_file() and dpath.stat().st_size > 0:
+            design_files[rel] = dpath.stat().st_size
+        else:
+            missing_design.append(rel)
+    audit["vaccine_design"] = {
+        "verified": len(expected_design) > 0 and not missing_design,
+        "files": design_files,
+        "missing_or_empty": missing_design,
+    }
     audit.update(side_audit)
     audit["unc-loh/isovar.csv"]["copied_from"] = "all-five/isovar.csv"
     audit["correctness_gates"] = evaluate_colo829_audit(audit, isovar_shared_replay=True)
@@ -5707,6 +5764,11 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         audit["gather_family_timings"] = gather_timings
     write_yaml(audit, out / "audit.yaml")
     emit_telemetry("release", "rank_unified")
+    gates = audit.get("correctness_gates") or {}
+    if not gates.get("passed", False) and not config.get("allow_failed_correctness_gates"):
+        raise RuntimeError(
+            f"COLO829 correctness gates failed (audit.yaml preserved): {gates.get('failed_gates')}"
+        )
     return audit["all-five/ranked.csv"]["rows"]
 
 

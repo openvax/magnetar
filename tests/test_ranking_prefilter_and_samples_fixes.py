@@ -598,7 +598,24 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     monkeypatch.setattr(rs_mod, "build_antigen_locus_rna_subset", fake_subset)
     monkeypatch.setattr(sleuth_mod, "run_holistic_sleuth", lambda **kw: SimpleNamespace(verdict="PASS", check_statuses={}))
 
-    rows = worker.rank_unified(out, {"cpus": 8, "rna_antigen_subset": True, "retain_rna_subset": False}, {"pbfusion.breakpoints.groups.bed": {}})
+    # Default rank_unified fails loudly when correctness gates fail while still persisting audit.yaml (#219)
+    with pytest.raises(RuntimeError, match="COLO829 correctness gates failed"):
+        worker.rank_unified(out, {"cpus": 8, "rna_antigen_subset": True, "retain_rna_subset": False}, {"pbfusion.breakpoints.groups.bed": {}})
+    assert (out / "audit.yaml").is_file()
+    # SV barrier completed BEFORE RNA subset started, saw sv.vcf.gz, and kept subset BAM OUTSIDE out/!
+    assert timeline == ["sv_ready", "subset_saw_sv=True", "subset_in_out=False"]
+    # Re-run cleanly with allow_failed_correctness_gates=True on this synthetic 1-row mock fixture
+    for stale in ("all-five", "unc-loh"):
+        shutil.rmtree(out / stale, ignore_errors=True)
+    for gathered in ("somatic.vcf.gz", "germline.vcf.gz", "phased.vcf.gz", "sv.vcf.gz"):
+        (work / gathered).unlink(missing_ok=True)
+        (out / gathered).unlink(missing_ok=True)
+    timeline.clear()
+    rows = worker.rank_unified(
+        out,
+        {"cpus": 8, "rna_antigen_subset": True, "retain_rna_subset": False, "allow_failed_correctness_gates": True},
+        {"pbfusion.breakpoints.groups.bed": {}},
+    )
     assert rows == 1
     # SV barrier completed BEFORE RNA subset started, saw sv.vcf.gz, and kept subset BAM OUTSIDE out/!
     assert timeline == ["sv_ready", "subset_saw_sv=True", "subset_in_out=False"]
