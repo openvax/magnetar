@@ -360,7 +360,7 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "3.160.11"
+    assert evidence.LATEST_PINS["vaxrank"] == "3.161.0"
     assert evidence.LATEST_PINS["isovar"] == "2.34.8"
     assert evidence.LATEST_PINS["topiary"] == "6.44.0"
     assert evidence.LATEST_PINS["mhctools"] == "4.52.1"

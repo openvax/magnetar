@@ -415,7 +415,7 @@ def test_evaluate_colo829_audit_validates_unc_loh_report_and_strict_sleuth_gates
     """#268, #272: Explicit LOH masking fields + strict Sleuth allowlist (sample_swap passed + SKCM confirmed)."""
     report_path = tmp_path / "tumor_board_report.yaml"
     report_doc = {
-        "vaxrank_version": "3.160.11",
+        "vaxrank_version": "3.161.0",
         "candidate_count": 2,
         "mhc_allele_status": {
             "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
@@ -651,7 +651,7 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
     report_path = tmp_path / "unc_loh_report.yaml"
     write_yaml(
         {
-            "vaxrank_version": "3.160.11",
+            "vaxrank_version": "3.161.0",
             "candidate_count": 1,
             "mhc_allele_status": {
                 "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],

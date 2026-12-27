@@ -676,7 +676,7 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
         "runplz==5.25.18",
         "google-crc32c==1.9.1",
         "parakeet==1.55.13",
-        "vaxrank==3.160.11",
+        "vaxrank==3.161.0",
         "isovar==2.34.8",
         "topiary==6.44.0",
         "varcode==15.21.6",
