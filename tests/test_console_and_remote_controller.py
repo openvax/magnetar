@@ -682,7 +682,7 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
         "gtfparse==3.4.8",
         "oncoref==1.67.38",
         "hitlist==2.218.0",
-        "vaxrank==3.161.1",
+        "vaxrank==3.161.2",
         "isovar==2.34.14",
         "topiary==6.46.0",
         "varcode==15.21.8",
