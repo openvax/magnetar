@@ -106,6 +106,12 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     assert f"runplz=={worker_runplz}" in ci_yml
     assert f"runplz=={worker_runplz}" in prebake_sh
 
+    # Verify refresh_colo829_native_image in benchmark.py and prebake.sh match every LATEST_PINS entry
+    for pkg, ver in ev_mod.LATEST_PINS.items():
+        pin = f"{pkg}=={ver}"
+        assert pin in prebake_sh, f"Missing {pin} in examples/colo829/prebake.sh"
+        assert pin in bm_py, f"Missing {pin} in examples/colo829/benchmark.py (refresh_colo829_native_image)"
+
     # Verify Parabricks image tag in worker.py matches prebake.sh and compatibility.md
     m_img = re.search(r'IMAGE\s*=\s*"([^"]+)"', worker_py)
     assert m_img is not None
