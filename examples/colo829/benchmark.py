@@ -1410,9 +1410,9 @@ def refresh_colo829_native_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.25.19`` + ``vaxrank==3.161.9`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.25.19`` + ``vaxrank==3.161.13`` + ``LATEST_PINS``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 3.161.9`` mmap reference proteome caches, generates validated ``coding.bed``
+    persists ``vaxrank 3.161.13`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
     native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
@@ -1439,25 +1439,25 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.19 + vaxrank==3.161.9 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.19 + vaxrank==3.161.13 stack..."
 PIP_PKGS=(
   "runplz==5.25.19"
   "google-crc32c==1.9.1"
-  "parakeet==1.55.14"
+  "parakeet==1.55.15"
   "serializable==2.1.0"
-  "datacache==2.0.0"
+  "datacache==2.1.0"
   "mhcgnomes==3.107.2"
   "gtfparse==3.4.8"
   "oncoref==1.67.38"
   "hitlist==2.219.0"
   "pyyaml>=6.0"
-  "vaxrank==3.161.9"
-  "isovar==2.34.19"
-  "topiary==6.47.6"
+  "vaxrank==3.161.13"
+  "isovar==2.35.0"
+  "topiary==6.48.3"
   "varcode==15.21.10"
-  "pyensembl==2.48.5"
+  "pyensembl==2.48.6"
   "mhcflurry==2.5.45"
-  "mhctools==4.52.10"
+  "mhctools==4.52.14"
   "orfdata==0.85.1"
   "pirlygenes==6.5.3"
 )
@@ -1495,7 +1495,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 3.161.9 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank 3.161.13 persisted mmap reference proteome caches..."
 sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
