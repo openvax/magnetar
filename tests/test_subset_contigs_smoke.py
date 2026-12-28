@@ -110,6 +110,21 @@ def test_subset_contigs_caps_ultra_shards_and_wires_plan_and_launch_remote(tmp_p
     with pytest.raises(ValueError, match="not supported in local --mode fixture"):
         benchmark.validate_colo829_options(fix_args, roles=roles)
 
+    # A completed streaming fixture receipt is valid for --subset-contigs (which uses BAI slicing),
+    # while whole-genome non-streaming runs still require a matching non-streaming receipt.
+    streaming_receipt = {
+        "state": "completed",
+        "metrics": {
+            "normal": {"stream_reads": True},
+            "tumor": {"stream_reads": True},
+            "rna": {"stream_reads": True},
+            "verify": {"count": 24},
+        },
+    }
+    benchmark.validate_fixture_receipt(streaming_receipt, stream_reads=False, subset_contigs=("chr20",))
+    with pytest.raises(ValueError, match="requested streaming mode"):
+        benchmark.validate_fixture_receipt(streaming_receipt, stream_reads=False, subset_contigs=())
+
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="requires samtools")
 def test_slice_remote_input_bam_extracts_exact_chr20_reads_with_mm_ml_tags(tmp_path: Path):

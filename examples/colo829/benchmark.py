@@ -836,6 +836,25 @@ def stage_external_inputs(role: str, data: dict, *, local: bool, remote: bool) -
     return inputs
 
 
+def validate_fixture_receipt(
+    check: dict,
+    *,
+    stream_reads: bool,
+    subset_contigs: tuple[str, ...] | list[str] = (),
+) -> None:
+    """Validate that the paired local fixture receipt matches the requested cloud mode.
+
+    ``--subset-contigs`` uses BAI-guided range slicing (incompatible with ``--stream-reads``),
+    so any completed 24-read paired fixture receipt is accepted regardless of its streaming flag.
+    """
+    if check.get("state") != "completed" or check.get("metrics", {}).get("verify", {}).get("count") != 24:
+        raise ValueError("No verified paired handoff")
+    if not subset_contigs and any(
+        check["metrics"][role].get("stream_reads", False) != stream_reads for role in ALIGN
+    ):
+        raise ValueError("Run the paired fixture with the requested streaming mode")
+
+
 def validate_colo829_options(args, *, roles: tuple[str, ...] | list[str] | None = None) -> tuple[tuple[str, int, int], ...] | None:
     """Validate COLO829 CLI/plan options against wired DAG stages and caller capabilities (#144, #146).
 
@@ -2824,10 +2843,7 @@ def main():
             if not args.fixture_receipt:
                 parser.error("Supply a successful paired --fixture-receipt before cloud submission")
             check = json.loads(args.fixture_receipt.read_text())
-            if check["state"] != "completed" or check["metrics"]["verify"]["count"] != 24:
-                raise ValueError("No verified paired handoff")
-            if any(check["metrics"][role].get("stream_reads", False) != args.stream_reads for role in ALIGN):
-                raise ValueError("Run the paired fixture with the requested streaming mode")
+            validate_fixture_receipt(check, stream_reads=bool(args.stream_reads), subset_contigs=subset_contigs)
     (root / "inputs.json").write_text(json.dumps(data, indent=2))
     spec = build(root, roles, args, meta)
     save_workflow_spec(spec, root / "workflow_spec.json")
