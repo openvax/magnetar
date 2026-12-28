@@ -321,7 +321,7 @@ def test_production_ultra_gather_and_plan_time_translocation_resolution(tmp_path
     assert "tumor_global_stats_shard_00.json" in sh0_outs
     assert "normal_global_stats_shard_00.json" in sh0_outs
     assert "global_stats_shard_00.json" not in sh0_outs
-    assert "translocation-recovery.json" in set(smap["rank_unified"].outputs.values())
+    assert "translocation-recovery.yaml" in set(smap["rank_unified"].outputs.values())
 
     # Production gather_ultra_sv_and_translocations fails loudly when recovery enabled but sidecars missing!
     work = tmp_path / "gather_fail"

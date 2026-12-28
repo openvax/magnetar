@@ -685,7 +685,9 @@ def test_translocation_severus_window_filters_phased_vcf_and_omits_output_loh(
     assert len(severus_cmds) == 1
     assert "--output-LOH" not in severus_cmds[0]
     assert "transloc_phased.vcf.gz" in severus_cmds[0]
-    meta = json.loads((out_dir / "translocation-recovery.json").read_text(encoding="utf-8"))
+    from magnetar.yaml_io import read_yaml
+
+    meta = read_yaml(out_dir / "translocation-recovery.yaml")
     assert meta["phasing_windows"] == 2
 
 

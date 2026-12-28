@@ -29,7 +29,6 @@ from .cloud import GcpSite
 from .compare import benchmark_against_truth, compare_pipeline_runs
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
 from .doctor import run_doctor
-from .dossier import build_sample_dossier, write_sample_dossier
 from .genomics_interpretation import (
     compute_hrd_scar_scores,
     compute_variant_qc_and_tmb,
@@ -63,6 +62,7 @@ from .registry import PRESETS, TOOL_CONTAINER_IMAGES, VALID_BACKENDS, list_prese
 from .report import build_run_report, render_run_report_html, render_run_report_markdown, write_run_report
 from .rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
 from .runner import run_pipeline
+from .sample_report import build_sample_report, write_sample_report
 from .scheduler import SchedulerPolicy, detect_host_hardware, emit_scheduled_workflow, plan_autonomous_schedule
 from .sleuth import run_holistic_sleuth
 from .smoke import run_smoke_validation
@@ -539,21 +539,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_smoke.add_argument("--seed", type=int, default=42, help="Deterministic random seed (default: 42).")
     p_smoke.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON benchmark summary.")
 
-    p_dossier = sub.add_parser(
-        "dossier",
-        help="Build a self-contained zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier.",
+    p_srep = sub.add_parser(
+        "sample-report",
+        help="Build a self-contained zero-JS HTML/SVG + YAML 'Make Sense of the Sample' Report.",
     )
-    p_dossier.add_argument("--patient", required=True, help="Patient / sample identifier.")
-    p_dossier.add_argument("--specimen", default=None, help="Optional specimen identifier.")
-    p_dossier.add_argument("--genome-build", default="GRCh38", help="Reference genome build (default: GRCh38).")
-    p_dossier.add_argument("--cancer-type", default=None, help="Optional cancer type label (e.g. SKCM).")
-    p_dossier.add_argument("--align-scan-json", default=None, help="Optional align_profile_scan JSON report.")
-    p_dossier.add_argument("--tumor-profile-json", default=None, help="Optional UnifiedTumorProfile JSON summary.")
-    p_dossier.add_argument("--somatic-vcf", default=None, help="Optional somatic VCF(.gz) for TMB/VAF/signatures.")
-    p_dossier.add_argument("--reference-fasta", default=None, help="Optional reference FASTA(.fai) for COSMIC SBS96 signatures.")
-    p_dossier.add_argument("--run-dir", default=None, help="Optional magnetar run directory for execution/I/O provenance.")
-    p_dossier.add_argument("--output-dir", "-o", required=True, help="Directory to write sample_dossier.html and sample_dossier.json.")
-    p_dossier.add_argument("--json", dest="output_json", action="store_true", help="Print JSON summary to stdout.")
+    p_srep.add_argument("--patient", required=True, help="Patient / sample identifier.")
+    p_srep.add_argument("--specimen", default=None, help="Optional specimen identifier.")
+    p_srep.add_argument("--genome-build", default="GRCh38", help="Reference genome build (default: GRCh38).")
+    p_srep.add_argument("--cancer-type", default=None, help="Optional cancer type label (e.g. SKCM).")
+    p_srep.add_argument("--align-scan-json", default=None, help="Optional align_profile_scan JSON report.")
+    p_srep.add_argument("--tumor-profile-json", default=None, help="Optional UnifiedTumorProfile JSON summary.")
+    p_srep.add_argument("--somatic-vcf", default=None, help="Optional somatic VCF(.gz) for TMB/VAF/signatures.")
+    p_srep.add_argument("--reference-fasta", default=None, help="Optional reference FASTA(.fai) for COSMIC SBS96 signatures.")
+    p_srep.add_argument("--run-dir", default=None, help="Optional magnetar run directory for execution/I/O provenance.")
+    p_srep.add_argument("--output-dir", "-o", required=True, help="Directory to write sample_report.html and sample_report.yaml.")
+    p_srep.add_argument("--json", dest="output_json", action="store_true", help="Print JSON summary to stdout.")
 
     p_route = sub.add_parser(
         "route-check",
@@ -1342,7 +1342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         return 0
 
-    if args.command == "dossier":
+    if args.command == "sample-report":
         from pathlib import Path
 
         from .align_scanner import parse_align_scan_json
@@ -1364,7 +1364,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if raw_segs:
                 hrd = compute_hrd_scar_scores([CopyNumberSegment(**s) for s in raw_segs])
             run_rep = build_run_report(args.run_dir) if args.run_dir else None
-            dossier = build_sample_dossier(
+            sample_rep = build_sample_report(
                 patient_id=args.patient,
                 specimen_id=args.specimen,
                 genome_build=args.genome_build,
@@ -1377,14 +1377,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 hrd=hrd,
                 run_report=run_rep,
             )
-            written = write_sample_dossier(dossier, args.output_dir)
+            written = write_sample_report(sample_rep, args.output_dir)
             if args.output_json:
                 print(json.dumps({k: str(v) for k, v in written.items()}, indent=2))
             else:
-                print(f"Sample dossier written: {written['html']} ({written['json']})")
+                print(f"Sample report written: {written['html']} ({written['yaml']})")
             return 0
         except (OSError, ValueError, TypeError, KeyError) as exc:
-            print(f"magnetar dossier: error: {exc}", file=sys.stderr)
+            print(f"magnetar sample-report: error: {exc}", file=sys.stderr)
             return 2
 
     if args.command == "smoke-test":

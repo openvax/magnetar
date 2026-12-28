@@ -72,17 +72,17 @@ def test_documented_pacbio_non_spending_commands_succeed_and_preserve_inputs(tmp
     tools_payload = json.loads(capsys.readouterr().out)
     assert isinstance(tools_payload, list) and len(tools_payload) >= 5
 
-    # 4. README and compatibility docs accurately reflect benchmark.py vs launch_remote.py default profiles
+    # 4. README and compatibility docs accurately reflect scheduler-driven auto profile defaults
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     compat = (REPO_ROOT / "docs" / "compatibility.md").read_text(encoding="utf-8")
     lr_mod = _load_colo829("launch_remote")
     lr_defaults = lr_mod.build_parser().parse_args(["--project", "p", "--subnet", "s", "--storage", "gs://b/p"])
-    assert lr_defaults.pipeline_profile == "fast"
-    assert lr_defaults.somatic_shards == 6
+    assert lr_defaults.pipeline_profile == "auto"
+    assert lr_defaults.somatic_shards is None
     assert lr_defaults.mode == "full"
     bm_text = (REPO_ROOT / "examples" / "colo829" / "benchmark.py").read_text(encoding="utf-8")
-    assert 'choices=("legacy", "fast", "ultra"), default="legacy"' in bm_text
-    assert "--pipeline-profile legacy" in readme and "--pipeline-profile fast --somatic-shards 6" in readme
+    assert 'choices=("auto", "ultra", "fast", "legacy"), default="auto"' in bm_text
+    assert "--pipeline-profile auto" in readme and "--pipeline-profile legacy" in readme
     assert "legacy" in compat and "fast" in compat and "ultra" in compat
 
 
@@ -91,7 +91,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = pyproj["project"]["optional-dependencies"]
     assert "runplz>=5.25.18" in extras["runplz"]
-    assert "vaxrank>=3.160.8" in extras["vaxrank"]
+    assert "vaxrank>=3.161.2" in extras["vaxrank"]
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "checks.yml").read_text(encoding="utf-8")
     bm_py = (REPO_ROOT / "examples" / "colo829" / "benchmark.py").read_text(encoding="utf-8")
@@ -106,6 +106,12 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     assert f"runplz=={worker_runplz}" in ci_yml
     assert f"runplz=={worker_runplz}" in prebake_sh
 
+    # Verify refresh_colo829_native_image in benchmark.py and prebake.sh match every LATEST_PINS entry
+    for pkg, ver in ev_mod.LATEST_PINS.items():
+        pin = f"{pkg}=={ver}"
+        assert pin in prebake_sh, f"Missing {pin} in examples/colo829/prebake.sh"
+        assert pin in bm_py, f"Missing {pin} in examples/colo829/benchmark.py (refresh_colo829_native_image)"
+
     # Verify Parabricks image tag in worker.py matches prebake.sh and compatibility.md
     m_img = re.search(r'IMAGE\s*=\s*"([^"]+)"', worker_py)
     assert m_img is not None
@@ -114,7 +120,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
 
     compat = (REPO_ROOT / "docs" / "compatibility.md").read_text(encoding="utf-8")
     assert "5.25.18" in compat
-    assert "3.160.8" in compat
+    assert "3.161.2" in compat
     assert worker_runplz in compat
     assert pb_img in compat
     assert ev_mod.PINS["vaxrank"] in compat

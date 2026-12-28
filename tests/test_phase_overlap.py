@@ -94,7 +94,7 @@ def test_unavailable_scratch_keeps_ordinary_phase_delivery(checkpoint, monkeypat
     assert not driver.try_early_handoff("phase", "evidence")
     assert not driver.artifacts
     assert not json.loads((root / "phase-checkpoint.json").read_text())["delivery_ok"]
-    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.json"):
+    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.yaml"):
         (root / name).write_text(name)
     receipt = b.publication.publish_outputs(root, [b.storage.output(phase["prefix"])])
     b.publication.write_publication_receipt(root / b.publication.PUBLICATION_RECEIPT_RELPATH, receipt)
@@ -112,7 +112,7 @@ def test_cleanup_protects_permanent_phase_results(checkpoint, recipe, tmp_path, 
     b.worker.publish_phase(root, cp)
     if used:
         assert driver.try_early_handoff("phase", "evidence")
-    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.json"):
+    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.yaml"):
         (root / name).write_text(name)
     receipt = b.publication.publish_outputs(root, [b.storage.output(phase["prefix"])])
     b.publication.write_publication_receipt(root / b.publication.PUBLICATION_RECEIPT_RELPATH, receipt)
@@ -164,7 +164,7 @@ def test_early_publication_and_reconciliation(checkpoint, tmp_path):
     for name in b.worker.PHASE_INPUTS:
         assert (tmp_path / name).read_text() == name
     # A later SV delivery must still be verified, even when ranking has started.
-    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.json"):
+    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.yaml"):
         (root / name).write_text(name)
     output = b.storage.output(phase["prefix"])
     receipt = b.publication.publish_outputs(root, [output])
@@ -230,7 +230,7 @@ def test_evidence_can_finish_first_but_cannot_hide_late_failure(checkpoint, outc
                 else:
                     if outcome == "changed VCF":
                         (root / "phased.vcf.gz").write_text("changed")
-                    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.json"):
+                    for name in ("sv.vcf.gz", "sv.vcf.gz.tbi", "metrics.yaml"):
                         (root / name).write_text(name)
                     receipt = b.publication.publish_outputs(root, [b.storage.output(phase["prefix"])])
                     b.publication.write_publication_receipt(root / b.publication.PUBLICATION_RECEIPT_RELPATH, receipt)
@@ -242,7 +242,7 @@ def test_evidence_can_finish_first_but_cannot_hide_late_failure(checkpoint, outc
         ranking = Ranking()
         folder = tmp_path / "ranking"
         folder.mkdir()
-        for name in b.FILES["evidence"] + ["metrics.json"]:
+        for name in b.FILES["evidence"] + ["metrics.yaml"]:
             path = folder / name
             path.parent.mkdir(exist_ok=True)
             path.write_text("evidence")

@@ -621,6 +621,33 @@ def build_coding_bed_only(
     }
 
 
+def resolve_prebaked_gene_spans_bed(gtf_path: str | Path = "genes.gtf") -> Path | None:
+    """Return verified pre-baked ``genes_spans.bed`` when ref/GTF/BED digests match (#163, #220)."""
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
+    if not prebaked:
+        return None
+    gtf_p = Path(gtf_path)
+    ref_sha = _active_identity_digest(Path(".ref-identity.json"), Path("ref.fa"))
+    gtf_sha = _active_identity_digest(Path(".gtf-identity.json"), gtf_p)
+    if not ref_sha or not gtf_sha:
+        return None
+    pb_dir = Path(prebaked)
+    pb_meta = pb_dir / "annotation-cache-identity.json"
+    pb_gspans = pb_dir / "genes_spans.bed"
+    if not (pb_meta.is_file() and pb_gspans.is_file()):
+        return None
+    with suppress(OSError, json.JSONDecodeError):
+        meta = json.loads(pb_meta.read_text(encoding="utf-8"))
+        if (
+            meta.get("schema") == "magnetar.annotation_cache.v1"
+            and meta.get("ref_sha256") == ref_sha
+            and meta.get("gtf_sha256") == gtf_sha
+            and meta.get("genes_spans_sha256") == _file_sha256(pb_gspans)
+        ):
+            return pb_gspans
+    return None
+
+
 def ordered_ranges(read_at, size, *, block_size=8 << 20, workers=4):
     """Bound the read-ahead window even if the first range or consumer stalls."""
     if min(size, block_size, workers) < 1:
@@ -3995,9 +4022,14 @@ def audit_table(handle, name):
         raise ValueError(f"Missing or ambiguous sequence column in {name}")
     index = header.index(column)
     predicted = header.index(predicted_column) if name == "isovar.csv" else None
-    allele_col = next((c for c in ("allele", "best_allele", "mhc_allele", "presenting_hla") if c in header), None)
+    allele_col = next(
+        (c for c in ("active_mhc_alleles", "allele", "best_allele", "mhc_allele", "presenting_hla") if c in header),
+        None,
+    )
     allele_idx = header.index(allele_col) if allele_col is not None else None
-    count, hits, effect_hits, observed_alleles = 0, set(), set(), set()
+    masked_col = "masked_mhc_alleles" if "masked_mhc_alleles" in header else None
+    masked_idx = header.index(masked_col) if masked_col is not None else None
+    count, hits, effect_hits, observed_alleles, masked_alleles = 0, set(), set(), set(), set()
     for row in rows:
         if len(row) != len(header):
             raise ValueError(f"Malformed table {name}")
@@ -4013,6 +4045,10 @@ def audit_table(handle, name):
             for tok in re.split(r"[,;\s]+", row[allele_idx].strip()):
                 if tok:
                     observed_alleles.add(tok)
+        if masked_idx is not None and row[masked_idx].strip():
+            for tok in re.split(r"[,;\s]+", row[masked_idx].strip()):
+                if tok:
+                    masked_alleles.add(tok)
     if not count:
         raise ValueError(f"Empty table {name}")
     result = {"rows": count, "peptides": sorted(hits), "column": column}
@@ -4020,72 +4056,257 @@ def audit_table(handle, name):
         result["predicted_effect_peptides"] = sorted(effect_hits)
     if allele_col is not None:
         result["observed_alleles"] = sorted(observed_alleles)
+    if masked_col is not None:
+        result["masked_alleles"] = sorted(masked_alleles)
     return result
 
 
-def audit_vaxrank_dossier(path: str | Path) -> dict:
-    """Extract allele masking provenance and active presenting alleles from Vaxrank dossier.json (#268).
+def audit_vaxrank_report(path: str | Path) -> dict:
+    """Extract explicit allele masking and active alleles from Vaxrank tumor_board_report.yaml (#268, #272).
 
-    Vaxrank retains masked LOH epitopes in ``top_epitopes`` with ``score == 0.0``
-    for tumor-board audit transparency; only positive-score (or unscored)
-    epitopes count as active presenting alleles in ``observed_alleles``, while
-    zero-score masked entries are counted separately and positive-score masked
-    entries are recorded in ``masked_positive_score_leaks``.
+    Reads explicit ``active_mhc_alleles`` / ``masked_mhc_alleles`` and per-epitope
+    ``masked: bool`` / ``mask_reason`` fields emitted by Vaxrank 3.160.11+ without
+    inferring masking from ``score == 0.0``.
     """
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    from magnetar.yaml_io import loads_yaml
+
+    data = loads_yaml(Path(path).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
-        raise TypeError(f"Expected JSON object in {path}")
+        raise TypeError(f"Expected mapping object in {path}")
     mhc_status = data.get("mhc_allele_status") or {}
     loss_info = mhc_status.get("loss_of_mhc") or {}
     masked: set[str] = set()
     for src in (mhc_status.get("masked_alleles"), loss_info.get("lost_alleles")):
         if isinstance(src, list):
             masked.update(str(a).strip() for a in src if str(a).strip())
-    observed: set[str] = set()
-    masked_zero_score_epitopes = 0
+    active_alleles: set[str] = set()
+    masked_epitope_count = 0
+    missing_mask_reason_count = 0
+    explicit_mask_fields_seen = False
+    unmasked_excluded_allele_leaks: set[str] = set()
     masked_positive_score_leaks: set[str] = set()
     candidates = data.get("candidates") or []
     if isinstance(candidates, list):
         for cand in candidates:
             if not isinstance(cand, dict):
                 continue
-            cand_score = cand.get("target_epitope_score")
-            if cand_score is None:
-                cand_score = cand.get("combined_score")
-            cand_active = cand_score is None or float(cand_score) > 0.0
+            mhc_layer = cand.get("tumor_evolution_and_mhc") or {}
+            if isinstance(mhc_layer, dict):
+                c_masked = mhc_layer.get("masked_mhc_alleles")
+                if isinstance(c_masked, list):
+                    masked.update(str(a).strip() for a in c_masked if str(a).strip())
+                c_active = mhc_layer.get("active_mhc_alleles")
+                if isinstance(c_active, list):
+                    for a in c_active:
+                        al = str(a).strip()
+                        if al:
+                            active_alleles.add(al)
+                            if al in masked:
+                                unmasked_excluded_allele_leaks.add(al)
             ig = cand.get("immunogenicity_and_geometry") or {}
             if isinstance(ig, dict):
-                best = ig.get("best_allele")
-                if isinstance(best, str) and best.strip() and cand_active:
-                    best_s = best.strip()
-                    observed.add(best_s)
-                    if best_s in masked:
-                        masked_positive_score_leaks.add(best_s)
                 top_eps = ig.get("top_epitopes") or []
                 if isinstance(top_eps, list):
                     for ep in top_eps:
                         if not isinstance(ep, dict):
                             continue
-                        ep_al = ep.get("best_allele") or ep.get("allele")
-                        if not isinstance(ep_al, str) or not ep_al.strip():
-                            continue
-                        ep_al_s = ep_al.strip()
                         ep_score = ep.get("score")
-                        if ep_score is not None and float(ep_score) <= 0.0:
-                            if ep_al_s in masked:
-                                masked_zero_score_epitopes += 1
-                            continue
-                        observed.add(ep_al_s)
-                        if ep_al_s in masked:
-                            masked_positive_score_leaks.add(ep_al_s)
+                        ep_masked = ep.get("masked")
+                        if isinstance(ep_masked, bool):
+                            explicit_mask_fields_seen = True
+                            if ep_masked:
+                                masked_epitope_count += 1
+                                if not ep.get("mask_reason"):
+                                    missing_mask_reason_count += 1
+                                ep_masked_als = ep.get("masked_alleles") or []
+                                ep_al = ep.get("best_allele") or ep.get("allele")
+                                leaked_als = [str(a).strip() for a in ep_masked_als if str(a).strip()]
+                                if not leaked_als and isinstance(ep_al, str) and ep_al.strip():
+                                    leaked_als = [ep_al.strip()]
+                                if ep_score is not None and float(ep_score) > 0.0:
+                                    masked_positive_score_leaks.update(leaked_als)
+                                continue
+                            ep_active_als = ep.get("active_alleles") or []
+                            if isinstance(ep_active_als, list) and ep_active_als:
+                                for a in ep_active_als:
+                                    al = str(a).strip()
+                                    if al:
+                                        active_alleles.add(al)
+                                        if al in masked:
+                                            unmasked_excluded_allele_leaks.add(al)
+                            else:
+                                ep_al = ep.get("best_allele") or ep.get("allele")
+                                if isinstance(ep_al, str) and ep_al.strip():
+                                    al = ep_al.strip()
+                                    active_alleles.add(al)
+                                    if al in masked:
+                                        unmasked_excluded_allele_leaks.add(al)
+                        else:
+                            # Legacy report without explicit `masked` flag: treat any
+                            # listed allele as active so missing masking metadata fails loudly.
+                            ep_al = ep.get("best_allele") or ep.get("allele")
+                            if isinstance(ep_al, str) and ep_al.strip():
+                                al = ep_al.strip()
+                                active_alleles.add(al)
+                                if al in masked:
+                                    unmasked_excluded_allele_leaks.add(al)
     return {
         "candidate_count": int(data.get("candidate_count", len(candidates) if isinstance(candidates, list) else 0)),
         "masked_alleles": sorted(masked),
-        "observed_alleles": sorted(observed),
-        "masked_zero_score_epitopes": masked_zero_score_epitopes,
+        "observed_alleles": sorted(active_alleles),
+        "active_alleles": sorted(active_alleles),
+        "explicit_mask_fields_present": explicit_mask_fields_seen,
+        "masked_epitope_count": masked_epitope_count,
+        "missing_mask_reason_count": missing_mask_reason_count,
+        "unmasked_excluded_allele_leaks": sorted(unmasked_excluded_allele_leaks),
         "masked_positive_score_leaks": sorted(masked_positive_score_leaks),
         "vaxrank_version": data.get("vaxrank_version"),
     }
+
+
+def build_rna_fingerprint_vcf(
+    normal_vcf: str | Path,
+    rna_bam: str | Path,
+    ref_fa: str | Path,
+    out_vcf: str | Path,
+    *,
+    max_sites: int = 1000,
+    min_dp: int = 10,
+    threads: int = 4,
+    scratch_dir: str | Path | None = None,
+) -> dict:
+    """Genotype coding germline SNPs in tumor RNA for paired DNA/RNA donor-identity verification (#272).
+
+    Prioritizes homozygous-ALT (``1/1``) PASS biallelic germline SNPs from the normal DNA
+    VCF so tumor LOH or monoallelic RNA expression never triggers false sample-swap alerts,
+    while constrained-allele calling (``bcftools call -C alleles -T``) preserves homozygous-REF
+    (``0/0``) calls so genuine RNA sample swaps surface as clear genotype mismatches.
+    Uses PacBio/Kinnex-safe mpileup flags (``-B`` no-BAQ, ``-I`` skip-indels, ``--max-BQ 30``
+    so Revio Q93 single-read RT errors never flip ``1/1`` into ``0/1``, ``-d 250``, ``--threads``).
+    """
+    import tempfile
+
+    from magnetar.consensus import _open_vcf_text
+
+    hom_alt_sites: list[tuple[str, int, str, str]] = []
+    het_sites: list[tuple[str, int, str, str]] = []
+    seen_pos: set[tuple[str, int]] = set()
+    with _open_vcf_text(Path(normal_vcf)) as fh:
+        for line in fh:
+            if not line or line.startswith("#"):
+                continue
+            cols = line.rstrip("\r\n").split("\t")
+            if len(cols) < 10 or cols[6] not in ("PASS", "."):
+                continue
+            if "," in cols[4]:
+                continue
+            ref, alt = cols[3].upper(), cols[4].upper()
+            if len(ref) != 1 or len(alt) != 1 or ref not in "ACGT" or alt not in "ACGT":
+                continue
+            fmt_keys = cols[8].split(":")
+            if "GT" not in fmt_keys:
+                continue
+            gt_raw = cols[9].split(":")[fmt_keys.index("GT")].replace("|", "/")
+            if gt_raw not in ("1/1", "0/1", "1/0"):
+                continue
+            try:
+                pos = int(cols[1])
+            except ValueError:
+                continue
+            pos_key = (cols[0], pos)
+            if pos_key in seen_pos:
+                continue
+            seen_pos.add(pos_key)
+            if gt_raw == "1/1":
+                hom_alt_sites.append((cols[0], pos, ref, alt))
+            else:
+                het_sites.append((cols[0], pos, ref, alt))
+
+    selected: list[tuple[str, int, str, str]] = []
+    if hom_alt_sites:
+        step = max(1, len(hom_alt_sites) // max_sites)
+        selected.extend(hom_alt_sites[::step][:max_sites])
+    if len(selected) < min(40, max_sites) and het_sites:
+        need = max_sites - len(selected)
+        step = max(1, len(het_sites) // max(1, need))
+        selected.extend(het_sites[::step][:need])
+    # Preserve reference .fai contig order so bcftools mpileup (-R) and call (-T) stay synchronized.
+    fai_path = Path(f"{ref_fa}.fai")
+    contig_rank: dict[str, int] = {}
+    if fai_path.is_file():
+        for idx, row in enumerate(fai_path.read_text(encoding="utf-8").splitlines()):
+            if row.strip():
+                contig_rank[row.split("\t", 1)[0]] = idx
+    selected.sort(key=lambda s: (contig_rank.get(s[0], len(contig_rank)), s[0], s[1]))
+    if not selected:
+        return {"selected_sites": 0, "hom_alt_sites": 0, "called_rna_sites": 0, "vcf_path": None}
+
+    out_path = Path(out_vcf)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_ctx = None if scratch_dir is not None else tempfile.TemporaryDirectory(prefix="magnetar_rna_fp_")
+    work_dir = Path(scratch_dir) if scratch_dir is not None else Path(tmp_ctx.name)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        bed_path = work_dir / "rna_fp_targets.bed"
+        tsv_raw = work_dir / "rna_fp_targets.tsv"
+        tsv_gz = work_dir / "rna_fp_targets.tsv.gz"
+        bed_path.write_text(
+            "".join(f"{c}\t{p - 1}\t{p}\n" for c, p, _, _ in selected),
+            encoding="utf-8",
+        )
+        tsv_raw.write_text(
+            "".join(f"{c}\t{p}\t{r},{a}\n" for c, p, r, a in selected),
+            encoding="utf-8",
+        )
+        run("bgzip", "-f", tsv_raw)
+        run("tabix", "-f", "-s", "1", "-b", "2", "-e", "2", tsv_gz)
+        eff_threads = str(max(1, int(threads)))
+        mpileup_cmd = [
+            "bcftools", "mpileup",
+            "--threads", eff_threads,
+            "-B", "-I",
+            "--max-BQ", "30",
+            "-d", "250",
+            "-R", str(bed_path),
+            "-f", str(ref_fa),
+            "-q", "20", "-Q", "15",
+            "-a", "FORMAT/DP",
+            "-Ou", str(rna_bam),
+        ]
+        call_cmd = [
+            "bcftools", "call",
+            "--threads", eff_threads,
+            "-m", "-C", "alleles",
+            "-T", str(tsv_gz),
+            "-Ou",
+        ]
+        view_cmd = [
+            "bcftools", "view",
+            "--threads", eff_threads,
+            "-i", f"FORMAT/DP>={int(min_dp)}",
+            "-Oz", "-o", str(out_path),
+        ]
+        p1 = subprocess.Popen(mpileup_cmd, stdout=subprocess.PIPE)
+        p2 = subprocess.Popen(call_cmd, stdin=p1.stdout, stdout=subprocess.PIPE)
+        assert p1.stdout is not None
+        p1.stdout.close()
+        p3 = subprocess.Popen(view_cmd, stdin=p2.stdout)
+        assert p2.stdout is not None
+        p2.stdout.close()
+        rc3, rc2, rc1 = p3.wait(), p2.wait(), p1.wait()
+        if rc1 != 0 or rc2 != 0 or rc3 != 0:
+            raise RuntimeError(f"RNA fingerprint genotyping pipeline failed (rc={rc1},{rc2},{rc3})")
+        run("tabix", "-f", "-p", "vcf", out_path)
+        called_n = int(subprocess.check_output(["bcftools", "index", "-n", str(out_path)], text=True).strip() or "0")
+        return {
+            "selected_sites": len(selected),
+            "hom_alt_sites": min(len(hom_alt_sites), len(selected)),
+            "called_rna_sites": called_n,
+            "vcf_path": str(out_path),
+        }
+    finally:
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
 
 
 def evaluate_colo829_audit(
@@ -4094,9 +4315,10 @@ def evaluate_colo829_audit(
     expected_min_peptides: int = 3,
     expected_min_predicted_peptides: int = 5,
     loh_excluded_alleles: tuple[str, ...] = ("HLA-B*08:01", "HLA-C*07:06"),
+    expected_cancer_type: str = "SKCM",
     isovar_shared_replay: bool = True,
 ) -> dict:
-    """Evaluate machine-checkable COLO829 correctness gates across both HLA conditions (#140, #268)."""
+    """Evaluate machine-checkable COLO829 correctness gates across both HLA conditions (#140, #268, #272)."""
     checks: dict[str, dict] = {}
     failed_gates: list[str] = []
 
@@ -4124,31 +4346,43 @@ def evaluate_colo829_audit(
     )
 
     unc_ranked = audit.get("unc-loh/ranked.csv") or {}
-    unc_dossier = audit.get("unc-loh/dossier.json") or {}
-    unc_alleles = set(unc_ranked.get("observed_alleles") or ()) | set(unc_dossier.get("observed_alleles") or ())
-    masked_alleles = set(unc_dossier.get("masked_alleles") or ())
-    leaked = sorted(a for a in loh_excluded_alleles if a in unc_alleles)
+    unc_report = audit.get("unc-loh/tumor_board_report.yaml") or {}
+    unc_active = set(unc_ranked.get("observed_alleles") or ()) | set(
+        unc_report.get("active_alleles") or unc_report.get("observed_alleles") or ()
+    )
+    masked_alleles = set(unc_ranked.get("masked_alleles") or ()) | set(unc_report.get("masked_alleles") or ())
+    leaked = sorted(
+        {a for a in loh_excluded_alleles if a in unc_active}
+        | set(unc_report.get("unmasked_excluded_allele_leaks") or ())
+        | set(unc_report.get("masked_positive_score_leaks") or ())
+    )
     missing_masked = (
         sorted(a for a in loh_excluded_alleles if a not in masked_alleles)
-        if unc_dossier
+        if unc_report or unc_ranked.get("masked_alleles") is not None
         else []
     )
-    has_provenance = bool(unc_alleles) or bool(masked_alleles)
+    missing_reasons = int(unc_report.get("missing_mask_reason_count", 0))
+    has_provenance = bool(unc_active) or bool(masked_alleles)
     if not has_provenance:
         loh_ok = False
-        loh_detail = "missing allele provenance in unc-loh/dossier.json and unc-loh/ranked.csv"
+        loh_detail = "missing allele provenance in unc-loh/tumor_board_report.yaml and unc-loh/ranked.csv"
+    elif unc_report and not unc_report.get("explicit_mask_fields_present", False) and int(unc_report.get("candidate_count", 0)) > 0:
+        loh_ok = False
+        loh_detail = "unc-loh/tumor_board_report.yaml lacks explicit per-epitope masked/mask_reason fields"
     elif leaked:
         loh_ok = False
         loh_detail = f"excluded alleles leaked={leaked}"
+    elif missing_reasons > 0:
+        loh_ok = False
+        loh_detail = f"{missing_reasons} masked epitope(s) missing explicit mask_reason"
     elif missing_masked:
         loh_ok = False
-        loh_detail = f"excluded alleles missing from unc-loh/dossier.json masked_alleles={missing_masked}"
+        loh_detail = f"excluded alleles missing from masked_alleles={missing_masked}"
     else:
         loh_ok = True
         loh_detail = (
-            f"excluded alleles masked={sorted(masked_alleles)} and absent from {len(unc_alleles)} observed allele(s)"
-            if masked_alleles
-            else f"no excluded LOH alleles present across {len(unc_alleles)} observed allele(s)"
+            f"excluded alleles explicitly masked={sorted(masked_alleles)} and absent from "
+            f"{len(unc_active)} active allele(s)"
         )
     _rec(
         "loh_excluded_alleles_absent:unc-loh/ranked.csv",
@@ -4158,14 +4392,62 @@ def evaluate_colo829_audit(
 
     sleuth_verdict = audit.get("final")
     sleuth_checks = audit.get("sleuth_checks") or {}
-    identity_status = (sleuth_checks.get("sample_swap") or {}).get("status", "skipped")
+    rna_check = sleuth_checks.get("rna_expression") or {}
+    swap_check = sleuth_checks.get("sample_swap") or {}
+    driver_check = sleuth_checks.get("somatic_drivers") or {}
+    inferred_ct = rna_check.get("inferred_cancer_type")
+    rna_status = rna_check.get("status", "skipped")
+    identity_status = swap_check.get("status", "skipped")
+    driver_status = driver_check.get("status", "skipped")
+    sleuth_alerts = [
+        f for f in (audit.get("sleuth_findings") or ())
+        if isinstance(f, dict) and f.get("severity") == "ALERT"
+    ]
+    sleuth_failures: list[str] = []
+    if sleuth_verdict not in ("PASS", "WARN"):
+        sleuth_failures.append(f"verdict={sleuth_verdict!r} not in ('PASS', 'WARN')")
+    if rna_status not in ("passed", "warn"):
+        sleuth_failures.append(f"rna_expression status={rna_status!r}")
+    if expected_cancer_type and inferred_ct != expected_cancer_type:
+        sleuth_failures.append(
+            f"inferred_cancer_type={inferred_ct!r} != expected {expected_cancer_type!r}"
+        )
+    if identity_status != "passed":
+        sleuth_failures.append(f"sample_swap status={identity_status!r} != 'passed'")
+    if driver_status not in ("passed", "warn"):
+        sleuth_failures.append(f"somatic_drivers status={driver_status!r}")
+    if sleuth_alerts:
+        sleuth_failures.append(f"{len(sleuth_alerts)} ALERT finding(s)")
+    sleuth_ok = len(sleuth_failures) == 0
     checks["sleuth_qc"] = {
-        "passed": sleuth_verdict not in ("ALERT", "INCONCLUSIVE"),
+        "passed": sleuth_ok,
         "verdict": sleuth_verdict,
+        "rna_expression_status": rna_status,
+        "inferred_cancer_type": inferred_ct,
         "paired_identity_status": identity_status,
+        "somatic_drivers_status": driver_status,
+        "detail": (
+            f"verdict={sleuth_verdict}, cancer_type={inferred_ct}, paired_identity={identity_status}"
+            if sleuth_ok
+            else "; ".join(sleuth_failures)
+        ),
     }
-    if sleuth_verdict in ("ALERT", "INCONCLUSIVE"):
+    if not sleuth_ok:
         failed_gates.append("sleuth_qc")
+
+    design_audit = audit.get("vaccine_design")
+    if isinstance(design_audit, dict):
+        missing_design = list(design_audit.get("missing_or_empty") or ())
+        design_ok = bool(design_audit.get("verified")) and not missing_design
+        _rec(
+            "vaccine_design_deliverables:all-five",
+            design_ok,
+            (
+                f"verified {len(design_audit.get('files') or ())} vaccine design deliverable(s)"
+                if design_ok
+                else f"missing or empty vaccine design deliverable(s): {missing_design}"
+            ),
+        )
 
     return {
         "passed": len(failed_gates) == 0,
@@ -4191,15 +4473,23 @@ def filter_for_evidence(out):
         run("bcftools", "view", "--threads", 4, "-R", "coding.bed", "-f", "PASS", "-Oz", "-o", "coding-normal.vcf.gz", "phased.vcf.gz")
 
     parallel(_extract_coding_somatic, _extract_coding_normal)
-    # Pass annotation GTF so long-intron phased exons in mutated genes retain germline context (#131).
+    # Reuse SHA-256 verified prebaked genes_spans.bed when available (#163, #220); otherwise
+    # fall back to genes.gtf so long-intron phased exons in mutated genes retain germline context (#131).
+    prebaked_gene_spans = resolve_prebaked_gene_spans_bed("genes.gtf")
     gtf_path = Path("genes.gtf") if Path("genes.gtf").is_file() else None
     prefilter_germline_near_somatic(
         "coding-normal.vcf.gz",
         coding,
         context,
-        annotation_gtf=gtf_path,
+        annotation_gtf=None if prebaked_gene_spans is not None else gtf_path,
+        gene_spans_bed=prebaked_gene_spans,
         pad_bp=10000,
     )
+    coding_bed_info = {
+        **coding_bed_info,
+        "gene_spans_bed_reused": prebaked_gene_spans is not None,
+        "gene_spans_bed_source": str(prebaked_gene_spans) if prebaked_gene_spans is not None else None,
+    }
     if not int(subprocess.check_output(["bcftools", "index", "-n", coding])):
         raise RuntimeError("No coding somatic variants")
     return coding_bed_info
@@ -4444,10 +4734,12 @@ def verify_stage_publication_outputs(
     ]
     if missing_or_empty:
         raise RuntimeError(f"Missing or empty required publication output(s) for {role}: {', '.join(missing_or_empty)}")
+    from magnetar.yaml_io import dumps_yaml
+
     existing_bytes = sum(p.stat().st_size for p in out.rglob("*") if p.is_file())
     metrics_bytes = 0
-    if metrics_payload is not None and not (out / "metrics.json").is_file():
-        metrics_bytes = len(json.dumps(metrics_payload, indent=2).encode("utf-8"))
+    if metrics_payload is not None and not (out / "metrics.yaml").is_file():
+        metrics_bytes = len(dumps_yaml(metrics_payload).encode("utf-8"))
     total_bytes = existing_bytes + metrics_bytes
     if total_bytes > max_bytes:
         raise ValueError(
@@ -4650,7 +4942,9 @@ def rank(out, config, bindings):
             audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
     except Exception as exc:  # noqa: BLE001
         audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
-    (out / "audit.json").write_text(json.dumps(audit, indent=2))
+    from magnetar.yaml_io import write_yaml
+
+    write_yaml(audit, out / "audit.yaml")
     return audit["all-five/ranked.csv"]["rows"]
 
 
@@ -4848,20 +5142,19 @@ def gather_ultra_sv_and_translocations(
             dst = Path(name)
             if (out / name).is_file() and not dst.exists():
                 os.symlink((out / name).resolve(), dst)
+        from magnetar.yaml_io import write_yaml
+
         sv_cnt = int(merge_stats["total_merged_records"])
-        (out / "translocation-recovery.json").write_text(
-            json.dumps(
-                {
-                    "tumor_sidecar_reads": t_reads,
-                    "normal_sidecar_reads": n_reads,
-                    "phasing_windows": phasing_windows,
-                    "phasing_subset_s": phasing_subset_s,
-                    "severus_transloc_s": severus_transloc_s,
-                    **merge_stats,
-                },
-                indent=2,
-            )
-            + "\n"
+        write_yaml(
+            {
+                "tumor_sidecar_reads": t_reads,
+                "normal_sidecar_reads": n_reads,
+                "phasing_windows": phasing_windows,
+                "phasing_subset_s": phasing_subset_s,
+                "severus_transloc_s": severus_transloc_s,
+                **merge_stats,
+            },
+            out / "translocation-recovery.yaml",
         )
         return sv_cnt, merge_stats
 
@@ -4932,12 +5225,31 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
     def _run_sleuth_and_profiler() -> tuple[dict, object | None]:
         side_audit: dict = {}
         cn_res = None
-        # Single unified Sleuth pass with LCL matched-normal context (avoid redundant duplicate RNA work; #170).
+        germline_vcfs: dict[str, Path | str] | None = None
+        normal_coding_vcf = Path("coding-normal.vcf.gz")
+        if normal_coding_vcf.is_file() and Path("rna.bam").is_file() and Path("ref.fa").is_file():
+            try:
+                fp_info = build_rna_fingerprint_vcf(
+                    normal_coding_vcf,
+                    "rna.bam",
+                    "ref.fa",
+                    out / "rna-fingerprint.vcf.gz",
+                )
+                side_audit["rna_fingerprint"] = fp_info
+                if fp_info.get("vcf_path") and int(fp_info.get("called_rna_sites", 0)) > 0:
+                    germline_vcfs = {
+                        "normal_dna": normal_coding_vcf,
+                        "tumor_rna": Path(fp_info["vcf_path"]),
+                    }
+            except Exception as exc:  # noqa: BLE001
+                side_audit["rna_fingerprint_note"] = f"{type(exc).__name__}: {exc}"
+        # Single unified Sleuth pass with paired DNA/RNA donor identity + LCL matched-normal context (#170, #272).
         final_result = run_holistic_sleuth(
             sample="COLO829",
             annotated_cancer_type="SKCM",
             specimen_type="cell_line",
             normal_specimen_type="lcl",
+            germline_vcfs=germline_vcfs,
             gene_expression_tsv="expression.tsv",
             output_dir=out / "final",
             assay_somatic_vcfs={"pacbio": coding},
@@ -4952,6 +5264,10 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         side_audit["early"] = early_verdict
         side_audit["final"] = final_result.verdict
         side_audit["sleuth_checks"] = check_statuses
+        side_audit["sleuth_findings"] = [
+            f.to_dict() if hasattr(f, "to_dict") else dict(f)
+            for f in (getattr(final_result, "findings", ()) or ())
+        ]
         side_audit["sleuth_identity_verified"] = (
             (check_statuses.get("sample_swap") or {}).get("status") == "passed"
         )
@@ -5301,7 +5617,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             "--output-patient-id", "COLO829",
             "--output-csv", all_five / "ranked.csv",
             "--output-isovar-csv", all_five / "isovar.csv",
-            "--output-tumor-board-dossier", all_five / "dossier.json",
+            "--output-tumor-board-report", all_five / "tumor_board_report.yaml",
             "--output-epitopes", all_five / "epitopes.tsv.gz",
             "--output-antigens", all_five / "antigens.json",
             "--output-neoepitope-report", all_five / "neoepitopes.csv.gz",
@@ -5319,7 +5635,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                 st["output_bytes"] = (all_five / "epitopes.tsv.gz").stat().st_size
 
         # Replay unc-loh directly from the verified all-five epitope predictions (~10s vs ~20m).
-        # Omit --output-dir on the LOH comparison replay so Vaxrank writes ranked.csv + dossier.json
+        # Omit --output-dir on the LOH comparison replay so Vaxrank writes ranked.csv + tumor_board_report.yaml
         # without re-running duplicate peptide/mRNA construct design and weasyprint PDF rendering
         # (all-five already emits complete constructs and PDF).
         unc_loh = out / "unc-loh"
@@ -5332,7 +5648,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             "--genome", "GRCh38",
             "--output-patient-id", "COLO829_UNC_LOH",
             "--output-csv", unc_loh / "ranked.csv",
-            "--output-tumor-board-dossier", unc_loh / "dossier.json",
+            "--output-tumor-board-report", unc_loh / "tumor_board_report.yaml",
             "--duplicate-candidates", "best",
             "--mrna-no-optimize-linkers",
             "--no-output-epitopes",
@@ -5395,26 +5711,42 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         else:
             with table.open(newline="") as handle:
                 audit[name] = audit_table(handle, table.name)
-    for dossier_key in ("all-five/dossier.json", "unc-loh/dossier.json"):
-        dpath = out / dossier_key
-        if dpath.is_file():
-            audit[dossier_key] = audit_vaxrank_dossier(dpath)
+    for report_key in ("all-five/tumor_board_report.yaml", "unc-loh/tumor_board_report.yaml"):
+        rpath = out / report_key
+        if rpath.is_file():
+            audit[report_key] = audit_vaxrank_report(rpath)
+    from magnetar.assemble import requested_design_files
+
+    expected_design = requested_design_files([str(tok) for tok in all_five_args[len(vaxrank_cmd) :]])
+    design_files: dict[str, int] = {}
+    missing_design: list[str] = []
+    for dpath in expected_design:
+        rel = str(dpath.relative_to(out))
+        if dpath.is_file() and dpath.stat().st_size > 0:
+            design_files[rel] = dpath.stat().st_size
+        else:
+            missing_design.append(rel)
+    audit["vaccine_design"] = {
+        "verified": len(expected_design) > 0 and not missing_design,
+        "files": design_files,
+        "missing_or_empty": missing_design,
+    }
     audit.update(side_audit)
     audit["unc-loh/isovar.csv"]["copied_from"] = "all-five/isovar.csv"
     audit["correctness_gates"] = evaluate_colo829_audit(audit, isovar_shared_replay=True)
 
-    # Emit static zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier (#95 §4, #139)
+    # Emit static zero-JS HTML/SVG + YAML 'Make Sense of the Sample' Report (#95 §4, #139, #272)
     try:
-        from magnetar.dossier import (
-            build_sample_dossier,
-            load_vaxrank_ranked_candidates,
-            write_sample_dossier,
-        )
         from magnetar.genomics_interpretation import (
             compute_hrd_scar_scores,
             compute_variant_qc_and_tmb,
             decompose_mutational_signatures,
             extract_sbs96_spectrum_from_vcf,
+        )
+        from magnetar.sample_report import (
+            build_sample_report,
+            load_vaxrank_ranked_candidates,
+            write_sample_report,
         )
 
         vqc = (
@@ -5442,7 +5774,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             if ("copy_number_loh" in audit or "hla_apm_summary" in audit)
             else None
         )
-        dossier = build_sample_dossier(
+        sample_rep = build_sample_report(
             patient_id="COLO829",
             specimen_id="COLO829",
             genome_build="GRCh38",
@@ -5454,17 +5786,24 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             hrd=hrd_scores,
             vaccine_candidates=cands,
         )
-        dossier_paths = write_sample_dossier(dossier, out)
-        audit["sample_dossier"] = {k: str(v.name) for k, v in dossier_paths.items()}
+        report_paths = write_sample_report(sample_rep, out)
+        audit["sample_report"] = {k: str(v.name) for k, v in report_paths.items()}
     except Exception as exc:  # noqa: BLE001
-        audit["sample_dossier_note"] = f"{type(exc).__name__}: {exc}"
+        audit["sample_report_note"] = f"{type(exc).__name__}: {exc}"
+
+    from magnetar.yaml_io import write_yaml
 
     audit["step_timings_s"] = tlog.timings
     audit["coding_bed"] = coding_bed_info
     if gather_timings:
         audit["gather_family_timings"] = gather_timings
-    (out / "audit.json").write_text(json.dumps(audit, indent=2))
+    write_yaml(audit, out / "audit.yaml")
     emit_telemetry("release", "rank_unified")
+    gates = audit.get("correctness_gates") or {}
+    if not gates.get("passed", False) and not config.get("allow_failed_correctness_gates"):
+        raise RuntimeError(
+            f"COLO829 correctness gates failed (audit.yaml preserved): {gates.get('failed_gates')}"
+        )
     return audit["all-five/ranked.csv"]["rows"]
 
 
@@ -5909,14 +6248,18 @@ def execute(config, bindings):
                 if normal_bindings:
                     total = sum(item["size"] for item in normal_bindings.values())
                     tasks["handoff-normal"] = Task(
-                        lambda _: fetch_handoff(normal_bindings, Path(root), workers=2, metrics=normal_handoff_metrics),
+                        lambda _: fetch_handoff(
+                            normal_bindings, Path(root), workers=min(8, max(2, len(normal_bindings))), metrics=normal_handoff_metrics
+                        ),
                         4, 8, scratch=(total >> 30) + 1, transfers=2, priority=3,
                     )
             elif bindings:
                 total = sum(item["size"] for item in bindings.values())
                 record["handoff_metrics"] = {}
                 tasks["handoff"] = Task(
-                    lambda _: fetch_handoff(bindings, Path(root), workers=2, metrics=record["handoff_metrics"]), 4, 8,
+                    lambda _: fetch_handoff(
+                        bindings, Path(root), workers=min(8, max(2, len(bindings))), metrics=record["handoff_metrics"]
+                    ), 4, 8,
                     scratch=(total >> 30) + 1, transfers=2, priority=3,
                 )
             tasks["tools-reference"] = Task(prepare_reference, 6, 12, 32, 1, priority=2)
@@ -6088,9 +6431,11 @@ def execute(config, bindings):
                     required_files=config["required"],
                     metrics_payload=record,
                 )
+                from magnetar.yaml_io import write_yaml
+
                 record["publication_bytes"] = pub_check["total_bytes"]
                 st["output_bytes"] = pub_check["total_bytes"]
-                (out / "metrics.json").write_text(json.dumps(record, indent=2))
+                write_yaml(record, out / "metrics.yaml")
             # runplz can publish the full trace remotely without copying it
             # to the driver. Return just this bounded batch's scheduling events.
             if (out / "admission.jsonl").is_file():

@@ -360,12 +360,13 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "3.160.8"
-    assert evidence.LATEST_PINS["isovar"] == "2.34.8"
-    assert evidence.LATEST_PINS["topiary"] == "6.37.0"
-    assert evidence.LATEST_PINS["mhctools"] == "4.43.0"
-    assert evidence.LATEST_PINS["varcode"] == "15.21.1"
-    assert evidence.LATEST_PINS["pyensembl"] == "2.48.0"
+    assert evidence.LATEST_PINS["vaxrank"] == "3.161.2"
+    assert evidence.LATEST_PINS["isovar"] == "2.34.14"
+    assert evidence.LATEST_PINS["topiary"] == "6.46.0"
+    assert evidence.LATEST_PINS["mhctools"] == "4.52.5"
+    assert evidence.LATEST_PINS["varcode"] == "15.21.8"
+    assert evidence.LATEST_PINS["orfdata"] == "0.84.0"
+    assert evidence.LATEST_PINS["pyensembl"] == "2.48.3"
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
@@ -968,12 +969,14 @@ def test_sharded_fast_worker_runtime_slice_gather_and_rank_unified(tmp_path, mon
         monkeypatch.setattr(worker, "filter_for_evidence", fake_filter)
     monkeypatch.setattr(worker, "run", fake_rank_run)
     monkeypatch.setattr(sleuth_mod, "run_holistic_sleuth", lambda **kw: SimpleNamespace(verdict="PASS"))
-    rows = worker.rank_unified(rank_out, {"cpus": 24}, {})
+    rows = worker.rank_unified(rank_out, {"cpus": 24, "allow_failed_correctness_gates": True}, {})
     assert rows == 1
     assert len(invocations) == 2
     assert "--num-workers" in invocations[0] and invocations[0][invocations[0].index("--num-workers") + 1] == "12"
     assert "--external-input" in invocations[1] and "--mhc-loh-alleles" in invocations[1]
-    audit = json.loads((rank_out / "audit.json").read_text())
+    from magnetar.yaml_io import read_yaml
+
+    audit = read_yaml(rank_out / "audit.yaml")
     assert audit["early"] == "PASS" and audit["final"] == "PASS"
     assert audit["all-five/epitopes.tsv"]["peptides"] == ["AELLLLHGGAQL"]
     assert audit["unc-loh/ranked.csv"]["rows"] == 1

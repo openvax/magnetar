@@ -111,22 +111,30 @@ FILES = {
         "unc-loh/ranked.csv",
         "unc-loh/isovar.csv",
         "unc-loh/dossier.json",
-        "audit.json",
+        "audit.yaml",
     ],
     "rank_unified": [
         "all-five/ranked.csv",
         "all-five/epitopes.tsv.gz",
         "all-five/isovar.csv",
-        "all-five/dossier.json",
+        "all-five/tumor_board_report.yaml",
         "all-five/antigens.json",
         "all-five/neoepitopes.csv.gz",
         "all-five/passing.csv",
         "all-five/report.txt",
         "all-five/report.json",
+        "all-five/peptide/manifest.json",
+        "all-five/peptide/vaccine.fasta",
+        "all-five/peptide/order_form.csv",
+        "all-five/mrna/manifest.json",
+        "all-five/mrna/full.fasta",
+        "all-five/mrna/cds.fasta",
+        "all-five/mrna/no_polyA.fasta",
+        "all-five/mrna/mrna-sequence-parts.csv",
         "unc-loh/ranked.csv",
         "unc-loh/isovar.csv",
-        "unc-loh/dossier.json",
-        "audit.json",
+        "unc-loh/tumor_board_report.yaml",
+        "audit.yaml",
     ],
     "verify": ["verified.txt"],
     "probe": ["devices.txt", "image.json"],
@@ -174,6 +182,35 @@ def fast_roles(somatic_shards: int = 6) -> tuple[str, ...]:
         return (*ALIGN, "germline", "somatic", "phase", "rank_unified")
     shard_roles = tuple(f"somatic_shard_{i:02d}" for i in range(somatic_shards))
     return (*ALIGN, "germline", *shard_roles, "somatic_gather", "phase", "rank_unified")
+
+
+def resolve_execution_profile(
+    pipeline_profile: str | None = "auto",
+    *,
+    mode: str = "full",
+    somatic_shards: int | None = None,
+) -> tuple[str, int]:
+    """Resolve scheduler-chosen execution topology and shard count (#272).
+
+    When ``pipeline_profile`` is ``"auto"`` (the default), the scheduler selects the
+    balanced 6-shard ``ultra`` DAG automatically on full WGS runs so users do not need
+    to pass manual profile/sharding knobs to reach sub-hour wall clock.
+    """
+    if mode == "fixture":
+        return "legacy", 1
+    raw = (pipeline_profile or "auto").strip().lower()
+    resolved = "ultra" if raw == "auto" else raw
+    if resolved not in ("ultra", "fast", "legacy"):
+        raise ValueError(f"Unsupported pipeline_profile: {pipeline_profile!r}")
+    if somatic_shards is not None:
+        shards = int(somatic_shards)
+    else:
+        shards = 6 if resolved in ("fast", "ultra") else 1
+    if resolved == "legacy" and shards != 1:
+        raise ValueError("--somatic-shards > 1 requires an auto/fast/ultra execution plan")
+    if shards < 1:
+        raise ValueError("somatic_shards must be >= 1")
+    return resolved, shards
 
 
 def ultra_roles(num_shards: int = 6) -> tuple[str, ...]:
@@ -911,7 +948,7 @@ def build(root, roles, args, metadata):
                 "sv.vcf.gz.tbi",
             ]
             if recover_transloc:
-                rank_outs.append("translocation-recovery.json")
+                rank_outs.append("translocation-recovery.yaml")
             outputs_by_role[role] = rank_outs
         else:
             outputs_by_role[role] = READS[role] if local and role in ALIGN else FILES[role]
@@ -1319,13 +1356,13 @@ def refresh_colo829_native_image_stack(
     lifetime_seconds: int = 2400,
     profile=None,
 ):
-    """Incrementally refresh an existing COLO829 GCE image to the latest v0.2.26 stack in ~5 min.
+    """Incrementally refresh an existing COLO829 GCE image to the latest stack in ~5 min.
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.25.18`` + ``vaxrank==3.160.8`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.25.18`` + ``vaxrank==3.161.2`` + ``LATEST_PINS``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 3.160.8`` mmap reference proteome caches, generates validated ``coding.bed``
+    persists ``vaxrank 3.161.2`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
     native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
@@ -1352,19 +1389,26 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.18 + vaxrank==3.160.8 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.18 + vaxrank==3.161.2 stack..."
 PIP_PKGS=(
   "runplz==5.25.18"
   "google-crc32c==1.9.1"
-  "parakeet==1.55.13"
-  "vaxrank==3.160.8"
-  "isovar==2.34.8"
-  "topiary==6.37.0"
-  "varcode==15.21.1"
-  "pyensembl==2.48.0"
+  "parakeet==1.55.14"
+  "serializable==2.1.0"
+  "datacache==2.0.0"
+  "mhcgnomes==3.107.2"
+  "gtfparse==3.4.8"
+  "oncoref==1.67.38"
+  "hitlist==2.218.0"
+  "pyyaml>=6.0"
+  "vaxrank==3.161.2"
+  "isovar==2.34.14"
+  "topiary==6.46.0"
+  "varcode==15.21.8"
+  "pyensembl==2.48.3"
   "mhcflurry==2.5.45"
-  "mhctools==4.43.0"
-  "orfdata==0.81.1"
+  "mhctools==4.52.5"
+  "orfdata==0.84.0"
   "pirlygenes==6.5.3"
 )
 if command -v uv >/dev/null 2>&1; then
@@ -1401,7 +1445,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 3.160.8 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank 3.161.2 persisted mmap reference proteome caches..."
 sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
@@ -2447,7 +2491,7 @@ class Delivery(ReceiptHandoff):
         ):
             raise ValueError("Worker delivery failed")
         files = {f.path: f for dest in receipt.destinations for f in dest.files}
-        expected = set(self.stages[key]["outputs"].values()) | {"metrics.json"}
+        expected = set(self.stages[key]["outputs"].values()) | {"metrics.yaml"}
         if expected - files.keys() or any(
             not f.verified or not f.sha256 or (not self.local and not f.version) for f in files.values()
         ):
@@ -2554,12 +2598,12 @@ def main():
         help="Soft GPU preference for fast property-driven scheduling (does not exclude property-equivalent GPUs when --accelerator auto).",
     )
     parser.add_argument(
-        "--pipeline-profile", choices=("legacy", "fast", "ultra"), default="legacy",
-        help="legacy preserves Dec 20 split evidence/rank pins; fast enables sharded somatic + NVMe align/phase; ultra fuses chr-sharded align -> call+phase+SV+CN shards -> unified rank.",
+        "--pipeline-profile", choices=("auto", "ultra", "fast", "legacy"), default="auto",
+        help="Execution topology: auto (default; scheduler selects balanced 6-shard ultra DAG for full WGS), ultra, fast, or legacy (Dec 20 split pins).",
     )
     parser.add_argument(
         "--somatic-shards", type=int, default=None,
-        help="Number of disjoint sub-chromosome DeepSomatic shards in fast profile (default 6; 1 disables sharding).",
+        help="Override scheduler-selected chromosome shard count (default: auto-selected by scheduler, 6 for full WGS).",
     )
     parser.add_argument(
         "--coding-first-shard", action="store_true",
@@ -2662,6 +2706,14 @@ def main():
         help="Connect from an in-VPC GCE controller directly to worker private IPs (--internal-ip) instead of IAP tunneling.",
     )
     args = parser.parse_args()
+    local = args.mode == "fixture"
+    try:
+        resolved_profile, somatic_shards = resolve_execution_profile(
+            args.pipeline_profile, mode=args.mode, somatic_shards=args.somatic_shards
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    args.pipeline_profile = resolved_profile
     if (
         (args.accelerator == "H100" and not args.h100_subnet)
         or (args.colocate_dna_region and (args.pipeline_profile not in ("fast", "ultra") or not args.h100_subnet))
@@ -2670,10 +2722,6 @@ def main():
         parser.error("Remote regional placement requires --h100-subnet and a compatible cloud profile")
     if args.deepvariant_t4_cpus and args.accelerator != "T4":
         parser.error("--deepvariant-t4-cpus requires --accelerator T4")
-    local = args.mode == "fixture"
-    somatic_shards = args.somatic_shards if args.somatic_shards is not None else (6 if args.pipeline_profile in ("fast", "ultra") else 1)
-    if args.pipeline_profile == "legacy" and somatic_shards != 1:
-        parser.error("--somatic-shards > 1 requires --pipeline-profile fast or ultra")
     if local:
         roles = (*ALIGN, "verify")
     elif args.mode == "probe":

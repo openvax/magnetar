@@ -257,7 +257,12 @@ def test_colo829_audit_correctness_gates_reject_zero_controls_and_loh_leak():
         "all-five/epitopes.tsv": {"rows": 1000, "peptides": list(colo_worker.PEPTIDES[:3])},
         "unc-loh/ranked.csv": {"rows": 190, "peptides": list(colo_worker.PEPTIDES[:3]), "observed_alleles": ["HLA-A*01:01", "HLA-B*40:02"]},
         "final": "PASS",
-        "sleuth_checks": {"sample_swap": {"status": "passed"}},
+        "sleuth_checks": {
+            "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
+            "sample_swap": {"status": "passed"},
+            "somatic_drivers": {"status": "passed"},
+        },
+        "sleuth_findings": [],
     }
     good_gate = colo_worker.evaluate_colo829_audit(good_audit)
     assert good_gate["passed"] is True

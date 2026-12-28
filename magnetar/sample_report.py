@@ -10,13 +10,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unified static zero-JS HTML/SVG + JSON 'Make Sense of the Sample' Dossier (#95 §4).
+"""Unified static zero-JS HTML/SVG + YAML 'Make Sense of the Sample' Report (#95 §4, #272).
 
 Synthesizes alignment/QC metrics, copy-number/LOH/purity/ploidy, COSMIC v3.4 mutational
 signatures, HRD scar scores, HLA/APM status, canonical drivers/biallelic hits, neoantigen
 vaccine candidates, and pipeline execution/I/O provenance into a self-contained static HTML
-report with independent, readable single-panel inline SVG figures and a companion machine-
-readable JSON summary.
+report with independent, readable single-panel inline SVG figures and a companion human-
+readable YAML summary.
 """
 
 from __future__ import annotations
@@ -24,7 +24,6 @@ from __future__ import annotations
 import csv
 import gzip
 import html
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -39,13 +38,14 @@ from .genomics_interpretation import (
     VariantQcAndTmb,
 )
 from .tumor_profiler import CopyNumberSegment, UnifiedTumorProfile
+from .yaml_io import dumps_yaml
 
-SAMPLE_DOSSIER_SCHEMA = "magnetar.sample_dossier.v1"
+SAMPLE_REPORT_SCHEMA = "magnetar.sample_report.v1"
 
 
 @dataclass(frozen=True)
 class QcBadge:
-    """One executive pass/warn/fail QC badge on the Sample Dossier header card."""
+    """One executive pass/warn/fail QC badge on the Sample Report header card."""
 
     label: str
     value: str
@@ -192,7 +192,8 @@ def load_vaxrank_ranked_candidates(
                     score_val = None
 
             presenting = (
-                row.get("allele")
+                row.get("active_mhc_alleles")
+                or row.get("allele")
                 or row.get("best_allele")
                 or row.get("mhc_allele")
                 or row.get("presenting_hla")
@@ -245,8 +246,8 @@ def load_vaxrank_ranked_candidates(
 
 
 @dataclass(frozen=True)
-class SampleDossier:
-    """Complete structured model for the unified Magnetar Sample Dossier."""
+class SampleReport:
+    """Complete structured model for the unified Magnetar Sample Report."""
 
     schema: str
     generated_at_utc: str
@@ -288,7 +289,7 @@ class SampleDossier:
         }
 
 
-def build_sample_dossier(
+def build_sample_report(
     *,
     patient_id: str,
     specimen_id: str | None = None,
@@ -304,8 +305,8 @@ def build_sample_dossier(
     vaccine_candidates: Sequence[VaccineCandidateRow | Mapping[str, Any]] = (),
     rna_purity_estimate: float | None = None,
     run_report: Mapping[str, Any] | None = None,
-) -> SampleDossier:
-    """Assemble a :class:`SampleDossier` with executive pass/warn/fail badges from pipeline artifacts."""
+) -> SampleReport:
+    """Assemble a :class:`SampleReport` with executive pass/warn/fail badges from pipeline artifacts."""
     spec_id = specimen_id or patient_id
     scan_d = alignment_scan.to_dict() if isinstance(alignment_scan, AlignmentScanReport) else (dict(alignment_scan) if alignment_scan else None)
     prof_d = tumor_profile.to_dict() if isinstance(tumor_profile, UnifiedTumorProfile) else (dict(tumor_profile) if tumor_profile else None)
@@ -456,8 +457,8 @@ def build_sample_dossier(
             )
         )
 
-    return SampleDossier(
-        schema=SAMPLE_DOSSIER_SCHEMA,
+    return SampleReport(
+        schema=SAMPLE_REPORT_SCHEMA,
         generated_at_utc=datetime.now(UTC).isoformat(),
         patient_id=patient_id,
         specimen_id=spec_id,
@@ -658,10 +659,10 @@ def _svg_hla_apm_matrix(hla_doc: Mapping[str, Any] | None) -> str:
     return "\n".join(elems)
 
 
-def render_sample_dossier_html(dossier: SampleDossier) -> str:
-    """Render a self-contained zero-JS HTML/SVG 'Make Sense of the Sample' Dossier."""
+def render_sample_report_html(report: SampleReport) -> str:
+    """Render a self-contained zero-JS HTML/SVG 'Make Sense of the Sample' Report."""
     badge_html: list[str] = []
-    for b in dossier.badges:
+    for b in report.badges:
         badge_html.append(
             f"<div class='badge badge-{html.escape(b.status)}'>"
             f"<div class='badge-label'>{html.escape(b.label)}</div>"
@@ -670,12 +671,12 @@ def render_sample_dossier_html(dossier: SampleDossier) -> str:
             + "</div>"
         )
 
-    vaf_hist = (dossier.variant_qc or {}).get("vaf_histogram") or {}
-    hla_doc = (dossier.tumor_profile or {}).get("hla_apm")
+    vaf_hist = (report.variant_qc or {}).get("vaf_histogram") or {}
+    hla_doc = (report.tumor_profile or {}).get("hla_apm")
 
     # Driver table
     driver_rows = []
-    for d in dossier.drivers:
+    for d in report.drivers:
         bi = "YES (biallelic)" if d.get("biallelic_inactivation") else "no"
         vaf_s = "" if d.get("vaf") is None else f"{float(d['vaf']):.2f}"
         cn_s = ("" if d.get("total_cn") is None else str(d["total_cn"])) + (" (LOH)" if d.get("is_loh") else "")
@@ -696,7 +697,7 @@ def render_sample_dossier_html(dossier: SampleDossier) -> str:
 
     # Vaccine candidates table
     cand_rows = []
-    for c in dossier.vaccine_candidates:
+    for c in report.vaccine_candidates:
         ccf_s = "" if c.get("ccf") is None else f"{float(c['ccf']):.2f}"
         rna_s = "" if c.get("mutant_rna_reads") is None else str(c["mutant_rna_reads"])
         score_s = "" if c.get("presentation_score") is None else f"{float(c['presentation_score']):.3f}"
@@ -718,8 +719,8 @@ def render_sample_dossier_html(dossier: SampleDossier) -> str:
 
     # Provenance & I/O attribution section
     prov_html = "<p class='muted'>No execution run report attached.</p>"
-    if dossier.run_report:
-        rr = dossier.run_report
+    if report.run_report:
+        rr = report.run_report
         io_rows = rr.get("bandwidth_and_stalls") or []
         io_tr = "".join(
             f"<tr><td>{html.escape(str(r.get('stage_id', '')))}</td>"
@@ -748,7 +749,7 @@ def render_sample_dossier_html(dossier: SampleDossier) -> str:
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Magnetar Sample Dossier — {html.escape(dossier.patient_id)}</title>
+<title>Magnetar Sample Report — {html.escape(report.patient_id)}</title>
 <style>
   body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; background: #f8fafc; margin: 0; padding: 24px; line-height: 1.45; }}
   .wrap {{ max-width: 1040px; margin: 0 auto; }}
@@ -776,15 +777,15 @@ def render_sample_dossier_html(dossier: SampleDossier) -> str:
 <body>
 <div class="wrap">
   <header>
-    <h1>Magnetar Sample Dossier: {html.escape(dossier.patient_id)}</h1>
-    <div class="sub">Specimen: {html.escape(dossier.specimen_id)} | Build: {html.escape(dossier.genome_build)} | Cancer Type: {html.escape(dossier.cancer_type or "unspecified")} | Generated: {html.escape(dossier.generated_at_utc)}</div>
+    <h1>Magnetar Sample Report: {html.escape(report.patient_id)}</h1>
+    <div class="sub">Specimen: {html.escape(report.specimen_id)} | Build: {html.escape(report.genome_build)} | Cancer Type: {html.escape(report.cancer_type or "unspecified")} | Generated: {html.escape(report.generated_at_utc)}</div>
   </header>
 
   <div class="badges">{"".join(badge_html)}</div>
 
   <section>
     <h2>1. Genome-Wide Copy Number &amp; LOH Ideogram</h2>
-    {_svg_cn_ideogram(dossier.cn_segments)}
+    {_svg_cn_ideogram(report.cn_segments)}
   </section>
 
   <section>
@@ -794,7 +795,7 @@ def render_sample_dossier_html(dossier: SampleDossier) -> str:
 
   <section>
     <h2>3. COSMIC v3.4 Mutational Signature Decomposition</h2>
-    {_svg_signatures_barplot(dossier.signatures)}
+    {_svg_signatures_barplot(report.signatures)}
   </section>
 
   <section>
@@ -822,12 +823,12 @@ def render_sample_dossier_html(dossier: SampleDossier) -> str:
 """
 
 
-def write_sample_dossier(dossier: SampleDossier, output_dir: str | Path) -> dict[str, Path]:
-    """Write ``sample_dossier.html`` (zero-JS) and ``sample_dossier.json`` to ``output_dir``."""
+def write_sample_report(report: SampleReport, output_dir: str | Path) -> dict[str, Path]:
+    """Write ``sample_report.html`` (zero-JS) and ``sample_report.yaml`` to ``output_dir``."""
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
-    html_path = out / "sample_dossier.html"
-    json_path = out / "sample_dossier.json"
-    html_path.write_text(render_sample_dossier_html(dossier), encoding="utf-8")
-    json_path.write_text(json.dumps(dossier.to_dict(), indent=2) + "\n", encoding="utf-8")
-    return {"html": html_path, "json": json_path}
+    html_path = out / "sample_report.html"
+    yaml_path = out / "sample_report.yaml"
+    html_path.write_text(render_sample_report_html(report), encoding="utf-8")
+    yaml_path.write_text(dumps_yaml(report.to_dict()), encoding="utf-8")
+    return {"html": html_path, "yaml": yaml_path}
