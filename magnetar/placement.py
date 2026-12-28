@@ -312,10 +312,18 @@ class PlacementPool:
                 )
             if quote.allowed:
                 self.priorities[id(plan)] = quote.priority
-                ordered.append((quote.priority, self._capability_order(plan, index), fn, plan))
+                warm_rank = 0 if self.has_active_warm(fn) else 1
+                is_gpu = bool(group and group[0].get("gpu"))
+                if is_gpu and self.rank_key is not None:
+                    # Keep active prewarmed workers first, then GPU capability/preferred tier
+                    # across approved sites, breaking ties within equal GPU tiers by locality.
+                    sort_key: tuple = (warm_rank, self.rank_key(group[0], plan), quote.priority, index)
+                else:
+                    sort_key = (warm_rank, quote.priority, self._capability_order(plan, index))
+                ordered.append((sort_key, fn, plan))
         self.selected = None
-        ordered.sort(key=lambda row: (row[0], row[1]))
-        self.remaining = [(fn, plan) for _, _, fn, plan in ordered]
+        ordered.sort(key=lambda row: row[0])
+        self.remaining = [(fn, plan) for _, fn, plan in ordered]
         if not self.remaining:
             raise RuntimeError("No placement within the data movement policy")
 
@@ -686,9 +694,12 @@ class PlacementPool:
         if self.locality:
             self.prioritize(*args)
         elif self.rank_key is not None:
-            indexed = [(self._capability_order(plan, i), fn, plan) for i, (fn, plan) in enumerate(self.remaining)]
-            indexed.sort(key=lambda row: row[0])
-            self.remaining = [(fn, plan) for _, fn, plan in indexed]
+            indexed = [
+                (0 if self.has_active_warm(fn) else 1, self._capability_order(plan, i), fn, plan)
+                for i, (fn, plan) in enumerate(self.remaining)
+            ]
+            indexed.sort(key=lambda row: (row[0], row[1]))
+            self.remaining = [(fn, plan) for _, _, fn, plan in indexed]
         snapshots = {}
         demoted_ids: set[int] = set()
         deferred_ids: set[int] = set()

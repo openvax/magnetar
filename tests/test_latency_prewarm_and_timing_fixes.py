@@ -1580,3 +1580,87 @@ def test_prewarm_on_publication_dispatches_multiple_shards_concurrently():
     started = ctrl.on_publication("normal")
     assert [name for name, _ in started] == [f"call_phase_shard_0{i}" for i in range(3)]
     assert sorted(warmed) == [f"call_phase_shard_0{i}" for i in range(3)]
+
+
+def test_placement_pool_prioritize_preserves_prewarmed_worker_and_gpu_capability_tier(tmp_path: Path):
+    """PlacementPool.prioritize() keeps active prewarmed workers #1 and ranks remote G4 above home L4."""
+    from concurrent.futures import Future
+
+    from magnetar.locality import Flow, Locality, Route, Site
+    from magnetar.matching import capability_rank_key
+    from magnetar.placement import PlacementPool
+    from magnetar.workflow import ResourceProfile
+
+    def _plan(machine: str, gpu: str, gpu_count: int, region: str, zone: str, provisioning: str, vcpus: int, mem_gb: int):
+        return {
+            "ok": True,
+            "worker": {
+                "detached": False,
+                "reuse": False,
+                "on_finish": "delete",
+                "lifetime": {"termination_action": "DELETE", "survives_launcher_loss": True},
+            },
+            "candidates": [
+                {
+                    "provider": "gcp",
+                    "project": "demo",
+                    "region": region,
+                    "zone": zone,
+                    "machine": machine,
+                    "gpu": gpu,
+                    "gpu_count": gpu_count,
+                    "vcpus": vcpus,
+                    "memory_gb": mem_gb,
+                    "boot_type": "hyperdisk-balanced" if gpu == "G4" else "pd-ssd",
+                    "boot_gb": 1000,
+                    "provisioning": provisioning,
+                }
+            ],
+        }
+
+    fn_home_l4 = object()
+    fn_rem_g4 = object()
+    fn_home_g4 = object()
+    choices = [
+        (fn_home_l4, _plan("g2-standard-48", "L4", 4, "us-east1", "us-east1-b", "on_demand", 48, 192)),
+        (fn_rem_g4, _plan("g4-standard-48", "G4", 1, "us-central1", "us-central1-b", "flex_start", 48, 180)),
+        (fn_home_g4, _plan("g4-standard-48", "G4", 1, "us-east1", "us-east1-b", "flex_start", 48, 180)),
+    ]
+    home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
+    policy = Locality((home, remote), (Route(home, remote, 0.02), Route(remote, home, 0.02)), 200 << 30, 5.0)
+    prof = ResourceProfile(
+        min_cpu=24,
+        desired_cpu=48,
+        min_memory_gb=96,
+        desired_memory_gb=180,
+        min_gpus=1,
+        desired_gpus=1,
+        min_gpu_memory_gb=24,
+        desired_gpu_memory_gb=48,
+        preferred_gpu="G4",
+    )
+    pool = PlacementPool(
+        choices,
+        tmp_path / "placements.jsonl",
+        locality=policy,
+        flows=lambda _b: [Flow(home, 10 << 30)],
+        rank_key=lambda c, _p: capability_rank_key(c, profile=prof),
+    )
+
+    # 1. Without prewarmed workers: home G4 -> remote G4 -> home L4 (never downgrade to slow L4 for $0.20 egress).
+    pool.prioritize({})
+    assert [(p["candidates"][0]["machine"], p["candidates"][0]["region"]) for _, p in pool.remaining] == [
+        ("g4-standard-48", "us-east1"),
+        ("g4-standard-48", "us-central1"),
+        ("g2-standard-48", "us-east1"),
+    ]
+
+    # 2. With an active prewarmed remote G4 worker: prioritize() MUST keep the warm remote G4 at slot #0!
+    warm_fut: Future[object] = Future()
+    warm_fut.set_result("warm-handle")
+    pool._warm_futures[id(fn_rem_g4)] = warm_fut
+    pool.prioritize({})
+    assert (pool.remaining[0][1]["candidates"][0]["machine"], pool.remaining[0][1]["candidates"][0]["region"]) == (
+        "g4-standard-48",
+        "us-central1",
+    )
