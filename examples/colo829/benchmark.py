@@ -476,9 +476,9 @@ def fast_stage_profile(
         rank_pref = preferred_gpu if (is_ultra and preferred_gpu) else "L4"
         return ResourceProfile(
             min_cpu=24 if is_ultra else 16,
-            desired_cpu=48 if is_ultra else 24,
+            desired_cpu=32 if is_ultra else 24,
             min_memory_gb=96 if is_ultra else 64,
-            desired_memory_gb=180 if is_ultra else 96,
+            desired_memory_gb=128 if is_ultra else 96,
             min_gpus=1,
             desired_gpus=1,
             min_gpu_memory_gb=16,

@@ -326,7 +326,7 @@ def test_ultra_rank_unified_prefers_single_g4_and_controller_trap_and_prebake_co
         colocate_dna_region=False,
     )
     prof = benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile="ultra")
-    assert prof.desired_memory_gb == 180
+    assert prof.desired_memory_gb == 128
     cands, _ = resolve_gcp_candidates(
         prof,
         benchmark.gcp_sites_for_stage("rank_unified", args),
@@ -334,6 +334,8 @@ def test_ultra_rank_unified_prefers_single_g4_and_controller_trap_and_prebake_co
     )
     g4_names = [c.offering.name for c in cands if c.offering.name.startswith("g4-")]
     assert g4_names and g4_names[0] == "g4-standard-48"
+    l4_names = [c.offering.name for c in cands if c.offering.name.startswith("g2-")]
+    assert l4_names and l4_names[0] == "g2-standard-32"
 
     startup = build_remote_controller_startup_script(
         RemoteControllerSpec(

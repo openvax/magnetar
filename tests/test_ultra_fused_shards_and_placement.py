@@ -641,6 +641,14 @@ def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
         ("g4-standard-48", "us-east1"),
         ("g4-standard-48", "us-central1"),
     ]
+    # When G4 is unavailable, right-sized 1xL4 (g2-standard-32, 32 vCPU / 128 GiB) must rank ahead
+    # of scarce multi-GPU 4xL4/8xL4 hosts for single-GPU rank_unified.
+    l4_cands = [c for c in cands_rank if c.offering.gpu == "L4"]
+    assert [(c.offering.name, c.site.region) for c in l4_cands[:2]] == [
+        ("g2-standard-32", "us-east1"),
+        ("g2-standard-32", "us-central1"),
+    ]
+    assert l4_cands[0].offering.hourly_usd == pytest.approx(2.25)
     cfg_prebaked = cands_rank[0].gcp_config_kwargs(
         timeout_seconds=2700, native_image="img-v4", native_image_id="123456"
     )
