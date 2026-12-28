@@ -630,19 +630,17 @@ def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
         pipeline_profile="ultra", accelerator="auto", internal_ssh=True,
     )
     assert len(benchmark.gcp_sites_for_stage("rank_unified", args)) == 2
-    coloc_ultra_args = SimpleNamespace(
-        project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
-        pipeline_profile="ultra", accelerator="auto", internal_ssh=True,
-        colocate_dna_region=True,
-    )
-    coloc_rank_sites = benchmark.gcp_sites_for_stage("rank_unified", coloc_ultra_args)
-    assert [s.region for s in coloc_rank_sites] == ["us-central1", "us-east1"]
-    assert coloc_rank_sites[0].is_home is True
-    # Pre-baked native candidates cap ssh_ready_wait_seconds at 300s instead of runplz's 1800s default.
+    # Capability-first GPU ranking puts home G4 -> remote G4 ahead of degraded L4 fallback,
+    # and pre-baked native candidates cap ssh_ready_wait_seconds at 300s (not runplz's 1800s default).
     cands_rank, _ = resolve_gcp_candidates(
-        benchmark.fast_stage_profile("rank_unified", pipeline_profile="ultra"),
-        coloc_rank_sites,
+        benchmark.fast_stage_profile("rank_unified", preferred_gpu="G4", pipeline_profile="ultra"),
+        benchmark.gcp_sites_for_stage("rank_unified", args),
+        max_per_family=benchmark.stage_max_per_family("rank_unified", "ultra"),
     )
+    assert [(c.offering.name, c.site.region) for c in cands_rank[:2]] == [
+        ("g4-standard-48", "us-east1"),
+        ("g4-standard-48", "us-central1"),
+    ]
     cfg_prebaked = cands_rank[0].gcp_config_kwargs(
         timeout_seconds=2700, native_image="img-v4", native_image_id="123456"
     )
