@@ -361,10 +361,10 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
     assert evidence.LATEST_PINS["vaxrank"] == "3.161.9"
-    assert evidence.LATEST_PINS["isovar"] == "2.34.18"
+    assert evidence.LATEST_PINS["isovar"] == "2.34.19"
     assert evidence.LATEST_PINS["topiary"] == "6.47.6"
     assert evidence.LATEST_PINS["mhctools"] == "4.52.10"
-    assert evidence.LATEST_PINS["varcode"] == "15.21.9"
+    assert evidence.LATEST_PINS["varcode"] == "15.21.10"
     assert evidence.LATEST_PINS["orfdata"] == "0.85.1"
     assert evidence.LATEST_PINS["pyensembl"] == "2.48.5"
 
