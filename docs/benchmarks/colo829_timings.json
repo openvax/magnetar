@@ -1,7 +1,7 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.2.49",
-  "updated_date": "2026-12-25",
+  "report_version": "0.2.67",
+  "updated_date": "2026-12-28",
   "engineering_target_seconds": 3600,
   "runs": [
     {
@@ -106,6 +106,94 @@
         "blackwell_shard_wall_seconds_example": 744
       },
       "notes": "Wave 1 (normal/tumor/rna) and 5/6 balanced Blackwell g4-standard-96 shards (~12.4m each with overlapped HiPhase+DeepSomatic) succeeded cleanly; call_phase_shard_01 failed via #259 (transient us-central1 unknown quota + QuotaBackpressureError candidate drop), fixed in v0.2.48."
+    },
+    {
+      "run_id": "colo829_chr20_smoke_v4_v0265",
+      "date_utc": "2026-12-28",
+      "status": "completed",
+      "profile": "auto_ultra_subset_contigs",
+      "subset_contigs": ["chr20"],
+      "manifest": "examples/colo829/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.2.65",
+      "baked_image": "magnetar-colo829-gdc-v49-pb48-20261228-v6",
+      "runplz_version": "5.25.19",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "vaxrank_version": "3.161.13",
+      "isovar_version": "2.35.0",
+      "varcode_version": "15.21.10",
+      "topiary_version": "6.48.3",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "comprehensive_small_variant_sv_fusion",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "stage_wall_seconds": {
+        "normal": 442.3,
+        "tumor": 428.8,
+        "rna": 477.2,
+        "call_phase_shard_00": 631.6,
+        "rank_unified_compute": 214.0
+      }
+    },
+    {
+      "run_id": "colo829_ultra_r16_6shard_v0266",
+      "date_utc": "2026-12-28",
+      "status": "completed",
+      "profile": "auto_ultra",
+      "shard_count": 6,
+      "shard_size_mb_range": [508, 521],
+      "manifest": "examples/colo829/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.2.66",
+      "baked_image": "magnetar-colo829-gdc-v49-pb48-20261228-v6",
+      "runplz_version": "5.25.19",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "vaxrank_version": "3.161.13",
+      "isovar_version": "2.35.0",
+      "varcode_version": "15.21.10",
+      "topiary_version": "6.48.3",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "comprehensive_small_variant_sv_fusion",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "elapsed_submit_to_verified_seconds": 7621.5,
+      "elapsed_verified_seconds": 7381.1,
+      "stage_wall_seconds": {
+        "tumor": 1924.0,
+        "normal": 1964.4,
+        "rna": 2690.7,
+        "call_phase_shard_01": 1199.0,
+        "call_phase_shard_05": 1425.0,
+        "call_phase_shard_03": 1552.6,
+        "call_phase_shard_02": 1633.8,
+        "call_phase_shard_00": 1734.4,
+        "call_phase_shard_04": 1770.2,
+        "rank_unified": 3723.3
+      },
+      "rank_unified_step_seconds": {
+        "setup_and_transfer": 164.6,
+        "gather_small_variants": 9.5,
+        "filter_for_evidence": 6.0,
+        "gather_germline_archive": 13.8,
+        "sleuth_and_profiler": 72.2,
+        "gather_sv_and_translocations": 135.2,
+        "fusion_reconcile_and_translate": 87.3,
+        "vaxrank_all_five": 1284.1,
+        "vaxrank_unc_loh_replay": 455.9
+      },
+      "verified_counts": {
+        "somatic_small_variants": 42426,
+        "phased_germline": 8084646,
+        "merged_somatic_sv": 161,
+        "recovered_cross_shard_bnd": 16,
+        "translated_rna_fusions": 22,
+        "ranked_windows": 169,
+        "epitopes_rows": 475895,
+        "masked_loh_epitopes": 156,
+        "required_controls_recovered": 3,
+        "predicted_controls_recovered": 5
+      },
+      "notes": "First full cold comprehensive end-to-end verified completion on 6 balanced shards (3x n2d-standard-224, 6x a3-highgpu-2g, 1x a3-highgpu-1g). Follow-ups filed for <60m target: openvax/magnetar#286 (~24m Wave 3 L4 stockout wait before 96s H100 allocation) and openvax/vaxrank#1375 (359.2s score+self+wt_collect + 455.9s external-input LOH replay)."
     }
   ],
   "sv_ablations_svtype_strict": {

@@ -162,6 +162,10 @@ def test_living_benchmark_report_version_stamp_and_sanitized_timings_json():
     assert r13["status"] == "failed"
     assert r13["verified_endpoint"] is None
     assert r13["milestones_elapsed_seconds"]["rank_failed"] == 8164
+    r16 = runs_by_id["colo829_ultra_r16_6shard_v0266"]
+    assert r16["status"] == "completed"
+    assert r16["correctness_gates_passed"] is True
+    assert r16["elapsed_submit_to_verified_seconds"] == 7621.5
 
     sv = data["sv_ablations_svtype_strict"]
     assert sv["require_matching_svtype"] is True
