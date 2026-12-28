@@ -305,7 +305,8 @@ def capability_rank_key(
     has_guidance = any(x is not None for x in (eff_target_cpu, eff_desired_mem, eff_desired_vram, eff_desired_gpus, eff_preferred))
     guidance_prefix = (desired_miss, preferred_miss) if has_guidance else ()
 
-    # Prefer right-sized machines (less unused CPU/RAM overprovision) when tied on desired fitness.
+    # Prefer right-sized machines (less unused GPU/CPU/RAM overprovision) when tied on desired fitness.
+    over_gpus = max(0, gpu_count - eff_desired_gpus) if eff_desired_gpus else 0
     over_cpu = max(0, vcpus - eff_target_cpu) if eff_target_cpu else 0
     over_mem = max(0, memory_gb - eff_desired_mem) if eff_desired_mem else 0
 
@@ -369,7 +370,7 @@ def capability_rank_key(
             over_cpu,
         )
     if has_guidance:
-        return (*guidance_prefix, over_cpu, over_mem, -capped_vcpus, -capped_mem, -total_tflops)
+        return (*guidance_prefix, over_gpus, over_cpu, over_mem, -capped_vcpus, -capped_mem, -total_tflops)
     # Balanced default with no soft guidance: preserve caller order.
     return (0,)
 

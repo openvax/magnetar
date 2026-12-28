@@ -1157,7 +1157,8 @@ def test_ultra_shard_and_rank_profiles_include_high_availability_gpu_failover_sh
         max_per_family=benchmark.stage_max_per_family("rank_unified", "ultra"),
     )
     rank_machines = {c.offering.name for c in rank_cands}
-    assert {"g2-standard-48", "g2-standard-24", "g4-standard-96", "a2-highgpu-2g"} <= rank_machines
+    assert {"g2-standard-32", "g2-standard-48", "g2-standard-24", "g4-standard-96", "a2-highgpu-2g"} <= rank_machines
+    assert "g2-standard-96" not in rank_machines
 
     cap = benchmark.budget(
         benchmark.ultra_roles(6), "auto", 0.0, 200.0,

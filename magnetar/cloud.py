@@ -76,10 +76,12 @@ _GCP_HOURLY_USD: dict[str, float] = {
     "n1-highmem-32": 2.60,
     "n1-highmem-64": 5.19,
     "n1-highmem-96": 7.08,
+    "g2-standard-4": 0.71,
     "g2-standard-8": 0.84,
     "g2-standard-12": 1.00,
     "g2-standard-16": 1.18,
     "g2-standard-24": 2.01,
+    "g2-standard-32": 2.25,
     "g2-standard-48": 4.01,
     "g2-standard-96": 8.01,
     "a2-highgpu-1g": 3.67,
@@ -367,6 +369,7 @@ def gcp_machine_catalog(*, extra_offerings: Sequence[MachineOfferingSpec] = ()) 
             MachineOfferingSpec("n2-standard-64", 64, 256, hourly_usd=3.11, family="n2"),
             MachineOfferingSpec("n2-standard-128", 128, 512, hourly_usd=6.22, family="n2"),
             MachineOfferingSpec("g2-standard-24", 24, 96, gpu="L4", gpu_count=2, gpu_memory_gb=24, hourly_usd=2.01, family="g2-standard"),
+            MachineOfferingSpec("g2-standard-32", 32, 128, gpu="L4", gpu_count=1, gpu_memory_gb=24, hourly_usd=2.25, family="g2-standard"),
             MachineOfferingSpec("g2-standard-48", 48, 192, gpu="L4", gpu_count=4, gpu_memory_gb=24, hourly_usd=4.01, family="g2-standard"),
             MachineOfferingSpec("g2-standard-96", 96, 384, gpu="L4", gpu_count=8, gpu_memory_gb=24, hourly_usd=8.01, family="g2-standard"),
             MachineOfferingSpec("a2-highgpu-4g", 48, 340, gpu="A100", gpu_count=4, gpu_memory_gb=40, hourly_usd=14.70, family="a2-highgpu"),
@@ -443,9 +446,15 @@ def resolve_gcp_candidates(
                 provisioning=prov,
                 equivalence=equiv,
             )
-            # Rank within one (region, family) by: satisfies desired targets -> right-sized cost -> capability fitness.
+            # Rank within one (region, family) by: avoid excess idle GPUs -> satisfies desired targets -> right-sized cost -> capability fitness.
             hourly = offering.hourly_usd if offering.hourly_usd is not None else 9999.0
+            over_gpus = (
+                max(0, offering.gpu_count - profile.desired_gpus)
+                if (profile.uses_accelerator and profile.desired_gpus)
+                else 0
+            )
             within_family_key = (
+                over_gpus,
                 0 if equiv["meets_desired"] else 1,
                 hourly,
                 capability_rank_key(cand_dict, profile=profile),
