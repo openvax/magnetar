@@ -309,7 +309,7 @@ def test_gpu_align_auto_mode_appends_cpu_nvme_fallback_strictly_after_gpus(tmp_p
     machines = [m for _, m in ranked]
     assert machines[0] == "g4-standard-48"
     assert machines[-1] == "c3-standard-176-lssd"
-    assert "a2-highgpu-2g" in machines and "g2-standard-24" in machines
+    assert "a2-highgpu-2g" in machines and "g2-standard-32" in machines
     # Fast profile reserves max_gpus=64 so germline + all 6 somatic_shards dispatch concurrently.
     assert spec.runtime.max_gpus == 64
 
