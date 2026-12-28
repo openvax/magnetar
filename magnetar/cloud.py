@@ -221,6 +221,7 @@ class ResolvedGcpCandidate:
         native_image_id: str | None = None,
         native_python: str = "/opt/magnetar-venv/bin/python",
         capacity_wait_seconds: int | None = None,
+        ssh_ready_wait_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Build kwargs for ``runplz.GcpConfig(**kwargs)`` for this resolved candidate."""
         from runplz import FlexStart
@@ -249,7 +250,9 @@ class ResolvedGcpCandidate:
             cfg["spot"] = False
         elif self.provisioning == "spot":
             cfg["spot"] = True
+        has_prebaked = False
         if baked_env is not None:
+            has_prebaked = True
             cfg["image_project"] = baked_env.image_project
             cfg["native_environment"] = baked_env.native_environment
             if baked_env.readiness_receipt is not None and cfg.get("readiness") is not None:
@@ -257,11 +260,18 @@ class ResolvedGcpCandidate:
         elif native_image and native_image_id:
             from runplz.readiness import NativeEnvironment
 
+            has_prebaked = True
             cfg["native_environment"] = NativeEnvironment(
                 image=native_image,
                 image_id=native_image_id,
                 python=native_python,
             )
+        # Pre-baked GCE images reach SSH in ~30-60s; cap SSH readiness wait at 300s
+        # instead of runplz's 1800s default so a wedged/dead-boot host fails fast (pirl-unc/runplz#465).
+        if ssh_ready_wait_seconds is not None:
+            cfg["ssh_ready_wait_seconds"] = int(ssh_ready_wait_seconds)
+        elif has_prebaked:
+            cfg["ssh_ready_wait_seconds"] = 300
         return cfg
 
     def to_metadata(self) -> dict[str, Any]:

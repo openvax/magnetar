@@ -630,6 +630,25 @@ def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
         pipeline_profile="ultra", accelerator="auto", internal_ssh=True,
     )
     assert len(benchmark.gcp_sites_for_stage("rank_unified", args)) == 2
+    coloc_ultra_args = SimpleNamespace(
+        project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
+        pipeline_profile="ultra", accelerator="auto", internal_ssh=True,
+        colocate_dna_region=True,
+    )
+    coloc_rank_sites = benchmark.gcp_sites_for_stage("rank_unified", coloc_ultra_args)
+    assert [s.region for s in coloc_rank_sites] == ["us-central1", "us-east1"]
+    assert coloc_rank_sites[0].is_home is True
+    # Pre-baked native candidates cap ssh_ready_wait_seconds at 300s instead of runplz's 1800s default.
+    cands_rank, _ = resolve_gcp_candidates(
+        benchmark.fast_stage_profile("rank_unified", pipeline_profile="ultra"),
+        coloc_rank_sites,
+    )
+    cfg_prebaked = cands_rank[0].gcp_config_kwargs(
+        timeout_seconds=2700, native_image="img-v4", native_image_id="123456"
+    )
+    assert cfg_prebaked["ssh_ready_wait_seconds"] == 300
+    cfg_plain = cands_rank[0].gcp_config_kwargs(timeout_seconds=2700)
+    assert "ssh_ready_wait_seconds" not in cfg_plain
     fast_args = SimpleNamespace(
         project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
         pipeline_profile="fast", accelerator="auto", internal_ssh=True,
