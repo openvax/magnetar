@@ -534,6 +534,8 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe") or (is_ultra and pkey == "rank_unified"):
         if getattr(args, "accelerator", "auto") == "H100" and pkey != "rank_unified":
             return [remote_site]
+        if colocate_dna and is_ultra and pkey == "rank_unified":
+            return [replace(remote_site, is_home=True), replace(home_site, is_home=False)]
         return [home_site, remote_site]
     return [home_site]
 
