@@ -1125,7 +1125,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bam_reset_fastq.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.25.18"]
+    deps = ["runplz==5.25.19"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -1410,9 +1410,9 @@ def refresh_colo829_native_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.25.18`` + ``vaxrank==3.161.2`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.25.19`` + ``vaxrank==3.161.8`` + ``LATEST_PINS``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 3.161.2`` mmap reference proteome caches, generates validated ``coding.bed``
+    persists ``vaxrank 3.161.8`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
     native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
@@ -1439,9 +1439,9 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.18 + vaxrank==3.161.2 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.19 + vaxrank==3.161.8 stack..."
 PIP_PKGS=(
-  "runplz==5.25.18"
+  "runplz==5.25.19"
   "google-crc32c==1.9.1"
   "parakeet==1.55.14"
   "serializable==2.1.0"
@@ -1451,7 +1451,7 @@ PIP_PKGS=(
   "oncoref==1.67.38"
   "hitlist==2.218.0"
   "pyyaml>=6.0"
-  "vaxrank==3.161.2"
+  "vaxrank==3.161.8"
   "isovar==2.34.14"
   "topiary==6.46.0"
   "varcode==15.21.8"
@@ -1495,7 +1495,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 3.161.2 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank 3.161.8 persisted mmap reference proteome caches..."
 sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
