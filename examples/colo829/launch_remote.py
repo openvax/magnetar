@@ -83,7 +83,6 @@ def build_parser() -> argparse.ArgumentParser:
         default="flex_start",
         help="Provisioning model for G4 RTX PRO 6000 workers (default: flex_start).",
     )
-    parser.add_argument("--colocate-dna-region", action="store_true", help="Colocate DNA stages with us-central1 GPU region.")
     parser.add_argument("--gcs-composite-parts", type=int, default=0, help="Parallel GCS composite upload part count (0=disabled).")
     parser.add_argument("--baked-env", default=None, help="Optional BakedEnvironment JSON path or gs:// URI.")
     parser.add_argument("--native-image", default=None, help="Optional pre-baked GCE NativeEnvironment image name.")
@@ -246,8 +245,6 @@ def build_colo829_workflow_command(
         argv.extend(["--coding-bed", coding_bed_arg])
     if args.h100_subnet:
         argv.extend(["--h100-subnet", args.h100_subnet])
-    if args.colocate_dna_region:
-        argv.append("--colocate-dna-region")
     if args.gcs_composite_parts:
         argv.extend(["--gcs-composite-parts", str(args.gcs_composite_parts)])
     if getattr(args, "scratch_storage", None):

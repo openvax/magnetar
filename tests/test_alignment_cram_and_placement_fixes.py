@@ -529,40 +529,25 @@ def test_placement_contracts_remote_rank_colocated_dna_and_pinned_h100(tmp_path:
     xfer = json.loads((ultra_root / "regional-transfer-rank_unified.json").read_text(encoding="utf-8"))
     assert "gtf" in xfer["files"] and "ref" in xfer["files"]
 
-    # 3. Colocated DNA multi-candidate stages (germline, phase, normal) MUST authorize cleanly!
-    coloc_root = tmp_path / "coloc_dna"
-    coloc_code = coloc_root / "code"
-    coloc_root.mkdir()
-    benchmark.prepare_code(coloc_code)
-    coloc_args = _make_cloud_args(
-        pipeline_profile="fast",
-        accelerator="auto",
-        h100_subnet="private-central",
-        colocate_dna_region=True,
-        somatic_shards=2,
-    )
-    coloc_spec = benchmark.build(coloc_root, benchmark.fast_roles(2), coloc_args, {"run_id": "coloc-1"})
-    c_stages = {s.stage_id: s.to_dict() for s in coloc_spec.stages}
-    c_links = benchmark.handoffs(c_stages, coloc_spec, coloc_args)
-    for role in ("normal", "germline", "phase"):
-        st = coloc_spec.stage_map()[role]
-        bound = benchmark.bind_stage(coloc_code, coloc_spec, st, coloc_args, data, c_links, c_stages)
-        if isinstance(bound, PlacementPool) and bound.before_submit is not None:
-            fake_b = {
-                fname: {
-                    "uri": f"gs://demo-bucket/run/{fname}",
-                    "version": "600",
-                    "size": 200 << 20,
-                    "verified": True,
-                    "sha256": "sha256:" + "b" * 64,
-                }
-                for fname in st.inputs
-            }
-            c_flows = list(bound.flows(fake_b))
-            if role == "normal":
-                assert data["normal"]["size"] in [f.size for f in c_flows if f.direction == "read"]
-            rem_p = next(p for _, p in bound.remaining if p["candidates"][0]["region"] == "us-central1")
-            bound.before_submit(rem_p, fake_b)
+    # 3. Remote ultra call_phase_shard candidates authorize cleanly without any manual colocation knob.
+    shard_st = ultra_spec.stage_map()["call_phase_shard_00"]
+    shard_pool = benchmark.bind_stage(ultra_code, ultra_spec, shard_st, ultra_args, data, links, stages_dict)
+    assert isinstance(shard_pool, PlacementPool)
+    assert shard_pool.before_submit is not None
+    fake_shard_b = {
+        fname: {
+            "uri": f"gs://demo-bucket/run/{fname}",
+            "version": "600",
+            "size": 200 << 20,
+            "verified": True,
+            "sha256": "sha256:" + "b" * 64,
+        }
+        for fname in shard_st.inputs
+    }
+    rem_shard_plan = next(p for _, p in shard_pool.remaining if p["candidates"][0]["region"] == "us-central1")
+    shard_pool.before_submit(rem_shard_plan, fake_shard_b)
+    shard_xfer = json.loads((ultra_root / "regional-transfer-call_phase_shard_00.json").read_text(encoding="utf-8"))
+    assert "ref" in shard_xfer["files"]
 
 
 # ---------------------------------------------------------------------------

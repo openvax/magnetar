@@ -462,12 +462,15 @@ def resolve_gcp_candidates(
             )
             locality_tier = 0 if resolved.site.is_home else 1
             hourly = resolved.offering.hourly_usd if resolved.offering.hourly_usd is not None else 9999.0
-            global_key = (
-                locality_tier,
-                capability_rank_key(cand_dict, profile=profile),
-                hourly,
-                site_idx,
-            )
+            cap_key = capability_rank_key(cand_dict, profile=profile)
+            if profile.uses_accelerator:
+                # For GPU stages, hardware class and desired-target fitness (e.g., Blackwell G4
+                # or H100 vs degraded L4 fallback) outrank inter-region transfer ($0.01/GiB);
+                # locality breaks ties within the same GPU class/fitness tier.
+                global_key: tuple = (cap_key, locality_tier, hourly, site_idx)
+            else:
+                # CPU stages stay local to the home storage region to avoid cross-region egress amplification.
+                global_key = (locality_tier, cap_key, hourly, site_idx)
             chosen.append((global_key, resolved))
 
     chosen.sort(key=lambda pair: pair[0])

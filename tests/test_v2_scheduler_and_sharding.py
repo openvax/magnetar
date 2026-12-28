@@ -717,34 +717,34 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     assert worker._gpu_line_matches("GPU 0: NVIDIA RTX PRO 6000 Blackwell Server Edition (UUID: GPU-abc)", "G4")
     assert not worker._gpu_line_matches("GPU 0: Tesla T4 (UUID: GPU-xyz)", "G4")
 
-    # --colocate-dna-region places DNA alignments, germline, somatic shards, and phase in us-central1.
-    coloc_root = tmp_path / "fast_coloc"
-    coloc_root.mkdir()
-    coloc_args = Namespace(
+    # Scheduler automatically ranks capability-matched remote Blackwell/H100 ahead of slower home L4s
+    # while keeping CPU alignment stages home beside the storage bucket (no manual colocation flag).
+    auto_args = Namespace(
         mode="plan",
         project="example",
         subnet="home-subnet",
         h100_subnet="central-subnet",
         storage="gs://example/results",
         zone="us-east1-b",
-        accelerator="G4",
-        pipeline_profile="fast",
+        accelerator="auto",
+        preferred_gpu="G4",
+        pipeline_profile="ultra",
         somatic_shards=6,
-        colocate_dna_region=True,
     )
-    coloc_spec = benchmark.build(coloc_root, roles, coloc_args, {"run_id": "colocdemo"})
-    coloc_stages = {s.stage_id: s.to_dict() for s in coloc_spec.stages}
-    coloc_links = benchmark.handoffs(coloc_stages, coloc_spec, coloc_args)
-    benchmark.prepare_code(coloc_root / "code")
-    for s in coloc_spec.stages:
-        benchmark.bind_stage(coloc_root / "code", coloc_spec, s, coloc_args, data, coloc_links, coloc_stages)
-    for role in ("normal", "tumor", "germline", "somatic_shard_00", "phase"):
-        plan = json.loads((coloc_root / f"{role}.plan.json").read_text())
-        assert plan["candidates"][0]["region"] == "us-central1"
-        assert plan["regional_transfer"]["colocated_dna"] is True
-    for role in ("rna", "somatic_gather", "rank_unified"):
-        plan = json.loads((coloc_root / f"{role}.plan.json").read_text())
-        assert plan["candidates"][0]["region"] == "us-east1"
+    shard_prof = benchmark.fast_stage_profile("call_phase_shard_00", preferred_gpu="G4", pipeline_profile="ultra")
+    shard_cands, _ = benchmark.resolve_gcp_candidates(
+        shard_prof,
+        benchmark.gcp_sites_for_stage("call_phase_shard_00", auto_args),
+        max_per_family=benchmark.stage_max_per_family("call_phase_shard_00", "ultra"),
+    )
+    top_shard = [(c.offering.name, c.site.region) for c in shard_cands[:3]]
+    assert top_shard == [
+        ("g4-standard-96", "us-east1"),
+        ("g4-standard-96", "us-central1"),
+        ("a3-highgpu-2g", "us-central1"),
+    ]
+    normal_sites = benchmark.gcp_sites_for_stage("normal", auto_args)
+    assert [s.region for s in normal_sites] == ["us-east1"]
 
     # prepare_nvme_scratch safely returns None when no GCE Local NVMe symlinks exist.
     assert worker.prepare_nvme_scratch(dev_dir=tmp_path / "no-nvme") is None

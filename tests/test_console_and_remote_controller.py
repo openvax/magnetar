@@ -546,7 +546,6 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
         "--controller-name", "colo829-ctrl-test",
         "--controller-max-hours", "3",
         "--h100-subnet", "private-us-central1",
-        "--colocate-dna-region",
         "--script-dir", str(tmp_path),
         "--dry-run",
         "--json",
@@ -566,7 +565,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     assert "--boot-disk-auto-delete" in cmd
     assert any("magnetar-role=controller" in tok and "magnetar-workflow=colo829" in tok for tok in cmd)
     assert "examples.colo829.benchmark" in payload["startup_script"]
-    assert "--colocate-dna-region" in payload["startup_script"]
+    assert "--colocate-dna-region" not in payload["startup_script"]
     assert "--g4-provisioning flex_start" in payload["startup_script"]
     assert "--h100-provisioning flex_start" in payload["startup_script"]
     assert "--internal-ssh" in payload["startup_script"]
