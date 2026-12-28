@@ -256,11 +256,12 @@ def test_pbrun_minimap2_cram_no_deflate_l4_plan_overlap_budget_and_prebaked_anno
     assert "--gpuwrite-deflate-algo" in cmd_bam
     assert "--gpuwrite-deflate-algo" not in cmd_cram
 
-    # 2. L4 caller_plan scales above 48 threads on 96-vCPU hosts; 67/33 overlap split
+    # 2. L4 caller_plan scales above 48 threads on 96-vCPU hosts; 50/50 overlap split
     l4_plan = worker.caller_plan("deepvariant", 8, 384, 1, gpu="L4", cpus=96, sharded=True)
     assert l4_plan["producer_threads"] >= 80
-    assert worker.compute_shard_overlap_thread_budget(96, 2) == (64, 32)
-    assert worker.compute_shard_overlap_thread_budget(48, 2) == (32, 16)
+    assert worker.compute_shard_overlap_thread_budget(96, 2) == (48, 48)
+    assert worker.compute_shard_overlap_thread_budget(52, 2) == (26, 26)
+    assert worker.compute_shard_overlap_thread_budget(48, 2) == (24, 24)
 
     # 3. Prebaked annotation cache reuse skips GTF parsing when SHA-256 digests match
     work = tmp_path / "work"

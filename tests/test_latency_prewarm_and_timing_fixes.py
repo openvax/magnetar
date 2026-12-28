@@ -1262,6 +1262,7 @@ def test_prewarm_stockout_ledger_dedup_race_guard_and_truthful_reuse(tmp_path: P
         required_parents={"shard_00": ("normal", "tumor"), "shard_01": ("normal", "tumor")},
         stockout_ledger=ledger,
         placement_pools=functions,
+        max_fallback_attempts=0,
     )
 
     # 1. Deduplicate repeated waiting-for-remaining-parents publication ticks.

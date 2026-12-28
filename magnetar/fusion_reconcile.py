@@ -57,7 +57,62 @@ STANDARD_CODON_TABLE: dict[str, str] = {
 _COMPLEMENT_TABLE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 _BND_RE = re.compile(r"^(?P<pre>[ACGTN.]*)(?P<br1>[\[\]])(?P<chrom>[^:\[\]]+):(?P<pos>\d+)(?P<br2>[\[\]])(?P<post>[ACGTN.]*)$", re.IGNORECASE)
 _GTF_ATTR_RE = re.compile(r'([A-Za-z0-9_]+)\s+"([^"]*)"')
-_NULL_TOKENS = frozenset({"", ".", "na", "nan", "none", "null", "-"})
+_NULL_TOKENS = frozenset({"", ".", "na", "n/a", "nan", "none", "null", "-"})
+
+# Exact HGNC/IMGT adaptive immune receptor V/D/J/C gene segment patterns.
+# Anchored carefully so unrelated genes (e.g. IGHMBP2, IGLL1, TRAF1, TRDN) never match.
+_IMMUNE_RECEPTOR_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("IGH", re.compile(r"^IGH(?:[VDJ](?:[0-9]|OR|$)|[GAE][0-9P]*$|M$|D$|C[A-Z0-9-]*$)")),
+    ("IGK", re.compile(r"^IGK(?:[VJ](?:[0-9]|D|OR|$)|C$)")),
+    ("IGL", re.compile(r"^IGL(?:[VJ](?:[0-9]|OR|$)|C[0-9P]*$)")),
+    # TRD sits physically inside the TRA locus on chr14q11 and physiologically recombines with TRA.
+    ("TRA/TRD", re.compile(r"^(?:TRA(?:[VJ](?:[0-9]|DV|$)|C$)|TRD(?:[VDJ][0-9]|C$))")),
+    ("TRB", re.compile(r"^TRB(?:[VDJ](?:[0-9]|OR|$)|C[12P]?$)")),
+    ("TRG", re.compile(r"^TRG(?:[VJ](?:[0-9]|P|$)|C[12]?$)")),
+)
+
+
+def immune_receptor_locus(gene_symbol: str) -> str | None:
+    """Return the adaptive immune receptor locus name if ``gene_symbol`` is an IG/TCR V/D/J/C segment.
+
+    Parameters
+    ----------
+    gene_symbol : str
+        HGNC gene symbol (for example ``"IGHV3-43"``, ``"IGKC"``, or ``"TRBV20-1"``).
+
+    Returns
+    -------
+    str or None
+        One of ``"IGH"``, ``"IGK"``, ``"IGL"``, ``"TRA/TRD"``, ``"TRB"``, ``"TRG"``,
+        or ``None`` for non-receptor genes (including ``IGHMBP2``, ``IGLL1``, ``TRAF1``).
+    """
+    token = clean_fusion_text(gene_symbol).upper()
+    if not token:
+        return None
+    for locus, pattern in _IMMUNE_RECEPTOR_PATTERNS:
+        if pattern.match(token):
+            return locus
+    return None
+
+
+def is_physiological_immune_receptor_rearrangement(gene1: str, gene2: str) -> bool:
+    """Return True when both fusion partners are V/D/J/C segments of the same IG or TCR locus.
+
+    Physiological B-cell immunoglobulin and T-cell receptor V(D)J recombination in
+    infiltrating lymphocytes or B-lymphoblastoid lines creates high-read spliced RNA
+    junctions that are not somatic tumor fusions. Cross-locus oncogenic translocations
+    pairing a non-receptor gene with an IG/TCR enhancer (such as ``MYC--IGHM`` or
+    ``BCL2--IGHJ6``) return ``False`` and remain eligible for translation.
+    """
+    tokens1 = [tok for tok in (clean_fusion_text(t) for t in str(gene1 or "").split(",")) if tok]
+    tokens2 = [tok for tok in (clean_fusion_text(t) for t in str(gene2 or "").split(",")) if tok]
+    if not tokens1 or not tokens2:
+        return False
+    loci1 = {immune_receptor_locus(t) for t in tokens1}
+    loci2 = {immune_receptor_locus(t) for t in tokens2}
+    if None in loci1 or None in loci2:
+        return False
+    return len(loci1) == 1 and loci1 == loci2
 
 TRANSLATED_FUSION_TSV_COLUMNS: tuple[str, ...] = (
     "gene1",
@@ -242,6 +297,8 @@ class TranslatedFusionPeptide:
     source_protein_completeness: str
     sequence_provenance: str
     stop_codon_found: bool
+    gene_name1: str = ""
+    gene_name2: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -656,10 +713,20 @@ def _split_pair_field(raw: str) -> tuple[str, str]:
     text = clean_fusion_text(raw)
     if not text:
         return "", ""
-    for sep in (",", "--", "/", "::"):
+    for sep in ("--", "::"):
         if sep in text:
             p1, p2 = text.split(sep, 1)
             return clean_fusion_text(p1), clean_fusion_text(p2)
+    if "," in text:
+        tokens = [clean_fusion_text(tok) for tok in text.split(",")]
+        p1 = tokens[0]
+        rest = [tok for tok in tokens[1:] if tok]
+        # Preserve multi-gene partner lists cleanly without null/N/A sentinels.
+        dedup_rest = list(dict.fromkeys(rest))
+        return p1, ",".join(dedup_rest)
+    if "/" in text:
+        p1, p2 = text.split("/", 1)
+        return clean_fusion_text(p1), clean_fusion_text(p2)
     return text, ""
 
 
@@ -980,12 +1047,25 @@ def load_gtf_coding_transcripts(
     if not path.is_file():
         raise FileNotFoundError(f"Annotation GTF not found: {path}")
 
-    gene_filter = {strip_ensembl_version(g).upper() for g in target_genes if clean_fusion_text(g)} if target_genes else None
-    tx_filter = {strip_ensembl_version(t).upper() for t in target_transcripts if clean_fusion_text(t)} if target_transcripts else None
+    gene_filter: set[str] | None = None
+    if target_genes:
+        gset = {
+            strip_ensembl_version(tok).upper()
+            for raw in target_genes
+            for tok in str(raw or "").split(",")
+            if clean_fusion_text(tok)
+        }
+        gene_filter = gset or None
+    tx_filter: set[str] | None = None
+    if target_transcripts:
+        tset = {
+            strip_ensembl_version(tok).upper()
+            for raw in target_transcripts
+            for tok in str(raw or "").split(",")
+            if clean_fusion_text(tok)
+        }
+        tx_filter = tset or None
     chrom_filter = {canonical_chrom(c) for c in target_chroms if clean_fusion_text(c)} if target_chroms else None
-    raw_needles: tuple[str, ...] | None = None
-    if gene_filter is not None or tx_filter is not None:
-        raw_needles = tuple(sorted((gene_filter or set()) | (tx_filter or set())))
 
     cds_by_tx: dict[str, list[tuple[int, int, int]]] = {}
     exons_by_tx: dict[str, list[tuple[int, int]]] = {}
@@ -993,8 +1073,65 @@ def load_gtf_coding_transcripts(
 
     with open_maybe_gzip_text(path) as fh:
         for line in fh:
-            if not line or line.startswith("#"):
+            if not line or line[0] == "#":
                 continue
+            if "\tCDS\t" not in line and "\texon\t" not in line:
+                continue
+            if chrom_filter is not None:
+                tab0 = line.find("\t")
+                if tab0 == -1 or canonical_chrom(line[:tab0]) not in chrom_filter:
+                    continue
+            if gene_filter is not None or tx_filter is not None:
+                # O(1) hash-set pre-filter on standard GTF quoted attributes (falls back to
+                # regex parsing only when non-standard whitespace separates key and value).
+                fast_matched = False
+                saw_standard_attr = False
+                need_fallback = False
+                if gene_filter is not None:
+                    i_gn = line.find('gene_name "')
+                    if i_gn != -1:
+                        saw_standard_attr = True
+                        j_gn = line.find('"', i_gn + 11)
+                        if j_gn != -1 and line[i_gn + 11 : j_gn].upper() in gene_filter:
+                            fast_matched = True
+                    elif "gene_name" in line:
+                        need_fallback = True
+                    if not fast_matched:
+                        i_gi = line.find('gene_id "')
+                        if i_gi != -1:
+                            saw_standard_attr = True
+                            j_gi = line.find('"', i_gi + 9)
+                            if j_gi != -1:
+                                raw_gid = line[i_gi + 9 : j_gi]
+                                dot = raw_gid.find(".")
+                                gid_key = (
+                                    raw_gid[:dot]
+                                    if (dot != -1 and raw_gid.upper().startswith(("ENSG", "ENST", "ENSP")))
+                                    else raw_gid
+                                ).upper()
+                                if gid_key in gene_filter:
+                                    fast_matched = True
+                        elif "gene_id" in line:
+                            need_fallback = True
+                if not fast_matched and tx_filter is not None:
+                    i_tx = line.find('transcript_id "')
+                    if i_tx != -1:
+                        saw_standard_attr = True
+                        j_tx = line.find('"', i_tx + 15)
+                        if j_tx != -1:
+                            raw_tx = line[i_tx + 15 : j_tx]
+                            dot = raw_tx.find(".")
+                            tx_key = (
+                                raw_tx[:dot]
+                                if (dot != -1 and raw_tx.upper().startswith(("ENSG", "ENST", "ENSP")))
+                                else raw_tx
+                            ).upper()
+                            if tx_key in tx_filter:
+                                fast_matched = True
+                    elif "transcript_id" in line:
+                        need_fallback = True
+                if not fast_matched and saw_standard_attr and not need_fallback:
+                    continue
             cols = line.rstrip("\r\n").split("\t")
             if len(cols) < 9:
                 continue
@@ -1008,10 +1145,6 @@ def load_gtf_coding_transcripts(
             if strand not in ("+", "-"):
                 continue
             attr_raw = cols[8]
-            if raw_needles is not None:
-                attr_upper = attr_raw.upper()
-                if not any(tok in attr_upper for tok in raw_needles):
-                    continue
             attrs = dict(_GTF_ATTR_RE.findall(attr_raw))
             tx_id = clean_fusion_text(attrs.get("transcript_id"))
             if not tx_id:
@@ -1072,9 +1205,21 @@ def _select_partner_transcript(
     if not chrom or pos is None:
         return None, "unresolved_breakpoint_coordinate"
     canon_c = canonical_chrom(chrom)
-    tx_norm = strip_ensembl_version(transcript_id).upper() if transcript_id else ""
-    gid_norm = strip_ensembl_version(gene_id).upper() if gene_id else ""
-    gname_norm = gene_name.upper() if gene_name else ""
+    tx_norms = {
+        strip_ensembl_version(tok).upper()
+        for tok in str(transcript_id or "").split(",")
+        if clean_fusion_text(tok)
+    }
+    gid_norms = {
+        strip_ensembl_version(tok).upper()
+        for tok in str(gene_id or "").split(",")
+        if clean_fusion_text(tok)
+    }
+    gname_norms = {
+        clean_fusion_text(tok).upper()
+        for tok in str(gene_name or "").split(",")
+        if clean_fusion_text(tok)
+    }
 
     chrom_matches = [t for t in transcripts if canonical_chrom(t.chrom) == canon_c]
     if not chrom_matches:
@@ -1082,14 +1227,14 @@ def _select_partner_transcript(
 
     # Prefer explicit transcript_id, then gene_id/gene_name, then genomic span overlap.
     pool: list[TranscriptModel] = []
-    if tx_norm:
-        pool = [t for t in chrom_matches if strip_ensembl_version(t.transcript_id).upper() == tx_norm]
-    if not pool and (gid_norm or gname_norm):
+    if tx_norms:
+        pool = [t for t in chrom_matches if strip_ensembl_version(t.transcript_id).upper() in tx_norms]
+    if not pool and (gid_norms or gname_norms):
         pool = [
             t
             for t in chrom_matches
-            if (gid_norm and strip_ensembl_version(t.gene_id).upper() == gid_norm)
-            or (gname_norm and t.gene_name.upper() == gname_norm)
+            if (gid_norms and strip_ensembl_version(t.gene_id).upper() in gid_norms)
+            or (gname_norms and t.gene_name.upper() in gname_norms)
         ]
     if not pool:
         pool = [
@@ -1356,6 +1501,8 @@ def translate_fusion_junction(
             source_protein_completeness=completeness,
             sequence_provenance="reference_gtf_cds_translation",
             stop_codon_found=stop_found,
+            gene_name1=tx1.gene_name,
+            gene_name2=tx2.gene_name,
         ),
         "",
     )
@@ -1595,25 +1742,37 @@ def reconcile_and_translate_fusions(
     for raw_path in rna_fusion_paths:
         rna_junctions.extend(parse_rna_fusion_table(raw_path, specimen_id=eff_rna_spec))
 
-    # Load GTF transcripts only if at least one RNA junction needs reference translation.
-    needs_gtf_translation = any(not clean_fusion_text(j.peptide_sequence) for j in rna_junctions)
+    # Load GTF transcripts only if at least one non-V(D)J RNA junction needs reference translation.
+    needs_gtf_translation = any(
+        not clean_fusion_text(j.peptide_sequence)
+        and not is_physiological_immune_receptor_rearrangement(j.gene1, j.gene2)
+        for j in rna_junctions
+    )
     transcripts: list[TranscriptModel] = []
     fasta_reader: IndexedFastaReader | None = None
     if needs_gtf_translation and reference_fasta is not None and annotation_gtf is not None:
         target_genes = {
-            g
+            tok
             for j in rna_junctions
-            for g in (j.gene1, j.gene2, j.gene_id1, j.gene_id2)
-            if clean_fusion_text(g)
+            if not is_physiological_immune_receptor_rearrangement(j.gene1, j.gene2)
+            for raw in (j.gene1, j.gene2, j.gene_id1, j.gene_id2)
+            for tok in str(raw or "").split(",")
+            if clean_fusion_text(tok)
         }
         target_txs = {
-            t
+            tok
             for j in rna_junctions
-            for t in (j.transcript_id1, j.transcript_id2)
-            if clean_fusion_text(t)
+            if not is_physiological_immune_receptor_rearrangement(j.gene1, j.gene2)
+            for raw in (j.transcript_id1, j.transcript_id2)
+            for tok in str(raw or "").split(",")
+            if clean_fusion_text(tok)
         }
         target_chroms = {
-            c for j in rna_junctions for c in (j.chrom1, j.chrom2) if clean_fusion_text(c)
+            c
+            for j in rna_junctions
+            if not is_physiological_immune_receptor_rearrangement(j.gene1, j.gene2)
+            for c in (j.chrom1, j.chrom2)
+            if clean_fusion_text(c)
         }
         transcripts = load_gtf_coding_transcripts(
             annotation_gtf,
@@ -1662,7 +1821,9 @@ def reconcile_and_translate_fusions(
 
             translated: TranslatedFusionPeptide | None = None
             rej_reason = ""
-            if junction.junction_reads is not None and junction.junction_reads < min_supporting_reads:
+            if is_physiological_immune_receptor_rearrangement(junction.gene1, junction.gene2):
+                rej_reason = "physiological_immune_receptor_vdj"
+            elif junction.junction_reads is not None and junction.junction_reads < min_supporting_reads:
                 rej_reason = f"below_min_supporting_reads({junction.junction_reads}<{min_supporting_reads})"
             elif clean_fusion_text(junction.peptide_sequence):
                 translated, rej_reason = _normalize_caller_peptide(junction)
@@ -1675,11 +1836,21 @@ def reconcile_and_translate_fusions(
 
             bp1 = f"{junction.chrom1}:{junction.pos1}" if junction.chrom1 and junction.pos1 is not None else ""
             bp2 = f"{junction.chrom2}:{junction.pos2}" if junction.chrom2 and junction.pos2 is not None else ""
+            resolved_gene1 = (
+                translated.gene_name1
+                if (translated and translated.gene_name1 and (not junction.gene1 or "," in junction.gene1))
+                else junction.gene1
+            )
+            resolved_gene2 = (
+                translated.gene_name2
+                if (translated and translated.gene_name2 and (not junction.gene2 or "," in junction.gene2))
+                else junction.gene2
+            )
             is_translatable = translated is not None
             if translated is not None:
                 dedup_key = (
-                    junction.gene1.upper(),
-                    junction.gene2.upper(),
+                    resolved_gene1.upper(),
+                    resolved_gene2.upper(),
                     bp1,
                     bp2,
                     translated.peptide_sequence,
@@ -1693,8 +1864,8 @@ def reconcile_and_translate_fusions(
             records.append(
                 ReconciledFusionRecord(
                     fusion_id=junction.fusion_id,
-                    gene1=junction.gene1,
-                    gene2=junction.gene2,
+                    gene1=resolved_gene1,
+                    gene2=resolved_gene2,
                     gene_id1=(translated.gene_id1 if translated and translated.gene_id1 else junction.gene_id1),
                     gene_id2=(translated.gene_id2 if translated and translated.gene_id2 else junction.gene_id2),
                     transcript_id1=(
@@ -1840,6 +2011,8 @@ __all__ = [
     "TranslatedFusionPeptide",
     "clean_fusion_text",
     "filter_sv_vcf_excluding_ids",
+    "immune_receptor_locus",
+    "is_physiological_immune_receptor_rearrangement",
     "load_gtf_coding_transcripts",
     "normalize_fusion_confidence",
     "open_maybe_gzip_text",
