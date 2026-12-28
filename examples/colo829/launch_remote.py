@@ -97,6 +97,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--retain-rna-subset", action="store_true", help="Keep transient antigen-locus RNA subset BAM/BAI in published rank outputs.")
     parser.add_argument("--personal-normal-refine", action="store_true", help="Opt-in (#104): enable 100%%-read hifiasm personal normal Q3/Q4 & chr6p MHC refinement.")
     parser.add_argument("--pangenome-gfa", default=None, help="Opt-in (#104): HPRC minigraph pangenome GFA path/URI for Q3/Q4 refinement.")
+    parser.add_argument(
+        "--subset-contigs",
+        default=None,
+        help="Optional comma-separated GRCh38 contigs (e.g. 'chr20') for fast full-depth BAI-sliced end-to-end smoke validation.",
+    )
     parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
     parser.add_argument(
         "--worker-ssh",
@@ -192,6 +197,13 @@ def build_colo829_workflow_command(
         raise ValueError(
             "--use-gds requires --gpu-align (Parabricks 4.8 documents --use-gds only for pbrun minimap2 with --gpuwrite; #144)"
         )
+    subset_raw = getattr(args, "subset_contigs", None)
+    if subset_raw:
+        from examples.colo829.sharding import parse_subset_contigs
+
+        parse_subset_contigs(subset_raw)
+        if getattr(args, "stream_reads", False):
+            raise ValueError("--subset-contigs cannot be combined with --stream-reads")
     staged = staged_remote_paths or {}
     argv = [
         "python",
@@ -266,6 +278,8 @@ def build_colo829_workflow_command(
         argv.append("--personal-normal-refine")
     if getattr(args, "pangenome_gfa", None):
         argv.extend(["--pangenome-gfa", str(args.pangenome_gfa)])
+    if getattr(args, "subset_contigs", None):
+        argv.extend(["--subset-contigs", str(args.subset_contigs)])
     if args.stream_reads:
         argv.append("--stream-reads")
     if getattr(args, "worker_ssh", "internal") == "internal":
