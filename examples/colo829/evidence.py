@@ -20,7 +20,7 @@ PINS = {
     "pyensembl": "2.47.0", "mhcflurry": "2.5.45", "mhctools": "4.31.0", "orfdata": "0.70.0",
 }
 LATEST_PINS = {
-    "vaxrank": "3.161.9", "isovar": "2.34.18", "topiary": "6.47.6", "varcode": "15.21.9",
+    "vaxrank": "3.161.9", "isovar": "2.34.19", "topiary": "6.47.6", "varcode": "15.21.10",
     "pyensembl": "2.48.5", "mhcflurry": "2.5.45", "mhctools": "4.52.10", "orfdata": "0.85.1",
 }
 MAX_BYTES = 8 << 30
