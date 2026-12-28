@@ -1664,3 +1664,54 @@ def test_placement_pool_prioritize_preserves_prewarmed_worker_and_gpu_capability
         "g4-standard-48",
         "us-central1",
     )
+
+
+def test_placement_pool_retry_placement_handles_released_vs_unreleased_worker_boot_error(tmp_path: Path):
+    """Confirmed-deleted WorkerBootError advances placement without stockout blacklisting (pirl-unc/runplz#465)."""
+    from runplz import WorkerBootError
+
+    from magnetar.placement import PlacementPool, StockoutLedger
+
+    def _plan(machine: str, gpu: str, zone: str):
+        return {
+            "ok": True,
+            "worker": {
+                "detached": False,
+                "reuse": False,
+                "on_finish": "delete",
+                "lifetime": {"termination_action": "DELETE", "survives_launcher_loss": True},
+            },
+            "candidates": [
+                {
+                    "provider": "gcp",
+                    "project": "demo",
+                    "region": "us-central1",
+                    "zone": zone,
+                    "machine": machine,
+                    "gpu": gpu,
+                    "gpu_count": 2,
+                    "vcpus": 96,
+                    "memory_gb": 360,
+                    "boot_type": "hyperdisk-balanced",
+                    "boot_gb": 1000,
+                    "provisioning": "flex_start",
+                }
+            ],
+        }
+
+    ledger = StockoutLedger()
+    p1 = _plan("g4-standard-96", "G4", "us-central1-b")
+    p2 = _plan("a3-highgpu-2g", "H100", "us-central1-a")
+    pool = PlacementPool([(object(), p1), (object(), p2)], tmp_path / "p.jsonl", stockout_ledger=ledger)
+    pool.selected = "g4-standard-96"
+    pool._last_candidate = p1["candidates"][0]
+
+    # Unreleased dead-boot VM MUST NOT advance placement (would risk a leaked billing VM).
+    assert pool.retry_placement(WorkerBootError("dark", worker_released=False, reason="dead_boot_silent_serial")) is False
+
+    # Confirmed-deleted dead-boot VM advances cleanly to fallback candidate WITHOUT stockout-blacklisting G4!
+    pool.selected = "g4-standard-96"
+    pool._last_candidate = p1["candidates"][0]
+    assert pool.retry_placement(WorkerBootError("dark", worker_released=True, reason="dead_boot_silent_serial")) is True
+    assert not ledger.is_stocked_out(p1["candidates"][0])
+    assert pool.selected is None

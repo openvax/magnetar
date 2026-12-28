@@ -149,6 +149,17 @@ def is_quota_insert_rejection_error(exc: BaseException) -> bool:
     )
 
 
+def is_released_dead_boot_error(exc: BaseException) -> bool:
+    """Return True when a pre-execution dead-boot VM was confirmed deleted (pirl-unc/runplz#465)."""
+    try:
+        from runplz import WorkerBootError
+    except ImportError:
+        is_boot = type(exc).__name__ == "WorkerBootError"
+    else:
+        is_boot = isinstance(exc, WorkerBootError)
+    return bool(is_boot and getattr(exc, "worker_released", False) is True)
+
+
 def is_capacity_stockout_error(exc: BaseException, *, require_explicit_uncreated: bool = True) -> bool:
     """Return True if ``exc`` indicates a pre-allocation provider capacity or zone stockout."""
     try:
@@ -924,9 +935,18 @@ class PlacementPool:
     def retry_placement(self, exc):
         is_stockout = is_capacity_stockout_error(exc, require_explicit_uncreated=True)
         is_quota_reject = is_quota_insert_rejection_error(exc)
-        if not is_stockout and not is_quota_reject:
+        is_dead_boot = is_released_dead_boot_error(exc)
+        if not is_stockout and not is_quota_reject and not is_dead_boot:
             self.release_reservation()
             return False
+        if is_dead_boot:
+            # Confirmed-deleted dead-boot host: fail over cleanly without blacklisting the
+            # whole GPU family in StockoutLedger (pirl-unc/runplz#465).
+            self.record("dead_boot", reason=getattr(exc, "reason", "boot_failed"), detail=str(exc)[:240])
+            self.release_reservation()
+            self.selected = None
+            self._last_candidate = None
+            return bool(self.remaining or self._quota_blocked or self._quota_unknown)
         try:
             from runplz import CapacityExhausted
 
