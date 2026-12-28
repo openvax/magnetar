@@ -11,6 +11,8 @@ from contextlib import ExitStack, suppress
 from types import TracebackType
 from typing import Any
 
+from .matching import canonical_gpu_name
+
 _GCE_CLOUD_QUOTAS_V2_ONLY_METRICS: tuple[str, ...] = (
     "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS",
     "NVIDIA_RTX_PRO_6000_GPUS",
@@ -84,18 +86,37 @@ class QuotaBackpressureError(RuntimeError):
         self.blocked_candidates = blocked_candidates
 
 
-class StockoutLedger:
-    """Thread-safe TTL ledger of recently stocked-out placements shared across stages.
+def candidate_gpu_family(candidate: dict | None) -> str:
+    """Return canonical GPU family name for a placement candidate, or ``''`` for CPU-only."""
+    if not isinstance(candidate, dict):
+        return ""
+    raw = candidate.get("gpu")
+    if not raw:
+        return ""
+    return str(canonical_gpu_name(str(raw)) or raw).strip()
 
-    When one stage hits a provider stockout on ``(provider, region, machine, provisioning)``,
-    concurrent and downstream stages immediately defer that shape instead of each burning
-    minutes re-probing the same dry pool.
+
+class StockoutLedger:
+    """Thread-safe TTL ledger of stocked-out and proven-available placements shared across stages.
+
+    Tracks three complementary signals:
+    1. Exact shape stockouts keyed by ``(provider, region, machine, provisioning)``.
+    2. Regional GPU-family stockout monotonicity (#286): if ``k`` GPUs of a family stock out in
+       ``(provider, region, gpu_family, provisioning)``, larger counts (``>= k``) in the same
+       regional family/provisioning pool are immediately treated as stocked out too, while
+       smaller counts (``< k``) remain eligible.
+    3. Proven-available GPU families (#286): when a stage allocates a GPU worker cleanly (e.g.,
+       Wave 2 proving ``H100`` in ``us-central1``), downstream stages and prewarming prefer that
+       proven-available family over unverified fallback GPU families when the preferred GPU is
+       unavailable.
     """
 
     def __init__(self, ttl_seconds: float = 1800.0):
         self.ttl_seconds = float(ttl_seconds)
         self._lock = threading.Lock()
         self._entries: dict[tuple[str, str, str, str], tuple[float, float]] = {}
+        self._family_stockouts: dict[tuple[str, str, str, str], dict[int, tuple[float, float]]] = {}
+        self._available_families: dict[tuple[str, str, str, str], tuple[float, float, int]] = {}
 
     @staticmethod
     def _key(candidate: dict) -> tuple[str, str, str, str]:
@@ -105,6 +126,30 @@ class StockoutLedger:
             str(candidate.get("machine") or ""),
             str(candidate.get("provisioning") or ""),
         )
+
+    @staticmethod
+    def _family_key(candidate: dict) -> tuple[str, str, str, str] | None:
+        gpu_family = candidate_gpu_family(candidate)
+        if not gpu_family:
+            return None
+        return (
+            str(candidate.get("provider") or ""),
+            str(candidate.get("region") or ""),
+            gpu_family,
+            str(candidate.get("provisioning") or ""),
+        )
+
+    @staticmethod
+    def _gpu_count(candidate: dict) -> int:
+        if not candidate.get("gpu"):
+            return 0
+        raw = candidate.get("gpu_count")
+        if raw is None:
+            raw = candidate.get("gpus")
+        try:
+            return max(0, int(raw or 0))
+        except (TypeError, ValueError):
+            return 0
 
     def mark_stockout(
         self,
@@ -117,23 +162,91 @@ class StockoutLedger:
             return
         stamp = time.monotonic() if now is None else now
         entry_ttl = self.ttl_seconds if ttl_seconds is None else float(ttl_seconds)
+        fkey = self._family_key(candidate)
+        gcount = self._gpu_count(candidate)
         with self._lock:
             self._entries[self._key(candidate)] = (stamp, entry_ttl)
+            if fkey is not None and gcount > 0:
+                counts = self._family_stockouts.setdefault(fkey, {})
+                counts[gcount] = (stamp, entry_ttl)
+                avail = self._available_families.get(fkey)
+                if avail is not None and gcount <= avail[2]:
+                    self._available_families.pop(fkey, None)
+
+    def mark_available(
+        self,
+        candidate: dict | None,
+        *,
+        now: float | None = None,
+        ttl_seconds: float | None = None,
+    ) -> None:
+        """Record a live successful allocation, clearing stale stockouts and marking GPU family proven."""
+        if not isinstance(candidate, dict):
+            return
+        stamp = time.monotonic() if now is None else now
+        entry_ttl = self.ttl_seconds if ttl_seconds is None else float(ttl_seconds)
+        fkey = self._family_key(candidate)
+        gcount = self._gpu_count(candidate)
+        with self._lock:
+            self._entries.pop(self._key(candidate), None)
+            if fkey is not None:
+                eff_gpus = max(1, gcount)
+                counts = self._family_stockouts.get(fkey)
+                if counts:
+                    for k in [k for k in counts if k <= eff_gpus]:
+                        counts.pop(k, None)
+                    if not counts:
+                        self._family_stockouts.pop(fkey, None)
+                prev = self._available_families.get(fkey)
+                prev_gpus = prev[2] if (prev is not None and stamp - prev[0] <= prev[1]) else 0
+                self._available_families[fkey] = (stamp, entry_ttl, max(prev_gpus, eff_gpus))
+
+    def is_proven_available(self, candidate: dict | None, *, now: float | None = None) -> bool:
+        """Return True if ``candidate``'s regional GPU family recently allocated cleanly and is not stocked out."""
+        if not isinstance(candidate, dict):
+            return False
+        fkey = self._family_key(candidate)
+        if fkey is None:
+            return False
+        stamp = time.monotonic() if now is None else now
+        if self.is_stocked_out(candidate, now=stamp):
+            return False
+        with self._lock:
+            entry = self._available_families.get(fkey)
+            if entry is None:
+                return False
+            seen, entry_ttl, _ = entry
+            if stamp - seen > entry_ttl:
+                self._available_families.pop(fkey, None)
+                return False
+            return True
 
     def is_stocked_out(self, candidate: dict | None, *, now: float | None = None) -> bool:
         if not isinstance(candidate, dict):
             return False
         stamp = time.monotonic() if now is None else now
         key = self._key(candidate)
+        fkey = self._family_key(candidate)
+        gcount = self._gpu_count(candidate)
         with self._lock:
             entry = self._entries.get(key)
-            if entry is None:
-                return False
-            seen, entry_ttl = entry
-            if stamp - seen > entry_ttl:
-                self._entries.pop(key, None)
-                return False
-            return True
+            if entry is not None:
+                seen, entry_ttl = entry
+                if stamp - seen > entry_ttl:
+                    self._entries.pop(key, None)
+                else:
+                    return True
+            if fkey is not None and gcount > 0:
+                counts = self._family_stockouts.get(fkey)
+                if counts:
+                    expired = [k for k, (seen, ttl) in counts.items() if stamp - seen > ttl]
+                    for k in expired:
+                        counts.pop(k, None)
+                    if not counts:
+                        self._family_stockouts.pop(fkey, None)
+                    elif any(k <= gcount for k in counts):
+                        return True
+            return False
 
 
 def is_quota_insert_rejection_error(exc: BaseException) -> bool:
@@ -304,11 +417,48 @@ class PlacementPool:
             return (0, index)
         return (self.rank_key(plan["candidates"][0], plan), index)
 
+    def _any_proven_available(self, plans: list[dict]) -> bool:
+        if self.stockout_ledger is None:
+            return False
+        return any(
+            bool(p.get("candidates")) and self.stockout_ledger.is_proven_available(p["candidates"][0])
+            for p in plans
+        )
+
+    def _proven_affinity_tier(self, plan: dict, *, any_proven: bool) -> int:
+        """Order GPU candidates using live proven-available capacity when available (#286).
+
+        Returns a uniform ``0`` when no candidate in the pool has proven-available
+        evidence yet, preserving baseline ordering untouched. Once an earlier stage
+        proves live capacity in a regional GPU family (e.g., Wave 2 proving ``H100``
+        in ``us-central1``), non-stocked-out preferred candidates stay first, followed
+        immediately by proven-available candidates ahead of unverified fallback families.
+        """
+        if not any_proven or self.stockout_ledger is None:
+            return 0
+        cands = plan.get("candidates") or ()
+        if not cands or not cands[0].get("gpu"):
+            return 0
+        cand = cands[0]
+        if self.stockout_ledger.is_stocked_out(cand):
+            return 4
+        is_proven = self.stockout_ledger.is_proven_available(cand)
+        equiv = plan.get("equivalence") if isinstance(plan.get("equivalence"), dict) else None
+        is_preferred = bool(equiv and equiv.get("preferred_match") and equiv.get("meets_desired", True))
+        if is_preferred and is_proven:
+            return 0
+        if is_preferred:
+            return 1
+        if is_proven:
+            return 2
+        return 3
+
     def prioritize(self, bindings):
         """Refresh after a stockout. Never filter just one zone from a bound job."""
         if self.flows is None or self.locality is None:
             raise ValueError("Missing locality policy")
         flows = tuple(self.flows(bindings))
+        any_proven = self._any_proven_available([plan for _, plan in self.remaining])
         ordered = []
         self.priorities = {}
         for index, (fn, plan) in enumerate(self.remaining):
@@ -325,12 +475,13 @@ class PlacementPool:
                 self.priorities[id(plan)] = quote.priority
                 warm_rank = 0 if self.has_active_warm(fn) else 1
                 is_gpu = bool(group and group[0].get("gpu"))
+                affinity_tier = self._proven_affinity_tier(plan, any_proven=any_proven) if is_gpu else 0
                 if is_gpu and self.rank_key is not None:
-                    # Keep active prewarmed workers first, then GPU capability/preferred tier
-                    # across approved sites, breaking ties within equal GPU tiers by locality.
-                    sort_key: tuple = (warm_rank, self.rank_key(group[0], plan), quote.priority, index)
+                    # Keep active prewarmed workers first, then proven-available / preferred GPU
+                    # affinity tier (#286), then capability fitness across approved sites.
+                    sort_key: tuple = (warm_rank, affinity_tier, self.rank_key(group[0], plan), quote.priority, index)
                 else:
-                    sort_key = (warm_rank, quote.priority, self._capability_order(plan, index))
+                    sort_key = (warm_rank, affinity_tier, quote.priority, self._capability_order(plan, index))
                 ordered.append((sort_key, fn, plan))
         self.selected = None
         ordered.sort(key=lambda row: row[0])
@@ -704,13 +855,21 @@ class PlacementPool:
             self._quota_unknown.clear()
         if self.locality:
             self.prioritize(*args)
-        elif self.rank_key is not None:
-            indexed = [
-                (0 if self.has_active_warm(fn) else 1, self._capability_order(plan, i), fn, plan)
-                for i, (fn, plan) in enumerate(self.remaining)
-            ]
-            indexed.sort(key=lambda row: (row[0], row[1]))
-            self.remaining = [(fn, plan) for _, _, fn, plan in indexed]
+        else:
+            any_proven = self._any_proven_available([plan for _, plan in self.remaining])
+            if self.rank_key is not None or any_proven:
+                indexed = [
+                    (
+                        0 if self.has_active_warm(fn) else 1,
+                        self._proven_affinity_tier(plan, any_proven=any_proven),
+                        self._capability_order(plan, i),
+                        fn,
+                        plan,
+                    )
+                    for i, (fn, plan) in enumerate(self.remaining)
+                ]
+                indexed.sort(key=lambda row: (row[0], row[1], row[2]))
+                self.remaining = [(fn, plan) for _, _, _, fn, plan in indexed]
         snapshots = {}
         demoted_ids: set[int] = set()
         deferred_ids: set[int] = set()
@@ -1032,6 +1191,7 @@ class PrewarmController:
         stockout_ledger: StockoutLedger | None = None,
         placement_pools: dict[str, PlacementPool] | None = None,
         scope_registry: Any = None,
+        max_fallback_attempts: int = 2,
     ):
         self.pool = pool
         self.triggers = {k: tuple(v) for k, v in triggers.items()}
@@ -1058,6 +1218,7 @@ class PrewarmController:
         self.stockout_ledger = stockout_ledger
         self.placement_pools: dict[str, PlacementPool] = dict(placement_pools or {})
         self.scope_registry = scope_registry
+        self.max_fallback_attempts = max(0, int(max_fallback_attempts))
         self._arrange_lock = threading.Lock()
         self.warmed: dict[str, object] = {}
         self._warming: set[str] = set()
@@ -1065,6 +1226,10 @@ class PrewarmController:
         self._warmed_fn: dict[str, object] = {}
         self._warmed_machine: dict[str, str | None] = {}
         self._warmed_candidate: dict[str, dict | None] = {}
+        self._warm_attempts: dict[str, int] = {}
+        self._warm_upstream: dict[str, str] = {}
+        self._warm_default_fn: dict[str, object] = {}
+        self._failed_warm_fn_ids: dict[str, set[int]] = {}
         self.warm_failed: dict[str, str] = {}
         self.seen_parents: dict[str, set[str]] = {}
         self.failed_parents: set[str] = set()
@@ -1096,14 +1261,31 @@ class PrewarmController:
             self.record(target_stage, event_kind, reason)
 
     def _resolve_warm_target(self, target_stage: str, default_fn: object) -> tuple[object | None, dict | None, PlacementPool | None, str | None]:
-        """Select the highest-priority non-stocked-out candidate for ``target_stage``."""
+        """Select the highest-priority non-stocked-out candidate for ``target_stage``.
+
+        Applies live proven-available GPU affinity from ``stockout_ledger`` (#286) so
+        downstream prewarming prefers GPU families already proven available by earlier waves
+        ahead of unverified fallback families when preferred GPUs are stocked out.
+        """
         pool_obj = self.placement_pools.get(target_stage)
         if pool_obj is None:
             return default_fn, None, None, None
         choices = list(pool_obj.remaining)
         if not choices:
             return None, None, pool_obj, "no remaining placement candidates"
+        any_proven = pool_obj._any_proven_available([cand_plan for _, cand_plan in choices])
+        if any_proven:
+            indexed = [
+                (pool_obj._proven_affinity_tier(cand_plan, any_proven=True), idx, cand_fn, cand_plan)
+                for idx, (cand_fn, cand_plan) in enumerate(choices)
+            ]
+            indexed.sort(key=lambda row: (row[0], row[1]))
+            choices = [(cand_fn, cand_plan) for _, _, cand_fn, cand_plan in indexed]
+        with self._lock:
+            failed_ids = set(self._failed_warm_fn_ids.get(target_stage, ()))
         for idx, (cand_fn, cand_plan) in enumerate(choices):
+            if id(cand_fn) in failed_ids:
+                continue
             cands = cand_plan.get("candidates") or ()
             cand = cands[0] if cands else None
             if self.stockout_ledger is not None and self.stockout_ledger.is_stocked_out(cand):
@@ -1145,7 +1327,13 @@ class PrewarmController:
             return cand_fn, cand, pool_obj, None
         return None, None, pool_obj, "all candidates marked stocked out"
 
-    def _attach_warm_callback(self, target_stage: str, candidate: dict | None, future: object) -> None:
+    def _attach_warm_callback(
+        self,
+        target_stage: str,
+        target_fn: object,
+        candidate: dict | None,
+        future: object,
+    ) -> None:
         add_cb = getattr(future, "add_done_callback", None)
         if not callable(add_cb):
             return
@@ -1162,17 +1350,52 @@ class PrewarmController:
             if exc is None:
                 return
             detail = f"{type(exc).__name__}: {exc}"
+            is_stockout_or_quota = is_capacity_stockout_error(
+                exc, require_explicit_uncreated=False
+            ) or is_quota_insert_rejection_error(exc)
+            if is_stockout_or_quota and self.stockout_ledger is not None and candidate is not None:
+                self.stockout_ledger.mark_stockout(candidate)
+            should_retry = False
+            upstream_stage = ""
+            default_fn: object = target_fn
             with self._lock:
+                self._failed_warm_fn_ids.setdefault(target_stage, set()).add(id(target_fn))
                 self.warm_failed[target_stage] = detail
-            if is_capacity_stockout_error(exc, require_explicit_uncreated=False) or is_quota_insert_rejection_error(exc):
-                if self.stockout_ledger is not None and candidate is not None:
-                    self.stockout_ledger.mark_stockout(candidate)
+                attempts = self._warm_attempts.get(target_stage, 1)
+                req = self.required_parents.get(target_stage)
+                has_failed_parent = bool(req and (req & self.failed_parents))
+                if (
+                    is_stockout_or_quota
+                    and target_stage in self.placement_pools
+                    and target_stage not in self._spawned_targets
+                    and target_stage not in self._warming
+                    and not has_failed_parent
+                    and attempts < 1 + self.max_fallback_attempts
+                ):
+                    should_retry = True
+                    upstream_stage = self._warm_upstream.get(target_stage, "")
+                    default_fn = self._warm_default_fn.get(target_stage, target_fn)
+                    self.warmed.pop(target_stage, None)
+                    self._warming.add(target_stage)
+            pool_obj = self.placement_pools.get(target_stage)
+            if should_retry and pool_obj is not None:
+                with pool_obj._warm_lock:
+                    if pool_obj._warm_futures.get(id(target_fn)) is fut:
+                        pool_obj._warm_futures.pop(id(target_fn), None)
+            if is_stockout_or_quota:
                 if self.record:
                     with self._lock, suppress(Exception):
                         self.record(target_stage, "prewarm stockout", detail[:240])
             elif self.record:
                 with self._lock, suppress(Exception):
                     self.record(target_stage, "prewarm failed", detail[:240])
+            if should_retry:
+                threading.Thread(
+                    target=self._warm_one_target,
+                    args=(upstream_stage, target_stage, default_fn),
+                    name=f"prewarm-fallback-{target_stage}",
+                    daemon=True,
+                ).start()
 
         add_cb(_on_done)
 
@@ -1250,6 +1473,8 @@ class PrewarmController:
                     )
                 return None
             with self._lock:
+                if target_stage in self._spawned_targets:
+                    return None
                 req = self.required_parents.get(target_stage)
                 failed_deps = (
                     (req & self.failed_parents)
@@ -1272,10 +1497,14 @@ class PrewarmController:
             now = time.monotonic()
             machine = cand_dict.get("machine") if isinstance(cand_dict, dict) else None
             with self._lock:
+                self.warm_failed.pop(target_stage, None)
                 self.warmed[target_stage] = future
                 self._warmed_fn[target_stage] = target_fn
                 self._warmed_machine[target_stage] = machine
                 self._warmed_candidate[target_stage] = cand_dict
+                self._warm_attempts[target_stage] = self._warm_attempts.get(target_stage, 0) + 1
+                self._warm_upstream[target_stage] = upstream_stage
+                self._warm_default_fn[target_stage] = fn
                 self.warm_started_at[target_stage] = now
                 if pool_obj is not None:
                     pool_obj.register_warm_future(target_fn, future)
@@ -1289,7 +1518,7 @@ class PrewarmController:
                 self.attempted.append(attempt_entry)
                 if self.record:
                     self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
-            self._attach_warm_callback(target_stage, cand_dict, future)
+            self._attach_warm_callback(target_stage, target_fn, cand_dict, future)
             return (target_stage, future)
         finally:
             with self._lock:
@@ -1418,6 +1647,20 @@ class PrewarmController:
         fields: dict[str, Any] | None = None,
     ) -> float | None:
         """Record authoritative ``runplz`` allocation truth (``reused`` vs ``allocated``)."""
+        if state in ("allocated", "reused") and self.stockout_ledger is not None:
+            pool_obj = self.placement_pools.get(target_stage)
+            cand = getattr(pool_obj, "_active_candidate", None) if pool_obj is not None else None
+            if cand is None and isinstance(fields, dict) and fields.get("region") and fields.get("gpu"):
+                cand = {
+                    "provider": fields.get("provider") or fields.get("backend") or "gcp",
+                    "region": fields.get("region"),
+                    "machine": fields.get("machine") or "",
+                    "gpu": fields.get("gpu"),
+                    "gpu_count": fields.get("gpus") or fields.get("gpu_count") or 1,
+                    "provisioning": fields.get("provisioning") or "",
+                }
+            if isinstance(cand, dict):
+                self.stockout_ledger.mark_available(cand)
         machine = fields.get("machine") if isinstance(fields, dict) else None
         if state == "reused":
             return self.record_reuse(target_stage, machine=machine, allocation="reused")

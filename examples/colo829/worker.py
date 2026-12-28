@@ -2899,12 +2899,28 @@ def should_overlap_hiphase(config: dict, cpus: int) -> bool:
 
 
 def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, int]:
-    """Split host vCPUs ~67/33 between bottleneck GPU DeepSomatic and overlapped CPU HiPhase."""
+    """Split host vCPUs 50/50 between overlapped GPU DeepSomatic and CPU HiPhase.
+
+    Live whole-genome COLO829 r16 profiling showed HiPhase lagging DeepSomatic by
+    1.5x-2.2x across all 6 shards under a 67/33 split on 52-vCPU 2xH100 workers
+    (17 HiPhase threads vs 35 DeepSomatic threads). Giving HiPhase half of host
+    vCPUs keeps GPU feeding saturated while cutting Wave 2 wall time.
+    """
+    _ = n_gpus
     total = max(8, int(cpus))
-    ds_target = max(min(total - 4, max(12, 12 * max(1, min(n_gpus, 2)))), round(total * 2 / 3))
-    hiphase_cpus = max(4, total - ds_target)
+    hiphase_cpus = max(4, total // 2)
     ds_cpus = max(4, total - hiphase_cpus)
     return ds_cpus, hiphase_cpus
+
+
+def compute_rank_isovar_workers(cpus: int, *, sv_blocks_vaxrank: bool) -> int:
+    """Choose Isovar worker concurrency for ``rank_unified`` based on remaining CPU work."""
+    total = max(4, int(cpus))
+    if sv_blocks_vaxrank:
+        # SV/translocation gather (plus short Sleuth/germline side tasks) completes before
+        # Vaxrank starts, so reserve only 2 vCPUs for parent/GPU driver overhead.
+        return min(24, max(4, total - 2))
+    return min(24, max(4, total - 12 if total >= 24 else total // 2))
 
 
 def probe_parabricks_tool_flags(
@@ -5115,7 +5131,7 @@ def gather_ultra_sv_and_translocations(
         # identical `tumor.ht` VCF sample column and strict merge validation passes (#262).
         transloc_dir = Path("transloc_sidecar")
         transloc_dir.mkdir(exist_ok=True)
-        m_threads = min(16, max(2, cpus // 4))
+        m_threads = min(16, max(4, cpus // 2))
         t_side, n_side = parallel(
             lambda: merge_translocation_sidecar_bams(
                 tumor_transloc_bams, transloc_dir / "tumor.ht.bam", threads=m_threads,
@@ -5145,7 +5161,11 @@ def gather_ultra_sv_and_translocations(
             phasing_subset_s = round(time.monotonic() - t_win0, 3)
 
             t_sev0 = time.monotonic()
-            eff_sev_threads = severus_threads if severus_threads is not None else max(2, min(48, cpus // 2))
+            eff_sev_threads = (
+                severus_threads
+                if severus_threads is not None
+                else max(2, min(48, cpus - 4 if cpus > 8 else cpus))
+            )
             run(
                 "severus",
                 "--target-bam",
@@ -5257,8 +5277,6 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             st["output_bytes"] = (out / "coding.vcf.gz").stat().st_size
     coding = out / "coding.vcf.gz"
     context = out / "germline-context.vcf"
-    isovar_workers = min(24, max(4, cpus - 12 if cpus >= 24 else cpus // 2))
-
     # Launch SV/translocation recovery and Sleuth + tumor profiling concurrently with Vaxrank!
     recover_transloc = bool(config.get("recover_translocations"))
     shard_chrom_map = config.get("shard_chrom_map")
@@ -5424,6 +5442,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
     retain_rna_subset = bool(config.get("retain_rna_subset"))
     strict_rna_subset = bool(config.get("strict_rna_subset"))
     sv_blocks_vaxrank = bool((want_rna_subset or include_sv_fusion) and has_ultra_shards)
+    isovar_workers = compute_rank_isovar_workers(cpus, sv_blocks_vaxrank=sv_blocks_vaxrank)
 
     sv_resolved: tuple[int, dict | None] | None = None
     with ThreadPoolExecutor(max_workers=3) as side_pool:

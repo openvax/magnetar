@@ -445,14 +445,31 @@ def build_sample_report(
     if prof_d and prof_d.get("hla_apm"):
         hla = prof_d["hla_apm"]
         loh_a = list(hla.get("loh_alleles") or ())
+        ret_a = list(hla.get("retained_alleles") or ())
+        unass_a = list(hla.get("unassessed_alleles") or ())
         b2m_loh = bool(hla.get("b2m_loh", False))
         som_n = len(hla.get("somatic_variants") or ())
-        val = f"{len(loh_a)} allele(s) lost" if loh_a else "All typed HLA intact"
+        if loh_a:
+            val = f"{len(loh_a)} allele(s) lost"
+            if unass_a:
+                val += f", {len(unass_a)} unassessed"
+        elif unass_a:
+            total_a = len(ret_a) + len(unass_a)
+            val = (
+                f"{len(ret_a)}/{total_a} intact ({len(unass_a)} unassessed)"
+                if ret_a
+                else f"{len(unass_a)} allele(s) unassessed"
+            )
+        elif ret_a or hla.get("cn_evidence_available") is not False:
+            val = "All typed HLA intact"
+        else:
+            val = "HLA LOH unassessed"
+        is_warn = bool(loh_a or unass_a or b2m_loh or som_n > 0 or val == "HLA LOH unassessed")
         badges.append(
             QcBadge(
                 label="HLA-LOH & APM",
                 value=val,
-                status="warn" if (loh_a or b2m_loh or som_n > 0) else "pass",
+                status="warn" if is_warn else "pass",
                 detail=f"B2M LOH={b2m_loh} | HLA/APM somatic hits={som_n}",
             )
         )
@@ -637,6 +654,7 @@ def _svg_hla_apm_matrix(hla_doc: Mapping[str, Any] | None) -> str:
         "silenced_rna": "#d97706",
         "mutated": "#9333ea",
         "low_expression": "#f59e0b",
+        "unassessed": "#64748b",
     }
     elems = [
         f'<svg viewBox="0 0 {w} {h}" width="100%" role="img" aria-label="HLA allele DNA CN and RNA ASE status">',
