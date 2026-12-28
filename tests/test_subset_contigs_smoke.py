@@ -74,6 +74,12 @@ def test_subset_contigs_caps_ultra_shards_and_wires_plan_and_launch_remote(tmp_p
     assert json.loads(stages_by_name["rank_unified"].params["subset_contigs_json"]) == ["chr20"]
     shard_regions = json.loads(stages_by_name["call_phase_shard_00"].params["shard_regions_json"])
     assert shard_regions == [["chr20", 0, sharding.GRCH38_CONTIG_LENGTHS["chr20"]]]
+    # Single-shard subset has no cross-shard boundaries; 2-shard subset enables translocation recovery.
+    assert "translocation-recovery.yaml" not in stages_by_name["rank_unified"].outputs
+    args_2 = SimpleNamespace(**{**vars(args), "subset_contigs": "chr20,chr21"})
+    spec_2 = benchmark.build(tmp_path, benchmark.ultra_roles(shards_2), args_2, {"run_id": "colo829-chr20-21"})
+    stages_2 = {s.stage_id: s for s in spec_2.stages}
+    assert "translocation-recovery.yaml" in stages_2["rank_unified"].outputs
 
     # stage_external_inputs passes companion reads_bai to Wave 1 alignment stages.
     data = {

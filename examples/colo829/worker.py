@@ -5129,7 +5129,7 @@ def gather_ultra_sv_and_translocations(
         phasing_windows = 0
         phasing_subset_s = 0.0
         severus_transloc_s = 0.0
-        if t_reads > 0 and len(sv_vcfs) > 1:
+        if t_reads > 0:
             t_win0 = time.monotonic()
             win_bed = Path("transloc_phasing_windows.bed")
             phasing_windows = build_sidecar_phasing_windows_bed(
@@ -5178,11 +5178,7 @@ def gather_ultra_sv_and_translocations(
                 pass_only=True,
                 require_transloc_vcf=False,
             )
-            merge_stats["cross_shard_bnd_scope"] = (
-                "single_shard_no_cross_shard_boundaries"
-                if len(sv_vcfs) <= 1
-                else "recovered_zero_candidate_sidecar_reads"
-            )
+            merge_stats["cross_shard_bnd_scope"] = "recovered_zero_candidate_sidecar_reads"
         for name in ("sv.vcf.gz", "sv.vcf.gz.tbi"):
             dst = Path(name)
             if (out / name).is_file() and not dst.exists():

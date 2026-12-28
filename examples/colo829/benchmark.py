@@ -931,7 +931,7 @@ def build(root, roles, args, metadata):
     if wgs_fmt not in ("bam", "cram"):
         raise ValueError(f"Unsupported wgs_format {wgs_fmt!r}; expected 'bam' or 'cram'")
     wgs_idx = "bai" if wgs_fmt == "bam" else "crai"
-    recover_transloc = bool(ultra)
+    recover_transloc = bool(ultra and len(chr_shards) > 1)
     include_sv_fusion = bool(fast)
     outputs_by_role: dict[str, list[str]] = {}
     for role in roles:
@@ -2150,6 +2150,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         outputs = [storage.output(primary)]
     inputs = stage_external_inputs(role, data, local=local, remote=bool(remote))
     profile = getattr(args, "pipeline_profile", "legacy")
+    multi_chr_shards = sum(1 for st in spec.stages if is_call_phase_shard(st.stage_id)) > 1
     config = {
         "role": "call_phase_shard" if is_cp_shard else ("somatic_shard" if is_shard else role),
         "tiny": local,
@@ -2163,7 +2164,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
         "use_gds": bool(getattr(args, "use_gds", False)),
         "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
-        "recover_translocations": bool(profile == "ultra" and not local),
+        "recover_translocations": bool(profile == "ultra" and not local and multi_chr_shards),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
         "retain_rna_subset": bool(getattr(args, "retain_rna_subset", False)),
         "include_sv_fusion_candidates": bool(profile in ("fast", "ultra") and not local),
