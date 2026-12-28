@@ -1,10 +1,10 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.49` (updated 2026-12-25)**
+> **Living Technical Report — `magnetar v0.2.67` (updated 2026-12-28)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
-> **Status on 2026-12-25** The fastest recorded end-to-end completion remains the December 20 two-H100 run (4h 07m 57s) with a coding small-variant baseline. The four-shard r13 attempt failed during ranking at 136m 04s. The December 25 six-shard `r14` attempt (`v0.2.47`, `runplz 5.25.18`, `vaxrank 3.156.0`) completed all three Wave 1 alignment stages (`tumor` 36m 49s, `normal` 38m 12s, `rna` 44m 34s) and 5 of 6 balanced Blackwell (`g4-standard-96`, `us-central1-b`) Wave 2 shards in ~12.4m each (67–73s DeepVariant; dead-even overlapped HiPhase 365s || DeepSomatic 363s), before `call_phase_shard_01` failed from a transient `us-central1` quota-unknown / `QuotaBackpressureError` candidate-drop bug ([`#259`](https://github.com/openvax/magnetar/issues/259), fixed in `v0.2.48`). Full verified end-to-end `<60m` delivery remains pending a clean `v0.2.48+` rerun.
+> **Status on 2026-12-28:** The fastest verified end-to-end completion is now the December 28 cold 6-shard `r16` run (`v0.2.66`, prebaked image `v6`, `vaxrank 3.161.13`, `isovar 2.35.0`, `varcode 15.21.10`, `topiary 6.48.3`, `runplz 5.25.19`) at **2h 07m 01s** submit-to-verified-delivery (**2h 03m 01s** first-download-to-delivery), nearly 2x faster than the December 20 coding-only H100 baseline (4h 07m 57s) while covering full comprehensive scope (coding small variants, 161 somatic SVs with 8 recovered cross-shard translocation pairs, 22 translated RNA fusions, Parakeet CN/LOH/WGD + clonality, Sleuth DNA/RNA donor fingerprinting + `SKCM`/`BRAF` verification, explicit LOH masking on `unc-loh/tumor_board_report.yaml`, and 20 peptide + 2 mRNA vaccine constructs; `correctness_gates.passed == True`). Live profiling pinned the gap to `<60m` to two concrete bottlenecks filed for follow-up: `24m 05s` waiting on stocked-out L4 GPUs before allocating `a3-highgpu-1g` in `96s` ([`openvax/magnetar#286`](https://github.com/openvax/magnetar/issues/286)) and `29m 00s` inside `vaxrank 3.161.13` (`359.2s` in `score+self+wt_collect` on full-length SV/fusion reference peptides + `455.9s` in `--external-input` LOH replay; [`openvax/vaxrank#1375`](https://github.com/openvax/vaxrank/issues/1375)).
 
 Machine-readable sanitized timing and SV-benchmark summary: [`docs/benchmarks/colo829_timings.json`](benchmarks/colo829_timings.json).
 
@@ -131,9 +131,25 @@ Independent recomputation of whole-chromosome shard genomic lengths after the `#
 |---|---:|---:|---:|---|
 | `r13` legacy 4-shard (`ultra`) | `320 Mb` | `1,139 Mb` | `3.56x` | Failed at `136m 04s` |
 | Balanced 4-shard (`v0.2.16+`) | `767 Mb` | `776 Mb` | `1.01x` | Pending live run |
-| Balanced 6-shard (`v0.2.16+`) | `508 Mb` | `521 Mb` | `1.03x` | Partial (`r14` `v0.2.47`: Wave 1 `36.8–44.6m`, 5/6 Blackwell shards `12.4m` each; `shard_01` failed via `#259`) |
+| Balanced 6-shard (`v0.2.16+`) | `508 Mb` | `521 Mb` | `1.03x` | Completed (`r16` `v0.2.66`: `2h 07m 01s` total / `2h 03m 01s` first-download-to-delivery, 6x H100 shards `20.0–29.5m`, `correctness_gates.passed == True`) |
 
-### 1.3 December 25, 2026 `r14` 6-Shard `ultra` Run (`v0.2.47`) — FAILED / INCOMPLETE (`#259`)
+### 1.3 December 28, 2026 `r16` Cold 6-Shard `auto`/`ultra` Run (`v0.2.66`) — COMPLETED & VERIFIED (`2h 07m 01s`)
+
+| Field | Value |
+|---|---|
+| **Run status** | **COMPLETED & VERIFIED** (`correctness_gates.passed == True`, `scope: whole_genome`, `failed_gates: []`) |
+| **Run ID / revision** | `2026-12-28-17h00m52s-pacbio-full-colo829-b338ac783b` on `magnetar v0.2.66` (`a3c56ca`) + prebaked image `magnetar-colo829-gdc-v49-pb48-20261228-v6` (`id: 2257140655809576846`) |
+| **Invocation & manifest** | `examples/colo829/launch_remote.py --pipeline-profile auto --stream-reads --gcs-composite-parts 8` on [`examples/colo829/colo829-gdc-v49.yaml`](../examples/colo829/colo829-gdc-v49.yaml) (zero manual placement/overlap/translocation flags; fresh cold storage prefix `gs://igi-sbx-984037-results/magnetar-colo829-r16`) |
+| **Worker stack** | `runplz==5.25.19`, `clara-parabricks:4.8.0-1`, `vaxrank==3.161.13`, `isovar==2.35.0`, `topiary==6.48.3`, `varcode==15.21.10`, `mhctools==4.52.14`, `pyensembl==2.48.6`, `datacache==2.1.0`, `parakeet==1.55.15`, `mhcflurry==2.5.45`, `pirlygenes==6.5.3` |
+| **Wall clock** | **`2h 07m 01s` (`7,621.5s`)** submit-to-verified-delivery (`17:02:20Z` -> `19:09:21Z`); **`2h 03m 01s` (`7,381.1s`)** first-download-to-delivery |
+| **Wave 1 (`3x n2d-standard-224`, `us-east1-b`, `--stream-reads`)** | `tumor` **32m 04s** wall (`22m 29s` compute, `60.66 GB` published), `normal` **32m 44s** wall (`22m 51s` compute, `61.13 GB` published), `rna` **44m 51s** wall (`39m 29s` compute, `11.15 GB` published; 100% hidden behind Wave 2) |
+| **Wave 2 (`6x a3-highgpu-2g`, 12x H100, `us-central1-a`)** | All 6 balanced shards succeeded concurrently on first attempt after G4 stockout: `shard_01` **19m 59s** (`15m 14s` compute), `shard_05` **23m 45s** (`19m 46s`), `shard_03` **25m 53s** (`21m 37s`), `shard_02` **27m 14s** (`20m 36s`), `shard_00` **28m 54s** (`22m 53s`), `shard_04` **29m 30s** (`25m 34s`). DeepVariant ran in `1.5–2.5m` per shard; HiPhase and DeepSomatic overlapped. |
+| **Wave 3 (`rank_unified` on `a3-highgpu-1g`, 1x H100, `us-central1-a`)** | **62m 04s** total stage wall (`24m 05s` provisioning hunting stocked-out L4s before `96s` H100 allocation + `4m 10s` boot/staging + **`36m 18s` (`2,178.3s`) compute**: `setup_and_transfer` `164.6s` [`18.59 GB`], `gather_small_variants` `9.5s`, `filter_for_evidence` `6.0s` [reused `coding.bed` in `0.015s` + `genes_spans.bed`], `gather_germline_archive` `13.8s`, `sleuth_and_profiler` `72.2s` [overlapped], `gather_sv_and_translocations` `135.2s` [Severus translocation pass `102.6s`], `fusion_reconcile_and_translate` `87.3s`, **`vaxrank_all_five` `1,284.1s` (`21m 24s`)**, **`vaxrank_unc_loh_replay` `455.9s` (`7m 36s`)**) |
+| **Verified scientific & QC deliverables** | `42,426` somatic small variants, `8,084,646` phased germline calls, `161` merged somatic SVs (`145` intra-shard + `16` cross-shard BND records forming `8` intact mate pairs), `22` translated RNA fusions (all 6 candidate sources ranked, `unranked_evidence_artifacts: []`); `169` ranked windows (`475,895` epitopes); `3/3` required DIA-MS controls (`AEAATLYGI`, `FIDSEPALV`, `LLESGGREDLTY`) and `5/5` predicted controls recovered; `unc-loh/tumor_board_report.yaml` explicitly masked `156` epitopes across `HLA-B*08:01` and `HLA-C*07:06` (`0` leaks); Parakeet OpenMP CN/LOH in `1.68s` (`purity=1.0`, `ploidy=3.0`, `WGD=true`, `79` segments) and clonality in `1.49s` (`1` cluster); Sleuth QC confirmed `PATIENT_IDENTITY_VERIFIED` (`322` called RNA sites), `SKCM`, and `BRAF`; TMB `14.3 mut/Mb coding`, `SBS7a (54%, cos=0.996)`, HRD `35`; all 8 peptide (`20` constructs) and mRNA (`2` constructs) deliverables plus `sample_report.{yaml,html}` verified. |
+| **Pre-`r16` `chr20` smoke validation (`chr20-smoke-v4`, `v0.2.65` + `v6`)** | All 5 stages completed cleanly (`normal` `7m22s`, `tumor` `7m09s`, `rna` `7m57s`, `call_phase_shard_00` on 2x H100 `10m32s`, `rank_unified` compute `3m34s` on `a2-highgpu-2g`) with `correctness_gates.passed == True` (`scope: subset_contigs`), `4` ranked windows, `4,445` epitopes, explicit LOH masking (`0` leaks), and paired DNA/RNA `PATIENT_IDENTITY_VERIFIED`. |
+| **Remaining `<60m` follow-ups filed** | (1) [`openvax/magnetar#286`](https://github.com/openvax/magnetar/issues/286): regional GPU-family stockout monotonicity + prewarming/preferring Wave 2's proven GPU family (`~24m` savings); (2) [`openvax/vaxrank#1375`](https://github.com/openvax/vaxrank/issues/1375): `score+self+wt_collect` (`359.2s`) on SV/fusion reference peptides and `--external-input` LOH replay (`455.9s`) (`~20m` savings). |
+
+### 1.4 December 25, 2026 `r14` 6-Shard `ultra` Run (`v0.2.47`) — FAILED / INCOMPLETE (`#259`)
 
 | Field | Value |
 |---|---|
@@ -144,7 +160,7 @@ Independent recomputation of whole-chromosome shard genomic lengths after the `#
 | **Wave 2 (`g4-standard-96`, `us-central1-b`, 2x RTX PRO 6000)** | 5 of 6 balanced shards (`00, 02, 03, 04, 05`) completed in **12.4m** each (`741.9–744.1s`): `106.8–113.6s` cross-region normal BAM fetch, **67.2–72.7s** DeepVariant (overlapping tumor BAM fetch), **367.8–396.3s** overlapped CPU HiPhase (44 vCPU) + GPU DeepSomatic (`190.7–372.9s`, 0 OOM, 119 / 318 GiB peak), and **127.8–137.0s** Severus 1.7 + CN bins + translocation sidecar (`1,492–1,902` inter-chromosomal clusters) |
 | **Failure & latency root causes (`#259`, fixed in `v0.2.48`)** | (1) `StockoutLedger`'s 900s default TTL expired before Wave 1 ended, burning ~13.5m double-probing dry `us-east1` `g4-standard-96` Flex-Start; (2) a transient `us-central1` `quota status="unknown"` glitch combined with `QuotaBackpressureError` (`self.remaining = quota_blocked`) erased `call_phase_shard_01`'s `us-central1` candidates; (3) `open_prewarm_scopes()` kept Wave 1 CPU workers idling 5m after completion. |
 
-### 1.4 Re-Scored SV & Cross-Shard Translocation Ablation (Step 4A / Step 4C)
+### 1.5 Re-Scored SV & Cross-Shard Translocation Ablation (Step 4A / Step 4C)
 
 Scored with the `v0.2.18+` **SVTYPE-strict** `benchmark_sv_vcf_against_truth` evaluator (`#135`, `#172`, `500 bp` breakpoint slop, requiring matching SV class in addition to breakpoint coordinates) on the December 22–23 COLO829 PacBio HiFi SV callsets against both Valle-Inclan 2022 (`n=68`, `13` inter-chromosomal BNDs) and SMaHT 4-tech (`n=54`, `4` inter-chromosomal BNDs):
 
@@ -168,6 +184,8 @@ Compare the [paired T4 reruns (`docs/colo829-rerun.md`)](colo829-rerun.md) and t
 | **Dec 19 T4 rerun (streaming)** | 2026-12-19 | Completed | `4h 37m 58s` | Managed `runplz` T4 workers | `4.6.0-1` / `3.134.0` | See [`colo829-rerun.md`](colo829-rerun.md) |
 | **Dec 20 two-H100 rerun** | 2026-12-20 | Completed | `4h 07m 57s` (incl. 1 rank retry) | `a3-highgpu-2g` (`2x H100`) for DeepSomatic + T4 workers | `4.6.0-1` / `3.134.0` | See [`colo829-h100.md`](colo829-h100.md) |
 | **Dec 23 `r13` 4-shard `ultra`** | 2026-12-23 | **Failed** | Failed at `136m 04s` (no verified endpoint) | 4-shard `ultra` + `rank_unified` | `4.8.0-1` / `3.140.1` | Incomplete |
+| **Dec 25 `r14` 6-shard `ultra`** | 2026-12-25 | **Failed** | Failed at `55m 35s` (`shard_01` `#259`) | 3x `n2d-standard-224` + 5/6 `g4-standard-96` | `4.8.0-1` / `3.156.0` | Incomplete |
+| **Dec 28 `r16` 6-shard `auto`/`ultra`** | 2026-12-28 | **Completed** | **`2h 03m 01s`** (`2h 07m 01s` from submit; full SV/fusion/LOH/constructs scope) | 3x `n2d-standard-224` + 6x `a3-highgpu-2g` + 1x `a3-highgpu-1g` | `4.8.0-1` / `3.161.13` | Full comprehensive scope (`correctness_gates.passed == True`) |
 
 ---
 
