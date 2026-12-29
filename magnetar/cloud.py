@@ -693,12 +693,14 @@ def preflight_gcp_placements(
     def _probe_flex_start(group: list[dict[str, Any]]) -> dict[str, Any]:
         first = group[0]
         zones = tuple(str(c["zone"]) for c in group)
+        # Canonicalize zone ordering so rotated sibling shards share one Flex-Start probe (#291).
+        canonical_zones = tuple(sorted(set(zones)))
         key = (
             str(first.get("project") or ""),
             str(first.get("region") or ""),
             str(first.get("machine") or ""),
             str(first.get("provisioning") or ""),
-            zones,
+            canonical_zones,
         )
         if key in forecast_cache:
             return forecast_cache[key]
@@ -776,7 +778,14 @@ def preflight_gcp_placements(
             if scope_key not in snapshots:
                 snapshots[scope_key] = snapshot_fn(cand)
             snap = snapshots[scope_key]
-            assessment = assess_fn(cand, snap, max_age=60)
+            assessment = assess_fn(cand, snap, max_age=300)
+            if (
+                assessment.get("status") == "unknown"
+                and "stale" in str(assessment.get("reason") or "").lower()
+            ):
+                snapshots[scope_key] = snapshot_fn(cand)
+                snap = snapshots[scope_key]
+                assessment = assess_fn(cand, snap, max_age=300)
             unreported_v2 = only_unreported_cloud_quota_metrics(assessment, snap)
             fits = assessment.get("status") == "fits" or bool(unreported_v2)
             checks = assessment.get("checks") or []

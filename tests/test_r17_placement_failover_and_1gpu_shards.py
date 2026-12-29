@@ -124,3 +124,84 @@ def test_quota_insert_rejection_uses_short_cooldown_instead_of_30min_blacklist(t
     with ledger._lock:
         _seen, ttl = ledger._entries[ledger._key(cand_a100)]
     assert ttl == 60.0
+
+
+def test_preflight_deduplicates_rotated_zones_and_refreshes_stale_quota_snapshots(tmp_path):
+    from magnetar.cloud import preflight_gcp_placements
+
+    stages = {
+        "call_phase_shard_00": {"depends_on": []},
+        "call_phase_shard_01": {"depends_on": []},
+        "call_phase_shard_02": {"depends_on": []},
+    }
+
+    def _real_pool(name: str, zones: tuple[str, ...]) -> PlacementPool:
+        cands = [
+            {
+                "provider": "gcp",
+                "project": "p",
+                "region": "us-central1",
+                "zone": z,
+                "machine": "a3-highgpu-2g",
+                "gpu": "H100",
+                "gpu_count": 2,
+                "provisioning": "flex_start",
+            }
+            for z in zones
+        ]
+        plan = {
+            "ok": True,
+            "candidates": cands,
+            "worker": {
+                "detached": False,
+                "reuse": False,
+                "on_finish": "delete",
+                "lifetime": {"survives_launcher_loss": True, "termination_action": "DELETE"},
+            },
+        }
+        return PlacementPool([(object(), plan)], tmp_path / f"{name}.jsonl")
+
+    functions = {
+        "call_phase_shard_00": _real_pool("s0", ("us-central1-a", "us-central1-b", "us-central1-c")),
+        "call_phase_shard_01": _real_pool("s1", ("us-central1-b", "us-central1-c", "us-central1-a")),
+        "call_phase_shard_02": _real_pool("s2", ("us-central1-c", "us-central1-a", "us-central1-b")),
+    }
+
+    probe_calls = 0
+
+    def fake_order_zones(scope, group, record=None):
+        nonlocal probe_calls
+        probe_calls += 1
+        if record:
+            for c in group:
+                record("catalog listed, forecast within 30 min", zone=c["zone"])
+        return list(group)
+
+    snap_calls = 0
+
+    def fake_snapshot(cand):
+        nonlocal snap_calls
+        snap_calls += 1
+        return {"schema_version": 1, "snap_id": snap_calls, "regional_quotas": {"CPUS": {"limit": 500, "usage": 0}}}
+
+    def fake_assess(cand, snap, max_age=300):
+        assert max_age == 300
+        # Simulate first snapshot expiring mid-preflight on shard 1
+        if snap["snap_id"] == 1 and probe_calls >= 1:
+            return {"status": "unknown", "reason": "stale or invalid timestamp", "checks": []}
+        return {"status": "fits", "checks": []}
+
+    rep = preflight_gcp_placements(
+        stages,
+        functions,
+        check_forecasts=True,
+        snapshot_fn=fake_snapshot,
+        assess_fn=fake_assess,
+        order_zones_fn=fake_order_zones,
+    )
+    assert rep["ok"] is True
+    # All 3 rotated zone orders shared a single Flex-Start forecast probe!
+    assert probe_calls == 1
+    # Stale snapshot was automatically refreshed rather than falsely failing quota!
+    assert snap_calls == 2
+
