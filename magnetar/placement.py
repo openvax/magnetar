@@ -367,12 +367,15 @@ class PlacementPool:
         self._quota_unknown: list[tuple[Any, dict]] = []
         self._last_quota_status: str | None = None
         self.selected = None
+        self._submitted: bool = False
         self._last_candidate = None
         self._active_candidate = None
         self._active_fn = None
         self._reservation_token = None
         self._warm_futures: dict[int, Any] = {}
         self._warm_lock = threading.Lock()
+        self._arrange_lock = threading.Lock()
+        self._log_lock = threading.Lock()
         self._spawn_start_hooks: list[Any] = []
         self.unknown_priority = None
         self.placement_observer = None
@@ -427,11 +430,12 @@ class PlacementPool:
         ):
             raise ValueError("All placements must stay in one project and region")
 
-    def record(self, event, **fields):
+    def record(self, event, *, machine=None, **fields):
+        eff_machine = self.selected if machine is None else machine
         if self.placement_observer:
-            self.placement_observer(event, self.selected, **fields)
-        with self.log.open("a") as out:
-            print(json.dumps({"at": time.time(), "machine": self.selected, "event": event, **fields}), file=out)
+            self.placement_observer(event, eff_machine, **fields)
+        with self._log_lock, self.log.open("a") as out:
+            print(json.dumps({"at": time.time(), "machine": eff_machine, "event": event, **fields}), file=out)
 
     def _capability_order(self, plan, index):
         if self.rank_key is None:
@@ -538,7 +542,7 @@ class PlacementPool:
         self.record("readiness " + status, region=candidate["region"], eligible=ok)
         return ok
 
-    def arrange(self, fn, plan, args):
+    def arrange(self, fn, plan, args, *, machine=None):
         """Rebind only the zone order of an independently compiled GCE app."""
         from dataclasses import replace
 
@@ -550,130 +554,141 @@ class PlacementPool:
         first = group[0]
         if first["provider"] != "gcp":
             return plan
-        if self.has_active_warm(fn):
-            self.record(
-                "kept prewarmed zone config (warm worker active)",
-                zone=first["zone"],
-                provisioning=first["provisioning"],
-                eligible=True,
-            )
-            return plan
-        scope = inventory.Scope("gcp", first["project"], first["region"], tuple(c["zone"] for c in group))
-        forecast_events: list[str] = []
-        fast_zones: set[str] = set()
-        slow_zones: set[str] = set()
-        listed_zones: set[str] = set()
-        unlisted_zones: set[str] = set()
-
-        def _record_and_capture(event, **fields):
-            ev = str(event)
-            forecast_events.append(ev)
-            z = fields.get("zone")
-            if isinstance(z, str) and z:
-                if ev.startswith("catalog listed,"):
-                    listed_zones.add(z)
-                elif ev.startswith(("catalog unlisted,", "catalog attachment unsupported,")):
-                    unlisted_zones.add(z)
-                if "within 30 min" in ev:
-                    fast_zones.add(z)
-                elif "over 30 min" in ev:
-                    slow_zones.add(z)
-            self.record(event, **fields)
-
-        order = order_zones(
-            scope, group, locality=self.locality, flows=tuple(self.flows(*args)) if (self.flows and args) else (),
-            record=_record_and_capture,
-        )
-        # Drop zones confirmed by the live GCE catalog as not offering this machine/GPU so
-        # a capacity stockout on listed zones never falls into a fatal GCE validation error.
-        if listed_zones and unlisted_zones:
-            trimmed_listed = [c for c in order if c["zone"] not in unlisted_zones]
-            if trimmed_listed:
-                for dropped in order:
-                    if dropped["zone"] in unlisted_zones:
-                        self.record(
-                            "trimmed unlisted zone (machine unsupported in zone catalog)",
-                            zone=dropped["zone"],
-                            provisioning=first["provisioning"],
-                            eligible=False,
-                        )
-                order = trimmed_listed
-        # When some Flex-Start zones are forecast within 30 min and others are over 30 min,
-        # drop the slow fallback zones so we never burn extra 180s waits on dry zones before failing over.
-        if (
-            self.demote_slow_flex_start
-            and first.get("provisioning") == "flex_start"
-            and fast_zones
-            and slow_zones
-        ):
-            trimmed = [c for c in order if c["zone"] not in slow_zones]
-            if trimmed:
-                for dropped in order:
-                    if dropped["zone"] in slow_zones:
-                        self.record(
-                            "trimmed slow Flex-start fallback zone",
-                            zone=dropped["zone"],
-                            provisioning=first["provisioning"],
-                            eligible=False,
-                        )
-                order = trimmed
-        if order != group:
-            config = fn.app.gcp_config
-            fn.app.gcp_config = replace(config, zone=order[0]["zone"], fallback_zones=tuple(c["zone"] for c in order[1:]))
-            try:
-                actual = fn.plan("gcp", worker_lifetime_seconds=first["worker_lifetime_seconds"])
-                id_keys = (
-                    "project",
-                    "region",
-                    "zone",
-                    "machine",
-                    "gpu",
-                    "gpu_count",
-                    "provisioning",
-                    "subnet",
-                    "boot_type",
-                    "native_image_id",
-                    "local_ssd_gb",
-                    "bundled_ssd",
+        eff_machine = machine if machine is not None else (first.get("machine") or self.selected)
+        with self._arrange_lock:
+            if self.has_active_warm(fn):
+                self.record(
+                    "kept prewarmed zone config (warm worker active)",
+                    machine=eff_machine,
+                    zone=first["zone"],
+                    provisioning=first["provisioning"],
+                    eligible=True,
                 )
-                actual_ids = [{k: c.get(k) for k in id_keys} for c in actual.get("candidates") or ()]
-                expected_ids = [{k: c.get(k) for k in id_keys} for c in order]
-                actual_lt = (actual.get("worker") or {}).get("lifetime")
-                orig_lt = (plan.get("worker") or {}).get("lifetime")
-                reuse_active = bool((actual.get("worker") or {}).get("reuse"))
-                if actual_lt == orig_lt:
-                    lt_ok = True
-                elif isinstance(actual_lt, dict) and isinstance(orig_lt, dict):
-                    act_sec = actual_lt.get("worker_lifetime_seconds")
-                    orig_sec = orig_lt.get("worker_lifetime_seconds")
-                    sec_ok = act_sec == orig_sec or (
-                        isinstance(act_sec, (int, float))
-                        and isinstance(orig_sec, (int, float))
-                        and act_sec >= orig_sec
+                return plan
+            scope = inventory.Scope("gcp", first["project"], first["region"], tuple(c["zone"] for c in group))
+            forecast_events: list[str] = []
+            fast_zones: set[str] = set()
+            slow_zones: set[str] = set()
+            listed_zones: set[str] = set()
+            unlisted_zones: set[str] = set()
+
+            def _record_and_capture(event, **fields):
+                ev = str(event)
+                forecast_events.append(ev)
+                z = fields.get("zone")
+                if isinstance(z, str) and z:
+                    if ev.startswith("catalog listed,"):
+                        listed_zones.add(z)
+                    elif ev.startswith(("catalog unlisted,", "catalog attachment unsupported,")):
+                        unlisted_zones.add(z)
+                    if "within 30 min" in ev:
+                        fast_zones.add(z)
+                    elif "over 30 min" in ev:
+                        slow_zones.add(z)
+                self.record(event, machine=eff_machine, **fields)
+
+            order = order_zones(
+                scope, group, locality=self.locality, flows=tuple(self.flows(*args)) if (self.flows and args) else (),
+                record=_record_and_capture,
+            )
+            # Drop zones confirmed by the live GCE catalog as not offering this machine/GPU so
+            # a capacity stockout on listed zones never falls into a fatal GCE validation error.
+            if listed_zones and unlisted_zones:
+                trimmed_listed = [c for c in order if c["zone"] not in unlisted_zones]
+                if trimmed_listed:
+                    for dropped in order:
+                        if dropped["zone"] in unlisted_zones:
+                            self.record(
+                                "trimmed unlisted zone (machine unsupported in zone catalog)",
+                                machine=eff_machine,
+                                zone=dropped["zone"],
+                                provisioning=first["provisioning"],
+                                eligible=False,
+                            )
+                    order = trimmed_listed
+            # When some Flex-Start zones are forecast within 30 min and others are over 30 min,
+            # drop the slow fallback zones so we never burn extra 180s waits on dry zones before failing over.
+            if (
+                self.demote_slow_flex_start
+                and first.get("provisioning") == "flex_start"
+                and fast_zones
+                and slow_zones
+            ):
+                trimmed = [c for c in order if c["zone"] not in slow_zones]
+                if trimmed:
+                    for dropped in order:
+                        if dropped["zone"] in slow_zones:
+                            self.record(
+                                "trimmed slow Flex-start fallback zone",
+                                machine=eff_machine,
+                                zone=dropped["zone"],
+                                provisioning=first["provisioning"],
+                                eligible=False,
+                            )
+                    order = trimmed
+            if order != group:
+                config = fn.app.gcp_config
+                fn.app.gcp_config = replace(config, zone=order[0]["zone"], fallback_zones=tuple(c["zone"] for c in order[1:]))
+                try:
+                    actual = fn.plan("gcp", worker_lifetime_seconds=first["worker_lifetime_seconds"])
+                    id_keys = (
+                        "project",
+                        "region",
+                        "zone",
+                        "machine",
+                        "gpu",
+                        "gpu_count",
+                        "provisioning",
+                        "subnet",
+                        "boot_type",
+                        "native_image_id",
+                        "local_ssd_gb",
+                        "bundled_ssd",
                     )
-                    surv_ok = actual_lt.get("survives_launcher_loss") == orig_lt.get("survives_launcher_loss")
-                    term_ok = actual_lt.get("termination_action") == orig_lt.get("termination_action") or (
-                        reuse_active and actual_lt.get("termination_action") in ("DELETE", "STOP")
-                    )
-                    lt_ok = bool(sec_ok and surv_ok and term_ok)
-                else:
-                    lt_ok = False
-                if not actual["ok"] or actual_ids != expected_ids or not lt_ok:
-                    raise ValueError("Reordered placement no longer matches the approved plan")
-                order = list(actual["candidates"])
-            except BaseException:
-                fn.app.gcp_config = config
-                raise
-        for index, candidate in enumerate(order, 1):
-            self.record("approved zone order", zone=candidate["zone"], provisioning=first["provisioning"], preference=index)
-        out_plan = {**plan, "candidates": order}
-        if not listed_zones and unlisted_zones and len(unlisted_zones) >= len(group):
-            out_plan["_all_zones_unlisted"] = True
-        if first.get("provisioning") == "flex_start":
-            has_fast = any("within 30 min" in ev for ev in forecast_events)
-            has_slow = any("over 30 min" in ev for ev in forecast_events)
-            out_plan["_flex_start_slow"] = bool(has_slow and not has_fast)
-        return out_plan
+                    actual_ids = [{k: c.get(k) for k in id_keys} for c in actual.get("candidates") or ()]
+                    expected_ids = [{k: c.get(k) for k in id_keys} for c in order]
+                    actual_lt = (actual.get("worker") or {}).get("lifetime")
+                    orig_lt = (plan.get("worker") or {}).get("lifetime")
+                    reuse_active = bool((actual.get("worker") or {}).get("reuse"))
+                    if actual_lt == orig_lt:
+                        lt_ok = True
+                    elif isinstance(actual_lt, dict) and isinstance(orig_lt, dict):
+                        act_sec = actual_lt.get("worker_lifetime_seconds")
+                        orig_sec = orig_lt.get("worker_lifetime_seconds")
+                        sec_ok = act_sec == orig_sec or (
+                            isinstance(act_sec, (int, float))
+                            and isinstance(orig_sec, (int, float))
+                            and act_sec >= orig_sec
+                        )
+                        surv_ok = actual_lt.get("survives_launcher_loss") == orig_lt.get("survives_launcher_loss")
+                        term_ok = actual_lt.get("termination_action") == orig_lt.get("termination_action") or (
+                            reuse_active and actual_lt.get("termination_action") in ("DELETE", "STOP")
+                        )
+                        lt_ok = bool(sec_ok and surv_ok and term_ok)
+                    else:
+                        lt_ok = False
+                    if not actual["ok"] or actual_ids != expected_ids or not lt_ok:
+                        raise ValueError("Reordered placement no longer matches the approved plan")
+                    order = list(actual["candidates"])
+                except BaseException:
+                    fn.app.gcp_config = config
+                    raise
+            for index, candidate in enumerate(order, 1):
+                self.record(
+                    "approved zone order",
+                    machine=eff_machine,
+                    zone=candidate["zone"],
+                    provisioning=first["provisioning"],
+                    preference=index,
+                )
+            out_plan = {**plan, "candidates": order}
+            if not listed_zones and unlisted_zones and len(unlisted_zones) >= len(group):
+                out_plan["_all_zones_unlisted"] = True
+            if first.get("provisioning") == "flex_start":
+                has_fast = any("within 30 min" in ev for ev in forecast_events)
+                has_slow = any("over 30 min" in ev for ev in forecast_events)
+                out_plan["_flex_start_slow"] = bool(has_slow and not has_fast)
+            return out_plan
 
     @staticmethod
     def _candidate_resources(candidate: dict) -> tuple[int, int, int]:
@@ -888,7 +903,7 @@ class PlacementPool:
     def spawn(self, *args):
         from runplz import quota
 
-        if self.selected is not None:
+        if self._submitted:
             raise RuntimeError("Placement already submitted")
         for hook in list(self._spawn_start_hooks):
             with suppress(Exception):
@@ -1024,7 +1039,13 @@ class PlacementPool:
                 self._active_fn = fn
                 self._quota_blocked = list(quota_blocked)
                 self._quota_unknown = list(quota_unknown)
-                return fn.spawn(*args, retries=0)
+                self._submitted = True
+                try:
+                    return fn.spawn(*args, retries=0)
+                except BaseException:
+                    self._submitted = False
+                    self.selected = None
+                    raise
             if scope_key not in snapshots:
                 if provider == "aws":
                     aws_scope = self._resolve_aws_scope(fn)
@@ -1121,9 +1142,12 @@ class PlacementPool:
                 self._active_fn = fn
                 self._quota_blocked = list(quota_blocked)
                 self._quota_unknown = list(quota_unknown)
+                self._submitted = True
                 try:
                     return fn.spawn(*args, retries=0)
                 except BaseException:
+                    self._submitted = False
+                    self.selected = None
                     self.release_reservation()
                     raise
             elif self._last_quota_status == "unknown":
@@ -1168,6 +1192,7 @@ class PlacementPool:
             # whole GPU family in StockoutLedger (pirl-unc/runplz#465).
             self.record("dead_boot", reason=getattr(exc, "reason", "boot_failed"), detail=str(exc)[:240])
             self.release_reservation()
+            self._submitted = False
             self.selected = None
             self._last_candidate = None
             return bool(self.remaining or self._quota_blocked or self._quota_unknown)
@@ -1191,6 +1216,7 @@ class PlacementPool:
                 ttl_seconds=60.0 if (is_quota_reject and not is_capacity) else None,
             )
         self.release_reservation()
+        self._submitted = False
         self.selected = None
         self._last_candidate = None
         return bool(self.remaining or self._quota_blocked or self._quota_unknown)
@@ -1384,17 +1410,16 @@ class PrewarmController:
                 # concurrent gcloud SQLite lock contention, and re-check stockout_ledger inside
                 # the lock so only the first shard probes a dry machine family (#267).
                 with self._arrange_lock:
+                    with self._lock:
+                        if target_stage in self._released_targets or target_stage in self._spawned_targets:
+                            return None, None, pool_obj, "stage already released for spawn"
                     if self.stockout_ledger is not None and self.stockout_ledger.is_stocked_out(cand):
                         continue
-                    prev_selected = pool_obj.selected
                     arranged = cand_plan
                     try:
-                        pool_obj.selected = cand.get("machine")
-                        arranged = pool_obj.arrange(cand_fn, cand_plan, ())
+                        arranged = pool_obj.arrange(cand_fn, cand_plan, (), machine=cand.get("machine"))
                     except (OSError, RuntimeError, ValueError):
                         arranged = cand_plan
-                    finally:
-                        pool_obj.selected = prev_selected
                     if arranged.get("_all_zones_unlisted") or (
                         arranged.get("_flex_start_slow") and idx < len(choices) - 1
                     ):

@@ -341,3 +341,73 @@ def test_ultra_call_phase_shard_is_gpu_bound_and_ranks_1x_h100_ahead_of_l4():
     assert names.index("a3-highgpu-2g") < names.index("a3-highgpu-1g")
     assert names.index("a3-highgpu-1g") < names.index("g2-standard-96")
     assert names.index("a3-highgpu-1g") < names.index("g2-standard-48")
+
+
+def test_concurrent_prewarm_arrange_does_not_trip_already_submitted_in_spawn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Background PrewarmController.arrange() must never mutate pool.selected and crash spawn() (r20)."""
+    from runplz import quota
+
+    from magnetar import providers
+
+    monkeypatch.setattr(quota, "snapshot", lambda cand, **kw: {"regional_quotas": {"NVIDIA_H100_GPUS": 16}})
+    monkeypatch.setattr(quota, "assess", lambda cand, snap, **kw: {"status": "fits", "checks": []})
+
+    in_arrange = threading.Event()
+    release_arrange = threading.Event()
+    recorded_machines: list[str | None] = []
+
+    def _slow_order_zones(scope, group, *, locality=None, flows=(), record=None):
+        in_arrange.set()
+        release_arrange.wait(timeout=2.0)
+        if record:
+            record("catalog listed, Flex-start within 30 min", zone=group[0]["zone"], provisioning="flex_start")
+        return list(group)
+
+    monkeypatch.setattr(providers, "order_zones", _slow_order_zones)
+
+    spawned: list[str] = []
+    fn = _MockFn("shard05-h100", [], spawned)
+    fn.app.worker_pool = SimpleNamespace(_workers=[], warm=lambda _f: Future())
+    plan = _make_plan("a3-highgpu-2g", "us-central1", "us-central1-c", gpu="H100", gpu_count=2)
+    pool = PlacementPool(
+        [(fn, plan)],
+        tmp_path / "race.jsonl",
+        allow_flex_start=True,
+        discover=True,
+        demote_slow_flex_start=True,
+    )
+    pool.placement_observer = lambda event, machine, **kw: recorded_machines.append(machine)
+
+    ctrl = PrewarmController(
+        pool=None,
+        triggers={"normal": [("call_phase_shard_05", fn)]},
+        placement_pools={"call_phase_shard_05": pool},
+    )
+
+    bg_errors: list[BaseException] = []
+
+    def _bg_prewarm():
+        try:
+            ctrl._resolve_warm_target("call_phase_shard_05", fn)
+        except BaseException as exc:  # noqa: BLE001
+            bg_errors.append(exc)
+
+    t = threading.Thread(target=_bg_prewarm, daemon=True)
+    t.start()
+    assert in_arrange.wait(timeout=2.0), "Background prewarm did not enter arrange()"
+
+    # While prewarm is mid-arrange(), main thread calls spawn() — must NOT raise 'Placement already submitted'.
+    assert pool.selected is None
+    release_arrange.set()
+    handle = pool.spawn()
+    t.join(timeout=2.0)
+
+    assert not bg_errors
+    assert handle.result() == "ok-shard05-h100"
+    assert spawned == ["shard05-h100"]
+    assert "a3-highgpu-2g" in recorded_machines
+    # A real second spawn() on an already-submitted pool still fails loudly.
+    with pytest.raises(RuntimeError, match="Placement already submitted"):
+        pool.spawn()
