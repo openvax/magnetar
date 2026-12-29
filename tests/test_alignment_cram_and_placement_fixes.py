@@ -445,7 +445,7 @@ def test_cli_option_honesty_coding_first_and_overlap_hiphase_precedence(
     total_core = sum(e - s for sp in all_specs for _, s, e in sp["core_regions"])
     assert total_core == sum(sharding.GRCH38_CONTIG_LENGTHS.values())
 
-    # personal-normal / pangenome-gfa rejected in cloud runner & launcher.
+    # personal-normal / pangenome-gfa rejected in cloud runner Python API and omitted from cloud launcher CLI.
     with pytest.raises(ValueError, match="not wired into the cloud runner DAG"):
         benchmark.build(
             tmp_path / "pn",
@@ -453,15 +453,13 @@ def test_cli_option_honesty_coding_first_and_overlap_hiphase_precedence(
             _make_cloud_args(personal_normal_refine=True),
             {"run_id": "pn1"},
         )
-    with pytest.raises(ValueError, match="not wired into the cloud runner DAG"):
-        launch_remote.build_cloud_workflow_command(
-            launch_remote.build_parser().parse_args(
-                [
-                    "--manifest", "patient.yaml",
-                    "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
-                    "--pangenome-gfa", "gs://h/g.gfa",
-                ]
-            )
+    with pytest.raises(SystemExit):
+        launch_remote.build_parser().parse_args(
+            [
+                "--manifest", "patient.yaml",
+                "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
+                "--pangenome-gfa", "gs://h/g.gfa",
+            ]
         )
 
     # overlap_hiphase precedence: explicit CLI > MAGNETAR_OVERLAP_HIPHASE env > auto default.

@@ -705,16 +705,19 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     phase_plan = json.loads((root / "phase.plan.json").read_text())
     assert "checkpoint" not in phase_plan
 
-    # Whole-DAG locality works on the 6-shard fast DAG too.
-    loc = benchmark.plan_cloud_locality(
-        spec,
-        {"normal": {"size": 58 << 30}, "tumor": {"size": 55 << 30}, "rna": {"size": 8 << 30}, "ref": {"size": 3 << 30}},
-    )
-    assert loc["selected_regions"]["normal"] == "gcp/us-central1"
-    assert loc["selected_regions"]["somatic_shard_00"] == "gcp/us-central1"
-    # Gathering the 6 tiny shard VCFs at home avoids double-paying egress for final write + rank_unified read.
-    assert loc["selected_regions"]["somatic_gather"] == "gcp/us-east1"
-    assert loc["selected_regions"]["rank_unified"] == "gcp/us-east1"
+    # Whole-DAG locality works on the 6-shard fast DAG too:
+    # - With automatic CRAM v3.1 handoffs (~0.32x raw uBAM), keeping aligners in us-east1 and transferring
+    #   compact CRAM shards (~36 GiB) beats streaming raw 113 GiB uBAMs across regions.
+    # - With legacy BAM handoffs (~1.15x raw uBAM), streaming raw DNA to us-central1 is cheaper.
+    sizes = {"normal": {"size": 58 << 30}, "tumor": {"size": 55 << 30}, "rna": {"size": 8 << 30}, "ref": {"size": 3 << 30}}
+    loc_cram = benchmark.plan_cloud_locality(spec, sizes)
+    assert loc_cram["selected_regions"]["normal"] == "gcp/us-east1"
+    assert loc_cram["selected_regions"]["somatic_shard_00"] == "gcp/us-central1"
+    assert loc_cram["selected_regions"]["somatic_gather"] == "gcp/us-east1"
+    assert loc_cram["selected_regions"]["rank_unified"] == "gcp/us-east1"
+    loc_bam = benchmark.plan_cloud_locality(spec, sizes, wgs_format="bam")
+    assert loc_bam["selected_regions"]["normal"] == "gcp/us-central1"
+    assert loc_cram["total_transfer_usd"] < loc_bam["total_transfer_usd"]
 
     # G4 nvidia-smi -L line matching handles Blackwell RTX PRO 6000 naming.
     assert worker._gpu_line_matches("GPU 0: NVIDIA RTX PRO 6000 Blackwell Server Edition (UUID: GPU-abc)", "G4")

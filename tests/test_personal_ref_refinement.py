@@ -258,14 +258,13 @@ def test_workflow_and_launch_remote_opt_in_personal_normal_and_pangenome():
     assert "hifiasm_normal_pacbio_hifi_wgs" in ref_stage.depends_on
     assert "minigraph_pangenome_pacbio_hifi_wgs" in ref_stage.depends_on
 
-    # Cloud runner launcher rejects unwired personal-normal/pangenome options loudly (#146).
-    launch_args = colo_launch.build_parser().parse_args([
-        "--manifest", "patient.yaml",
-        "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
-        "--personal-normal-refine", "--pangenome-gfa", "gs://hprc/hprc.gfa",
-    ])
-    with pytest.raises(ValueError, match="not wired into the cloud runner DAG"):
-        colo_launch.build_cloud_workflow_command(launch_args)
+    # Cloud runner launcher omits unwired personal-normal/pangenome flags (rejected at parse time; #146).
+    with pytest.raises(SystemExit):
+        colo_launch.build_parser().parse_args([
+            "--manifest", "patient.yaml",
+            "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
+            "--personal-normal-refine", "--pangenome-gfa", "gs://hprc/hprc.gfa",
+        ])
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")

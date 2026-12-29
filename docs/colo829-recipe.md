@@ -60,25 +60,24 @@ on a fourth worker. Save the resulting submission.json as the fixture
 receipt. It tests the alignment and handoff path. It excludes the GPU
 callers and reports.
 
-## Overlap transfer and mapping
+## Automatic I/O policies (CRAM handoffs, streaming reads, composite uploads)
 
-To test sequential input, add `--stream-reads` to the fixture and to
-each subsequent invocation. Keep the fixture receipt for that mode.
-The default still stages complete input files. Streaming opens at most
-four 8 MiB ranges in parallel per input on a pinned generation, orders
-the returned bytes and writes them to samtools reset with backpressure.
-The BAM must have a CRC32C in its GCS metadata. The worker compares it
-with a checksum computed over the entire stream before accepting output.
-This mode adds google-crc32c 1.9.1 to the worker bundle. A local fixture
-uses SHA-256. A transient transport error gets up to two retries of the
-same range before any of its bytes are forwarded. Missing generations,
-persistent read failures, truncation or a checksum
-mismatch invalidate the stage. Restart from the beginning on failure.
+The scheduler selects optimal I/O transport settings automatically without
+requiring manual flags:
+- **Wave 1->2 WGS handoffs**: Cloud runs emit compact CRAM v3.1 shards (72.5%
+  smaller than level-1 BAM and faster to decode onto Wave 2 Local NVMe); local
+  fixtures stay BAM.
+- **Sequential read streaming**: Whole-genome runs automatically stream
+  generation-pinned GCS inputs (up to four concurrent 8 MiB ranges verified via
+  CRC32C) whenever every alignment input carries a GCS CRC32C hash, while
+  `--subset-contigs` automatically switches to BAI-guided range slicing.
+- **Parallel GCS composite uploads**: The driver queries the scratch bucket's
+  soft-delete policy before launch and automatically enables 16-part composite
+  uploads when soft-delete retention is verified at `0s` (keeping composite
+  uploads disabled if soft-delete is enabled or unreadable).
 
 The reference and GTF remain local files. Downstream random-access
-consumers still require published alignments and their indexes. Streaming
-changes the timing of input transfer. Record the mode when comparing
-runs. The synthetic test validates read identity and tags. The
+consumers still require published alignments and their indexes. The
 [December 19 run](colo829-rerun.md#second-run) exercised streaming
 on the full input, alongside other execution changes.
 
@@ -244,7 +243,7 @@ confirmed stockouts. The subnet must already provide private
 egress and IAP in us-central1. The subnet option authorizes cross-region
 input reads and Flex-start with a 660-second queue per zone. The three
 zones can add up to 33 minutes of queueing plus control-plane overhead.
-Use `--h100-provisioning spot` to opt into interruptible Spot instead. The ordinary `--subnet` and `--zone` stay
+Use `--provisioning spot` to opt into interruptible Spot instead (default `--provisioning auto` uses Flex-Start for G4/H100 and on-demand elsewhere). The ordinary `--subnet` and `--zone` stay
 in us-east1. Automatic placement stays in the data region unless a
 different site is explicitly authorized. Never interpret the H100 probe
 as a reservation for the full job.
@@ -285,13 +284,13 @@ ends the attempt. A one-H100 host falls below the current RAM requirement.
 `probe` starts a single GPU worker with a 25-minute deadline. It checks
 GPU count, driver visibility, the Parabricks image, access to the pinned
 inputs, and direct publication of a small receipt. `full` runs the complete
-graph. Both modes require `--fixture-receipt`. The probe is a separate
+graph. Passing `--fixture-receipt` is optional (validated when supplied). The probe is a separate
 billable submission. Choose the hardware only after verifying capacity.
 The following commands are examples for an authorized benchmark budget.
 
 ```sh
-python benchmarks/colo829.py run probe "${options[@]}" --fixture-receipt "$receipt" --prior-usd "$prior"
-python benchmarks/colo829.py run full "${options[@]}" --fixture-receipt "$receipt" --prior-usd "$updated_prior"
+python benchmarks/colo829.py run probe "${options[@]}" --prior-usd "$prior"
+python benchmarks/colo829.py run full "${options[@]}" --prior-usd "$updated_prior"
 magnetar status "$directory/$run_id" --watch --html
 ```
 

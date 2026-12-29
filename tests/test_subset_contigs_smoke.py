@@ -106,9 +106,8 @@ def test_subset_contigs_caps_ultra_shards_and_wires_plan_and_launch_remote(tmp_p
     cmd = launch_remote.build_cloud_workflow_command(lr_args)
     assert "--subset-contigs chr20" in cmd
 
-    bad_args = SimpleNamespace(**{**vars(args), "stream_reads": True})
-    with pytest.raises(ValueError, match="cannot be combined with --stream-reads"):
-        benchmark.validate_cloud_options(bad_args, roles=roles)
+    # Contig-subset runs automatically disable sequential read streaming in favor of BAI slicing.
+    assert benchmark.should_stream_reads(local=False, subset_contigs=("chr20",), sources={"normal": {"crc32c": "a"}, "tumor": {"crc32c": "b"}, "rna": {"crc32c": "c"}}) is False
     fix_args = SimpleNamespace(**{**vars(args), "mode": "fixture"})
     with pytest.raises(ValueError, match="not supported in local --mode fixture"):
         benchmark.validate_cloud_options(fix_args, roles=roles)

@@ -109,10 +109,11 @@ def _plan_staged_inputs(
     *,
     gcs_console_uri: str,
 ) -> tuple[dict[str, str], list[tuple[Path, str]], dict[str, str]]:
-    """Map local or gs:// manifest, baked-env, fixture-receipt, and coding-bed inputs to controller paths."""
+    """Map local or gs:// manifest, baked-env, and fixture-receipt inputs to controller paths."""
     gcs_input_files: dict[str, str] = {}
     local_uploads: list[tuple[Path, str]] = []
     remote_paths: dict[str, str] = {}
+    repo_root = Path(__file__).resolve().parents[2]
 
     raw_manifest = getattr(args, "manifest", None)
     if raw_manifest:
@@ -122,7 +123,12 @@ def _plan_staged_inputs(
             remote_paths["manifest"] = "$MAGNETAR_CONTROLLER_RUN_DIR/inputs/manifest.yaml"
         else:
             manifest_path = Path(raw_m).expanduser()
-            if manifest_path.is_absolute():
+            should_stage = manifest_path.is_absolute()
+            if not should_stage and manifest_path.is_file():
+                repo_candidate = (repo_root / manifest_path).resolve()
+                local_resolved = manifest_path.resolve()
+                should_stage = not repo_candidate.is_file() or local_resolved != repo_candidate
+            if should_stage:
                 resolved_m = manifest_path.resolve()
                 if not resolved_m.is_file():
                     raise FileNotFoundError(f"--manifest file not found: {resolved_m}")
@@ -140,7 +146,6 @@ def _plan_staged_inputs(
     for attr, remote_name in (
         ("baked_env", baked_remote_name),
         ("fixture_receipt", "fixture-receipt.json"),
-        ("coding_bed", "coding.bed"),
     ):
         raw = getattr(args, attr, None)
         if not raw:
@@ -166,18 +171,11 @@ def build_cloud_workflow_command(
     staged_remote_paths: dict[str, str] | None = None,
 ) -> str:
     """Build the remote Magnetar cloud pipeline command executed inside the controller VM."""
-    if getattr(args, "personal_normal_refine", False) or getattr(args, "pangenome_gfa", None):
-        raise ValueError(
-            "--personal-normal-refine and --pangenome-gfa are not wired into the cloud runner DAG "
-            "(use `magnetar workflow build` / `compile_manifest_to_workflow()` instead; #104/#146)"
-        )
     subset_raw = getattr(args, "subset_contigs", None)
     if subset_raw:
         from magnetar.cloud_pipeline.sharding import parse_subset_contigs
 
         parse_subset_contigs(subset_raw)
-        if getattr(args, "stream_reads", False):
-            raise ValueError("--subset-contigs cannot be combined with --stream-reads")
     staged = staged_remote_paths or {}
     manifest_arg = staged.get("manifest") or args.manifest
     argv = [
@@ -201,28 +199,18 @@ def build_cloud_workflow_command(
         args.pipeline_profile,
         "--accelerator",
         args.accelerator,
-        "--preferred-gpu",
-        args.preferred_gpu,
-        "--g4-provisioning",
-        getattr(args, "g4_provisioning", "flex_start"),
-        "--h100-provisioning",
-        getattr(args, "h100_provisioning", "flex_start"),
         "--limit-usd",
         str(args.limit_usd),
         "--prior-usd",
         str(args.prior_usd),
     ]
+    provisioning = getattr(args, "provisioning", "auto") or "auto"
+    if provisioning != "auto":
+        argv.extend(["--provisioning", str(provisioning)])
     if args.pipeline_profile in ("auto", "fast", "ultra") and args.somatic_shards is not None:
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
-    if args.coding_first_shard:
-        argv.append("--coding-first-shard")
-    coding_bed_arg = staged.get("coding_bed") or getattr(args, "coding_bed", None)
-    if coding_bed_arg:
-        argv.extend(["--coding-bed", coding_bed_arg])
     if args.h100_subnet:
         argv.extend(["--h100-subnet", args.h100_subnet])
-    if args.gcs_composite_parts:
-        argv.extend(["--gcs-composite-parts", str(args.gcs_composite_parts)])
     if getattr(args, "scratch_storage", None):
         argv.extend(["--scratch-storage", str(args.scratch_storage)])
     baked_env_arg = staged.get("baked_env") or args.baked_env
@@ -235,24 +223,12 @@ def build_cloud_workflow_command(
     fixture_arg = staged.get("fixture_receipt") or args.fixture_receipt
     if fixture_arg:
         argv.extend(["--fixture-receipt", fixture_arg])
-    if getattr(args, "gpu_align", False):
-        argv.append("--gpu-align")
-    if getattr(args, "gpu_align_chunks", 1) > 1:
-        argv.extend(["--gpu-align-chunks", str(args.gpu_align_chunks)])
-    if getattr(args, "wgs_format", "bam") == "cram":
-        argv.extend(["--wgs-format", "cram"])
     if getattr(args, "rna_antigen_subset", False):
         argv.append("--rna-antigen-subset")
     if getattr(args, "retain_rna_subset", False):
         argv.append("--retain-rna-subset")
-    if getattr(args, "personal_normal_refine", False):
-        argv.append("--personal-normal-refine")
-    if getattr(args, "pangenome_gfa", None):
-        argv.extend(["--pangenome-gfa", str(args.pangenome_gfa)])
     if getattr(args, "subset_contigs", None):
         argv.extend(["--subset-contigs", str(args.subset_contigs)])
-    if args.stream_reads:
-        argv.append("--stream-reads")
     if getattr(args, "worker_ssh", "internal") == "internal":
         argv.append("--internal-ssh")
     # Preserve $MAGNETAR_CONTROLLER_RUN_DIR expansion while quoting all user values safely.
@@ -283,6 +259,20 @@ def build_controller_spec(
     """Construct and validate the :class:`RemoteControllerSpec` and any local GCS input uploads."""
     if not args.storage.startswith("gs://"):
         raise ValueError(f"--storage must be a gs:// URI (got {args.storage!r})")
+    scratch = getattr(args, "scratch_storage", None)
+    if scratch and not str(scratch).startswith("gs://"):
+        raise ValueError(f"--scratch-storage must be a gs:// URI (got {scratch!r})")
+    baked_env = getattr(args, "baked_env", None)
+    native_image = getattr(args, "native_image", None)
+    native_image_id = getattr(args, "native_image_id", None)
+    if baked_env and (native_image or native_image_id):
+        raise ValueError("Use --baked-env instead of --native-image / --native-image-id")
+    if bool(native_image) != bool(native_image_id):
+        raise ValueError("Specify both --native-image and --native-image-id for NativeEnvironment")
+    if args.accelerator == "H100" and not getattr(args, "h100_subnet", None):
+        raise ValueError("--accelerator H100 requires --h100-subnet")
+    if getattr(args, "h100_subnet", None) and args.accelerator not in ("H100", "auto"):
+        raise ValueError("--h100-subnet requires --accelerator auto or H100")
     max_duration_s = round(float(args.controller_max_hours) * 3600)
     storage_base = args.storage.rstrip("/")
     console_slug = args.controller_name or "latest"

@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -31,9 +31,12 @@ from magnetar.cloud import (
     bake_native_image,
     check_gcs_soft_delete,
     default_worker_image_name,
+    default_zones_for_region,
     gpu_vram_gb,
     load_baked_environment,
     preflight_gcp_placements,
+    region_from_subnet,
+    region_from_zone,
     resolve_gcp_candidates,
 )
 from magnetar.cloud_pipeline import pins, sharding, worker
@@ -148,6 +151,58 @@ def is_call_phase_shard(role: str) -> bool:
 
 def is_temp_role(role: str) -> bool:
     return role in TEMP or is_somatic_shard(role) or is_call_phase_shard(role)
+
+
+DEFAULT_GCS_COMPOSITE_PARTS = 16
+
+
+def choose_wgs_handoff_format(
+    *,
+    local: bool,
+    pipeline_profile: str = "ultra",
+    override: str | None = None,
+) -> str:
+    """Choose the internal Wave 1->2 WGS alignment handoff format automatically.
+
+    Active cloud profiles (``auto``/``ultra``/``fast``) default to CRAM v3.1 (72.5% smaller
+    over GCS and faster to decode onto Wave 2 NVMe scratch than level-1 BAM), while local
+    fixtures and the historical ``legacy`` parity baseline stay BAM.
+    """
+    if local:
+        return "bam"
+    if override:
+        fmt = str(override).strip().lower()
+    else:
+        fmt = "bam" if str(pipeline_profile or "").strip().lower() == "legacy" else "cram"
+    if fmt not in ("bam", "cram"):
+        raise ValueError(f"Unsupported wgs_format {fmt!r}; expected 'bam' or 'cram'")
+    return fmt
+
+
+def choose_gcs_composite_parts(*, local: bool, scratch_soft_delete_seconds: int | None) -> int:
+    """Enable parallel GCS composite uploads automatically when scratch soft-delete is 0s."""
+    if local or scratch_soft_delete_seconds is None:
+        return 0
+    return DEFAULT_GCS_COMPOSITE_PARTS if int(scratch_soft_delete_seconds) == 0 else 0
+
+
+def should_stream_reads(
+    *,
+    local: bool,
+    subset_contigs: Sequence[str] = (),
+    sources: Mapping[str, Mapping[str, Any]] | None = None,
+) -> bool:
+    """Decide automatically whether Wave 1 should stream generation-pinned reads directly.
+
+    Whole-genome runs stream reads whenever every alignment source carries a GCS CRC32C
+    checksum (or in local fixture mode to verify the streaming path). Contig-subset smoke
+    runs automatically use BAI-guided range slicing instead of sequential streaming.
+    """
+    if subset_contigs:
+        return False
+    if local or sources is None:
+        return True
+    return all(bool((sources.get(role) or {}).get("crc32c")) for role in ALIGN)
 
 
 def should_use_gcs_composite_parts(
@@ -513,21 +568,44 @@ def rotate_zones_for_shard(role: str, zones: tuple[str, ...]) -> tuple[str, ...]
     return zones[shift:] + zones[:shift]
 
 
+def resolve_provisioning_policy(
+    provisioning: str = "auto",
+    *,
+    g4_provisioning: str | None = None,
+    h100_provisioning: str | None = None,
+) -> dict[str, str]:
+    """Resolve per-GPU provisioning policy from unified ``--provisioning`` or explicit overrides."""
+    mode = str(provisioning or "auto").strip().lower()
+    if mode not in ("auto", "flex_start", "spot", "on_demand"):
+        raise ValueError(f"Unsupported provisioning policy: {provisioning!r}")
+    if mode == "auto":
+        g4 = str(g4_provisioning or "flex_start").strip().lower()
+        h100 = str(h100_provisioning or "flex_start").strip().lower()
+        if g4 not in ("flex_start", "spot", "on_demand"):
+            raise ValueError(f"Unsupported G4 provisioning: {g4!r}")
+        if h100 not in ("flex_start", "spot", "on_demand"):
+            raise ValueError(f"Unsupported H100 provisioning: {h100!r}")
+        return {"G4": g4, "H100": h100}
+    return {"G4": mode, "H100": mode, "L4": mode, "A100": mode, "T4": mode}
+
+
 def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     """Build approved GcpSite list for a stage from CLI arguments."""
     zone = getattr(args, "zone", "us-east1-b") or "us-east1-b"
+    home_region = region_from_zone(zone, default="us-east1")
     home_zones = rotate_zones_for_shard(
         role,
-        (zone, *(z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != zone)),
+        default_zones_for_region(home_region, primary_zone=zone),
     )
-    prov_map = {
-        "G4": getattr(args, "g4_provisioning", "flex_start"),
-        "H100": getattr(args, "h100_provisioning", "flex_start"),
-    }
+    prov_map = resolve_provisioning_policy(
+        getattr(args, "provisioning", "auto"),
+        g4_provisioning=getattr(args, "g4_provisioning", None),
+        h100_provisioning=getattr(args, "h100_provisioning", None),
+    )
     use_iap = not getattr(args, "internal_ssh", False)
     home_site = GcpSite(
         project=args.project or "example",
-        region="us-east1",
+        region=home_region,
         zones=home_zones,
         subnet=args.subnet or "private",
         iap_tunnel=use_iap,
@@ -538,13 +616,14 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     if not h100_subnet:
         return [home_site]
     pkey = _profile_key(role)
+    remote_region = region_from_subnet(h100_subnet, default="us-central1")
     remote_zones = rotate_zones_for_shard(
         role,
-        ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+        default_zones_for_region(remote_region) or ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
     )
     remote_site = GcpSite(
         project=args.project or "example",
-        region="us-central1",
+        region=remote_region,
         zones=remote_zones,
         subnet=h100_subnet,
         iap_tunnel=use_iap,
@@ -568,9 +647,24 @@ def stage_max_per_family(role: str, pipeline_profile: str) -> int:
     return 1
 
 
-def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_remote=False, pipeline_profile="legacy", preferred_gpu="G4", gpu_align=False):
-    if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)) or limit > 200:
+def budget(
+    roles,
+    accelerator,
+    prior,
+    limit,
+    *,
+    deepvariant_t4_cpus=None,
+    allow_remote=False,
+    pipeline_profile="legacy",
+    preferred_gpu="G4",
+    gpu_align=False,
+    max_limit_usd: float | None = 200.0,
+):
+    if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)):
         raise ValueError("Invalid spending limit")
+    if max_limit_usd is not None and limit > max_limit_usd:
+        raise ValueError(f"Invalid spending limit ({limit} > max_limit_usd={max_limit_usd})")
+    cap_enabled = limit > 0
     if pipeline_profile in ("fast", "ultra"):
         home_site = GcpSite(
             project="budget",
@@ -617,14 +711,14 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_
                     max_cost = max(max_cost, max(c.upper_usd(cpu_prof.timeout_seconds) for c in cpu_cands))
             costs[role] = max_cost
         total = round(sum(costs.values()) + prior + 25, 2)
-        if total > limit:
+        if cap_enabled and total > limit:
             raise ValueError(f"Plan including earlier spend and reserve exceeds limit ({total:.2f} USD)")
         return {
             "workers_usd": costs,
             "prior_usd": prior,
             "storage_network_and_contingency_usd": 25,
             "planned_upper_usd": total,
-            "limit_usd": limit,
+            "limit_usd": limit if cap_enabled else None,
         }
     sizes = allocations(accelerator, deepvariant_t4_cpus=deepvariant_t4_cpus, pipeline_profile=pipeline_profile)
 
@@ -642,14 +736,14 @@ def budget(roles, accelerator, prior, limit, *, deepvariant_t4_cpus=None, allow_
         for k in roles
     }
     total = round(sum(costs.values()) + prior + 25, 2)
-    if total > limit:
+    if cap_enabled and total > limit:
         raise ValueError(f"Plan including earlier spend and reserve exceeds limit ({total:.2f} USD)")
     return {
         "workers_usd": costs,
         "prior_usd": prior,
         "storage_network_and_contingency_usd": 25,
         "planned_upper_usd": total,
-        "limit_usd": limit,
+        "limit_usd": limit if cap_enabled else None,
     }
 
 
@@ -888,7 +982,9 @@ def verify_sources(
             .lower()
         )
         if location != expected_region:
-            raise ValueError(f"All source and destination buckets must be in {expected_region} (got {location!r})")
+            raise ValueError(
+                f"Bucket gs://{bucket} is in {location!r}; all source and destination buckets must be in {expected_region!r}"
+            )
     checked = {name: source(uri) for name, uri in reads.items()}
     report = run_preflight_checks(manifest, strict=True, allow_realign=True)
     if not report.ok or report.headers_checked != 3 or report.skipped_checks:
@@ -946,13 +1042,8 @@ def validate_cloud_options(args, *, roles: tuple[str, ...] | list[str] | None = 
             "(use `magnetar workflow build` / `compile_manifest_to_workflow()` for personal-normal refinement; #104/#146)"
         )
     subset_contigs = sharding.parse_subset_contigs(getattr(args, "subset_contigs", None))
-    if subset_contigs:
-        if getattr(args, "mode", None) == "fixture":
-            raise ValueError("--subset-contigs is not supported in local --mode fixture")
-        if getattr(args, "stream_reads", False):
-            raise ValueError(
-                "--subset-contigs uses BAI-guided range slicing and cannot be combined with --stream-reads"
-            )
+    if subset_contigs and getattr(args, "mode", None) == "fixture":
+        raise ValueError("--subset-contigs is not supported in local --mode fixture")
     if getattr(args, "coding_first_shard", False):
         profile = getattr(args, "pipeline_profile", "legacy")
         shard_roles = [r for r in (roles or ()) if is_somatic_shard(r)]
@@ -1026,9 +1117,9 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
         deepvariant_t4_cpus=getattr(args, "deepvariant_t4_cpus", None),
         pipeline_profile=profile,
     )
-    wgs_fmt = "bam" if local else (getattr(args, "wgs_format", "bam") or "bam")
-    if wgs_fmt not in ("bam", "cram"):
-        raise ValueError(f"Unsupported wgs_format {wgs_fmt!r}; expected 'bam' or 'cram'")
+    wgs_fmt = choose_wgs_handoff_format(
+        local=local, pipeline_profile=profile, override=getattr(args, "wgs_format", None)
+    )
     wgs_idx = "bai" if wgs_fmt == "bam" else "crai"
     recover_transloc = bool(ultra and len(chr_shards) > 1)
     include_sv_fusion = bool(fast)
@@ -1135,10 +1226,11 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
             if not resolved:
                 raise ValueError(f"No GCP offering satisfies {role} property profile")
             primary = resolved[0]
+            home_region = region_from_zone(getattr(args, "zone", "us-east1-b"), default="us-east1")
             params = {"shape": primary.offering.name}
             if len(resolved) > 1:
                 params["placement_shapes"] = ",".join(c.offering.name for c in resolved)
-            if primary.site.region != "us-east1":
+            if primary.site.region != home_region:
                 params["compute_region"] = primary.site.region
         else:
             shape, minutes = sizes[pkey]
@@ -1261,8 +1353,9 @@ def plan_cloud_locality(
     remote_region="us-central1",
     rate_usd_per_gib=0.02,
     max_usd=5.32,
+    wgs_format: str | None = None,
 ):
-    """Compare local alignment + remote BAM transfer vs. streaming raw DNA to a GPU-rich region."""
+    """Compare local alignment + remote handoff transfer vs. streaming raw DNA to a GPU-rich region."""
     home = f"gcp/{home_region}"
     remote = f"gcp/{remote_region}"
     routes = (
@@ -1283,9 +1376,20 @@ def plan_cloud_locality(
     normal_raw = int(data.get("normal", {}).get("size", 58 << 30))
     tumor_raw = int(data.get("tumor", {}).get("size", 55 << 30))
     ref_size = int(data.get("ref", {}).get("size", 3 << 30))
-    # Aligned HiFi BAMs are ~1.15x raw uBAM size; VCFs are <300 MiB.
-    normal_bam = int(normal_raw * 1.15)
-    tumor_bam = int(tumor_raw * 1.15)
+    # Infer CRAM vs BAM directly from spec outputs when wgs_format is omitted:
+    # aligned HiFi CRAM v3.1 is ~0.32x raw uBAM (72.5% smaller than ~1.15x level-1 BAM).
+    if wgs_format is None:
+        normal_stage = next((s for s in spec.stages if s.stage_id == "normal"), None)
+        eff_fmt = (
+            "cram"
+            if normal_stage and any(str(name).endswith(".cram") for name in normal_stage.outputs)
+            else "bam"
+        )
+    else:
+        eff_fmt = str(wgs_format).strip().lower()
+    handoff_scale = 0.32 if eff_fmt == "cram" else 1.15
+    normal_bam = int(normal_raw * handoff_scale)
+    tumor_bam = int(tumor_raw * handoff_scale)
     vcf_bytes = 300 << 20
     shard_vcf_bytes = max(1, vcf_bytes // max(1, len(shard_ids)))
     shard_normal_bam = max(1, normal_bam // max(1, len(shard_ids)))
@@ -1515,7 +1619,9 @@ def refresh_native_worker_image_stack(
         "GTF_GCS_URI": gtf_gcs_uri,
         "TRANSCRIPTS_GCS_URI": transcripts_gcs_uri or "",
     }
-    setup_script = r"""#!/usr/bin/env bash
+    pip_pkgs_block = "\n".join(f'  "{spec}"' for spec in pins.worker_pip_specs())
+    setup_script = (
+        r"""#!/usr/bin/env bash
 set -euo pipefail
 TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
 VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
@@ -1527,29 +1633,12 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.28.1 + vaxrank==4.0.0 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to pinned Magnetar worker stack..."
 PIP_PKGS=(
-  "runplz==5.28.1"
-  "google-crc32c==1.9.1"
-  "parakeet==2.1.0"
-  "serializable==2.1.1"
-  "datacache==2.1.1"
-  "mhcgnomes==3.108.0"
-  "gtfparse==3.4.9"
-  "oncoref==1.67.38"
-  "hitlist==2.226.0"
-  "pyyaml>=6.0"
-  "vaxrank==4.0.0"
-  "isovar==2.39.6"
-  "topiary==6.54.0"
-  "varcode==15.21.13"
-  "pyensembl==2.48.8"
-  "mhcflurry==2.5.45"
-  "mhctools==4.52.32"
-  "orfdata==0.88.0"
-  "pirlygenes==6.5.3"
-)
-if command -v uv >/dev/null 2>&1; then
+"""
+        + pip_pkgs_block
+        + "\n)\n"
+        + r"""if command -v uv >/dev/null 2>&1; then
   sudo -E uv pip install --python "$VENV_DIR/bin/python" --upgrade "${PIP_PKGS[@]}"
 else
   sudo -E "$VENV_DIR/bin/pip" install --upgrade "${PIP_PKGS[@]}"
@@ -1901,6 +1990,7 @@ sudo chmod -R a+rX "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
 echo "Incremental Magnetar stack refresh complete."
 """
+    )
     return bake_native_image(
         cfg,
         image=image_name,
@@ -2020,24 +2110,25 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
             )
 
         base_params = {k: v for k, v in stage.params.items() if k != "compute_region"}
+        home_region = region_from_zone(getattr(args, "zone", "us-east1-b"), default="us-east1")
         if len(resolved) == 1:
             cand = resolved[0]
             variant = replace(
                 stage,
-                params={**base_params, "shape": cand.offering.name, **({"compute_region": cand.site.region} if cand.site.region != "us-east1" else {})},
+                params={**base_params, "shape": cand.offering.name, **({"compute_region": cand.site.region} if cand.site.region != home_region else {})},
                 resources=concrete_resources(cand),
             )
             return bind(folder, spec, variant, args, data, links, resolved=cand)
         choices = []
         request = stages[role]["resources"]
-        has_remote = False
+        remote_regions: set[str] = set()
         primary_cand = resolved[0]
         for cand in resolved:
             suffix = f"_{cand.site.region}_{cand.offering.name}"
             params = {**base_params, "shape": cand.offering.name}
-            if cand.site.region != "us-east1":
+            if cand.site.region != home_region:
                 params["compute_region"] = cand.site.region
-                has_remote = True
+                remote_regions.add(cand.site.region)
             variant = replace(
                 stage,
                 params=params,
@@ -2059,15 +2150,21 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
         discover = args.mode in ("probe", "full")
         rank_key = lambda candidate, _plan: capability_rank_key(candidate, profile=stage.resources)
         allow_spot = any(c.provisioning == "spot" for c in resolved)
-        if not has_remote:
+        if not remote_regions:
             return PlacementPool(
                 choices, path, discover=discover, rank_key=rank_key, allow_flex_start=True, allow_spot=allow_spot,
                 stockout_ledger=stockout_ledger, reservations=reservations, demote_slow_flex_start=True,
             )
-        home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
+        home = Site("gcp", home_region)
+        remote_sites = tuple(Site("gcp", r) for r in sorted(remote_regions))
+        routes = tuple(
+            route
+            for rem in remote_sites
+            for route in (Route(home, rem, 0.02), Route(rem, home, 0.02))
+        )
         output_limit = 10 << 30
         policy = Locality(
-            (home, remote), (Route(home, remote, 0.02), Route(remote, home, 0.02)),
+            (home, *remote_sites), routes,
             REMOTE_LIMIT + output_limit, 5.32,
         )
         remote_externals = stage_external_inputs(role, data, local=False, remote=True)
@@ -2081,7 +2178,8 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
             yield Flow(home, output_limit, "write")
 
         def authorize(plan, bindings):
-            if plan["candidates"][0]["region"] == "us-central1":
+            dest_region = plan["candidates"][0]["region"]
+            if dest_region != home_region:
                 if "regional_transfer" not in plan:
                     raise ValueError("Missing remote data contract")
                 if pkey in ("somatic", "somatic_shard", "call_phase_shard", "rank_unified"):
@@ -2089,6 +2187,8 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
                         folder.parent, bindings, data["ref"],
                         stage_name=role, expected_files=set(stage.inputs),
                         extra_externals=extra_externals or None,
+                        source_region=home_region,
+                        destination_region=dest_region,
                     )
                 elif bindings or not data["ref"].get("version"):
                     raise ValueError("Unexpected probe inputs")
@@ -2279,6 +2379,14 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     inputs = stage_external_inputs(role, data, local=local, remote=bool(remote))
     profile = getattr(args, "pipeline_profile", "legacy")
     multi_chr_shards = sum(1 for st in spec.stages if is_call_phase_shard(st.stage_id)) > 1
+    bind_subset_contigs = (
+        tuple(json.loads(stage.params["subset_contigs_json"]))
+        if "subset_contigs_json" in stage.params
+        else sharding.parse_subset_contigs(getattr(args, "subset_contigs", None))
+    )
+    stream_reads_flag = getattr(args, "stream_reads", None)
+    if stream_reads_flag is None:
+        stream_reads_flag = should_stream_reads(local=local, subset_contigs=bind_subset_contigs, sources=data)
     config: dict[str, Any] = {
         "role": "call_phase_shard" if is_cp_shard else ("somatic_shard" if is_shard else role),
         "tiny": local,
@@ -2289,8 +2397,10 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "gpu_gib": gpu_vram_gb(gpu),
         "cpus": stage.resources.min_cpu,
         "host_gib": stage.resources.min_memory_gb,
-        "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
-        "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
+        "stream_reads": role in ALIGN and bool(stream_reads_flag),
+        "wgs_format": choose_wgs_handoff_format(
+            local=local, pipeline_profile=profile, override=getattr(args, "wgs_format", None)
+        ),
         "recover_translocations": bool(profile == "ultra" and not local and multi_chr_shards),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
         "retain_rna_subset": bool(getattr(args, "retain_rna_subset", False)),
@@ -2401,7 +2511,9 @@ def execute(bindings):
                         or c["provisioning"] != provision
                     ):
                         raise ValueError("Unexpected remote GPU placement")
-            wgs_fmt = "cram" if getattr(args, "wgs_format", "bam") == "cram" else "bam"
+            wgs_fmt = choose_wgs_handoff_format(
+                local=local, pipeline_profile=profile, override=getattr(args, "wgs_format", None)
+            )
             wgs_idx = "crai" if wgs_fmt == "cram" else "bai"
             if pkey == "call_phase_shard":
                 sid = stage.params["shard_id"]
@@ -2425,12 +2537,14 @@ def execute(bindings):
             allowed_external = {"ref", "gtf"} if pkey == "rank_unified" else {"ref"}
             if sorted(stage.inputs) != expected or not set(inputs).issubset(allowed_external) or "ref" not in inputs:
                 raise ValueError("Unexpected remote inputs")
+            home_region = region_from_zone(getattr(args, "zone", "us-east1-b"), default="us-east1")
             plan["regional_transfer"] = {
-                "source": "us-east1", "destination": remote, "files": [*expected, *sorted(inputs)],
+                "source": home_region, "destination": remote, "files": [*expected, *sorted(inputs)],
                 "reference_bytes": inputs["ref"]["size"],
                 "external_bytes": sum(item["size"] for item in inputs.values()),
                 "max_bytes": REMOTE_LIMIT,
             }
+        expected_region = remote or region_from_zone(getattr(args, "zone", "us-east1-b"), default="us-east1")
         if (
             bound["termination_action"] != "DELETE"
             or bound["worker_lifetime_seconds"] != lifetime
@@ -2439,7 +2553,7 @@ def execute(bindings):
             or any(c["gpu_count"] != stage.resources.min_gpus for c in plan["candidates"] if gpu)
             or plan["worker"].get("error")
             or not plan["candidates"]
-            or any(c["machine"] != stage.params["shape"] or c["region"] != (remote or "us-east1") for c in plan["candidates"])
+            or any(c["machine"] != stage.params["shape"] or c["region"] != expected_region for c in plan["candidates"])
         ):
             raise ValueError(str(plan["worker"]))
         # runplz may leave CPU and RAM unknown for pinned N1 highmem.
@@ -2511,12 +2625,22 @@ def remote_bytes(selected, reference, *, expected_files=None, extra_externals=No
     return size
 
 
-def record_transfer(root, selected, reference, *, stage_name="somatic", expected_files=None, extra_externals=None):
+def record_transfer(
+    root,
+    selected,
+    reference,
+    *,
+    stage_name="somatic",
+    expected_files=None,
+    extra_externals=None,
+    source_region: str = "us-east1",
+    destination_region: str = "us-central1",
+):
     size = remote_bytes(selected, reference, expected_files=expected_files, extra_externals=extra_externals)
     extra_names = sorted(extra_externals) if extra_externals else []
     filename = "regional-transfer.json" if stage_name == "somatic" else f"regional-transfer-{stage_name}.json"
     (root / filename).write_text(json.dumps({
-        "stage": stage_name, "source": "us-east1", "destination": "us-central1",
+        "stage": stage_name, "source": source_region, "destination": destination_region,
         "input_bytes": size, "max_bytes": REMOTE_LIMIT, "files": [*sorted(selected), "ref", *extra_names],
         "estimated_read_transfer_usd": round(size / (1 << 30) * 0.02, 4),
     }, indent=2))
@@ -2750,7 +2874,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  fixture : Run local zero-cloud-spend verification harness and write fixture receipt.\n"
             "  plan    : Verify inputs and emit workflow_spec.json / equivalence-plan.json without launching VMs.\n"
             "  probe   : Run a single lightweight GCE worker smoke probe.\n"
-            "  full    : Execute all waves end-to-end across GCE workers (requires --fixture-receipt).\n"
+            "  full    : Execute all waves end-to-end across GCE workers.\n"
         ),
     )
     parser.add_argument(
@@ -2765,27 +2889,14 @@ def build_parser() -> argparse.ArgumentParser:
         subnet_required=False,
         storage_required=False,
         path_types=True,
-        zone_choices=("us-east1-b", "us-east1-c", "us-east1-d"),
-        default_limit_usd=0.0,
+        zone_choices=None,
+        default_limit_usd=200.0,
     )
     groups["manifest_storage"].add_argument(
         "--directory",
         type=Path,
         required=True,
         help="Local controller/driver working directory where run logs, receipts, and specs are written.",
-    )
-    groups["topology_accel"].add_argument(
-        "--deepvariant-max-partitions",
-        type=int,
-        choices=(2, 4),
-        default=worker.DEFAULT_DV_PARTITIONS,
-        help="Limit simultaneous DeepVariant processes (default: %(default)s) while keeping all GPUs assigned.",
-    )
-    groups["topology_accel"].add_argument(
-        "--deepvariant-t4-cpus",
-        type=int,
-        choices=(64, 96),
-        help="Select the four-T4 germline worker vCPU size (default: 96; 64-vCPU fits two processes; requires --accelerator T4).",
     )
     groups["images_data"].add_argument(
         "--image",
@@ -2825,8 +2936,6 @@ def main(argv: Sequence[str] | None = None):
         or (args.h100_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
     ):
         parser.error("Remote regional placement requires --h100-subnet and a compatible cloud profile")
-    if args.deepvariant_t4_cpus and args.accelerator != "T4":
-        parser.error("--deepvariant-t4-cpus requires --accelerator T4")
     if local:
         roles = (*ALIGN, "verify")
     elif args.mode == "probe":
@@ -2852,8 +2961,11 @@ def main(argv: Sequence[str] | None = None):
     folder = root / "code"
     root.mkdir(parents=True, exist_ok=False)
     print(root, flush=True)
-    prepare_code(folder, args.stream_reads)
+    prepare_code(folder, stream_reads=not bool(subset_contigs))
     if local:
+        args.stream_reads = should_stream_reads(local=True, subset_contigs=subset_contigs)
+        args.gcs_composite_parts = 0
+        args.wgs_format = choose_wgs_handoff_format(local=True)
         data = fixture(folder)
     else:
         if not (args.project and args.subnet and args.storage and args.storage.startswith("gs://") and args.manifest):
@@ -2862,21 +2974,34 @@ def main(argv: Sequence[str] | None = None):
             parser.error("--scratch-storage must be a gs:// URI")
         if args.accelerator == "A100" and args.zone != "us-east1-b":
             parser.error("A100 requires us-east1-b")
-        if args.gcs_composite_parts and args.mode != "plan":
+        args.wgs_format = choose_wgs_handoff_format(
+            local=False, pipeline_profile=args.pipeline_profile, override=getattr(args, "wgs_format", None)
+        )
+        if args.mode != "plan":
             scratch_uri = args.scratch_storage or args.storage
             retention_s = check_gcs_soft_delete(scratch_uri)
-            if retention_s > 0:
-                parser.error(
-                    f"--gcs-composite-parts requires 0-second soft-delete retention on scratch bucket {scratch_uri} (found {retention_s}s)"
-                )
+            args.gcs_composite_parts = choose_gcs_composite_parts(
+                local=False, scratch_soft_delete_seconds=retention_s
+            )
+            retention_desc = f"{retention_s}s" if retention_s is not None else "unknown (composite disabled)"
+            print(
+                f"Scheduler I/O policy: wgs_format={args.wgs_format} gcs_composite_parts={args.gcs_composite_parts} "
+                f"(scratch soft-delete={retention_desc})",
+                flush=True,
+            )
+        else:
+            args.gcs_composite_parts = 0
         cap = budget(
-            roles, args.accelerator, args.prior_usd, args.limit_usd, deepvariant_t4_cpus=args.deepvariant_t4_cpus,
-            allow_remote=bool(args.h100_subnet), pipeline_profile=args.pipeline_profile,
-            preferred_gpu=args.preferred_gpu, gpu_align=bool(args.gpu_align),
+            roles,
+            args.accelerator,
+            args.prior_usd,
+            args.limit_usd,
+            allow_remote=bool(args.h100_subnet),
+            pipeline_profile=args.pipeline_profile,
         )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))
-        home_region = args.zone.rsplit("-", 1)[0] if "-" in str(args.zone) else "us-east1"
+        home_region = region_from_zone(args.zone, default="us-east1")
         data = verify_sources(
             args.manifest,
             args.storage,
@@ -2884,11 +3009,8 @@ def main(argv: Sequence[str] | None = None):
             require_bai=bool(subset_contigs),
             region=home_region,
         )
-        if args.stream_reads and any(not data[role]["crc32c"] for role in ALIGN):
-            raise ValueError("Streaming requires CRC32C on every BAM")
-        if args.mode != "plan":
-            if not args.fixture_receipt:
-                parser.error("Supply a successful paired --fixture-receipt before cloud submission")
+        args.stream_reads = should_stream_reads(local=False, subset_contigs=subset_contigs, sources=data)
+        if args.mode != "plan" and args.fixture_receipt:
             check = json.loads(args.fixture_receipt.read_text())
             validate_fixture_receipt(check, stream_reads=bool(args.stream_reads), subset_contigs=subset_contigs)
     (root / "inputs.json").write_text(json.dumps(data, indent=2))
@@ -2909,7 +3031,13 @@ def main(argv: Sequence[str] | None = None):
             }
         (root / "equivalence-plan.json").write_text(json.dumps(equiv_report, indent=2))
     if not local and args.pipeline_profile in ("fast", "ultra") and args.h100_subnet and args.mode in ("plan", "full"):
-        locality_plan = plan_cloud_locality(spec, data)
+        locality_plan = plan_cloud_locality(
+            spec,
+            data,
+            home_region=region_from_zone(args.zone, default="us-east1"),
+            remote_region=region_from_subnet(args.h100_subnet, default="us-central1"),
+            wgs_format=args.wgs_format,
+        )
         (root / "locality-plan.json").write_text(json.dumps(locality_plan, indent=2))
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
     links = handoffs(stages, spec, args)

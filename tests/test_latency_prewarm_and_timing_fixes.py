@@ -766,22 +766,18 @@ def test_open_prewarm_scopes_preserves_bound_lifetime_dispatch_records_reuse_and
         assert summary["attempted_count"] == 1
         assert summary["reused_count"] == 1
 
-    # launch_remote forwards --coding-bed and --retain-rna-subset cleanly (SV/fusion candidates are default-on in fast/ultra).
+    # launch_remote forwards --retain-rna-subset cleanly and omits removed legacy flags.
     from magnetar.cloud_pipeline import remote as lr
-    bed = tmp_path / "coding.bed"
-    bed.write_text("chr7\t140753300\t140753400\n", encoding="utf-8")
+
     args = lr.build_parser().parse_args([
         "--manifest", "patient.yaml",
         "--project", "demo-gcp-project",
         "--subnet", "demo-subnet",
         "--storage", "gs://demo-bucket/prefix",
-        "--coding-first-shard",
-        "--coding-bed", str(bed),
         "--retain-rna-subset",
     ])
-    spec, uploads = lr.build_controller_spec(args)
-    assert any(dst.endswith("/inputs/coding.bed") for _, dst in uploads)
-    assert "--coding-bed" in spec.workflow_command
+    spec, _uploads = lr.build_controller_spec(args)
+    assert "--coding-bed" not in spec.workflow_command
     assert "--include-sv-fusion-candidates" not in spec.workflow_command
     assert "--retain-rna-subset" in spec.workflow_command
 

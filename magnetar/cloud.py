@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import math
 import re
 import shlex
@@ -21,6 +22,53 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+LOGGER = logging.getLogger(__name__)
+
+_DEFAULT_REGION_ZONES: dict[str, tuple[str, ...]] = {
+    "us-east1": ("us-east1-b", "us-east1-c", "us-east1-d"),
+    "us-central1": ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+    "us-east5": ("us-east5-a", "us-east5-b", "us-east5-c"),
+    "us-west1": ("us-west1-a", "us-west1-b", "us-west1-c"),
+    "europe-west4": ("europe-west4-a", "europe-west4-b", "europe-west4-c"),
+}
+_SUBNET_REGION_RE = re.compile(r"(?:^|/)regions/([a-z]+-[a-z0-9]+)/subnetworks/")
+
+
+def region_from_zone(zone: str | None, *, default: str = "us-east1") -> str:
+    """Derive GCP region from a zone name such as ``us-east1-b`` -> ``us-east1``."""
+    raw = str(zone or "").strip()
+    if raw.count("-") >= 2:
+        return raw.rsplit("-", 1)[0]
+    return default
+
+
+def region_from_subnet(subnet: str | None, *, default: str = "us-central1") -> str:
+    """Derive GCP region from a full subnet URI or regional hint, falling back to ``default``."""
+    raw = str(subnet or "").strip()
+    if not raw:
+        return default
+    match = _SUBNET_REGION_RE.search(raw)
+    if match:
+        return match.group(1)
+    for known_region in _DEFAULT_REGION_ZONES:
+        if known_region in raw:
+            return known_region
+    return default
+
+
+def default_zones_for_region(region: str, *, primary_zone: str | None = None) -> tuple[str, ...]:
+    """Return ordered GCE zones for ``region`` with ``primary_zone`` placed first when matching."""
+    known = _DEFAULT_REGION_ZONES.get(region, ())
+    ordered: list[str] = []
+    if primary_zone and region_from_zone(primary_zone, default="") == region:
+        ordered.append(primary_zone)
+    for z in known:
+        if z not in ordered:
+            ordered.append(z)
+    if not ordered and primary_zone:
+        ordered.append(primary_zone)
+    return tuple(ordered)
 
 from .matching import (
     canonical_gpu_name,
@@ -625,22 +673,50 @@ def load_baked_environment(path: Path | str, *, _depth: int = 0):
     )
 
 
-def check_gcs_soft_delete(bucket_uri: str) -> int:
-    """Return GCS bucket soft-delete retention in seconds (0 = safe for parallel composite uploads)."""
-    bucket = bucket_uri.split("/")[2]
-    raw = subprocess.check_output(
-        [
-            "gcloud",
-            "storage",
-            "buckets",
-            "describe",
-            "gs://" + bucket,
-            "--format=value(softDeletePolicy.retentionDurationSeconds)",
-        ],
-        text=True,
-        timeout=30,
-    ).strip()
-    return int(raw) if raw.isdigit() else 0
+def check_gcs_soft_delete(bucket_uri: str) -> int | None:
+    """Return GCS bucket soft-delete retention in seconds, or ``None`` if unreadable.
+
+    Only an explicit integer ``0`` proves soft-delete is disabled (safe for parallel
+    composite uploads). Returning ``None`` on missing metadata or IAM/network errors lets
+    callers fail safely by keeping composite uploads disabled rather than crashing or
+    risking 7-day soft-delete charges.
+    """
+    raw_uri = str(bucket_uri or "").strip()
+    if not raw_uri.startswith("gs://"):
+        raise ValueError(f"Expected gs:// bucket URI (got {bucket_uri!r})")
+    parts = raw_uri.split("/")
+    bucket = parts[2] if len(parts) > 2 else ""
+    if not bucket:
+        raise ValueError(f"Missing GCS bucket name in URI: {bucket_uri!r}")
+    try:
+        raw = subprocess.check_output(
+            [
+                "gcloud",
+                "storage",
+                "buckets",
+                "describe",
+                "gs://" + bucket,
+                "--format=value(softDeletePolicy.retentionDurationSeconds)",
+            ],
+            text=True,
+            stderr=subprocess.PIPE,
+            timeout=30,
+        ).strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError) as exc:
+        LOGGER.warning(
+            "Unable to inspect soft-delete policy on gs://%s (%s); keeping composite uploads disabled.",
+            bucket,
+            exc,
+        )
+        return None
+    if not raw.isdigit():
+        LOGGER.warning(
+            "Unrecognized soft-delete retention %r on gs://%s; keeping composite uploads disabled.",
+            raw,
+            bucket,
+        )
+        return None
+    return int(raw)
 
 
 PREFLIGHT_PLACEMENT_SCHEMA = "magnetar.gcp_placement_preflight.v1"

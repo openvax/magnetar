@@ -567,8 +567,10 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     assert any("magnetar-role=controller" in tok and "magnetar-workflow=colo829" in tok for tok in cmd)
     assert "magnetar.cloud_pipeline.runner" in payload["startup_script"]
     assert "--colocate-dna-region" not in payload["startup_script"]
-    assert "--g4-provisioning flex_start" in payload["startup_script"]
-    assert "--h100-provisioning flex_start" in payload["startup_script"]
+    assert "--g4-provisioning" not in payload["startup_script"]
+    assert "--h100-provisioning" not in payload["startup_script"]
+    assert "--preferred-gpu" not in payload["startup_script"]
+    assert "--provisioning" not in payload["startup_script"]
     assert "--internal-ssh" in payload["startup_script"]
     assert "rsync openssh-client" in payload["startup_script"]
 
@@ -612,8 +614,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
         "--controller-name", "colo829-ctrl-staged",
         "--baked-env", str(local_baked),
         "--fixture-receipt", str(local_receipt),
-        "--g4-provisioning", "spot",
-        "--stream-reads",
+        "--provisioning", "spot",
         "--dry-run",
         "--json",
     ]) == 0
@@ -623,8 +624,8 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     assert 'gcloud storage cp gs://openvax-colo829/runs/console/colo829-ctrl-staged/inputs/fixture-receipt.json "$RUN_DIR/inputs/fixture-receipt.json"' in staged_script
     assert '--baked-env "$MAGNETAR_CONTROLLER_RUN_DIR/inputs/baked-env.json"' in staged_script
     assert '--fixture-receipt "$MAGNETAR_CONTROLLER_RUN_DIR/inputs/fixture-receipt.json"' in staged_script
-    assert "--g4-provisioning spot" in staged_script
-    assert "--stream-reads" in staged_script
+    assert "--provisioning spot" in staged_script
+    assert "--stream-reads" not in staged_script
     staged_file = tmp_path / "staged.startup.sh"
     staged_file.write_text(staged_script, encoding="utf-8")
     subprocess.run(["bash", "-n", str(staged_file)], check=True)
