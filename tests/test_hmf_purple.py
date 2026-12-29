@@ -27,7 +27,6 @@ from magnetar import (
     HMF_MIXTURE_VALIDATION_SCHEMA,
     HMF_OUTPUT_MANIFEST_SCHEMA,
     HMF_RUN_RECEIPT_SCHEMA,
-    PUBLIC_MATCHED_VALIDATION_DATASETS,
     TOOL_TARGETS,
     AlignmentHeaderSummary,
     AssayInput,
@@ -1053,9 +1052,30 @@ def test_purple_qc_failure_propagates_to_purity_selection(tmp_path):
 # ---------------------------------------------------------------------------
 # Criterion 5: Matched mixture concordance validation + opt-in public test
 # ---------------------------------------------------------------------------
+_TEST_MIXTURE_DATASETS: dict[str, dict[str, object]] = {
+    "colo829_dilution_series": {
+        "reference_points": (
+            MixtureReferencePoint("COLO829_MIX_20", expected_purity=0.20, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
+            MixtureReferencePoint("COLO829_MIX_40", expected_purity=0.40, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
+            MixtureReferencePoint("COLO829_MIX_60", expected_purity=0.60, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
+            MixtureReferencePoint("COLO829_MIX_80", expected_purity=0.80, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
+            MixtureReferencePoint("COLO829_MIX_100", expected_purity=1.00, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
+        ),
+    },
+    "seqc2_hcc1395_dilution_series": {
+        "reference_points": (
+            MixtureReferencePoint("HCC1395_MIX_20", expected_purity=0.20, expected_ploidy=2.9, mixture_source="SEQC2_HCC1395_titration"),
+            MixtureReferencePoint("HCC1395_MIX_50", expected_purity=0.50, expected_ploidy=2.9, mixture_source="SEQC2_HCC1395_titration"),
+            MixtureReferencePoint("HCC1395_MIX_75", expected_purity=0.75, expected_ploidy=2.9, mixture_source="SEQC2_HCC1395_titration"),
+            MixtureReferencePoint("HCC1395_MIX_100", expected_purity=1.00, expected_ploidy=2.9, mixture_source="SEQC2_HCC1395_titration"),
+        ),
+    },
+}
+
+
 def test_mixture_concordance_validation_with_receipts_and_failure_gates(tmp_path):
-    ds = PUBLIC_MATCHED_VALIDATION_DATASETS["colo829_dilution_series"]
-    refs: tuple[MixtureReferencePoint, ...] = ds["reference_points"]
+    ds = _TEST_MIXTURE_DATASETS["colo829_dilution_series"]
+    refs: tuple[MixtureReferencePoint, ...] = ds["reference_points"]  # type: ignore[assignment]
     observed_offsets = (0.01, -0.02, 0.015, -0.01, -0.02)
 
     receipts: list[HmfRunReceipt] = []
@@ -1154,12 +1174,12 @@ def test_opt_in_public_matched_mixture_validation():
             "for opt-in public matched mixture validation."
         )
     dataset_key = os.environ.get("MAGNETAR_HMF_VALIDATION_DATASET", "colo829_dilution_series")
-    dataset = PUBLIC_MATCHED_VALIDATION_DATASETS[dataset_key]
+    dataset = _TEST_MIXTURE_DATASETS[dataset_key]
     receipt_files = sorted(Path(receipts_dir_raw).rglob("*hmf_run_receipt*.json"))
     assert receipt_files, f"No HMF run receipts found under {receipts_dir_raw}"
     receipts = [HmfRunReceipt.from_json(p.read_text(encoding="utf-8")) for p in receipt_files]
     report = validate_hmf_mixture_concordance(
-        dataset["reference_points"],
+        dataset["reference_points"],  # type: ignore[arg-type]
         receipts,
         dataset_name=dataset_key,
     )

@@ -171,8 +171,8 @@ def test_evaluate_colo829_audit_subset_contigs_enforces_loh_swap_and_design():
         "all-five/ranked.csv": {"rows": 2, "peptides": []},
         "all-five/isovar.csv": {"rows": 2, "peptides": [], "predicted_effect_peptides": []},
         "all-five/epitopes.tsv": {"rows": 40, "peptides": []},
-        "unc-loh/ranked.csv": {"rows": 2, "peptides": []},
-        "unc-loh/tumor_board_report.yaml": {
+        "hla-loh/ranked.csv": {"rows": 2, "peptides": []},
+        "hla-loh/tumor_board_report.yaml": {
             "candidate_count": 2,
             "explicit_mask_fields_present": True,
             "active_alleles": ["HLA-A*01:01", "HLA-B*40:02", "HLA-C*03:04"],
@@ -215,14 +215,14 @@ def test_evaluate_colo829_audit_subset_contigs_enforces_loh_swap_and_design():
     # LOH leak MUST fail subset mode!
     bad_loh = {
         **base_subset_audit,
-        "unc-loh/tumor_board_report.yaml": {
-            **base_subset_audit["unc-loh/tumor_board_report.yaml"],
+        "hla-loh/tumor_board_report.yaml": {
+            **base_subset_audit["hla-loh/tumor_board_report.yaml"],
             "active_alleles": ["HLA-A*01:01", "HLA-B*08:01"],
         },
     }
     res_loh = worker.evaluate_colo829_audit(bad_loh, subset_contigs=("chr20",))
     assert res_loh["passed"] is False
-    assert "loh_excluded_alleles_absent:unc-loh/ranked.csv" in res_loh["failed_gates"]
+    assert "loh_excluded_alleles_absent:hla-loh/ranked.csv" in res_loh["failed_gates"]
 
     # Empty ranked table MUST fail subset mode!
     empty_tbl = {**base_subset_audit, "all-five/ranked.csv": {"rows": 0, "peptides": []}}

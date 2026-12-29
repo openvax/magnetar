@@ -98,7 +98,7 @@ designs, two mRNA designs, a dossier and a PDF. Matching the source
 identifier and amino acid sequence at every rank gave 209/209 for
 each condition. The largest absolute difference in combined scores was
 below 0.0018. SF3B1 and NOMO2 ranked second and third with all five
-alleles and first and second with the UNC HLA loss settings.
+alleles and first and second with the HLA-LOH settings.
 
 The rerun DeepVariant VCF contained 5,395,859 PASS and 2,745,533
 RefCall records. Compare the same processing step across runs. The

@@ -566,7 +566,7 @@ def test_live_runplz_515_capability_resolution_gce_g4_and_multi_backend_slurm(tm
         )
         .build()
     )
-    slurm_scope = inv.Scope("slurm", "hpc", "unc", ("unc-a",))
+    slurm_scope = inv.Scope("slurm", "hpc", "cluster", ("hpc-a",))
     slurm_catalog = {
         **slurm_scope.observation("catalog", 600),
         "status": "observed",
@@ -574,16 +574,16 @@ def test_live_runplz_515_capability_resolution_gce_g4_and_multi_backend_slurm(tm
         "machines": ["tpu-node", "gpu-node"],
         "offerings": [
             {
-                "zone": "unc-a", "machine": "tpu-node", "vcpus": 64, "memory_gb": 256,
+                "zone": "hpc-a", "machine": "tpu-node", "vcpus": 64, "memory_gb": 256,
                 "devices": [{"name": "v5e", "kind": "tpu", "runtime": "xla", "memory_gb": 16, "count": 4, "features": ["bf16"]}],
             },
             {
-                "zone": "unc-a", "machine": "gpu-node", "vcpus": 64, "memory_gb": 256,
+                "zone": "hpc-a", "machine": "gpu-node", "vcpus": 64, "memory_gb": 256,
                 "devices": [{"name": "mi300x", "kind": "gpu", "runtime": "rocm", "memory_gb": 192, "count": 4, "features": ["bf16"]}],
             },
         ],
     }
-    matched = match_workflow(tpu_wf, [slurm_catalog], home="slurm/unc")["embed"]
+    matched = match_workflow(tpu_wf, [slurm_catalog], home="slurm/cluster")["embed"]
     assert [m["machine"] for m in matched["matches"]] == ["tpu-node"]
     assert "kind" in matched["excluded"][0]["reason"]
 
@@ -979,7 +979,7 @@ def test_sharded_fast_worker_runtime_slice_gather_and_rank_unified(tmp_path, mon
     audit = read_yaml(rank_out / "audit.yaml")
     assert audit["early"] == "PASS" and audit["final"] == "PASS"
     assert audit["all-five/epitopes.tsv"]["peptides"] == ["AELLLLHGGAQL"]
-    assert audit["unc-loh/ranked.csv"]["rows"] == 1
+    assert audit["hla-loh/ranked.csv"]["rows"] == 1
 
 
 def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):

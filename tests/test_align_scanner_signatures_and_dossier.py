@@ -483,13 +483,13 @@ def test_hrd_scars_drivers_biallelic_and_persistent_gpu_context(tmp_path: Path):
         typed_alleles=("HLA-A*01:01", "HLA-B*08:01", "HLA-C*07:06"),
         hla_policies={
             "all-five": ("HLA-A*01:01", "HLA-B*08:01", "HLA-C*07:06"),
-            "unc-loh": ("HLA-A*01:01", "HLA-B*08:01"),
+            "hla-loh": ("HLA-A*01:01", "HLA-B*08:01"),
         },
         config=TumorProfilerConfig(backend="python", run_clonality=False),
     )
     assert loads[0] == 1
     assert summary.model_load_count == 1
-    assert set(summary.policy_results) == {"all-five", "unc-loh"}
+    assert set(summary.policy_results) == {"all-five", "hla-loh"}
     assert summary.policy_results["all-five"].top_predictions[0]["peptide"] == "AELLLLHGGAQL"
 
     # Unified Sample Report HTML (zero-JS) + YAML + CLI smoke

@@ -175,10 +175,10 @@ def test_profile_hla_and_apm_calls_intact_dna_loh_rna_silenced_and_normal_calibr
     mhc_json = json.loads((tmp_path / "intact" / "COLO829.mhc_allele_status.json").read_text(encoding="utf-8"))
     assert all(row["status"] == "retained" for row in mhc_json["alleles"])
 
-    # 2. UNC-style single-haplotype DNA LOH (HLA-B*08:01 + HLA-C*07:06 lost on chr6p LOH segment)
+    # 2. Single-haplotype DNA LOH (HLA-B*08:01 + HLA-C*07:06 lost on chr6p LOH segment)
     cn_loh = _make_cn_result(purity=0.90, chr6_tot_cn=2.0, chr6_minor_cn=0, chr6_loh=True)
     prof_loh = profile_hla_and_apm(
-        patient_id="COLO829_UNC",
+        patient_id="COLO829_HLA_LOH",
         copy_number=cn_loh,
         typed_alleles=typed,
         hla_dna_allele_counts={

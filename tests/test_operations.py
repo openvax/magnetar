@@ -199,7 +199,7 @@ def test_worker_history_and_stage_focus(tmp_path, spec, capsys):
 
     run_id = spec.metadata["run_id"]
     record = {
-        "task": "unc-loh", "event": "start", "request": {"cpu": 8, "ram": 32, "transfers": 1},
+        "task": "hla-loh", "event": "start", "request": {"cpu": 8, "ram": 32, "transfers": 1},
         "observed": {"ram": 90, "devices": {0: 16}}, "device": 0, "vram": 8, "at": 100,
         "arguments": ["secret"],
     }
@@ -215,7 +215,7 @@ def test_worker_history_and_stage_focus(tmp_path, spec, capsys):
     assert main(["status", str(tmp_path), "--json", "--html", "--stage", "first"]) == 0
     status = json.loads(capsys.readouterr().out)
     assert status["state"] == "planned" and len(status["stages"]) == 1
-    assert [d["reason"] for d in status["decisions"]] == ["unc-loh needs gpu", "unc-loh"]
+    assert [d["reason"] for d in status["decisions"]] == ["hla-loh needs gpu", "hla-loh"]
     assert status["decisions"][1]["device"] == 0
     page = (tmp_path / "status.html").read_text()
     assert 'href="#s0"' in page and "other-job" not in page

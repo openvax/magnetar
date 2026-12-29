@@ -414,9 +414,9 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
 
     # #129 & #174: RNA binds pbfusion groups and rank_unified requires all promised deliverables including LOH report
     assert "pbfusion.breakpoints.groups.bed" in bench.FILES["rna"]
-    for req in ("unc-loh/tumor_board_report.yaml", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
+    for req in ("hla-loh/tumor_board_report.yaml", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
         assert req in bench.FILES["rank_unified"]
-    for req in ("unc-loh/dossier.json", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
+    for req in ("hla-loh/dossier.json", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
         assert req in bench.FILES["rank"]
 
     # #129: Ranking contract explicitly documents baseline vs comprehensive SV/fusion scope & HLA/purity sources
@@ -468,9 +468,9 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     pub_dir = tmp_path / "pub"
     pub_dir.mkdir()
     (pub_dir / "a.txt").write_bytes(b"x" * 900)
-    with pytest.raises(RuntimeError, match="unc-loh/tumor_board_report.yaml"):
+    with pytest.raises(RuntimeError, match="hla-loh/tumor_board_report.yaml"):
         worker.verify_stage_publication_outputs(
-            pub_dir, role="rank_unified", required_files=["a.txt", "unc-loh/tumor_board_report.yaml"]
+            pub_dir, role="rank_unified", required_files=["a.txt", "hla-loh/tumor_board_report.yaml"]
         )
     with pytest.raises(ValueError, match="exceeds the per-stage publication budget"):
         worker.verify_stage_publication_outputs(
@@ -605,7 +605,7 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     # SV barrier completed BEFORE RNA subset started, saw sv.vcf.gz, and kept subset BAM OUTSIDE out/!
     assert timeline == ["sv_ready", "subset_saw_sv=True", "subset_in_out=False"]
     # Re-run cleanly with allow_failed_correctness_gates=True on this synthetic 1-row mock fixture
-    for stale in ("all-five", "unc-loh"):
+    for stale in ("all-five", "hla-loh"):
         shutil.rmtree(out / stale, ignore_errors=True)
     for gathered in ("somatic.vcf.gz", "germline.vcf.gz", "phased.vcf.gz", "sv.vcf.gz"):
         (work / gathered).unlink(missing_ok=True)

@@ -4620,7 +4620,7 @@ def evaluate_colo829_audit(
             failed_gates.append(name)
 
     if subset_scope:
-        for tbl_key in ("all-five/ranked.csv", "all-five/isovar.csv", "all-five/epitopes.tsv", "unc-loh/ranked.csv"):
+        for tbl_key in ("all-five/ranked.csv", "all-five/isovar.csv", "all-five/epitopes.tsv", "hla-loh/ranked.csv"):
             tbl = audit.get(tbl_key) or {}
             row_count = int(tbl.get("rows", 0))
             _rec(
@@ -4629,7 +4629,7 @@ def evaluate_colo829_audit(
                 f"subset {list(subset_scope)} produced {row_count} row(s)",
             )
     else:
-        for tbl_key in ("all-five/ranked.csv", "all-five/isovar.csv", "all-five/epitopes.tsv", "unc-loh/ranked.csv"):
+        for tbl_key in ("all-five/ranked.csv", "all-five/isovar.csv", "all-five/epitopes.tsv", "hla-loh/ranked.csv"):
             tbl = audit.get(tbl_key) or {}
             found = tbl.get("peptides") or []
             ok = len(found) >= expected_min_peptides
@@ -4647,30 +4647,30 @@ def evaluate_colo829_audit(
             f"recovered {len(pred_found)}/{expected_min_predicted_peptides} predicted controls ({pred_found})",
         )
 
-    unc_ranked = audit.get("unc-loh/ranked.csv") or {}
-    unc_report = audit.get("unc-loh/tumor_board_report.yaml") or {}
-    unc_active = set(unc_ranked.get("observed_alleles") or ()) | set(
-        unc_report.get("active_alleles") or unc_report.get("observed_alleles") or ()
+    loh_ranked = audit.get("hla-loh/ranked.csv") or {}
+    loh_report = audit.get("hla-loh/tumor_board_report.yaml") or {}
+    loh_active = set(loh_ranked.get("observed_alleles") or ()) | set(
+        loh_report.get("active_alleles") or loh_report.get("observed_alleles") or ()
     )
-    masked_alleles = set(unc_ranked.get("masked_alleles") or ()) | set(unc_report.get("masked_alleles") or ())
+    masked_alleles = set(loh_ranked.get("masked_alleles") or ()) | set(loh_report.get("masked_alleles") or ())
     leaked = sorted(
-        {a for a in loh_excluded_alleles if a in unc_active}
-        | set(unc_report.get("unmasked_excluded_allele_leaks") or ())
-        | set(unc_report.get("masked_positive_score_leaks") or ())
+        {a for a in loh_excluded_alleles if a in loh_active}
+        | set(loh_report.get("unmasked_excluded_allele_leaks") or ())
+        | set(loh_report.get("masked_positive_score_leaks") or ())
     )
     missing_masked = (
         sorted(a for a in loh_excluded_alleles if a not in masked_alleles)
-        if unc_report or unc_ranked.get("masked_alleles") is not None
+        if loh_report or loh_ranked.get("masked_alleles") is not None
         else []
     )
-    missing_reasons = int(unc_report.get("missing_mask_reason_count", 0))
-    has_provenance = bool(unc_active) or bool(masked_alleles)
+    missing_reasons = int(loh_report.get("missing_mask_reason_count", 0))
+    has_provenance = bool(loh_active) or bool(masked_alleles)
     if not has_provenance:
         loh_ok = False
-        loh_detail = "missing allele provenance in unc-loh/tumor_board_report.yaml and unc-loh/ranked.csv"
-    elif unc_report and not unc_report.get("explicit_mask_fields_present", False) and int(unc_report.get("candidate_count", 0)) > 0:
+        loh_detail = "missing allele provenance in hla-loh/tumor_board_report.yaml and hla-loh/ranked.csv"
+    elif loh_report and not loh_report.get("explicit_mask_fields_present", False) and int(loh_report.get("candidate_count", 0)) > 0:
         loh_ok = False
-        loh_detail = "unc-loh/tumor_board_report.yaml lacks explicit per-epitope masked/mask_reason fields"
+        loh_detail = "hla-loh/tumor_board_report.yaml lacks explicit per-epitope masked/mask_reason fields"
     elif leaked:
         loh_ok = False
         loh_detail = f"excluded alleles leaked={leaked}"
@@ -4684,10 +4684,10 @@ def evaluate_colo829_audit(
         loh_ok = True
         loh_detail = (
             f"excluded alleles explicitly masked={sorted(masked_alleles)} and absent from "
-            f"{len(unc_active)} active allele(s)"
+            f"{len(loh_active)} active allele(s)"
         )
     _rec(
-        "loh_excluded_alleles_absent:unc-loh/ranked.csv",
+        "loh_excluded_alleles_absent:hla-loh/ranked.csv",
         loh_ok,
         loh_detail,
     )
@@ -5079,7 +5079,7 @@ def build_colo829_ranking_contract(
         "unranked_evidence_artifacts": unranked,
         "hla_evidence_source": {
             "all_five": "colo829_reference_benchmark_alleles",
-            "unc_loh": "colo829_fixed_unc_loh_scenario(HLA-B*08:01,HLA-C*07:06)",
+            "hla_loh": "colo829_fixed_hla_loh_scenario(HLA-B*08:01,HLA-C*07:06)",
             "measured_cn_loh_available": cn_measured,
         },
         "purity_evidence_source": {
@@ -5166,7 +5166,7 @@ def rank(out, config, bindings):
         shutil.copyfile(path, out / path.name)
 
     def score(loh, device):
-        folder = out / ("unc-loh" if loh else "all-five")
+        folder = out / ("hla-loh" if loh else "all-five")
         folder.mkdir()
         args = [
             sys.executable, BASE / "evidence.py", "score", Path.cwd(), trusted["sha256"], trusted["sources"],
@@ -5174,7 +5174,7 @@ def rank(out, config, bindings):
             "--output-dir",
             folder,
             "--output-patient-id",
-            "COLO829_UNC_LOH" if loh else "COLO829",
+            "COLO829_HLA_LOH" if loh else "COLO829",
             "--output-csv",
             folder / "ranked.csv",
             "--output-isovar-csv",
@@ -5205,7 +5205,7 @@ def rank(out, config, bindings):
 
     tasks = {
         name: Task(lambda gpu, loh=loh: score(loh, gpu), cpu=8, ram=32, scratch=12, vram=8)
-        for name, loh in (("all-five", False), ("unc-loh", True))
+        for name, loh in (("all-five", False), ("hla-loh", True))
     }
     run_batch(out, config, tasks, gpu=True)
     for policy in tasks:
@@ -5217,8 +5217,8 @@ def rank(out, config, bindings):
         "all-five/ranked.csv",
         "all-five/isovar.csv",
         "all-five/epitopes.tsv",
-        "unc-loh/ranked.csv",
-        "unc-loh/isovar.csv",
+        "hla-loh/ranked.csv",
+        "hla-loh/isovar.csv",
     ):
         table = out / name
         with table.open(newline="") as handle:
@@ -5585,7 +5585,7 @@ def rank_unified(
     timing_log: StepTimingLog | None = None,
     rna_fetch_future=None,
 ):
-    """Single-worker RNA extraction + all-five scoring + unc-loh HLA-LOH rescore.
+    """Single-worker RNA extraction + all-five scoring + hla-loh HLA-LOH rescore.
 
     In ultra sharded mode, gathers ``somatic`` and ``phased`` shards up front while overlapping
     deferred ``rna.bam`` download (when provided via ``rna_fetch_future``), ``germline`` shard
@@ -6081,31 +6081,31 @@ def rank_unified(
             if (all_five / "epitopes.tsv.gz").is_file():
                 st["output_bytes"] = (all_five / "epitopes.tsv.gz").stat().st_size
 
-        # Rescore the UNC COLO829 HLA-LOH scenario directly from all-five epitope predictions.
+        # Rescore the COLO829 HLA-LOH scenario directly from all-five epitope predictions.
         # Omit --output-dir so Vaxrank writes ranked.csv + tumor_board_report.yaml without
         # re-running duplicate peptide/mRNA construct design and weasyprint PDF rendering
         # (all-five already emits complete constructs and PDF).
-        unc_loh = out / "unc-loh"
-        unc_loh.mkdir()
-        unc_loh_args = [
+        hla_loh = out / "hla-loh"
+        hla_loh.mkdir()
+        hla_loh_args = [
             *vaxrank_cmd,
             "--external-input", all_five / "epitopes.tsv.gz",
             "--external-policy", "keep",
             "--mhc-loh-alleles", "HLA-B*08:01,HLA-C*07:06",
             "--genome", "GRCh38",
-            "--output-patient-id", "COLO829_UNC_LOH",
-            "--output-csv", unc_loh / "ranked.csv",
-            "--output-tumor-board-report", unc_loh / "tumor_board_report.yaml",
+            "--output-patient-id", "COLO829_HLA_LOH",
+            "--output-csv", hla_loh / "ranked.csv",
+            "--output-tumor-board-report", hla_loh / "tumor_board_report.yaml",
             "--duplicate-candidates", "best",
             "--mrna-no-optimize-linkers",
             "--no-output-epitopes",
             "--force-overwrite",
         ]
-        with tlog.step("vaxrank_unc_loh") as st:
-            run(*unc_loh_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
-            shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
-            if (unc_loh / "ranked.csv").is_file():
-                st["output_bytes"] = (unc_loh / "ranked.csv").stat().st_size
+        with tlog.step("vaxrank_hla_loh") as st:
+            run(*hla_loh_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+            shutil.copyfile(all_five / "isovar.csv", hla_loh / "isovar.csv")
+            if (hla_loh / "ranked.csv").is_file():
+                st["output_bytes"] = (hla_loh / "ranked.csv").stat().st_size
 
         if sv_future is not None:
             sv_cnt, transloc_stats = sv_resolved if sv_resolved is not None else sv_future.result()
@@ -6148,8 +6148,8 @@ def rank_unified(
         "all-five/ranked.csv",
         "all-five/isovar.csv",
         "all-five/epitopes.tsv.gz",
-        "unc-loh/ranked.csv",
-        "unc-loh/isovar.csv",
+        "hla-loh/ranked.csv",
+        "hla-loh/isovar.csv",
     ):
         table = out / name
         if name.endswith(".tsv.gz"):
@@ -6158,7 +6158,7 @@ def rank_unified(
         else:
             with table.open(newline="") as handle:
                 audit[name] = audit_table(handle, table.name)
-    for report_key in ("all-five/tumor_board_report.yaml", "unc-loh/tumor_board_report.yaml"):
+    for report_key in ("all-five/tumor_board_report.yaml", "hla-loh/tumor_board_report.yaml"):
         rpath = out / report_key
         if rpath.is_file():
             audit[report_key] = audit_vaxrank_report(rpath)
@@ -6179,7 +6179,7 @@ def rank_unified(
         "missing_or_empty": missing_design,
     }
     audit.update(side_audit)
-    audit["unc-loh/isovar.csv"]["copied_from"] = "all-five/isovar.csv"
+    audit["hla-loh/isovar.csv"]["copied_from"] = "all-five/isovar.csv"
     subset_contigs_cfg = tuple(config.get("subset_contigs") or ())
     if subset_contigs_cfg:
         audit["subset_contigs"] = list(subset_contigs_cfg)

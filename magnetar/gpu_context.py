@@ -13,7 +13,7 @@
 """Persistent single-context GPU/accelerator pipeline for tumor profiling & ranking (#97 §4).
 
 Eliminates repeated CUDA/Metal runtime startup, disk/CSV round-trips, and MHCflurry model
-reloads across multi-policy HLA passes (e.g., ``all-five`` vs ``unc-loh``) by holding one
+reloads across multi-policy HLA passes (e.g., all typed alleles vs HLA-LOH) by holding one
 persistent compute context in memory across:
 
 1. :func:`~magnetar.tumor_profiler.run_unified_tumor_profile` (CN/purity/ploidy/LOH + HLA/APM + Parakeet clonality)

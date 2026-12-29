@@ -48,7 +48,7 @@ dependency inference and ``.map(...)`` scatter/gather over variable patient YAML
             merge_vcfs(shards, sample=pair.tumor.id)
 
     # Bind cluster/GPU/mirror details separately via a reusable runtime profile:
-    wf = somatic_wgs.compile("colo829.yaml", runtime="unc-slurm.yaml")
+    wf = somatic_wgs.compile("patient.yaml", runtime="hpc-slurm.yaml")
     script = wf.render_runplz()
 """
 
