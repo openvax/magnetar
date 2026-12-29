@@ -186,7 +186,12 @@ class StockoutLedger:
                 counts[gcount] = (stamp, entry_ttl)
                 avail = self._available_families.get(fkey)
                 if avail is not None and gcount <= avail[2]:
-                    self._available_families.pop(fkey, None)
+                    if gcount > 1:
+                        # A k-GPU stockout (e.g., 2x H100) still leaves smaller proven counts
+                        # (< k, e.g., 1x H100) eligible and preferred over unverified fallbacks.
+                        self._available_families[fkey] = (avail[0], avail[1], gcount - 1)
+                    else:
+                        self._available_families.pop(fkey, None)
 
     def mark_available(
         self,

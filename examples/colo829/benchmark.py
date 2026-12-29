@@ -462,7 +462,10 @@ def fast_stage_profile(
             max_hourly_usd=15.0 if is_ultra_shard else (18.0 if is_shard else 20.0),
             gpu=pinned_gpu,
             preferred_gpu=None if pinned_gpu else preferred_gpu,
-            bottleneck="cpu_bound",
+            # With LongPhase v2.1.2 finishing 2-3m ahead of DeepSomatic on both 2xH100 and 1xH100,
+            # ultra shards are GPU-bound; ranking by GPU compute promotes 1xH100 (a3-highgpu-1g)
+            # ahead of legacy L4 fallbacks while keeping 2-GPU G4/H100 primaries on top.
+            bottleneck="gpu_bound" if is_ultra_shard else "cpu_bound",
             min_disk_gb=1000,
             timeout_seconds=timeout_min * 60,
             workload_key=wl_key,
@@ -1433,10 +1436,10 @@ def refresh_colo829_native_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.26.1`` + ``vaxrank==3.164.0`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.26.1`` + ``vaxrank==3.165.0`` + ``LATEST_PINS``,
     installs SHA256-verified ``longphase v2.1.2`` and IPD-IMGT/HLA ``3650`` ``hla_nuc.fasta``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 3.164.0`` mmap reference proteome caches, generates validated ``coding.bed``
+    persists ``vaxrank 3.165.0`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
     native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
@@ -1463,7 +1466,7 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.26.1 + vaxrank==3.164.0 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.26.1 + vaxrank==3.165.0 stack..."
 PIP_PKGS=(
   "runplz==5.26.1"
   "google-crc32c==1.9.1"
@@ -1475,14 +1478,14 @@ PIP_PKGS=(
   "oncoref==1.67.38"
   "hitlist==2.219.0"
   "pyyaml>=6.0"
-  "vaxrank==3.164.0"
-  "isovar==2.39.0"
-  "topiary==6.49.0"
-  "varcode==15.21.10"
+  "vaxrank==3.165.0"
+  "isovar==2.39.1"
+  "topiary==6.50.0"
+  "varcode==15.21.12"
   "pyensembl==2.48.6"
   "mhcflurry==2.5.45"
-  "mhctools==4.52.22"
-  "orfdata==0.85.1"
+  "mhctools==4.52.24"
+  "orfdata==0.86.0"
   "pirlygenes==6.5.3"
 )
 if command -v uv >/dev/null 2>&1; then
@@ -1543,7 +1546,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 3.164.0 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank 3.165.0 persisted mmap reference proteome caches..."
 sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
@@ -1551,15 +1554,18 @@ sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
 import parakeet, vaxrank
 from pathlib import Path
 from pyensembl import EnsemblRelease
+from vaxrank.cli.arg_parser import make_vaxrank_arg_parser
 from vaxrank.reference_proteome import prebake_reference_proteome
+assert make_vaxrank_arg_parser() is not None, 'vaxrank CLI parser failed to initialize'
 g = EnsemblRelease(115, species='homo_sapiens')
 summary = prebake_reference_proteome(g, include_cta=True, force=True)
 src_dir = Path(summary['source_proteome_dir'])
 assert src_dir.is_dir() and summary['total_bytes'] > 0, f'Failed to persist source proteome cache: {summary}'
 cta_p = summary.get('cta_cache_path')
 assert cta_p and Path(cta_p).is_file(), f'Failed to persist CTA cache: {summary}'
-print(f'Verified vaxrank {vaxrank.__version__} mmap proteome caches: {summary}')
+print(f'Verified vaxrank {vaxrank.__version__} mmap proteome caches & CLI parser: {summary}')
 "
+"$VENV_DIR/bin/vaxrank" --help >/dev/null
 
 echo "[4/5] Building validated coding.bed, junctions.bed, transcript_to_gene.tsv, and genes_spans.bed..."
 sudo "$VENV_DIR/bin/python" - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/ref.fa" "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR" <<'PY'
