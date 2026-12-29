@@ -8,12 +8,15 @@ import shutil
 import subprocess
 import time
 from argparse import Namespace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, evidence, sharding, worker
 from magnetar import Pipeline
+from magnetar.cloud_pipeline import pins as evidence
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import sharding, worker
 from magnetar.dispatch import PlacementTrace, dispatch_ready, observe_run
 from magnetar.locality import Route, Site
 from magnetar.matching import capability_rank_key, match_workflow, plan_dag_locality
@@ -106,7 +109,7 @@ def test_plan_dag_locality_prefers_streaming_raw_dna_to_gpu_region_and_fails_clo
         "rna": {"size": 8 << 30},
         "ref": {"size": 3 << 30},
     }
-    plan = benchmark.plan_colo829_locality(spec, data, max_usd=5.32)
+    plan = benchmark.plan_cloud_locality(spec, data, max_usd=5.32)
     # Streaming normal+tumor raw uBAMs into us-central1 keeps germline/somatic/phase local there ($0 BAM egress),
     # while RNA, evidence, and rank remain in us-east1.
     assert plan["selected_regions"]["normal"] == "gcp/us-central1"
@@ -665,7 +668,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     assert wave1_c3 == 440
     assert wave1_c3 <= 500
     assert spec.stage_map()["somatic_shard_00"].params["shape"] == "g4-standard-96"
-    assert spec.stage_map()["somatic_shard_00"].resources.workload_key == "colo829.somatic_shard.v2"
+    assert spec.stage_map()["somatic_shard_00"].resources.workload_key == "magnetar.somatic_shard.v2"
     assert spec.stage_map()["rank_unified"].depends_on == ("somatic_gather", "phase", "rna")
 
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
@@ -688,7 +691,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     assert first["provisioning"] == "flex_start"
     assert {c["zone"] for c in shard_plan["candidates"]} == {"us-east1-b", "us-east1-d"}
     assert first["native_image_id"] == "987654321012345"
-    assert first["performance"]["workload"] == "colo829.somatic_shard.v2"
+    assert first["performance"]["workload"] == "magnetar.somatic_shard.v2"
     assert first["estimate"]["duration_source"] in ("unknown", "history")
     assert first["estimate"]["hourly_usd"]["boot"] is not None
     # runplz 5.19 tracks CPU-only workloads and c3-standard-176-lssd bundled scratch & GVNIC.
@@ -697,13 +700,13 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
     assert normal_first["machine"] == "c3-standard-176-lssd"
     assert normal_first["bundled_ssd"] is True and normal_first["local_ssd_gb"] == 12000
     assert normal_first["nic_type"] == "GVNIC"
-    assert normal_first["performance"]["workload"] == "colo829.normal.v2"
+    assert normal_first["performance"]["workload"] == "magnetar.normal.v2"
     assert normal_first["performance"]["kind"] == "cpu"
     phase_plan = json.loads((root / "phase.plan.json").read_text())
     assert "checkpoint" not in phase_plan
 
     # Whole-DAG locality works on the 6-shard fast DAG too.
-    loc = benchmark.plan_colo829_locality(
+    loc = benchmark.plan_cloud_locality(
         spec,
         {"normal": {"size": 58 << 30}, "tumor": {"size": 55 << 30}, "rna": {"size": 8 << 30}, "ref": {"size": 3 << 30}},
     )
@@ -969,17 +972,31 @@ def test_sharded_fast_worker_runtime_slice_gather_and_rank_unified(tmp_path, mon
         monkeypatch.setattr(worker, "filter_for_evidence", fake_filter)
     monkeypatch.setattr(worker, "run", fake_rank_run)
     monkeypatch.setattr(sleuth_mod, "run_holistic_sleuth", lambda **kw: SimpleNamespace(verdict="PASS"))
-    rows = worker.rank_unified(rank_out, {"cpus": 24, "allow_failed_correctness_gates": True}, {})
+    rows = worker.rank_unified(
+        rank_out,
+        {
+            "cpus": 24,
+            "allow_failed_correctness_gates": True,
+            "patient": {
+                "patient_id": "PT_DEMO",
+                "cancer_type": "LUAD",
+                "hla_alleles": ["HLA-A*02:01", "HLA-B*07:02"],
+            },
+        },
+        {},
+    )
     assert rows == 1
-    assert len(invocations) == 2
+    assert len(invocations) == 1
     assert "--num-workers" in invocations[0] and invocations[0][invocations[0].index("--num-workers") + 1] == "12"
-    assert "--external-input" in invocations[1] and "--mhc-loh-alleles" in invocations[1]
+    assert "--output-patient-id" in invocations[0] and invocations[0][invocations[0].index("--output-patient-id") + 1] == "PT_DEMO"
+    assert "--mhc-alleles" in invocations[0] and invocations[0][invocations[0].index("--mhc-alleles") + 1] == "HLA-A*02:01,HLA-B*07:02"
+    assert "--tumor-purity" not in invocations[0]
     from magnetar.yaml_io import read_yaml
 
     audit = read_yaml(rank_out / "audit.yaml")
     assert audit["early"] == "PASS" and audit["final"] == "PASS"
-    assert audit["all-five/epitopes.tsv"]["peptides"] == ["AELLLLHGGAQL"]
-    assert audit["hla-loh/ranked.csv"]["rows"] == 1
+    assert audit["vaxrank/epitopes.tsv"]["rows"] == 1
+    assert audit["vaxrank/ranked.csv"]["rows"] == 1
 
 
 def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):
@@ -1016,14 +1033,14 @@ def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):
     assert ("germline", "prewarm", "triggered by normal publication") in recorded
     assert ("somatic_shard_00", "prewarm skipped", "Worker warm-up limit reached") in recorded
 
-    # 2. bake_colo829_native_image saves runplz 5.21 BakedEnvironment JSON and bind() loads it via --baked-env.
+    # 2. bake_native_worker_image saves runplz 5.21 BakedEnvironment JSON and bind() loads it via --baked-env.
     fake_baked = readiness.BakedEnvironment(
         image_project="example",
         native_environment=readiness.NativeEnvironment(
             image="magnetar-colo829-521",
             image_id="555444333222111",
             python="/opt/magnetar-venv/bin/python",
-            imports=benchmark.COLO829_PREBAKED_IMPORTS,
+            imports=benchmark.PREBAKED_IMPORTS,
         ),
         readiness_receipt=readiness.Receipt("scope-hash", time.time(), (("return_path", True),)),
     )
@@ -1035,7 +1052,7 @@ def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):
 
     monkeypatch.setattr(readiness, "bake_native_environment", fake_bake)
     baked_json = tmp_path / "baked-environment.json"
-    result = benchmark.bake_colo829_native_image(
+    result = benchmark.bake_native_worker_image(
         rp.GcpConfig(project="example", zone="us-east1-b"),
         image="magnetar-colo829-521",
         output_path=baked_json,
@@ -1048,7 +1065,7 @@ def test_runplz_520_prewarm_and_521_baked_environment(tmp_path, monkeypatch):
     assert "bootstrap.sh" in captured_bake["setup"] and "linux-64.txt" in captured_bake["setup"] and "sa_stream_fix.c" in captured_bake["setup"]
     assert "parakeet" in captured_bake["imports"]
     assert "VAXRANK_PIP_SPEC" in captured_bake["setup"] and "python3-venv" in captured_bake["setup"]
-    assert captured_bake["imports"] == benchmark.COLO829_PREBAKED_IMPORTS
+    assert captured_bake["imports"] == benchmark.PREBAKED_IMPORTS
 
     # Pre-baked worker activation sets PATH + reference/model cache env vars for non-login SSH.
     fake_tools = tmp_path / "opt-tools"
@@ -1238,8 +1255,8 @@ def test_unified_gdc_grch38_and_gencode_v49_bundle_consistency(tmp_path, monkeyp
     assert "gencode.v49" in TOOL_RESOURCE_URLS["ensembl_human_cdna_grch38"]
     assert "254f697d-310d-4d7d-a27b-27fbf767a834" in TOOL_RESOURCE_URLS["grch38_fasta"]
 
-    # Manifest loads unified genome, GTF, and transcriptome URIs cleanly.
-    manifest = load_patient_manifest(benchmark.HERE / "colo829-gdc-v49.yaml")
+    # Benchmark manifest loads unified genome, GTF, and transcriptome URIs cleanly.
+    manifest = load_patient_manifest(Path(__file__).resolve().parents[1] / "benchmarks" / "colo829-gdc-v49.yaml")
     assert manifest.reference_fasta == bundle["reference_fasta"]
     assert manifest.annotation_gtf == bundle["annotation_gtf"]
     assert manifest.transcriptome_fasta == bundle["transcriptome_fasta"]

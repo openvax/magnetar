@@ -10,7 +10,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, launch_remote, sharding, worker
+from magnetar.cloud_pipeline import remote as launch_remote
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import sharding, worker
 
 
 def test_parse_subset_contigs_and_regions_validate_and_deduplicate():
@@ -94,21 +96,22 @@ def test_subset_contigs_caps_ultra_shards_and_wires_plan_and_launch_remote(tmp_p
     # launch_remote forwards --subset-contigs and rejects invalid contigs or --stream-reads early.
     lr_args = launch_remote.build_parser().parse_args(
         [
+            "--manifest", "patient.yaml",
             "--project", "proj",
             "--subnet", "sub",
             "--storage", "gs://b/out",
             "--subset-contigs", "chr20",
         ]
     )
-    cmd = launch_remote.build_colo829_workflow_command(lr_args)
+    cmd = launch_remote.build_cloud_workflow_command(lr_args)
     assert "--subset-contigs chr20" in cmd
 
     bad_args = SimpleNamespace(**{**vars(args), "stream_reads": True})
     with pytest.raises(ValueError, match="cannot be combined with --stream-reads"):
-        benchmark.validate_colo829_options(bad_args, roles=roles)
+        benchmark.validate_cloud_options(bad_args, roles=roles)
     fix_args = SimpleNamespace(**{**vars(args), "mode": "fixture"})
     with pytest.raises(ValueError, match="not supported in local --mode fixture"):
-        benchmark.validate_colo829_options(fix_args, roles=roles)
+        benchmark.validate_cloud_options(fix_args, roles=roles)
 
     # A completed streaming fixture receipt is valid for --subset-contigs (which uses BAI slicing),
     # while whole-genome non-streaming runs still require a matching non-streaming receipt.
@@ -166,13 +169,12 @@ def test_slice_remote_input_bam_extracts_exact_chr20_reads_with_mm_ml_tags(tmp_p
     assert all("MM:Z:C+m?,0;" in line and "ML:B:C,210" in line for line in out_lines)
 
 
-def test_evaluate_colo829_audit_subset_contigs_enforces_loh_swap_and_design():
+def test_evaluate_ranking_audit_subset_contigs_enforces_loh_swap_and_design():
     base_subset_audit = {
-        "all-five/ranked.csv": {"rows": 2, "peptides": []},
-        "all-five/isovar.csv": {"rows": 2, "peptides": [], "predicted_effect_peptides": []},
-        "all-five/epitopes.tsv": {"rows": 40, "peptides": []},
-        "hla-loh/ranked.csv": {"rows": 2, "peptides": []},
-        "hla-loh/tumor_board_report.yaml": {
+        "vaxrank/ranked.csv": {"rows": 2},
+        "vaxrank/isovar.csv": {"rows": 2},
+        "vaxrank/epitopes.tsv": {"rows": 40},
+        "vaxrank/tumor_board_report.yaml": {
             "candidate_count": 2,
             "explicit_mask_fields_present": True,
             "active_alleles": ["HLA-A*01:01", "HLA-B*40:02", "HLA-C*03:04"],
@@ -183,10 +185,10 @@ def test_evaluate_colo829_audit_subset_contigs_enforces_loh_swap_and_design():
         },
         "vaccine_design": {
             "verified": True,
-            "files": {"all-five/vaccine-peptides.csv": 256},
+            "files": {"vaxrank/vaccine-peptides.csv": 256},
             "missing_or_empty": [],
         },
-        # Single-chr RNA cannot classify SKCM and may emit a cancer-type alert, while donor swap passes.
+        # Single-chr RNA cannot classify cancer type and may emit a cancer-type alert, while donor swap passes.
         "final": "ALERT",
         "sleuth_checks": {
             "rna_expression": {"status": "failed", "inferred_cancer_type": "BRCA"},
@@ -197,8 +199,11 @@ def test_evaluate_colo829_audit_subset_contigs_enforces_loh_swap_and_design():
             {"severity": "ALERT", "category": "rna_expression", "message": "subset transcriptome"}
         ],
     }
+    loh_excl = ("HLA-B*08:01", "HLA-C*07:06")
 
-    ok = worker.evaluate_colo829_audit(base_subset_audit, subset_contigs=("chr20",))
+    ok = worker.evaluate_ranking_audit(
+        base_subset_audit, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl, subset_contigs=("chr20",)
+    )
     assert ok["passed"] is True
     assert ok["scope"] == "subset_contigs"
     assert ok["subset_contigs"] == ["chr20"]
@@ -208,30 +213,38 @@ def test_evaluate_colo829_audit_subset_contigs_enforces_loh_swap_and_design():
         **base_subset_audit,
         "sleuth_checks": {**base_subset_audit["sleuth_checks"], "sample_swap": {"status": "failed"}},
     }
-    res_swap = worker.evaluate_colo829_audit(bad_swap, subset_contigs=("chr20",))
+    res_swap = worker.evaluate_ranking_audit(
+        bad_swap, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl, subset_contigs=("chr20",)
+    )
     assert res_swap["passed"] is False
     assert "sleuth_qc" in res_swap["failed_gates"]
 
     # LOH leak MUST fail subset mode!
     bad_loh = {
         **base_subset_audit,
-        "hla-loh/tumor_board_report.yaml": {
-            **base_subset_audit["hla-loh/tumor_board_report.yaml"],
+        "vaxrank/tumor_board_report.yaml": {
+            **base_subset_audit["vaxrank/tumor_board_report.yaml"],
             "active_alleles": ["HLA-A*01:01", "HLA-B*08:01"],
         },
     }
-    res_loh = worker.evaluate_colo829_audit(bad_loh, subset_contigs=("chr20",))
+    res_loh = worker.evaluate_ranking_audit(
+        bad_loh, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl, subset_contigs=("chr20",)
+    )
     assert res_loh["passed"] is False
-    assert "loh_excluded_alleles_absent:hla-loh/ranked.csv" in res_loh["failed_gates"]
+    assert "loh_excluded_alleles_absent:vaxrank/ranked.csv" in res_loh["failed_gates"]
 
     # Empty ranked table MUST fail subset mode!
-    empty_tbl = {**base_subset_audit, "all-five/ranked.csv": {"rows": 0, "peptides": []}}
-    res_empty = worker.evaluate_colo829_audit(empty_tbl, subset_contigs=("chr20",))
+    empty_tbl = {**base_subset_audit, "vaxrank/ranked.csv": {"rows": 0}}
+    res_empty = worker.evaluate_ranking_audit(
+        empty_tbl, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl, subset_contigs=("chr20",)
+    )
     assert res_empty["passed"] is False
-    assert "subset_nonempty:all-five/ranked.csv" in res_empty["failed_gates"]
+    assert "subset_nonempty:vaxrank/ranked.csv" in res_empty["failed_gates"]
 
     # Whole-genome mode (subset_contigs=None) MUST still strictly fail this same subset audit!
-    res_wg = worker.evaluate_colo829_audit(base_subset_audit, subset_contigs=None)
+    res_wg = worker.evaluate_ranking_audit(
+        base_subset_audit, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl, subset_contigs=None
+    )
     assert res_wg["passed"] is False
     assert res_wg["scope"] == "whole_genome"
     assert "sleuth_qc" in res_wg["failed_gates"]

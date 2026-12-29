@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import worker
 from magnetar import (
     INLINE_QC_SCHEMA,
     DoubleBufferedChunkStager,
@@ -25,10 +24,11 @@ from magnetar import (
     parse_inline_qc_json,
     summarize_viral_decoy_hits,
 )
+from magnetar.cloud_pipeline import worker
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SA_STREAM_FIX_C = REPO_ROOT / "examples" / "colo829" / "sa_stream_fix.c"
-BAM_RESET_FASTQ_C = REPO_ROOT / "examples" / "colo829" / "bam_reset_fastq.c"
+SA_STREAM_FIX_C = REPO_ROOT / "magnetar" / "cloud_pipeline" / "sa_stream_fix.c"
+BAM_RESET_FASTQ_C = REPO_ROOT / "magnetar" / "cloud_pipeline" / "bam_reset_fastq.c"
 
 
 def _sample_split_sam_text() -> str:

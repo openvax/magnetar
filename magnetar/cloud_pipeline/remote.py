@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One-command launcher for running COLO829 remotely on a self-terminating GCE controller VM.
+"""One-command launcher for running the Magnetar cloud pipeline on a self-terminating GCE controller VM.
 
 Eliminates any dependency on keeping a local laptop awake or online:
   1. Provisions a lightweight GCE controller VM (default ``e2-standard-4``) with
@@ -7,7 +7,7 @@ Eliminates any dependency on keeping a local laptop awake or online:
      + ``--boot-disk-auto-delete``.
   2. Starts the live Magnetar progress console (``magnetar status --serve``) on the
      controller VM and optionally publishes snapshots to GCS.
-  3. Runs ``examples.colo829.benchmark`` directly from the controller VM inside GCP.
+  3. Runs ``magnetar.cloud_pipeline.runner`` directly from the controller VM inside GCP.
   4. Prints the IAP SSH port-forward command, live console URL, log tail command,
      and GCS console URI.
 """
@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shlex
 import subprocess
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 
 from magnetar.cloud import (
@@ -31,8 +33,8 @@ from magnetar.cloud import (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="launch_remote.py",
-        description="Launch COLO829 on an autonomous remote GCE controller VM with live progress console.",
+        prog="magnetar cloud launch",
+        description="Launch a Magnetar patient manifest on an autonomous remote GCE controller VM with live progress console.",
     )
     parser.add_argument("--project", required=True, help="GCP project ID.")
     parser.add_argument("--subnet", required=True, help="Private VPC subnet for controller and workers.")
@@ -45,10 +47,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--zone", default="us-east1-b", help="GCE zone for controller & home workers (default: us-east1-b).")
     parser.add_argument(
         "--manifest",
-        default="examples/colo829/colo829-gdc-v49.yaml",
-        help="Path to COLO829 manifest inside the repository (default: examples/colo829/colo829-gdc-v49.yaml).",
+        required=True,
+        help="Path or gs:// URI to a patient manifest YAML (local paths outside the repo are staged to GCS automatically).",
     )
-    parser.add_argument("--mode", choices=("plan", "probe", "full"), default="full", help="Benchmark mode (default: full).")
+    parser.add_argument("--mode", choices=("plan", "probe", "full"), default="full", help="Execution mode (default: full).")
     parser.add_argument(
         "--pipeline-profile",
         choices=("auto", "ultra", "fast", "legacy"),
@@ -154,10 +156,28 @@ def _plan_staged_inputs(
     *,
     gcs_console_uri: str,
 ) -> tuple[dict[str, str], list[tuple[Path, str]], dict[str, str]]:
-    """Map local or gs:// --baked-env / --fixture-receipt paths to controller-staged paths."""
+    """Map local or gs:// manifest, baked-env, fixture-receipt, and coding-bed inputs to controller paths."""
     gcs_input_files: dict[str, str] = {}
     local_uploads: list[tuple[Path, str]] = []
     remote_paths: dict[str, str] = {}
+
+    raw_manifest = getattr(args, "manifest", None)
+    if raw_manifest:
+        raw_m = str(raw_manifest).strip()
+        if raw_m.startswith("gs://"):
+            gcs_input_files["manifest.yaml"] = raw_m
+            remote_paths["manifest"] = "$MAGNETAR_CONTROLLER_RUN_DIR/inputs/manifest.yaml"
+        else:
+            manifest_path = Path(raw_m).expanduser()
+            if manifest_path.is_absolute():
+                resolved_m = manifest_path.resolve()
+                if not resolved_m.is_file():
+                    raise FileNotFoundError(f"--manifest file not found: {resolved_m}")
+                dest_uri = f"{gcs_console_uri.rstrip('/')}/inputs/manifest.yaml"
+                gcs_input_files["manifest.yaml"] = dest_uri
+                local_uploads.append((resolved_m, dest_uri))
+                remote_paths["manifest"] = "$MAGNETAR_CONTROLLER_RUN_DIR/inputs/manifest.yaml"
+
     for attr, remote_name in (
         ("baked_env", "baked-env.json"),
         ("fixture_receipt", "fixture-receipt.json"),
@@ -181,15 +201,15 @@ def _plan_staged_inputs(
     return gcs_input_files, local_uploads, remote_paths
 
 
-def build_colo829_workflow_command(
+def build_cloud_workflow_command(
     args: argparse.Namespace,
     *,
     staged_remote_paths: dict[str, str] | None = None,
 ) -> str:
-    """Build the remote COLO829 benchmark command executed inside the controller VM."""
+    """Build the remote Magnetar cloud pipeline command executed inside the controller VM."""
     if getattr(args, "personal_normal_refine", False) or getattr(args, "pangenome_gfa", None):
         raise ValueError(
-            "--personal-normal-refine and --pangenome-gfa are not wired into the COLO829 benchmark DAG "
+            "--personal-normal-refine and --pangenome-gfa are not wired into the cloud runner DAG "
             "(use `magnetar workflow build` / `compile_manifest_to_workflow()` instead; #104/#146)"
         )
     if getattr(args, "use_gds", False) and not getattr(args, "gpu_align", False):
@@ -198,21 +218,22 @@ def build_colo829_workflow_command(
         )
     subset_raw = getattr(args, "subset_contigs", None)
     if subset_raw:
-        from examples.colo829.sharding import parse_subset_contigs
+        from magnetar.cloud_pipeline.sharding import parse_subset_contigs
 
         parse_subset_contigs(subset_raw)
         if getattr(args, "stream_reads", False):
             raise ValueError("--subset-contigs cannot be combined with --stream-reads")
     staged = staged_remote_paths or {}
+    manifest_arg = staged.get("manifest") or args.manifest
     argv = [
         "python",
         "-m",
-        "examples.colo829.benchmark",
+        "magnetar.cloud_pipeline.runner",
         args.mode,
         "--directory",
         "$MAGNETAR_CONTROLLER_RUN_DIR",
         "--manifest",
-        args.manifest,
+        manifest_arg,
         "--project",
         args.project,
         "--subnet",
@@ -289,6 +310,20 @@ def build_colo829_workflow_command(
     return " ".join(quoted)
 
 
+def _workflow_label_from_manifest(manifest_arg: str | None) -> str:
+    if manifest_arg and not str(manifest_arg).startswith("gs://"):
+        candidate = Path(str(manifest_arg)).expanduser()
+        if candidate.is_file():
+            with suppress(Exception):
+                from magnetar.manifest import load_patient_manifest
+
+                patient_id = load_patient_manifest(candidate).patient_id
+                cleaned = re.sub(r"[^a-z0-9_-]+", "-", patient_id.lower()).strip("-_")[:63]
+                if cleaned:
+                    return cleaned
+    return "cloud-pipeline"
+
+
 def build_controller_spec(
     args: argparse.Namespace,
 ) -> tuple[RemoteControllerSpec, list[tuple[Path, str]]]:
@@ -306,7 +341,7 @@ def build_controller_spec(
     )
     spec = RemoteControllerSpec(
         project=args.project,
-        workflow_command=build_colo829_workflow_command(args, staged_remote_paths=staged_remote_paths),
+        workflow_command=build_cloud_workflow_command(args, staged_remote_paths=staged_remote_paths),
         zone=args.zone,
         subnet=args.subnet,
         instance_name=args.controller_name,
@@ -321,7 +356,7 @@ def build_controller_spec(
         repo_ref=args.repo_ref,
         service_account=args.service_account,
         keep_console_seconds_after_finish=args.keep_console_seconds,
-        labels={"magnetar-workflow": "colo829"},
+        labels={"magnetar-workflow": _workflow_label_from_manifest(getattr(args, "manifest", None))},
     )
     return spec, local_uploads
 

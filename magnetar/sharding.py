@@ -1509,7 +1509,7 @@ CommitBarrier = ShardCommitBarrier
 
 
 # ---------------------------------------------------------------------------
-# BAI-guided BGZF byte-range BAM slicing (promoted from examples/colo829)
+# BAI-guided BGZF byte-range BAM slicing
 # ---------------------------------------------------------------------------
 
 

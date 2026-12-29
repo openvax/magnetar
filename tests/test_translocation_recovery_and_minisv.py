@@ -23,8 +23,6 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import benchmark as colo_bench
-from examples.colo829 import launch_remote as colo_launch
 from magnetar import (
     GLOBAL_STATS_SCHEMA,
     SV_BENCHMARK_SCHEMA,
@@ -42,6 +40,8 @@ from magnetar import (
     parse_sv_mate_chrom,
     save_global_stats,
 )
+from magnetar.cloud_pipeline import remote as colo_launch
+from magnetar.cloud_pipeline import runner as colo_bench
 
 
 def _write_indexed_bam(sam_text: str, out_bam: Path) -> Path:
@@ -366,10 +366,11 @@ def test_colo829_ultra_always_wires_translocation_recovery(tmp_path: Path):
 
     # Sharded ultra enables translocation recovery without requiring a manual CLI flag.
     launch_args = colo_launch.build_parser().parse_args([
+        "--manifest", "patient.yaml",
         "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
         "--pipeline-profile", "ultra",
     ])
-    cmd = colo_launch.build_colo829_workflow_command(launch_args)
+    cmd = colo_launch.build_cloud_workflow_command(launch_args)
     assert "--pipeline-profile ultra" in cmd
     assert "--recover-translocations" not in cmd
 

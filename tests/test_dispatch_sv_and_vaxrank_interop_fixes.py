@@ -16,7 +16,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, worker
 from magnetar import (
     Pipeline,
     ResourceProfile,
@@ -25,6 +24,8 @@ from magnetar import (
     sanitize_sv_vcf_for_varcode,
     stage_resource_request,
 )
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 from magnetar.dispatch import dispatch_ready
 from magnetar.tumor_profiler import DepthBin
 
@@ -372,7 +373,7 @@ def test_fast_profile_sv_binding_and_ranking_contract_zero_record_truth(tmp_path
     # Ranking contract NEVER marks zero-record SV file as ranked=True when omitted from Vaxrank argv!
     sv_file = tmp_path / "empty_sv.vcf.gz"
     sv_file.write_bytes(b"##fileformat=VCFv4.2\n")
-    zero_contract = worker.build_colo829_ranking_contract(
+    zero_contract = worker.build_ranking_contract(
         coding_vcf="coding.vcf.gz",
         germline_context_vcf="germline-context.vcf",
         rna_bam="rna.bam",

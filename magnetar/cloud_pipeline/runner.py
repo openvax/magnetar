@@ -1,4 +1,4 @@
-"""Run the specific COLO829 comparison with the Magnetar scheduler and runplz."""
+"""General-purpose multi-wave PacBio/WGS/RNA cloud runner using the Magnetar scheduler and runplz."""
 
 from __future__ import annotations
 
@@ -14,16 +14,17 @@ import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Collection, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from runplz import FlexStart, storage
 from runplz.storage import publication
 
 import magnetar
-from examples.colo829 import evidence, sharding, worker
 from magnetar.cloud import (
     DEFAULT_FLEX_START_WAIT_SECONDS,
     GcpSite,
@@ -34,6 +35,7 @@ from magnetar.cloud import (
     preflight_gcp_placements,
     resolve_gcp_candidates,
 )
+from magnetar.cloud_pipeline import pins, sharding, worker
 from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
@@ -66,7 +68,7 @@ SHAPES = {
     "g4-standard-96": (96, 360, "G4", 2, 9.00),
     "g4-standard-192": (192, 720, "G4", 4, 18.00),
 }
-# Highest observed COLO829 cgroup memory.peak (GiB) for this release,
+# Highest observed PacBio WGS cgroup memory.peak (GiB) for this release,
 # stage, machine, process count and CPU threads per GPU stream.
 MEASURED_IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
 MEASURED_PEAK_GIB = {
@@ -99,41 +101,35 @@ FILES = {
     "phase": ["phased.vcf.gz", "phased.vcf.gz.tbi", "sv.vcf.gz", "sv.vcf.gz.tbi", "phase.tsv"],
     "evidence": ["rna-evidence.bin", "coding.vcf.gz", "coding.vcf.gz.tbi", "germline-context.vcf"],
     "rank": [
-        "all-five/ranked.csv",
-        "all-five/epitopes.tsv.gz",
-        "all-five/isovar.csv",
-        "all-five/dossier.json",
-        "all-five/antigens.json",
-        "all-five/neoepitopes.csv",
-        "all-five/passing.csv",
-        "all-five/report.txt",
-        "all-five/report.json",
-        "hla-loh/ranked.csv",
-        "hla-loh/isovar.csv",
-        "hla-loh/dossier.json",
+        "vaxrank/ranked.csv",
+        "vaxrank/epitopes.tsv.gz",
+        "vaxrank/isovar.csv",
+        "vaxrank/dossier.json",
+        "vaxrank/antigens.json",
+        "vaxrank/neoepitopes.csv",
+        "vaxrank/passing.csv",
+        "vaxrank/report.txt",
+        "vaxrank/report.json",
         "audit.yaml",
     ],
     "rank_unified": [
-        "all-five/ranked.csv",
-        "all-five/epitopes.tsv.gz",
-        "all-five/isovar.csv",
-        "all-five/tumor_board_report.yaml",
-        "all-five/antigens.json",
-        "all-five/neoepitopes.csv.gz",
-        "all-five/passing.csv",
-        "all-five/report.txt",
-        "all-five/report.json",
-        "all-five/peptide/manifest.json",
-        "all-five/peptide/vaccine.fasta",
-        "all-five/peptide/order_form.csv",
-        "all-five/mrna/manifest.json",
-        "all-five/mrna/full.fasta",
-        "all-five/mrna/cds.fasta",
-        "all-five/mrna/no_polyA.fasta",
-        "all-five/mrna/mrna-sequence-parts.csv",
-        "hla-loh/ranked.csv",
-        "hla-loh/isovar.csv",
-        "hla-loh/tumor_board_report.yaml",
+        "vaxrank/ranked.csv",
+        "vaxrank/epitopes.tsv.gz",
+        "vaxrank/isovar.csv",
+        "vaxrank/tumor_board_report.yaml",
+        "vaxrank/antigens.json",
+        "vaxrank/neoepitopes.csv.gz",
+        "vaxrank/passing.csv",
+        "vaxrank/report.txt",
+        "vaxrank/report.json",
+        "vaxrank/peptide/manifest.json",
+        "vaxrank/peptide/vaccine.fasta",
+        "vaxrank/peptide/order_form.csv",
+        "vaxrank/mrna/manifest.json",
+        "vaxrank/mrna/full.fasta",
+        "vaxrank/mrna/cds.fasta",
+        "vaxrank/mrna/no_polyA.fasta",
+        "vaxrank/mrna/mrna-sequence-parts.csv",
         "audit.yaml",
     ],
     "verify": ["verified.txt"],
@@ -307,14 +303,14 @@ def fast_stage_profile(
     gpu_align: bool = False,
     pipeline_profile: str = "fast",
 ) -> ResourceProfile:
-    """Declarative property-driven ResourceProfile for each stage of the fast COLO829 DAG.
+    """Declarative property-driven ResourceProfile for each stage of the fast cloud DAG.
 
     Declares min/desired cores, host RAM, local NVMe, per-GPU & total VRAM, Tensor Cores,
     TFLOPS, and vCPU/GPU feeding ratio — plus an optional soft ``preferred_gpu`` — letting
     ``magnetar.cloud.resolve_gcp_candidates()`` reason over all property-equivalent machines.
     """
     pkey = _profile_key(role)
-    wl_key = f"colo829.{pkey}.v2"
+    wl_key = f"magnetar.{pkey}.v2"
     if gpu_align and pkey in ("normal", "tumor", "rna"):
         return ResourceProfile(
             min_cpu=24,
@@ -768,10 +764,60 @@ def run_integration_preflight_fixture(
         os.chdir(orig_cwd)
 
     return {
-        "schema": "magnetar.colo829_integration_preflight.v1",
+        "schema": "magnetar.integration_preflight.v1",
         "formats_verified": list(out_formats),
         "format_results": format_results,
         "uncovered_gpu_steps": ["pbrun_deepvariant", "pbrun_deepsomatic", "mhcflurry_cuda"],
+    }
+
+
+def extract_patient_config(manifest) -> dict[str, Any]:
+    """Extract normalized patient/specimen metadata for cloud worker config from a ``PatientManifest``."""
+    normal_assay = next((a for a in manifest.assays if a.role == "normal" and a.is_dna), None)
+    tumor_dna = next((a for a in manifest.assays if a.role == "tumor" and a.is_dna), None)
+    tumor_rna = next((a for a in manifest.assays if a.is_rna), None)
+    patient_id = str(manifest.patient_id).strip()
+    specimen_id = (
+        (tumor_dna.specimen_id if tumor_dna and tumor_dna.specimen_id else None)
+        or (tumor_rna.specimen_id if tumor_rna and tumor_rna.specimen_id else None)
+        or patient_id
+    )
+    cancer_type = (
+        manifest.cancer_type
+        or (tumor_dna.cancer_type if tumor_dna and tumor_dna.cancer_type else None)
+        or (tumor_dna.suspected_cancer_type if tumor_dna and tumor_dna.suspected_cancer_type else None)
+        or (tumor_rna.cancer_type if tumor_rna and tumor_rna.cancer_type else None)
+    )
+    specimen_type = (
+        (tumor_dna.specimen_type if tumor_dna and tumor_dna.specimen_type else None)
+        or (tumor_rna.specimen_type if tumor_rna and tumor_rna.specimen_type else None)
+        or manifest.specimen_type
+        or "tissue"
+    )
+    normal_specimen_type = (
+        normal_assay.specimen_type if normal_assay and normal_assay.specimen_type else None
+    )
+    tumor_purity = tumor_dna.tumor_purity if tumor_dna is not None else None
+    hla_alleles = list(getattr(manifest, "existing_mhc_alleles", ()) or ())
+    return {
+        "patient_id": patient_id,
+        "specimen_id": specimen_id,
+        "normal_sample_id": (
+            (normal_assay.specimen_id or normal_assay.assay_id) if normal_assay else f"{patient_id}_normal"
+        ),
+        "tumor_sample_id": (
+            (tumor_dna.specimen_id or tumor_dna.assay_id) if tumor_dna else patient_id
+        ),
+        "rna_sample_id": (
+            (tumor_rna.specimen_id or tumor_rna.assay_id) if tumor_rna else f"{patient_id}_rna"
+        ),
+        "genome_build": str(getattr(manifest, "genome_build", None) or "GRCh38"),
+        "cancer_type": cancer_type,
+        "specimen_type": specimen_type,
+        "normal_specimen_type": normal_specimen_type,
+        "hla_alleles": hla_alleles,
+        "hla_typing_source": "manifest" if hla_alleles else "untyped",
+        "tumor_purity": tumor_purity,
     }
 
 
@@ -801,13 +847,23 @@ def source(uri):
     }
 
 
-def verify_sources(path, dest, *, scratch_dest: str | None = None, require_bai: bool = False):
+def verify_sources(
+    path,
+    dest,
+    *,
+    scratch_dest: str | None = None,
+    require_bai: bool = False,
+    region: str = "us-east1",
+):
     manifest = load_patient_manifest(path)
-    if manifest.patient_id != "COLO829" or len(manifest.assays) != 3:
-        raise ValueError("This benchmark only supports the three COLO829 v7 inputs")
+    if len(manifest.assays) != 3:
+        raise ValueError(
+            f"Multi-wave cloud pipeline expects 3 matched assays (normal DNA, tumor DNA, tumor bulk RNA); "
+            f"got {len(manifest.assays)} for patient {manifest.patient_id!r}"
+        )
     reads = {("rna" if a.assay_type == "bulk_rna" else a.role): a.bam or a.ubam for a in manifest.assays}
-    if set(reads) != set(ALIGN) or any(not a.realign for a in manifest.assays):
-        raise ValueError("Expected normal, tumor and RNA with explicit realignment")
+    if set(reads) != set(ALIGN) or any(not uri for uri in reads.values()) or any(not a.realign for a in manifest.assays):
+        raise ValueError("Expected normal DNA, tumor DNA, and tumor RNA BAM/uBAM inputs with explicit realign=true")
     data = {**reads, "ref": manifest.reference_fasta, "gtf": manifest.annotation_gtf}
     if require_bai:
         for role_name, read_uri in reads.items():
@@ -818,8 +874,9 @@ def verify_sources(path, dest, *, scratch_dest: str | None = None, require_bai: 
             data[f"{role_name}_bai"] = f"{read_uri}.bai"
     if getattr(manifest, "transcriptome_fasta", None):
         data["transcriptome"] = manifest.transcriptome_fasta
-    dest_uris = [dest, *( [scratch_dest] if scratch_dest else [] )]
-    for bucket in {s.split("/")[2] for s in [*data.values(), *dest_uris]}:
+    dest_uris = [dest, *([scratch_dest] if scratch_dest else [])]
+    expected_region = region.strip().lower()
+    for bucket in {str(s).split("/")[2] for s in [*data.values(), *dest_uris] if s}:
         location = (
             subprocess.check_output(
                 ["gcloud", "storage", "buckets", "describe", "gs://" + bucket, "--format=value(location)"],
@@ -829,8 +886,8 @@ def verify_sources(path, dest, *, scratch_dest: str | None = None, require_bai: 
             .strip()
             .lower()
         )
-        if location != "us-east1":
-            raise ValueError("All source and destination buckets must be in us-east1")
+        if location != expected_region:
+            raise ValueError(f"All source and destination buckets must be in {expected_region} (got {location!r})")
     checked = {name: source(uri) for name, uri in reads.items()}
     report = run_preflight_checks(manifest, strict=True, allow_realign=True)
     if not report.ok or report.headers_checked != 3 or report.skipped_checks:
@@ -877,14 +934,14 @@ def validate_fixture_receipt(
         raise ValueError("Run the paired fixture with the requested streaming mode")
 
 
-def validate_colo829_options(args, *, roles: tuple[str, ...] | list[str] | None = None) -> tuple[tuple[str, int, int], ...] | None:
-    """Validate COLO829 CLI/plan options against wired DAG stages and caller capabilities (#144, #146).
+def validate_cloud_options(args, *, roles: tuple[str, ...] | list[str] | None = None) -> tuple[tuple[str, int, int], ...] | None:
+    """Validate cloud runner CLI/plan options against wired DAG stages and caller capabilities (#144, #146).
 
     Returns parsed coding intervals when ``coding_first_shard`` is requested and valid.
     """
     if getattr(args, "personal_normal_refine", False) or getattr(args, "pangenome_gfa", None):
         raise ValueError(
-            "--personal-normal-refine and --pangenome-gfa are not wired into the COLO829 benchmark DAG "
+            "--personal-normal-refine and --pangenome-gfa are not wired into the cloud runner DAG "
             "(use `magnetar workflow build` / `compile_manifest_to_workflow()` for personal-normal refinement; #104/#146)"
         )
     if getattr(args, "use_gds", False) and not getattr(args, "gpu_align", False):
@@ -920,12 +977,17 @@ def validate_colo829_options(args, *, roles: tuple[str, ...] | list[str] | None 
     return None
 
 
-def build(root, roles, args, metadata):
+def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None):
     local = args.mode == "fixture"
     profile = getattr(args, "pipeline_profile", "legacy")
     fast = profile in ("fast", "ultra") and not local
     ultra = profile == "ultra" and not local
-    coding_intervals = validate_colo829_options(args, roles=roles)
+    coding_intervals = validate_cloud_options(args, roles=roles)
+    if patient is not None:
+        metadata = {**metadata, "patient": dict(patient)}
+    patient_cfg = dict(metadata.get("patient") or {})
+    patient_id = str(patient_cfg.get("patient_id") or "patient")
+    patient_slug = re.sub(r"[^a-z0-9_-]+", "-", patient_id.lower()).strip("-_") or "patient"
     subset_contigs = sharding.parse_subset_contigs(getattr(args, "subset_contigs", None))
     subset_lengths = (
         {c: sharding.GRCH38_CONTIG_LENGTHS[c] for c in subset_contigs}
@@ -1140,29 +1202,30 @@ def build(root, roles, args, metadata):
             )
         )
     return WorkflowSpec(
-        "magnetar-colo829", "COLO829", stages=tuple(stages), runtime=rt, metadata=metadata, output_uri=str(root)
+        f"magnetar-{patient_slug}", patient_id, stages=tuple(stages), runtime=rt, metadata=metadata, output_uri=str(root)
     )
 
 
 def prepare_code(folder, stream_reads=False):
     folder.mkdir()
-    # Ship only the package, the checked-in recipe and public fixture data.
+    # Ship the magnetar package (including magnetar/cloud_pipeline worker modules & assets).
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bam_reset_fastq.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
-        shutil.copyfile(HERE / name, folder / name)
     deps = ["runplz==5.26.1"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
         '[build-system]\nrequires=["setuptools>=68"]\nbuild-backend="setuptools.build_meta"\n'
-        '[project]\nname="magnetar-benchmark"\nversion="0.1"\nrequires-python=">=3.11"\n'
-        f'dependencies={json.dumps(deps)}\n[tool.setuptools.packages.find]\ninclude=["magnetar*"]\n'
+        '[project]\nname="magnetar-worker"\nversion="0.1"\nrequires-python=">=3.11"\n'
+        f'dependencies={json.dumps(deps)}\n'
+        '[tool.setuptools.packages.find]\ninclude=["magnetar*"]\n'
+        '[tool.setuptools.package-data]\n'
+        'magnetar=["native/*.c","data/*.tsv","cloud_pipeline/*.c","cloud_pipeline/*.sh","cloud_pipeline/*.txt"]\n'
     )
 
 
 def stage_accelerator(role: str):
-    """Capability-based runplz 5.15+ Accelerator request for COLO829 GPU stages."""
+    """Capability-based runplz 5.15+ Accelerator request for cloud GPU stages."""
     from runplz import Accelerator
 
     if role in ("somatic", "probe"):
@@ -1194,7 +1257,7 @@ def stage_accelerator(role: str):
     return None
 
 
-def plan_colo829_locality(
+def plan_cloud_locality(
     spec,
     data,
     *,
@@ -1281,7 +1344,7 @@ def plan_colo829_locality(
     )
 
 
-COLO829_PREBAKED_IMPORTS = (
+PREBAKED_IMPORTS = (
     "runplz",
     "parakeet",
     "vaxrank",
@@ -1295,7 +1358,7 @@ COLO829_PREBAKED_IMPORTS = (
 )
 
 
-def bake_colo829_native_image(
+def bake_native_worker_image(
     cfg,
     *,
     image: str,
@@ -1312,7 +1375,7 @@ def bake_colo829_native_image(
     lifetime_seconds: int = 3600,
     profile=None,
 ):
-    """Bake a verified COLO829 GCE NativeEnvironment image via stable ``magnetar.cloud.bake_native_image``."""
+    """Bake a verified Magnetar GCE NativeEnvironment image via ``magnetar.cloud.bake_native_image``."""
     env = {
         "PULL_PARABRICKS": "1" if pull_parabricks else "0",
         "PREBAKE_IMAGE_NAME": image,
@@ -1340,7 +1403,7 @@ def bake_colo829_native_image(
         image=image,
         setup_script=(HERE / "prebake.sh").read_text(encoding="utf-8"),
         python=python,
-        imports=COLO829_PREBAKED_IMPORTS,
+        imports=PREBAKED_IMPORTS,
         assets=assets,
         env=env,
         output_path=output_path,
@@ -1349,7 +1412,7 @@ def bake_colo829_native_image(
     )
 
 
-def refresh_colo829_native_image_binaries(
+def refresh_native_worker_image_binaries(
     cfg,
     *,
     image: str,
@@ -1358,7 +1421,7 @@ def refresh_colo829_native_image_binaries(
     lifetime_seconds: int = 1800,
     profile=None,
 ):
-    """Incrementally re-bake an existing COLO829 GCE image to compile & verify native C99+htslib binaries.
+    """Incrementally re-bake an existing Magnetar GCE image to compile & verify native C99+htslib binaries.
 
     Boots a lightweight builder VM from ``cfg.native_environment`` (preserving Driver 595,
     Parabricks 4.8, micromamba, Python 3.12 venv, and all prebaked reference/model caches),
@@ -1412,7 +1475,7 @@ echo "Incremental native htslib binary refresh complete."
         image=image,
         setup_script=setup_script,
         python=python,
-        imports=COLO829_PREBAKED_IMPORTS,
+        imports=PREBAKED_IMPORTS,
         assets=assets,
         output_path=output_path,
         lifetime_seconds=lifetime_seconds,
@@ -1420,7 +1483,7 @@ echo "Incremental native htslib binary refresh complete."
     )
 
 
-def refresh_colo829_native_image_stack(
+def refresh_native_worker_image_stack(
     cfg,
     *,
     image: str,
@@ -1432,7 +1495,7 @@ def refresh_colo829_native_image_stack(
     lifetime_seconds: int = 2400,
     profile=None,
 ):
-    """Incrementally refresh an existing COLO829 GCE image to the latest stack in ~5 min.
+    """Incrementally refresh an existing Magnetar GCE image to the latest stack in ~5 min.
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
@@ -1752,7 +1815,7 @@ lp_ver = (
 )
 
 identity: dict = {
-    "schema": "magnetar.colo829_prebaked_bundle.v1",
+    "schema": "magnetar.prebaked_bundle.v1",
     "image_name": img_name or None,
     "parabricks_image": pb_ref,
     "longphase_version": lp_ver,
@@ -1838,14 +1901,14 @@ sudo mv /tmp/bundle-identity.json "$PREBAKED_DIR/bundle-identity.json"
 echo "Installed verified bundle-identity.json: $PREBAKED_DIR/bundle-identity.json"
 sudo chmod -R a+rX "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
-echo "Incremental COLO829 stack refresh complete."
+echo "Incremental Magnetar stack refresh complete."
 """
     return bake_native_image(
         cfg,
         image=image,
         setup_script=setup_script,
         python=python,
-        imports=COLO829_PREBAKED_IMPORTS,
+        imports=PREBAKED_IMPORTS,
         assets=assets,
         env=env,
         output_path=output_path,
@@ -2218,7 +2281,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     inputs = stage_external_inputs(role, data, local=local, remote=bool(remote))
     profile = getattr(args, "pipeline_profile", "legacy")
     multi_chr_shards = sum(1 for st in spec.stages if is_call_phase_shard(st.stage_id)) > 1
-    config = {
+    config: dict[str, Any] = {
         "role": "call_phase_shard" if is_cp_shard else ("somatic_shard" if is_shard else role),
         "tiny": local,
         "inputs": inputs,
@@ -2254,7 +2317,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         config["subset_contigs"] = json.loads(stage.params["subset_contigs_json"])
     if role in ("rank", "evidence", "rank_unified") or (role == "probe" and has_native):
         use_latest = getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
-        config["pins"] = evidence.LATEST_PINS if use_latest else evidence.PINS
+        config["pins"] = pins.LATEST_PINS if use_latest else pins.PINS
         baked_pkgs = None
         if baked is not None and isinstance(getattr(baked, "metadata", None), dict):
             baked_pkgs = baked.metadata.get("ranking_packages")
@@ -2262,6 +2325,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
             baked_pkgs = args.baked_bundle_identity.get("ranking_packages")
         if isinstance(baked_pkgs, dict) and baked_pkgs:
             worker.verify_installed_ranking_pins(config["pins"], installed_versions=baked_pkgs)
+    if spec.metadata.get("patient"):
+        config["patient"] = dict(spec.metadata["patient"])
     if has_native:
         config["native_prebaked"] = True
     worker_env = {}
@@ -2311,7 +2376,7 @@ outputs = [storage.OutputDestination.from_dict(d) for d in {[d.to_dict() for d i
 @app.function(image=Image.from_registry({stage.container_image!r}), stage={role!r}, outputs=outputs,
               **{fn_options!r})
 def execute(bindings):
-    import worker
+    from magnetar.cloud_pipeline import worker
     return worker.execute({config!r}, bindings)
 """)
     mod = runpy.run_path(str(entry))
@@ -2617,7 +2682,7 @@ class Delivery(ReceiptHandoff):
         print("VERIFIED", key, self.metrics[key], flush=True)
 
 
-def build_colo829_prewarm_controller(
+def build_cloud_prewarm_controller(
     pool,
     stages,
     functions,
@@ -2645,7 +2710,7 @@ def build_colo829_prewarm_controller(
         for sid, st in stages.items()
         if st.get("depends_on")
     }
-    lead_groups: dict[str, tuple[frozenset[str], ...]] = {}
+    lead_groups: dict[str, tuple[Collection[str], ...]] = {}
     lead_min_seen: dict[str, int] = {}
     for sid, parents in req_parents.items():
         cp_parents = tuple(p for p in parents if is_call_phase_shard(p))
@@ -2672,8 +2737,11 @@ def build_colo829_prewarm_controller(
     )
 
 
-def main():
-    parser = argparse.ArgumentParser()
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="magnetar cloud run",
+        description="Run a Magnetar patient manifest across multi-wave cloud workers via runplz.",
+    )
     parser.add_argument("mode", choices=("fixture", "plan", "probe", "full"))
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--manifest", type=Path)
@@ -2715,7 +2783,7 @@ def main():
         "--gcs-composite-parts", type=int, default=0,
         help="Enable runplz 5.13 parallel GCS composite uploads (2-32) when scratch bucket soft-delete is 0.",
     )
-    parser.add_argument("--baked-env", type=Path, help="Path to runplz 5.21 BakedEnvironment JSON from bake_colo829_native_image.")
+    parser.add_argument("--baked-env", type=Path, help="Path to runplz 5.21+ BakedEnvironment JSON from bake_native_worker_image.")
     parser.add_argument("--native-image", help="Pre-baked GCE NativeEnvironment image name (runplz 5.12+).")
     parser.add_argument("--native-image-id", help="Immutable numeric GCE source image ID for NativeEnvironment.")
     parser.add_argument("--native-python", default="/opt/magnetar-venv/bin/python", help="Interpreter path inside NativeEnvironment.")
@@ -2804,7 +2872,12 @@ def main():
         action="store_true",
         help="Connect from an in-VPC GCE controller directly to worker private IPs (--internal-ip) instead of IAP tunneling.",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Sequence[str] | None = None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
     local = args.mode == "fixture"
     try:
         subset_contigs = sharding.parse_subset_contigs(args.subset_contigs)
@@ -2835,10 +2908,16 @@ def main():
     else:
         roles = (*ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     try:
-        validate_colo829_options(args, roles=roles)
+        validate_cloud_options(args, roles=roles)
     except (ValueError, FileNotFoundError) as exc:
         parser.error(str(exc))
-    meta = named_run_metadata("pacbio-" + args.mode, sample="colo829")
+    patient_cfg: dict[str, Any] | None = None
+    sample_slug = "fixture" if local else "patient"
+    if not local and args.manifest:
+        manifest_obj = load_patient_manifest(args.manifest)
+        patient_cfg = extract_patient_config(manifest_obj)
+        sample_slug = re.sub(r"[^a-z0-9_-]+", "-", manifest_obj.patient_id.lower()).strip("-_") or "patient"
+    meta = named_run_metadata("pacbio-" + args.mode, sample=sample_slug)
     root = args.directory.resolve() / meta["run_id"]
     folder = root / "code"
     root.mkdir(parents=True, exist_ok=False)
@@ -2867,11 +2946,13 @@ def main():
         )
         print(cap, flush=True)
         (root / "budget.json").write_text(json.dumps(cap, indent=2))
+        home_region = args.zone.rsplit("-", 1)[0] if "-" in str(args.zone) else "us-east1"
         data = verify_sources(
             args.manifest,
             args.storage,
             scratch_dest=args.scratch_storage,
             require_bai=bool(subset_contigs),
+            region=home_region,
         )
         if args.stream_reads and any(not data[role]["crc32c"] for role in ALIGN):
             raise ValueError("Streaming requires CRC32C on every BAM")
@@ -2881,7 +2962,7 @@ def main():
             check = json.loads(args.fixture_receipt.read_text())
             validate_fixture_receipt(check, stream_reads=bool(args.stream_reads), subset_contigs=subset_contigs)
     (root / "inputs.json").write_text(json.dumps(data, indent=2))
-    spec = build(root, roles, args, meta)
+    spec = build(root, roles, args, meta, patient=patient_cfg)
     save_workflow_spec(spec, root / "workflow_spec.json")
     if not local and args.pipeline_profile in ("fast", "ultra") and args.mode in ("plan", "full"):
         equiv_report = {}
@@ -2898,7 +2979,7 @@ def main():
             }
         (root / "equivalence-plan.json").write_text(json.dumps(equiv_report, indent=2))
     if not local and args.pipeline_profile in ("fast", "ultra") and args.h100_subnet and args.mode in ("plan", "full"):
-        locality_plan = plan_colo829_locality(spec, data)
+        locality_plan = plan_cloud_locality(spec, data)
         (root / "locality-plan.json").write_text(json.dumps(locality_plan, indent=2))
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
     links = handoffs(stages, spec, args)
@@ -2916,7 +2997,7 @@ def main():
         for s in spec.stages
     }
     if args.mode == "plan":
-        return
+        return root
     if not local and args.pipeline_profile in ("fast", "ultra") and args.mode == "full":
         preflight = preflight_gcp_placements(
             stages,
@@ -2956,7 +3037,7 @@ def main():
             for sid, msg in prewarm_statuses.items()
             if msg.startswith("unsupported:")
         }
-        prewarm = build_colo829_prewarm_controller(
+        prewarm = build_cloud_prewarm_controller(
             None,
             stages,
             functions,

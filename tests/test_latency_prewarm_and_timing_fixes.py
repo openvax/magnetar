@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, worker
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 from magnetar.handoff import combine_handoff_metrics
 from magnetar.placement import open_prewarm_scopes
 from magnetar.read_router import compute_global_alignment_stats, save_global_stats
@@ -186,7 +187,7 @@ def test_prewarm_controller_uses_live_app_worker_pool_and_waits_for_final_parent
         unsupported = {
             k: v.removeprefix("unsupported: ") for k, v in statuses.items() if v.startswith("unsupported:")
         }
-        ctrl = benchmark.build_colo829_prewarm_controller(None, stages, functions, unsupported=unsupported)
+        ctrl = benchmark.build_cloud_prewarm_controller(None, stages, functions, unsupported=unsupported)
         assert ctrl is not None
 
         # When RNA finishes FIRST (40 min early!), rank_unified MUST NOT warm yet!
@@ -751,7 +752,7 @@ def test_open_prewarm_scopes_preserves_bound_lifetime_dispatch_records_reuse_and
         assert seen_limits["rna"]["lifetime_seconds"] == 4500
         assert seen_limits["rank"]["lifetime_seconds"] == 5400
 
-        ctrl = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+        ctrl = benchmark.build_cloud_prewarm_controller(None, stages, fns)
         assert ctrl is not None
         ctrl.on_publication("rna")
         dispatch_ready(
@@ -766,10 +767,11 @@ def test_open_prewarm_scopes_preserves_bound_lifetime_dispatch_records_reuse_and
         assert summary["reused_count"] == 1
 
     # launch_remote forwards --coding-bed and --retain-rna-subset cleanly (SV/fusion candidates are default-on in fast/ultra).
-    from examples.colo829 import launch_remote as lr
+    from magnetar.cloud_pipeline import remote as lr
     bed = tmp_path / "coding.bed"
     bed.write_text("chr7\t140753300\t140753400\n", encoding="utf-8")
     args = lr.build_parser().parse_args([
+        "--manifest", "patient.yaml",
         "--project", "demo-gcp-project",
         "--subnet", "demo-subnet",
         "--storage", "gs://demo-bucket/prefix",
@@ -894,7 +896,7 @@ def test_prewarm_never_triggers_on_tiny_failure_diagnostics_or_after_parent_fail
         "call_phase_shard_00": {"depends_on": ["normal", "tumor"], "outputs": {}},
     }
     fns = {k: _Fn(k) for k in stages}
-    ctrl = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+    ctrl = benchmark.build_cloud_prewarm_controller(None, stages, fns)
     assert ctrl is not None
 
     # 1. Tiny ~10 KiB diagnostic uploads from failed aligners must not satisfy parent gates.
@@ -909,7 +911,7 @@ def test_prewarm_never_triggers_on_tiny_failure_diagnostics_or_after_parent_fail
     assert any("upstream parent failed" in s["reason"] for s in ctrl.skipped)
 
     # 3. Healthy >1 MiB publications from both parents do trigger prewarm.
-    ctrl_ok = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+    ctrl_ok = benchmark.build_cloud_prewarm_controller(None, stages, fns)
     assert ctrl_ok is not None
     assert ctrl_ok.on_publication("tumor", fields={"uploaded_bytes": 50 << 20}) == []
     started = ctrl_ok.on_publication("normal", fields={"uploaded_bytes": 50 << 20})
@@ -1523,7 +1525,7 @@ def test_ultra_rank_unified_prewarms_on_rna_plus_first_shard_and_respects_failur
     }
     fns = {k: _Fn(k) for k in stages}
 
-    ctrl = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+    ctrl = benchmark.build_cloud_prewarm_controller(None, stages, fns)
     assert ctrl is not None
     # RNA alone must wait for at least one DNA shard.
     assert ctrl.on_publication("rna", fields={"uploaded_bytes": 50 << 20}) == []
@@ -1538,7 +1540,7 @@ def test_ultra_rank_unified_prewarms_on_rna_plus_first_shard_and_respects_failur
 
     # If any sibling shard has already failed, prewarm must stay blocked.
     warmed.clear()
-    ctrl_fail = benchmark.build_colo829_prewarm_controller(None, stages, fns)
+    ctrl_fail = benchmark.build_cloud_prewarm_controller(None, stages, fns)
     assert ctrl_fail is not None
     ctrl_fail.on_failure("call_phase_shard_01")
     assert ctrl_fail.on_publication("rna", fields={"uploaded_bytes": 50 << 20}) == []

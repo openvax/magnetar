@@ -17,7 +17,6 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
 from magnetar.assemble import assemble_vaxrank_inputs
@@ -340,11 +339,7 @@ def test_assemble_translates_pbfusion_and_reconciles_arriba_for_vaxrank(tmp_path
 
 
 def test_colo829_ranking_contract_reports_translated_fusions_truthfully(tmp_path: Path) -> None:
-    repo_root = Path(__file__).resolve().parents[1]
-    colo_dir = str(repo_root / "examples" / "colo829")
-    if colo_dir not in sys.path:
-        sys.path.insert(0, colo_dir)
-    import worker as colo_worker
+    from magnetar.cloud_pipeline import worker as colo_worker
 
     coding = tmp_path / "coding.vcf.gz"
     context = tmp_path / "context.vcf.gz"
@@ -359,7 +354,7 @@ def test_colo829_ranking_contract_reports_translated_fusions_truthfully(tmp_path
         p.write_text("ok\n", encoding="utf-8")
 
     # Truthful comprehensive scope when translated fusions are actually passed to Vaxrank
-    ranked_contract = colo_worker.build_colo829_ranking_contract(
+    ranked_contract = colo_worker.build_ranking_contract(
         coding_vcf=coding,
         germline_context_vcf=context,
         rna_bam=rna,
@@ -386,7 +381,7 @@ def test_colo829_ranking_contract_reports_translated_fusions_truthfully(tmp_path
     assert fus_src["dna_rna_concordant_count"] == 1
 
     # Truthful unranked scope when reconciliation ran and found zero translatable fusions
-    zero_contract = colo_worker.build_colo829_ranking_contract(
+    zero_contract = colo_worker.build_ranking_contract(
         coding_vcf=coding,
         germline_context_vcf=context,
         rna_bam=rna,

@@ -14,25 +14,17 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import re
 import tomllib
 from pathlib import Path
 
 from magnetar.cli import main as cli_main
+from magnetar.cloud_pipeline import pins as ev_mod
+from magnetar.cloud_pipeline import remote as lr_mod
 from magnetar.stages import DefaultFastPipeline
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-
-def _load_colo829(name: str):
-    path = REPO_ROOT / "examples" / "colo829" / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(f"colo829_doccheck_{name}", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 def test_documented_pacbio_non_spending_commands_succeed_and_preserve_inputs(tmp_path: Path, capsys):
@@ -75,12 +67,13 @@ def test_documented_pacbio_non_spending_commands_succeed_and_preserve_inputs(tmp
     # 4. README and compatibility docs accurately reflect scheduler-driven auto profile defaults
     readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     compat = (REPO_ROOT / "docs" / "compatibility.md").read_text(encoding="utf-8")
-    lr_mod = _load_colo829("launch_remote")
-    lr_defaults = lr_mod.build_parser().parse_args(["--project", "p", "--subnet", "s", "--storage", "gs://b/p"])
+    lr_defaults = lr_mod.build_parser().parse_args(
+        ["--manifest", "benchmarks/colo829-gdc-v49.yaml", "--project", "p", "--subnet", "s", "--storage", "gs://b/p"]
+    )
     assert lr_defaults.pipeline_profile == "auto"
     assert lr_defaults.somatic_shards is None
     assert lr_defaults.mode == "full"
-    bm_text = (REPO_ROOT / "examples" / "colo829" / "benchmark.py").read_text(encoding="utf-8")
+    bm_text = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "runner.py").read_text(encoding="utf-8")
     assert 'choices=("auto", "ultra", "fast", "legacy"), default="auto"' in bm_text
     assert "--pipeline-profile auto" in readme and "--pipeline-profile legacy" in readme
     assert "legacy" in compat and "fast" in compat and "ultra" in compat
@@ -94,10 +87,9 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     assert "vaxrank>=3.165.0" in extras["vaxrank"]
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "checks.yml").read_text(encoding="utf-8")
-    bm_py = (REPO_ROOT / "examples" / "colo829" / "benchmark.py").read_text(encoding="utf-8")
-    prebake_sh = (REPO_ROOT / "examples" / "colo829" / "prebake.sh").read_text(encoding="utf-8")
-    worker_py = (REPO_ROOT / "examples" / "colo829" / "worker.py").read_text(encoding="utf-8")
-    ev_mod = _load_colo829("evidence")
+    bm_py = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "runner.py").read_text(encoding="utf-8")
+    prebake_sh = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "prebake.sh").read_text(encoding="utf-8")
+    worker_py = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "worker.py").read_text(encoding="utf-8")
 
     # Extract worker runplz pin from benchmark.py and verify CI + prebake.sh + compatibility.md match it
     m_pin = re.search(r'"runplz==([0-9.]+)"', bm_py)
@@ -109,8 +101,8 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     # Verify refresh_colo829_native_image in benchmark.py and prebake.sh match every LATEST_PINS entry
     for pkg, ver in ev_mod.LATEST_PINS.items():
         pin = f"{pkg}=={ver}"
-        assert pin in prebake_sh, f"Missing {pin} in examples/colo829/prebake.sh"
-        assert pin in bm_py, f"Missing {pin} in examples/colo829/benchmark.py (refresh_colo829_native_image)"
+        assert pin in prebake_sh, f"Missing {pin} in magnetar/cloud_pipeline/prebake.sh"
+        assert pin in bm_py, f"Missing {pin} in magnetar/cloud_pipeline/runner.py (refresh_colo829_native_image)"
 
     # Verify Parabricks image tag in worker.py matches prebake.sh and compatibility.md
     m_img = re.search(r'IMAGE\s*=\s*"([^"]+)"', worker_py)

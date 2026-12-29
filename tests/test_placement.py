@@ -16,7 +16,7 @@ quota = pytest.importorskip("runplz.quota")
 
 
 def recipe(tmp_path, *, remote=None):
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     args = Namespace(
@@ -37,7 +37,7 @@ def recipe(tmp_path, *, remote=None):
 
 
 def test_hardware_plan_and_budget(tmp_path):
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     stages, jobs = recipe(tmp_path)
     caps = b.budget(stages, "auto", 0, 200)
@@ -153,7 +153,7 @@ def test_no_relocation_when_draining_after_a_sibling_failure(tmp_path, monkeypat
 
 @pytest.mark.parametrize("model", ("flex_start", "spot"))
 def test_remote_caller_only_and_offline_transfer_plan(tmp_path, model):
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     args = Namespace(
         mode="plan", project="example", subnet="home", storage="gs://example/results",
@@ -192,7 +192,7 @@ def test_remote_caller_only_and_offline_transfer_plan(tmp_path, model):
 
 
 def test_remote_transfer_requires_complete_pinned_inputs_within_budget(tmp_path):
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     item = {"uri": "gs://bucket/data", "size": 7, "version": "13", "verified": True, "sha256": "sha256:" + "f" * 64}
     files = dict.fromkeys(b.READS["normal"] + b.READS["tumor"], item)
@@ -207,7 +207,7 @@ def test_remote_transfer_requires_complete_pinned_inputs_within_budget(tmp_path)
 
 
 def test_auto_only_uses_approved_remote_after_local_options(tmp_path, monkeypatch):
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     stages, jobs = recipe(tmp_path, remote="temporary")
     limits = b.budget(stages, "auto", 0, 200, allow_remote=True)

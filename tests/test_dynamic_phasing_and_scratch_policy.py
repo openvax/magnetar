@@ -9,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import benchmark, worker
 from magnetar import (
     PHASING_PLAN_SCHEMA,
     SCRATCH_STORAGE_POLICY_SCHEMA,
@@ -21,6 +20,8 @@ from magnetar import (
     normalize_scratch_disk_kind,
     run_pipeline,
 )
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 from magnetar.registry import LONGPHASE_SHA256, LONGPHASE_URL, LONGPHASE_VERSION, TOOL_RESOURCE_URLS
 
 SAMPLE_PROC_MOUNTS = """\
@@ -431,7 +432,7 @@ elif len(sys.argv) >= 2 and sys.argv[1] == "view" and "-H" in sys.argv:
 
 def test_prebake_and_incremental_refresh_pin_verified_longphase_v212():
     prebake_text = (Path(benchmark.__file__).resolve().parent / "prebake.sh").read_text(encoding="utf-8")
-    refresh_src = inspect.getsource(benchmark.refresh_colo829_native_image_stack)
+    refresh_src = inspect.getsource(benchmark.refresh_native_worker_image_stack)
 
     assert LONGPHASE_VERSION == "2.1.2"
     assert TOOL_RESOURCE_URLS["longphase_tar"] == LONGPHASE_URL

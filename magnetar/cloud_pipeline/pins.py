@@ -1,4 +1,4 @@
-"""Exact-release Isovar fan-out for the trusted COLO829 workers.
+"""Exact-release Isovar fan-out and ranking package pins for Magnetar cloud workers.
 
 This is an internal transport between jobs from one invocation. Never
 deserialize a user-supplied input, a cache hit or a bucket-provided digest.
@@ -6,6 +6,7 @@ deserialize a user-supplied input, a cache hit or a bucket-provided digest.
 
 import gzip
 import hashlib
+import importlib
 import json
 import pickle
 import resource
@@ -13,6 +14,7 @@ import sys
 import time
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 PAYLOAD = "rna-evidence.bin"
 PINS = {
@@ -69,7 +71,7 @@ class _ScoringGenome:
 
     @staticmethod
     def from_dict(state):
-        from varcode.genome import Genome
+        Genome = importlib.import_module("varcode.genome").Genome
 
         # The driver has checked reference identity and the worker has
         # materialized and verified it before opening this payload. Never
@@ -108,7 +110,7 @@ def consume(path, key, expected):
 
 
 def cli(args, *, mode, folder, expected, sources, metrics):
-    from vaxrank.cli import entry_point
+    entry_point: Any = importlib.import_module("vaxrank.cli.entry_point")
 
     if mode not in ("extract", "score"):
         raise ValueError("Invalid evidence role")

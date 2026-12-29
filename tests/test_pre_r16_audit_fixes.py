@@ -11,12 +11,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, worker
 from magnetar.cloud import (
     RemoteControllerSpec,
     build_remote_controller_startup_script,
     resolve_gcp_candidates,
 )
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 from magnetar.dispatch import dispatch_ready
 from magnetar.fusion_reconcile import (
     RnaFusionJunction,
@@ -249,7 +250,7 @@ def test_prewarm_scope_registry_closes_completed_stage_immediately_and_waits_for
     assert isinstance(stack, PrewarmScopeRegistry)
     with stack:
         assert all(v == "active" for v in statuses.values())
-        ctrl = benchmark.build_colo829_prewarm_controller(
+        ctrl = benchmark.build_cloud_prewarm_controller(
             None, stages, functions, scope_registry=stack,
         )
         assert isinstance(ctrl, PrewarmController)
@@ -341,7 +342,7 @@ def test_ultra_rank_unified_prefers_single_g4_and_controller_trap_and_prebake_co
         RemoteControllerSpec(
             project="demo-proj",
             zone="us-east1-b",
-            workflow_command="python -m examples.colo829.benchmark",
+            workflow_command="python -m magnetar.cloud_pipeline.runner",
             gcs_console_uri="gs://b/run1/console",
             gcs_log_uri="gs://b/run1/controller.log",
             delete_on_finish=True,
@@ -352,7 +353,7 @@ def test_ultra_rank_unified_prefers_single_g4_and_controller_trap_and_prebake_co
     assert "budget.json" in startup
     assert "compute instances delete" in startup
 
-    prebake_txt = (Path(__file__).resolve().parents[1] / "examples" / "colo829" / "prebake.sh").read_text(encoding="utf-8")
+    prebake_txt = (Path(__file__).resolve().parents[1] / "magnetar" / "cloud_pipeline" / "prebake.sh").read_text(encoding="utf-8")
     assert "prebake_reference_proteome" in prebake_txt
     assert "ReferenceProteome.from_genome" not in prebake_txt
 
@@ -468,61 +469,76 @@ def test_evaluate_colo829_audit_validates_hla_loh_report_and_strict_sleuth_gates
         "somatic_drivers": {"status": "passed", "variants": 500},
     }
     base_audit = {
-        "all-five/ranked.csv": {"rows": 100, "peptides": list(worker.PEPTIDES[:3])},
-        "all-five/isovar.csv": {
-            "rows": 200,
-            "peptides": list(worker.PEPTIDES[:3]),
-            "predicted_effect_peptides": list(worker.PEPTIDES),
-        },
-        "all-five/epitopes.tsv": {"rows": 500, "peptides": list(worker.PEPTIDES[:3])},
-        "hla-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
+        "vaxrank/ranked.csv": {"rows": 100},
+        "vaxrank/isovar.csv": {"rows": 200},
+        "vaxrank/epitopes.tsv": {"rows": 500},
         "final": "PASS",
         "sleuth_checks": valid_sleuth_checks,
         "sleuth_findings": [],
     }
+    loh_excl = ("HLA-B*08:01", "HLA-C*07:06")
 
-    # Missing allele provenance MUST fail!
-    no_prov = worker.evaluate_colo829_audit(dict(base_audit))
+    # Missing allele provenance when LOH alleles are required MUST fail!
+    no_prov = worker.evaluate_ranking_audit(dict(base_audit), expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl)
     assert no_prov["passed"] is False
-    assert "loh_excluded_alleles_absent:hla-loh/ranked.csv" in no_prov["failed_gates"]
+    assert "loh_excluded_alleles_absent:vaxrank/ranked.csv" in no_prov["failed_gates"]
 
-    # Valid hla-loh/tumor_board_report.yaml + verified Sleuth passes!
-    good_gate = worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": parsed})
+    # Valid vaxrank/tumor_board_report.yaml + verified Sleuth passes!
+    good_gate = worker.evaluate_ranking_audit(
+        {**base_audit, "vaxrank/tumor_board_report.yaml": parsed},
+        expected_cancer_type="SKCM",
+        loh_excluded_alleles=loh_excl,
+    )
     assert good_gate["passed"] is True
 
     # Skipped sample_swap MUST fail strict sleuth_qc gate!
     skipped_swap = {
         **base_audit,
-        "hla-loh/tumor_board_report.yaml": parsed,
+        "vaxrank/tumor_board_report.yaml": parsed,
         "sleuth_checks": {**valid_sleuth_checks, "sample_swap": {"status": "skipped"}},
     }
-    skipped_gate = worker.evaluate_colo829_audit(skipped_swap)
+    skipped_gate = worker.evaluate_ranking_audit(skipped_swap, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl)
     assert skipped_gate["passed"] is False
     assert "sleuth_qc" in skipped_gate["failed_gates"]
 
     # Missing/wrong inferred cancer type MUST fail strict sleuth_qc gate!
     wrong_ct = {
         **base_audit,
-        "hla-loh/tumor_board_report.yaml": parsed,
+        "vaxrank/tumor_board_report.yaml": parsed,
         "sleuth_checks": {
             **valid_sleuth_checks,
             "rna_expression": {"status": "passed", "inferred_cancer_type": "LUAD"},
         },
     }
-    assert worker.evaluate_colo829_audit(wrong_ct)["passed"] is False
+    assert worker.evaluate_ranking_audit(wrong_ct, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl)["passed"] is False
 
     # Missing verdict (None) MUST fail strict sleuth_qc gate!
-    assert worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": parsed, "final": None})["passed"] is False
+    assert (
+        worker.evaluate_ranking_audit(
+            {**base_audit, "vaxrank/tumor_board_report.yaml": parsed, "final": None},
+            expected_cancer_type="SKCM",
+            loh_excluded_alleles=loh_excl,
+        )["passed"]
+        is False
+    )
 
-    # Leaked excluded allele in hla-loh/tumor_board_report.yaml fails!
+    # Leaked excluded allele in tumor_board_report.yaml fails!
     leaked_report = {**parsed, "active_alleles": ["HLA-A*01:01", "HLA-B*08:01"], "observed_alleles": ["HLA-A*01:01", "HLA-B*08:01"]}
-    leaked_gate = worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": leaked_report})
+    leaked_gate = worker.evaluate_ranking_audit(
+        {**base_audit, "vaxrank/tumor_board_report.yaml": leaked_report},
+        expected_cancer_type="SKCM",
+        loh_excluded_alleles=loh_excl,
+    )
     assert leaked_gate["passed"] is False
-    assert "loh_excluded_alleles_absent:hla-loh/ranked.csv" in leaked_gate["failed_gates"]
+    assert "loh_excluded_alleles_absent:vaxrank/ranked.csv" in leaked_gate["failed_gates"]
 
-    # Incomplete masking in hla-loh/tumor_board_report.yaml fails!
+    # Incomplete masking in tumor_board_report.yaml fails!
     partial_mask = {**parsed, "masked_alleles": ["HLA-B*08:01"]}
-    partial_gate = worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": partial_mask})
+    partial_gate = worker.evaluate_ranking_audit(
+        {**base_audit, "vaxrank/tumor_board_report.yaml": partial_mask},
+        expected_cancer_type="SKCM",
+        loh_excluded_alleles=loh_excl,
+    )
     assert partial_gate["passed"] is False
 
 
@@ -712,15 +728,10 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
     assert parsed["unmasked_excluded_allele_leaks"] == []
 
     base_audit = {
-        "all-five/ranked.csv": {"rows": 100, "peptides": list(worker.PEPTIDES[:3])},
-        "all-five/isovar.csv": {
-            "rows": 200,
-            "peptides": list(worker.PEPTIDES[:3]),
-            "predicted_effect_peptides": list(worker.PEPTIDES),
-        },
-        "all-five/epitopes.tsv": {"rows": 500, "peptides": list(worker.PEPTIDES[:3])},
-        "hla-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
-        "hla-loh/tumor_board_report.yaml": parsed,
+        "vaxrank/ranked.csv": {"rows": 100},
+        "vaxrank/isovar.csv": {"rows": 200},
+        "vaxrank/epitopes.tsv": {"rows": 500},
+        "vaxrank/tumor_board_report.yaml": parsed,
         "final": "PASS",
         "sleuth_checks": {
             "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
@@ -729,7 +740,8 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
         },
         "sleuth_findings": [],
     }
-    assert worker.evaluate_colo829_audit(base_audit)["passed"] is True
+    loh_excl = ("HLA-B*08:01", "HLA-C*07:06")
+    assert worker.evaluate_ranking_audit(base_audit, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl)["passed"] is True
 
     # Score == 0.0 WITHOUT explicit masked=True MUST fail (no brittle score == 0.0 inference!).
     unmarked_path = tmp_path / "hla_loh_unmarked_zero.yaml"
@@ -749,7 +761,14 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
         unmarked_path,
     )
     unmarked = worker.audit_vaxrank_report(unmarked_path)
-    assert worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": unmarked})["passed"] is False
+    assert (
+        worker.evaluate_ranking_audit(
+            {**base_audit, "vaxrank/tumor_board_report.yaml": unmarked},
+            expected_cancer_type="SKCM",
+            loh_excluded_alleles=loh_excl,
+        )["passed"]
+        is False
+    )
 
     # A masked allele with positive score MUST still be caught as a leak.
     leaked_path = tmp_path / "hla_loh_leaked.yaml"
@@ -780,7 +799,14 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
     )
     leaked = worker.audit_vaxrank_report(leaked_path)
     assert leaked["masked_positive_score_leaks"] == ["HLA-B*08:01"]
-    assert worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": leaked})["passed"] is False
+    assert (
+        worker.evaluate_ranking_audit(
+            {**base_audit, "vaxrank/tumor_board_report.yaml": leaked},
+            expected_cancer_type="SKCM",
+            loh_excluded_alleles=loh_excl,
+        )["passed"]
+        is False
+    )
 
 
 def test_scheduler_auto_profile_and_ranked_csv_explicit_mhc_columns():
@@ -796,7 +822,7 @@ def test_scheduler_auto_profile_and_ranked_csv_explicit_mhc_columns():
 
     ranked_csv = io.StringIO(
         "amino_acids,active_mhc_alleles,masked_mhc_alleles\n"
-        f"X{worker.PEPTIDES[0]}X,HLA-A*01:01;HLA-B*40:02,HLA-B*08:01;HLA-C*07:06\n"
+        "XSYNTHPEPTIDEX,HLA-A*01:01;HLA-B*40:02,HLA-B*08:01;HLA-C*07:06\n"
     )
     tbl = worker.audit_table(ranked_csv, "ranked.csv")
     assert tbl["observed_alleles"] == ["HLA-A*01:01", "HLA-B*40:02"]

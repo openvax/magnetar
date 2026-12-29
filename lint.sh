@@ -7,9 +7,9 @@ if [[ -x ".venv/bin/python" ]]; then
 fi
 
 if command -v ruff >/dev/null 2>&1; then
-  ruff check magnetar tests
+  ruff check magnetar tests benchmarks
 elif "$PYTHON" -m ruff --version >/dev/null 2>&1; then
-  "$PYTHON" -m ruff check magnetar tests
+  "$PYTHON" -m ruff check magnetar tests benchmarks
 fi
 echo "Passes ruff check"
 

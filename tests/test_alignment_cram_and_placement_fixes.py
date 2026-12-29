@@ -16,14 +16,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, evidence, launch_remote, sharding, worker
 from magnetar import runner as magnetar_runner
+from magnetar.cloud_pipeline import pins as evidence
+from magnetar.cloud_pipeline import remote as launch_remote
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import sharding, worker
 from magnetar.io_architecture import build_native_htslib_binary, parse_inline_qc_json
 from magnetar.placement import PlacementPool
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-BAM_RESET_C = REPO_ROOT / "examples" / "colo829" / "bam_reset_fastq.c"
-SA_STREAM_FIX_C = REPO_ROOT / "examples" / "colo829" / "sa_stream_fix.c"
+BAM_RESET_C = REPO_ROOT / "magnetar" / "cloud_pipeline" / "bam_reset_fastq.c"
+SA_STREAM_FIX_C = REPO_ROOT / "magnetar" / "cloud_pipeline" / "sa_stream_fix.c"
 
 
 def _sha256_prefixed(path: Path) -> str:
@@ -300,9 +303,9 @@ def test_parabricks_48_interval_file_and_flag_probe():
 
     # CLI validation rejects --use-gds without --gpu-align.
     with pytest.raises(ValueError, match="--use-gds requires --gpu-align"):
-        benchmark.validate_colo829_options(_make_cloud_args(use_gds=True, gpu_align=False))
+        benchmark.validate_cloud_options(_make_cloud_args(use_gds=True, gpu_align=False))
     # With --gpu-align, --use-gds is accepted.
-    benchmark.validate_colo829_options(_make_cloud_args(use_gds=True, gpu_align=True))
+    benchmark.validate_cloud_options(_make_cloud_args(use_gds=True, gpu_align=True))
 
 
 # ---------------------------------------------------------------------------
@@ -436,18 +439,22 @@ def test_cli_option_honesty_coding_first_and_overlap_hiphase_precedence(
     total_core = sum(e - s for sp in all_specs for _, s, e in sp["core_regions"])
     assert total_core == sum(sharding.GRCH38_CONTIG_LENGTHS.values())
 
-    # personal-normal / pangenome-gfa rejected in COLO829 benchmark & launcher.
-    with pytest.raises(ValueError, match="not wired into the COLO829 benchmark DAG"):
+    # personal-normal / pangenome-gfa rejected in cloud runner & launcher.
+    with pytest.raises(ValueError, match="not wired into the cloud runner DAG"):
         benchmark.build(
             tmp_path / "pn",
             benchmark.ultra_roles(6),
             _make_cloud_args(personal_normal_refine=True),
             {"run_id": "pn1"},
         )
-    with pytest.raises(ValueError, match="not wired into the COLO829 benchmark DAG"):
-        launch_remote.build_colo829_workflow_command(
+    with pytest.raises(ValueError, match="not wired into the cloud runner DAG"):
+        launch_remote.build_cloud_workflow_command(
             launch_remote.build_parser().parse_args(
-                ["--project", "p", "--subnet", "s", "--storage", "gs://b/p", "--pangenome-gfa", "gs://h/g.gfa"]
+                [
+                    "--manifest", "patient.yaml",
+                    "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
+                    "--pangenome-gfa", "gs://h/g.gfa",
+                ]
             )
         )
 

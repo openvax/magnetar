@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pre-bake a GCE NativeEnvironment image for sub-1-hour COLO829 runs.
+# Pre-bake a GCE NativeEnvironment image for sub-1-hour Magnetar PacBio/WGS/RNA runs.
 #
 # Installs into /opt/magnetar-{tools,venv,prebaked} in 6 parallelized steps with
 # atomic JSON progress reporting so private-subnet workers boot in <20s with zero
@@ -819,7 +819,7 @@ lp_ver = (
 )
 
 identity: dict = {
-    "schema": "magnetar.colo829_prebaked_bundle.v1",
+    "schema": "magnetar.prebaked_bundle.v1",
     "image_name": img_name or None,
     "parabricks_image": pb_ref,
     "longphase_version": lp_ver,

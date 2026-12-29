@@ -12,8 +12,10 @@ from types import SimpleNamespace
 import pytest
 from runplz import CapacityExhausted, quota
 
-from examples.colo829 import benchmark, launch_remote, sharding, worker
 from magnetar.cloud import GcpSite, resolve_gcp_candidates
+from magnetar.cloud_pipeline import remote as launch_remote
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import sharding, worker
 from magnetar.handoff import plan_handoff
 from magnetar.placement import PlacementPool, StockoutLedger, _only_unreported_cloud_quota_metrics
 from magnetar.tumor_profiler import DepthBin, extract_depth_bins_from_idxstats_and_vcf
@@ -361,10 +363,11 @@ def test_ultra_profile_build_budget_rna_224_and_1to1_shard_handoffs(tmp_path: Pa
 def test_launch_remote_accepts_ultra_profile():
     parser = launch_remote.build_parser()
     args = parser.parse_args([
+        "--manifest", "patient.yaml",
         "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
         "--pipeline-profile", "ultra", "--somatic-shards", "6",
     ])
-    cmd = launch_remote.build_colo829_workflow_command(args)
+    cmd = launch_remote.build_cloud_workflow_command(args)
     assert "--pipeline-profile ultra" in cmd
     assert "--somatic-shards 6" in cmd
 

@@ -313,8 +313,8 @@ def test_stockout_of_2gpu_preserves_proven_availability_for_1gpu_same_family(tmp
 
 def test_ultra_call_phase_shard_is_gpu_bound_and_ranks_1x_h100_ahead_of_l4():
     """Ultra call_phase_shard uses gpu_bound ranking so a3-highgpu-1g outranks legacy L4 shapes."""
-    from examples.colo829.benchmark import fast_stage_profile, stage_max_per_family
     from magnetar.cloud import GcpSite, resolve_gcp_candidates
+    from magnetar.cloud_pipeline.runner import fast_stage_profile, stage_max_per_family
 
     prof = fast_stage_profile("call_phase_shard_00", preferred_gpu="G4", pipeline_profile="ultra")
     assert prof.bottleneck == "gpu_bound"

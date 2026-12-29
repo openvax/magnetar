@@ -1,9 +1,9 @@
 """Sub-chromosome GRCh38 sharding and BAI-guided range BAM slicing for <1hr DeepSomatic.
 
 Core genomic interval, padded sharding, boundary reconciliation, and BAI-guided
-BGZF slicing primitives now live in :mod:`magnetar.sharding`; this module keeps
-the COLO829-specific DeepSomatic runtime weights and ``SomaticShard`` wrapper
-for full backwards compatibility.
+BGZF slicing primitives live in :mod:`magnetar.sharding`; this module provides
+DeepSomatic runtime weights, whole-chromosome sharding, contig subsetting, and
+the :class:`SomaticShard` wrapper used by the Magnetar cloud pipeline.
 """
 
 from __future__ import annotations
@@ -64,9 +64,8 @@ DEEPSOMATIC_CONTIG_WEIGHTS: dict[str, float] = {
 }
 
 # Balanced contig weights for fused whole-chromosome call_phase_shard workers (DeepVariant +
-# overlapped DeepSomatic/HiPhase + Severus + CN bins). Fused shard runtime scales linearly
-# with chromosome length/read count (verified against live COLO829 r13 G4 timings where
-# DEEPSOMATIC_CONTIG_WEIGHTS caused a 3.5x Mb skew: 322 Mb vs 1,142 Mb).
+# overlapped DeepSomatic/phasing + Severus + CN bins). Fused shard runtime scales linearly
+# with chromosome length/read count rather than legacy unsharded DeepSomatic outlier weights.
 FUSED_CALL_PHASE_CONTIG_WEIGHTS: dict[str, float] = {
     chrom: round(length / 1e7, 2)
     for chrom, length in GRCH38_CONTIG_LENGTHS.items()

@@ -20,7 +20,6 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import launch_remote as colo_launch
 from magnetar import (
     GLOBAL_STATS_SCHEMA,
     PERSONAL_REF_SCHEMA,
@@ -44,6 +43,7 @@ from magnetar import (
     extract_personal_mhc_contigs,
     partition_genome_quadrants,
 )
+from magnetar.cloud_pipeline import remote as colo_launch
 
 
 def test_hifiasm_enforces_full_reads_and_minigraph_plan():
@@ -258,13 +258,14 @@ def test_workflow_and_launch_remote_opt_in_personal_normal_and_pangenome():
     assert "hifiasm_normal_pacbio_hifi_wgs" in ref_stage.depends_on
     assert "minigraph_pangenome_pacbio_hifi_wgs" in ref_stage.depends_on
 
-    # COLO829 benchmark launcher rejects unwired personal-normal/pangenome options loudly (#146).
+    # Cloud runner launcher rejects unwired personal-normal/pangenome options loudly (#146).
     launch_args = colo_launch.build_parser().parse_args([
+        "--manifest", "patient.yaml",
         "--project", "p", "--subnet", "s", "--storage", "gs://b/p",
         "--personal-normal-refine", "--pangenome-gfa", "gs://hprc/hprc.gfa",
     ])
-    with pytest.raises(ValueError, match="not wired into the COLO829 benchmark DAG"):
-        colo_launch.build_colo829_workflow_command(launch_args)
+    with pytest.raises(ValueError, match="not wired into the cloud runner DAG"):
+        colo_launch.build_cloud_workflow_command(launch_args)
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
