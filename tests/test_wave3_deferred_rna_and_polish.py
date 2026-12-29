@@ -260,3 +260,83 @@ samples:
     res = bench_mod.evaluate_rank_output_dir(rank_dir, validation_peptides=loaded_peps)
     assert res["correctness_gates"]["passed"] is True
     assert res["controls_recovered"]["vaxrank/ranked.csv"] == ["SYNTHPEPONE", "SYNTHPEPTWO"]
+
+    # Also validate the repo-saved COLO829 DIA-MS truth YAML + 274-row searched candidates TSV.
+    truth = bench_mod.load_benchmark_truth()
+    assert len(truth["confirmed_ms_epitopes"]) == 5
+    searched = bench_mod.load_searched_candidates()
+    assert len(searched) == 274
+    assert bench_mod.normalize_genomic_variant("chr9", 21971154, "CCG", "C") == ("9", 21971155, "CG", "")
+    assert bench_mod.normalize_genomic_variant("9", 21971155, "CG", "") == ("9", 21971155, "CG", "")
+
+    colo_rank = tmp_path / "colo_rank"
+    cvdir = colo_rank / "vaxrank"
+    cvdir.mkdir(parents=True)
+    (cvdir / "ranked.csv").write_text(
+        "source_rank,source_kind,source_identifier,gene_name,amino_acids,chr,pos,ref,alt,combined_score,active_mhc_alleles\n"
+        "1,mutation,chr9 g.21971155_21971156delCG:CDKN2A-214,CDKN2A,P14ARFFRAMESHIFTWINDOW,9,21971154,CCG,C,348.6,HLA-B*40:02\n"
+        "2,mutation,chr2 g.197402055G>A,SF3B1,XXAEAATLYGIXX,2,197402055,G,A,284.7,HLA-B*40:02\n"
+        "3,mutation,chr16 g.18520978G>A,NOMO2,XXFIDSEPALVXX,16,18520978,G,A,275.9,HLA-A*01:01\n"
+        "5,mutation,chr9 g.21971155_21971156delCG:CDKN2A-201,CDKN2A,XXAELLLLHGGAQLRRPR,9,21971154,CCG,C,197.8,HLA-B*40:02\n"
+        "28,mutation,chr7 g.100819817G>A,EPHB4,XXLLESGGREDLTYXX,7,100819817,G,A,47.7,HLA-A*01:01\n",
+        encoding="utf-8",
+    )
+    (cvdir / "passing.csv").write_text(
+        "gene_name,contig,start,ref,alt,rna_support\n"
+        "BRAF,7,140753336,A,T,True\n"
+        "CDKN2A,9,21971155,CG,,True\n"
+        "SF3B1,2,197402055,G,A,True\n"
+        "NOMO2,16,18520978,G,A,True\n"
+        "EPHB4,7,100819817,G,A,True\n",
+        encoding="utf-8",
+    )
+    (cvdir / "isovar.csv").write_text(
+        "chr,pos,ref,alt,protein_sequence,predicted_effect_mutant_protein_sequence\n"
+        "2,197402055,G,A,XXAEAATLYGIXX,XXAEAATLYGIXX\n"
+        "16,18520978,G,A,XXFIDSEPALVXX,XXFIDSEPALVXX\n"
+        "7,100819817,G,A,XXLLESGGREDLTYXX,XXLLESGGREDLTYXX\n"
+        "9,21971155,CG,,P14ARFFRAMESHIFTWINDOW,XXAELLLLHGGAQLRRPR\n",
+        encoding="utf-8",
+    )
+    with gzip.open(cvdir / "epitopes.tsv.gz", "wt", encoding="utf-8") as gz:
+        gz.write(
+            "peptide\tallele\tic50\tepitope_score\n"
+            "AELLLLHGGAQL\tHLA-B*40:02\t12.0\t0.95\n"
+            "AEAATLYGI\tHLA-B*40:02\t18.0\t0.91\n"
+            "FIDSEPALV\tHLA-A*01:01\t22.0\t0.89\n"
+            "AELLLLHGGA\tHLA-B*40:02\t45.0\t0.82\n"
+            "LLESGGREDLTY\tHLA-A*01:01\t30.0\t0.86\n"
+        )
+    write_yaml(
+        {
+            "final": "PASS",
+            "sleuth_checks": {
+                "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
+                "sample_swap": {"status": "passed"},
+                "somatic_drivers": {"status": "passed"},
+            },
+            "sleuth_findings": [],
+        },
+        colo_rank / "audit.yaml",
+    )
+    colo_res = bench_mod.evaluate_rank_output_dir(colo_rank)
+    assert colo_res["correctness_gates"]["passed"] is True
+    assert colo_res["ms_epitope_validation"]["recovered_in_ranked"] == 5
+    assert colo_res["ms_epitope_validation"]["in_top_5"] == 4
+    assert colo_res["searched_candidate_coverage"]["unique_searched_loci"] == 211
+    assert colo_res["searched_candidate_coverage"]["loci_called"] == 5
+    assert all(s["passed"] for s in colo_res["sentinel_checks"])
+
+    # Dropping p16INK4a from ranked.csv must fail both the 5/5 MS gate and dual-frame sentinel.
+    (cvdir / "ranked.csv").write_text(
+        "source_rank,source_kind,source_identifier,gene_name,amino_acids,chr,pos,ref,alt,combined_score,active_mhc_alleles\n"
+        "1,mutation,chr9 g.21971155_21971156delCG:CDKN2A-214,CDKN2A,P14ARFFRAMESHIFTWINDOW,9,21971154,CCG,C,348.6,HLA-B*40:02\n"
+        "2,mutation,chr2 g.197402055G>A,SF3B1,XXAEAATLYGIXX,2,197402055,G,A,284.7,HLA-B*40:02\n"
+        "3,mutation,chr16 g.18520978G>A,NOMO2,XXFIDSEPALVXX,16,18520978,G,A,275.9,HLA-A*01:01\n"
+        "28,mutation,chr7 g.100819817G>A,EPHB4,XXLLESGGREDLTYXX,7,100819817,G,A,47.7,HLA-A*01:01\n",
+        encoding="utf-8",
+    )
+    dropped_res = bench_mod.evaluate_rank_output_dir(colo_rank)
+    assert dropped_res["correctness_gates"]["passed"] is False
+    assert any("ms_ranked_recovery" in g for g in dropped_res["correctness_gates"]["failed_gates"])
+    assert "sentinel_CDKN2A_dual_reading_frame" in dropped_res["correctness_gates"]["failed_gates"]

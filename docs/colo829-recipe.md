@@ -35,8 +35,12 @@ with samtools, minimap2, and `runplz==5.26.1` for the paired test.
   CN bins + `±10 kb` translocation sidecars, with early small-variant
   checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==3.165.0` pass +
   Sleuth with paired DNA/RNA donor fingerprinting + YAML reports & audit). Post-hoc
-  COLO829 DIA-MS peptide recovery and optional HLA-LOH counterfactual checks run
-  via `python benchmarks/colo829.py evaluate <rank_dir> [--check-loh-rescore]`.
+  COLO829 DIA-MS peptide recovery (5 confirmed Biognosys DIA-MS epitopes, 274 searched
+  candidate proteins / 211 loci, and BRAF/CDKN2A sentinels saved in
+  [`benchmarks/colo829_ms_truth.yaml`](../benchmarks/colo829_ms_truth.yaml) and
+  [`benchmarks/colo829_searched_candidates.tsv`](../benchmarks/colo829_searched_candidates.tsv))
+  plus optional HLA-LOH counterfactual checks run via
+  `python benchmarks/colo829.py evaluate <rank_dir> [--with-subline-loh-check]`.
 - `--pipeline-profile fast` runs whole-genome alignment + sharded `DeepSomatic`
   -> `somatic_gather` -> single-GPU `rank_unified` (`vaxrank==3.165.0`).
 - `--pipeline-profile legacy` preserves the historical Dec 20 split CPU

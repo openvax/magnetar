@@ -1,0 +1,159 @@
+# COLO829 (CVCL_1137) Biognosys HLA-I DIA-MS Immunopeptidomics & Candidate Variant Benchmark Truth
+#
+# Saved alongside benchmarks/colo829.py outside the general-purpose `magnetar` library so future
+# Magnetar runs can be validated reproducibly against confirmed MS neoantigens, searched candidate
+# variants, biological sentinels, and reference truth callsets.
+#
+# Primary MS source:
+#   Dec 15, 2026 Biognosys HLA-I directDIA immunopeptidomics re-search of COLO829 (39,490
+#   quantified peptides across 3/3 replicates; post-MS mutant-spanning QC via tsamerge verify-ms).
+# Primary candidate library:
+#   gs://igi-cell-line-genomics/homo_sapiens/COLO829/analyses/tsamerge/2026-12-16__openvax_refresh/
+
+schema: magnetar.benchmark_ms_truth.v1
+benchmark_id: colo829_pacbio_hifi_kinnex
+patient_id: COLO829
+cellosaurus_id: CVCL_1137
+cancer_type: SKCM
+genome_build: GRCh38
+
+germline_hla_alleles:
+  - HLA-A*01:01
+  - HLA-B*08:01
+  - HLA-B*40:02
+  - HLA-C*03:04
+  - HLA-C*07:06
+
+# Full-gene WGS (LILAC / T1K) resolves HLA-C*07:06 to HLA-C*07:01:01; exons 2-3 (peptide-binding
+# groove) are identical, so MHC binding predictions are unchanged.
+hla_notes: >-
+  PacBio/SMaHT ATCC stock retains balanced 2:2 chr6p21.3 MHC-I across all 5 alleles with complete
+  chr15q21 B2M copy-neutral LOH (wild-type B2M retained and expressed). The separate Biognosys
+  DIA-MS culture passage lost the HLA-B*08:01 / HLA-C*07:06 haplotype, so all 5 confirmed MS
+  neoantigens are restricted to HLA-A*01:01 and HLA-B*40:02.
+
+subline_loh_alleles:
+  - HLA-B*08:01
+  - HLA-C*07:06
+
+searched_candidates_tsv: colo829_searched_candidates.tsv
+
+validation_thresholds:
+  min_ranked_ms_epitopes: 5
+  min_epitopes_tsv_ms_epitopes: 5
+  min_isovar_primary_ms_epitopes: 3
+  min_isovar_predicted_ms_epitopes: 5
+
+gcs_reference_truths:
+  somatic_snv_indel_vcf: gs://igi-cell-line-genomics/homo_sapiens/COLO829/smaht_dac/variants/GRCh38/somatic_snv_indel/wgs_consensus_pass_vep/COLO829_somatic_pass.vep.vcf
+  somatic_sv_hartwig_vcf: gs://igi-cell-line-genomics/homo_sapiens/COLO829/hartwig_valleinclan2022/variants/GRCh38/somatic_sv/4tech_hg38lifted/colo829-sv-2022-hg38lifted.vcf
+  somatic_sv_smaht_vcf: gs://igi-cell-line-genomics/homo_sapiens/COLO829/smaht_paulin_paz_v2/variants/GRCh38/somatic_sv/4tech_consensus/colo829-sv-grch38.vcf
+  tsamerge_openvax_refresh: gs://igi-cell-line-genomics/homo_sapiens/COLO829/analyses/tsamerge/2026-12-16__openvax_refresh/
+  tsamerge_all9_ms_library: gs://igi-cell-line-genomics/homo_sapiens/COLO829/analyses/tsamerge/2026-12-10__all9/
+
+confirmed_ms_epitopes:
+  - peptide: AELLLLHGGAQL
+    length: 12
+    gene: CDKN2A
+    protein_change: p.A68fs
+    reading_frame: p16INK4a
+    chrom: "9"
+    pos: 21971154
+    ref: CCG
+    alt: C
+    restricted_allele: HLA-B*40:02
+    ms_mean_intensity: 7754.8
+    wt_mut_mask: AELLLLHGGaql
+    mhcflurry25_presentation_pct: 0.0197
+    netmhcpan42_rank_el_pct: 0.558
+    notes: Highest-abundance COLO829 DIA-MS neoantigen; 12-mer on p16INK4a frameshift tail (24-aa RNA fragment).
+  - peptide: AEAATLYGI
+    length: 9
+    gene: SF3B1
+    protein_change: p.P718L
+    chrom: "2"
+    pos: 197402055
+    ref: G
+    alt: A
+    restricted_allele: HLA-B*40:02
+    ms_mean_intensity: 866.8
+    wt_peptide: AEAATPYGI
+    wt_mut_mask: aeaatLygi
+    mhcflurry25_presentation_pct: 0.1062
+    netmhcpan42_rank_el_pct: 0.230
+  - peptide: FIDSEPALV
+    length: 9
+    gene: NOMO2
+    protein_change: p.S687F
+    chrom: "16"
+    pos: 18520978
+    ref: G
+    alt: A
+    restricted_allele: HLA-A*01:01
+    ms_mean_intensity: 574.4
+    wt_peptide: SIDSEPALV
+    wt_mut_mask: Fidsepalv
+    mhcflurry25_presentation_pct: 0.0612
+    netmhcpan42_rank_el_pct: 0.512
+    notes: Splice-boundary SNV 5 bp from exon 5' splice acceptor; exercises short-prefix Isovar assembly.
+  - peptide: AELLLLHGGA
+    length: 10
+    gene: CDKN2A
+    protein_change: p.A68fs
+    reading_frame: p16INK4a
+    chrom: "9"
+    pos: 21971154
+    ref: CCG
+    alt: C
+    restricted_allele: HLA-B*40:02
+    ms_mean_intensity: 248.6
+    wt_mut_mask: AELLLLHGGa
+    mhcflurry25_presentation_pct: 0.2515
+    netmhcpan42_rank_el_pct: 1.328
+    notes: Nested 10-mer from the same CDKN2A p16INK4a frameshift tail as AELLLLHGGAQL.
+  - peptide: LLESGGREDLTY
+    length: 12
+    gene: EPHB4
+    protein_change: p.P346L
+    chrom: "7"
+    pos: 100819817
+    ref: G
+    alt: A
+    restricted_allele: HLA-A*01:01
+    ms_mean_intensity: 110.0
+    wt_peptide: PLESGGREDLTY
+    wt_mut_mask: Llesggredlty
+    mhcflurry25_presentation_pct: 0.1842
+    netmhcpan42_rank_el_pct: 0.199
+    notes: 12-mer requiring full downstream flank assembly past P346L.
+
+sentinel_variants:
+  - name: BRAF_V600E
+    gene: BRAF
+    protein_change: p.V600E
+    chrom: "7"
+    pos: 140753336
+    ref: A
+    alt: T
+    expect_called: true
+    expect_rna_support: true
+    expect_ranked: false
+    notes: Canonical melanoma driver; strongly expressed in RNA (~65% VAF) but non-binder on COLO829 HLA-I alleles.
+  - name: CDKN2A_dual_reading_frame
+    gene: CDKN2A
+    protein_change: p.A68fs/p.G83fs
+    chrom: "9"
+    pos: 21971154
+    ref: CCG
+    alt: C
+    expect_called: true
+    expect_rna_support: true
+    expect_ranked: true
+    expect_min_distinct_ranked_windows: 2
+    notes: Both independent reading frames (p14ARF and p16INK4a carrying AELLLLHGGAQL/AELLLLHGGA) must remain ranked.
+
+excluded_wt_ms_artifacts:
+  - gene: SETD6
+    reason: Wild-type flanking sub-peptide excluded by post-MS mutant-spanning QC.
+  - gene: ZNF548
+    reason: Wild-type flanking sub-peptide excluded by post-MS mutant-spanning QC.
