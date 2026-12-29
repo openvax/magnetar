@@ -86,6 +86,21 @@ class QuotaBackpressureError(RuntimeError):
         self.blocked_candidates = blocked_candidates
 
 
+class WarmInFlightError(RuntimeError):
+    """Raised when a stage's prewarmed worker is still provisioning/booting asynchronously.
+
+    ``dispatch_ready`` yields immediately so sibling stages admit in parallel without
+    blocking the single-threaded scheduler loop, waking this stage as soon as ``future``
+    completes.
+    """
+
+    is_warm_in_flight: bool = True
+
+    def __init__(self, message: str, *, future: Any = None):
+        super().__init__(message)
+        self.future = future
+
+
 def candidate_gpu_family(candidate: dict | None) -> str:
     """Return canonical GPU family name for a placement candidate, or ``''`` for CPU-only."""
     if not isinstance(candidate, dict):
@@ -353,6 +368,7 @@ class PlacementPool:
         self._reservation_token = None
         self._warm_futures: dict[int, Any] = {}
         self._warm_lock = threading.Lock()
+        self._spawn_start_hooks: list[Any] = []
         self.unknown_priority = None
         self.placement_observer = None
         scopes = set()
@@ -685,6 +701,16 @@ class PlacementPool:
         with self._warm_lock:
             self._warm_futures[id(fn)] = future
 
+    def register_spawn_start_hook(self, hook: Any) -> None:
+        """Register a callback invoked as soon as ``spawn()`` begins for this pool."""
+        if hook not in self._spawn_start_hooks:
+            self._spawn_start_hooks.append(hook)
+
+    def has_warm_future(self, fn: Any) -> bool:
+        """Return True if a warm future handle is currently tracked for ``fn``."""
+        with self._warm_lock:
+            return id(fn) in self._warm_futures
+
     def has_active_warm(self, fn: Any) -> bool:
         """Return True if ``fn`` has a running or live succeeded warm future (never if failed/expired)."""
         with self._warm_lock:
@@ -712,30 +738,44 @@ class PlacementPool:
         workers = getattr(pool, "_workers", None) if pool is not None else None
         return not (isinstance(workers, (list, tuple, set)) and len(workers) == 0)
 
-    def _resolve_active_warm_future(self, fn: Any, candidate: dict) -> tuple[bool, bool]:
-        """Check an active warm future for ``fn`` before quota/spawn (#267).
+    def resolve_warm_state(self, fn: Any, candidate: dict) -> tuple[str, Any]:
+        """Inspect a tracked warm future for ``fn`` without blocking the scheduler loop.
 
-        Returns ``(warm_ready, warm_failed_precreate)``:
-        - ``(True, False)``: warm worker is live and ready; skip double-counting GCE quota.
-        - ``(False, True)``: in-flight warm failed with stockout/quota; skip this candidate
-          immediately instead of triggering a second 360s Flex-Start attempt.
-        - ``(False, False)``: no warm future (normal cold-boot path).
+        Returns ``(state, future)`` where ``state`` is:
+        - ``"ready"``: warm worker finished booting and is live in the pool; skip double-counting GCE quota.
+        - ``"in_flight"``: warm worker is still provisioning/booting asynchronously; yield without blocking.
+        - ``"failed"``: warm future failed with stockout or quota rejection; skip this candidate now.
+        - ``"none"``: no live warm future (normal cold-boot path).
         """
-        if not self.has_active_warm(fn):
-            return False, False
         with self._warm_lock:
             future = self._warm_futures.get(id(fn))
-        result_fn = getattr(future, "result", None)
+        if future is None:
+            return "none", None
         done_fn = getattr(future, "done", None)
-        if callable(done_fn) and callable(result_fn):
+        if callable(done_fn) and not done_fn():
+            return "in_flight", future
+        cancelled_fn = getattr(future, "cancelled", None)
+        if callable(cancelled_fn) and cancelled_fn():
+            with self._warm_lock:
+                if self._warm_futures.get(id(fn)) is future:
+                    self._warm_futures.pop(id(fn), None)
+            return "none", None
+        result_fn = getattr(future, "result", None)
+        if callable(result_fn):
             try:
                 result_fn()
             except Exception as exc:  # noqa: BLE001
                 with self._warm_lock:
-                    self._warm_futures.pop(id(fn), None)
-                if is_capacity_stockout_error(exc, require_explicit_uncreated=False) or is_quota_insert_rejection_error(exc):
+                    if self._warm_futures.get(id(fn)) is future:
+                        self._warm_futures.pop(id(fn), None)
+                is_stockout = is_capacity_stockout_error(exc, require_explicit_uncreated=False)
+                is_quota_reject = is_quota_insert_rejection_error(exc)
+                if is_stockout or is_quota_reject:
                     if self.stockout_ledger is not None:
-                        self.stockout_ledger.mark_stockout(candidate)
+                        self.stockout_ledger.mark_stockout(
+                            candidate,
+                            ttl_seconds=60.0 if (is_quota_reject and not is_stockout) else None,
+                        )
                     self.record(
                         "prewarm failed before spawn",
                         region=candidate.get("region"),
@@ -743,12 +783,17 @@ class PlacementPool:
                         detail=str(exc)[:240],
                         eligible=False,
                     )
-                    return False, True
-                return False, False
+                    return "failed", None
+                return "none", None
         # Re-check pool liveness after warm completion in case idle timer already retired it.
         if not self.has_active_warm(fn):
-            return False, False
-        return True, False
+            with self._warm_lock:
+                if self._warm_futures.get(id(fn)) is future:
+                    self._warm_futures.pop(id(fn), None)
+            return "none", None
+        if self.stockout_ledger is not None:
+            self.stockout_ledger.mark_available(candidate)
+        return "ready", future
 
     def release_reservation(self):
         token = self._reservation_token
@@ -840,6 +885,9 @@ class PlacementPool:
 
         if self.selected is not None:
             raise RuntimeError("Placement already submitted")
+        for hook in list(self._spawn_start_hooks):
+            with suppress(Exception):
+                hook()
         # Reset per-pass unknown-quota priority gate so a transient quota API glitch on an
         # earlier attempt never permanently blocks fallback regions on retry (#259).
         self.unknown_priority = None
@@ -883,8 +931,10 @@ class PlacementPool:
             provider = candidate["provider"]
             region = candidate.get("region")
             worker = plan["worker"]
+            tracked_warm = self.has_warm_future(fn)
             if (
-                self.stockout_ledger is not None
+                not tracked_warm
+                and self.stockout_ledger is not None
                 and self.stockout_ledger.is_stocked_out(candidate)
                 and id(fn) not in deferred_ids
                 and self.remaining
@@ -901,7 +951,7 @@ class PlacementPool:
                 continue
             # Never launch a stockout-blacklisted or demoted slow Flex-Start candidate when
             # healthy sibling-blocked shapes are merely waiting on QuotaBackpressureError (#267).
-            if quota_blocked and (
+            if quota_blocked and not tracked_warm and (
                 id(fn) in deferred_ids
                 or id(fn) in demoted_ids
                 or (self.stockout_ledger is not None and self.stockout_ledger.is_stocked_out(candidate))
@@ -914,10 +964,20 @@ class PlacementPool:
                 )
                 self.selected = None
                 continue
-            warm_ready, warm_failed_precreate = self._resolve_active_warm_future(fn, candidate)
-            if warm_failed_precreate:
+            warm_state, warm_future = self.resolve_warm_state(fn, candidate)
+            if warm_state == "failed":
                 self.selected = None
                 continue
+            if warm_state == "in_flight":
+                self.remaining.insert(0, (fn, plan))
+                self._quota_blocked = list(quota_blocked)
+                self._quota_unknown = list(quota_unknown)
+                self.selected = None
+                raise WarmInFlightError(
+                    f"Prewarm still in flight for {candidate.get('machine') or provider}",
+                    future=warm_future,
+                )
+            warm_ready = warm_state == "ready"
             if worker.get("accelerator_source"):
                 self.record(
                     f"accelerator resolved ({worker['accelerator_source']})",
@@ -1227,6 +1287,7 @@ class PrewarmController:
         self._arrange_lock = threading.Lock()
         self.warmed: dict[str, object] = {}
         self._warming: set[str] = set()
+        self._released_targets: set[str] = set()
         self._spawned_targets: set[str] = set()
         self._warmed_fn: dict[str, object] = {}
         self._warmed_machine: dict[str, str | None] = {}
@@ -1248,6 +1309,15 @@ class PrewarmController:
         self._recorded_outcomes: set[str] = set()
         self._seen_skip_keys: set[tuple[str, str, str]] = set()
         self._lock = threading.Lock()
+        for target_stage, pool_obj in self.placement_pools.items():
+            register_hook = getattr(pool_obj, "register_spawn_start_hook", None)
+            if callable(register_hook):
+                register_hook(lambda stage=str(target_stage): self.mark_released(stage))
+
+    def mark_released(self, target_stage: str) -> None:
+        """Mark ``target_stage`` as released for spawn so background fallback prewarms stop."""
+        with self._lock:
+            self._released_targets.add(str(target_stage))
 
     def _record_skip_locked(
         self,
@@ -1353,6 +1423,8 @@ class PrewarmController:
             except (CancelledError, TimeoutError, RuntimeError) as err:
                 exc = err
             if exc is None:
+                if self.stockout_ledger is not None and candidate is not None:
+                    self.stockout_ledger.mark_available(candidate)
                 return
             detail = f"{type(exc).__name__}: {exc}"
             is_stockout = is_capacity_stockout_error(exc, require_explicit_uncreated=False)
@@ -1375,6 +1447,7 @@ class PrewarmController:
                 if (
                     is_stockout_or_quota
                     and target_stage in self.placement_pools
+                    and target_stage not in self._released_targets
                     and target_stage not in self._spawned_targets
                     and target_stage not in self._warming
                     and not has_failed_parent
@@ -1481,7 +1554,7 @@ class PrewarmController:
                     )
                 return None
             with self._lock:
-                if target_stage in self._spawned_targets:
+                if target_stage in self._spawned_targets or target_stage in self._released_targets:
                     return None
                 req = self.required_parents.get(target_stage)
                 failed_deps = (
@@ -1545,7 +1618,12 @@ class PrewarmController:
         eligible: list[tuple[str, object]] = []
         with self._lock:
             for target_stage, fn in targets:
-                if target_stage in self.warmed or target_stage in self._warming:
+                if (
+                    target_stage in self.warmed
+                    or target_stage in self._warming
+                    or target_stage in self._released_targets
+                    or target_stage in self._spawned_targets
+                ):
                     continue
                 req = self.required_parents.get(target_stage)
                 failed_deps = (
