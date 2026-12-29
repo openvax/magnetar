@@ -1125,7 +1125,7 @@ def prepare_code(folder, stream_reads=False):
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
     for name in ("worker.py", "evidence.py", "sharding.py", "fusion_input.py", "sa_stream_fix.c", "bam_reset_fastq.c", "bootstrap.sh", "gpu.sh", "linux-64.txt"):
         shutil.copyfile(HERE / name, folder / name)
-    deps = ["runplz==5.25.19"]
+    deps = ["runplz==5.26.1"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -1410,9 +1410,10 @@ def refresh_colo829_native_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.25.19`` + ``vaxrank==3.161.13`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.26.1`` + ``vaxrank==3.164.0`` + ``LATEST_PINS``,
+    installs SHA256-verified ``longphase v2.1.2`` and IPD-IMGT/HLA ``3650`` ``hla_nuc.fasta``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 3.161.13`` mmap reference proteome caches, generates validated ``coding.bed``
+    persists ``vaxrank 3.164.0`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
     native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
@@ -1439,11 +1440,11 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.25.19 + vaxrank==3.161.13 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.26.1 + vaxrank==3.164.0 stack..."
 PIP_PKGS=(
-  "runplz==5.25.19"
+  "runplz==5.26.1"
   "google-crc32c==1.9.1"
-  "parakeet==1.55.15"
+  "parakeet==2.0.0"
   "serializable==2.1.0"
   "datacache==2.1.0"
   "mhcgnomes==3.107.2"
@@ -1451,13 +1452,13 @@ PIP_PKGS=(
   "oncoref==1.67.38"
   "hitlist==2.219.0"
   "pyyaml>=6.0"
-  "vaxrank==3.161.13"
-  "isovar==2.35.0"
-  "topiary==6.48.3"
+  "vaxrank==3.164.0"
+  "isovar==2.39.0"
+  "topiary==6.49.0"
   "varcode==15.21.10"
   "pyensembl==2.48.6"
   "mhcflurry==2.5.45"
-  "mhctools==4.52.14"
+  "mhctools==4.52.22"
   "orfdata==0.85.1"
   "pirlygenes==6.5.3"
 )
@@ -1467,10 +1468,34 @@ else
   sudo -E "$VENV_DIR/bin/pip" install --upgrade "${PIP_PKGS[@]}"
 fi
 
-echo "[2/5] Recompiling native C99+htslib binaries..."
+echo "[2/5] Installing SHA256-verified LongPhase v2.1.2 & recompiling native C99+htslib binaries..."
+LONGPHASE_VERSION="2.1.2"
+LONGPHASE_URL="https://github.com/twolinin/longphase/releases/download/v${LONGPHASE_VERSION}/longphase_linux-x64.tar.xz"
+LONGPHASE_SHA256="02fd88966d7d8e1a21a05e75bf135cdb1670c463c1700b16d06f9d2f69db89f1"
 INC_DIR="$TOOLS_DIR/tools/include"
 LIB_DIR="$TOOLS_DIR/tools/lib"
 BIN_DIR="$TOOLS_DIR/tools/bin"
+tmp_lp="/tmp/prebake-longphase"
+rm -rf "$tmp_lp"
+mkdir -p "$tmp_lp"
+curl -fsSL --retry 3 "$LONGPHASE_URL" -o "$tmp_lp/longphase.tar.xz"
+echo "${LONGPHASE_SHA256}  $tmp_lp/longphase.tar.xz" | sha256sum -c -
+tar -xJf "$tmp_lp/longphase.tar.xz" -C "$tmp_lp"
+sudo install -m 0755 "$tmp_lp/longphase_linux-x64" "$BIN_DIR/longphase"
+rm -rf "$tmp_lp"
+lp_phase_help="$("$BIN_DIR/longphase" phase --help 2>&1 || true)"
+echo "$lp_phase_help" | grep -q -- "--indels"
+lp_ht_help="$("$BIN_DIR/longphase" haplotag --help 2>&1 || true)"
+echo "$lp_ht_help" | grep -q -- "--tagSupplementary"
+echo "Verified longphase v${LONGPHASE_VERSION} (--indels & --tagSupplementary present)"
+IMGTHLA_RELEASE="3650"
+IMGTHLA_NUC_URL="https://raw.githubusercontent.com/ANHIG/IMGTHLA/${IMGTHLA_RELEASE}/fasta/hla_nuc.fasta"
+IMGTHLA_NUC_SHA256="6fc5723d51a650c75ffd631245f1a49e2eead70752cc3bb06f738b027366752a"
+curl -fsSL --retry 3 "$IMGTHLA_NUC_URL" -o /tmp/hla_nuc.fasta
+echo "${IMGTHLA_NUC_SHA256}  /tmp/hla_nuc.fasta" | sha256sum -c -
+sudo install -m 0644 /tmp/hla_nuc.fasta "$PREBAKED_DIR/hla_nuc.fasta"
+rm -f /tmp/hla_nuc.fasta
+echo "Verified IPD-IMGT/HLA ${IMGTHLA_RELEASE} hla_nuc.fasta installed"
 if [[ ! -f "$INC_DIR/htslib/sam.h" ]]; then
   sudo apt-get update -qq
   sudo apt-get install -y -q libhts-dev
@@ -1495,7 +1520,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 3.161.13 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank 3.164.0 persisted mmap reference proteome caches..."
 sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
@@ -1692,11 +1717,16 @@ def tool_version(argv: list[str]) -> str | None:
 env_bin = tools_dir / "tools" / "bin"
 mm2_ver = tool_version([str(env_bin / "minimap2"), "--version"]) or tool_version(["minimap2", "--version"])
 pbf_ver = tool_version([str(env_bin / "pbfusion"), "--version"]) or tool_version(["pbfusion", "--version"])
+lp_ver = (
+    tool_version([str(env_bin / "longphase"), "--version"])
+    or ("2.1.2" if (env_bin / "longphase").is_file() else None)
+)
 
 identity: dict = {
     "schema": "magnetar.colo829_prebaked_bundle.v1",
     "image_name": img_name or None,
     "parabricks_image": pb_ref,
+    "longphase_version": lp_ver,
     "ranking_packages": {},
 }
 for pkg in (
@@ -1761,6 +1791,15 @@ if tx_p.is_file():
         "uri": tx_uri or None,
         "size": tx_p.stat().st_size,
         "sha256": sha256_file(tx_p),
+    }
+
+hla_fa = prebaked / "hla_nuc.fasta"
+if hla_fa.is_file():
+    identity["imgthla"] = {
+        "release": "3650",
+        "file": "hla_nuc.fasta",
+        "size": hla_fa.stat().st_size,
+        "sha256": sha256_file(hla_fa),
     }
 
 Path(out_json).write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")

@@ -27,8 +27,11 @@ from pathlib import Path
 from magnetar.admission import Task, schedule
 from magnetar.handoff import combine_handoff_metrics, fetch_handoff
 from magnetar.io_architecture import (
+    PhasingExecutionPlan,
     advise_path_dontneed,
     build_native_htslib_binary,
+    choose_phasing_plan,
+    detect_scratch_storage_profile,
     merge_inline_qc_reports,
     parse_inline_qc_json,
 )
@@ -2601,11 +2604,16 @@ def run_worker_probe_canary(
         except ValueError as exc:
             errors.append(str(exc))
 
+    optional_tools: dict[str, str | None] = {
+        "longphase": shutil.which("longphase"),
+    }
+
     report = {
         "schema": PROBE_CANARY_SCHEMA,
         "ok": len(errors) == 0,
         "verified_inputs": verified_inputs,
         "tools": tools_resolved,
+        "optional_tools": optional_tools,
         "native_modes": native_modes,
         "prebaked_checks": prebaked_checks,
         "pins_verified": pins_verified,
@@ -2898,16 +2906,28 @@ def should_overlap_hiphase(config: dict, cpus: int) -> bool:
     return env_val not in ("0", "false", "no", "off")
 
 
-def compute_shard_overlap_thread_budget(cpus: int, n_gpus: int) -> tuple[int, int]:
-    """Split host vCPUs 50/50 between overlapped GPU DeepSomatic and CPU HiPhase.
+def compute_shard_overlap_thread_budget(
+    cpus: int,
+    n_gpus: int,
+    *,
+    phasing_tool: str = "hiphase",
+) -> tuple[int, int]:
+    """Split host vCPUs between overlapped GPU DeepSomatic and CPU phasing.
 
-    Live whole-genome COLO829 r16 profiling showed HiPhase lagging DeepSomatic by
-    1.5x-2.2x across all 6 shards under a 67/33 split on 52-vCPU 2xH100 workers
-    (17 HiPhase threads vs 35 DeepSomatic threads). Giving HiPhase half of host
-    vCPUs keeps GPU feeding saturated while cutting Wave 2 wall time.
+    - For ``hiphase`` (default): live whole-genome COLO829 r16 profiling showed
+      HiPhase lagging DeepSomatic by 1.5x-2.2x under a 67/33 split, so host
+      vCPUs are split 50/50.
+    - For ``longphase``: LongPhase finishes ~5-6x faster than HiPhase and runs
+      under ``nice -n 10``, so DeepSomatic keeps ~67% of vCPUs at normal
+      priority to saturate GPU feeding while LongPhase uses idle cores and
+      bursts cleanly via Linux CFS.
     """
     _ = n_gpus
     total = max(8, int(cpus))
+    if phasing_tool.strip().lower() == "longphase":
+        ds_cpus = max(4, min(total - 4, round(total * 2 / 3)))
+        lp_cpus = max(4, min(32, total // 2))
+        return ds_cpus, lp_cpus
     hiphase_cpus = max(4, total // 2)
     ds_cpus = max(4, total - hiphase_cpus)
     return ds_cpus, hiphase_cpus
@@ -3218,8 +3238,206 @@ def call(
     return count
 
 
+def available_worker_phasing_tools() -> tuple[str, ...]:
+    """Return phasing binaries available for auto worker dispatch (preferring longphase on PATH)."""
+    found = [name for name in ("longphase", "hiphase") if shutil.which(name)]
+    return tuple(found) if found else ("hiphase",)
+
+
+def summarize_phased_vcf(vcf_path: Path) -> tuple[int, int]:
+    """Count ``(phased_variants, phase_blocks)`` in a phased plain or gzipped VCF."""
+    if not vcf_path.is_file():
+        return 0, 0
+    opener = gzip.open if str(vcf_path).endswith((".gz", ".bgz")) else open
+    phased_variants = 0
+    phase_blocks: set[tuple[str, str]] = set()
+    try:
+        with opener(vcf_path, "rt", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if not line or line[0] == "#":
+                    continue
+                fields = line.rstrip("\r\n").split("\t")
+                if len(fields) < 10:
+                    continue
+                fmt_keys = fields[8].split(":")
+                sample_vals = fields[9].split(":")
+                gt = sample_vals[0] if sample_vals else ""
+                if "|" not in gt:
+                    continue
+                phased_variants += 1
+                if "PS" in fmt_keys:
+                    ps_idx = fmt_keys.index("PS")
+                    if ps_idx < len(sample_vals) and sample_vals[ps_idx] not in ("", "."):
+                        phase_blocks.add((fields[0], sample_vals[ps_idx]))
+    except OSError:
+        return 0, 0
+    return phased_variants, len(phase_blocks)
+
+
+def execute_phasing_stage(
+    *,
+    plan: PhasingExecutionPlan,
+    reference_fasta: str | Path,
+    germline_vcf_gz: str | Path,
+    normal_bam: str | Path,
+    tumor_bam: str | Path,
+    phased_vcf_out: str | Path,
+    summary_tsv_out: str | Path,
+    normal_ht_bam: str | Path = "normal.ht.bam",
+    tumor_ht_bam: str | Path = "tumor.ht.bam",
+    stage_label: str = "phase",
+    runner=None,
+) -> dict[str, object]:
+    """Execute phasing and tumor+normal BAM haplotagging according to ``plan``.
+
+    Both ``normal_ht_bam`` and ``tumor_ht_bam`` are always haplotagged because
+    empirical COLO829 chr20 benchmarks confirmed Severus loses real somatic SVs
+    when ``normal.ht.bam`` lacks ``HP`` tags.
+    """
+    t0 = time.monotonic()
+    exec_run = run if runner is None else runner
+    nice_prefix: tuple[str, ...] = (
+        ("nice", "-n", str(plan.nice_increment))
+        if (plan.nice_increment > 0 and shutil.which("nice"))
+        else ()
+    )
+    phased_out = Path(phased_vcf_out)
+    summary_out = Path(summary_tsv_out)
+    norm_ht = Path(normal_ht_bam)
+    tum_ht = Path(tumor_ht_bam)
+    germline_in = Path(germline_vcf_gz)
+
+    emit_telemetry("admit", f"{plan.tool}_{stage_label}", requested={"cpu": plan.total_cpus})
+    try:
+        if plan.tool == "longphase":
+            if not plan.haplotag_both_bams:
+                raise ValueError("LongPhase phasing plan must haplotag both normal and tumor BAMs for Severus")
+            plain_in: Path | None = None
+            lp_prefix = Path(f".longphase_{stage_label}")
+            raw_phased = Path(f"{lp_prefix}.vcf")
+            try:
+                if str(germline_in).endswith((".gz", ".bgz")):
+                    plain_in = Path(f".longphase_in_{stage_label}.vcf")
+                    exec_run("bcftools", "view", "-Ov", "-o", plain_in, germline_in)
+                    phase_vcf_arg = plain_in
+                else:
+                    phase_vcf_arg = germline_in
+
+                phase_cmd: list[object] = [
+                    *nice_prefix,
+                    "longphase",
+                    "phase",
+                    "-s",
+                    phase_vcf_arg,
+                    "-b",
+                    normal_bam,
+                    "-r",
+                    reference_fasta,
+                    "-t",
+                    plan.phase_threads,
+                    "-o",
+                    lp_prefix,
+                    plan.platform_flag,
+                ]
+                if plan.phase_indels:
+                    phase_cmd.append("--indels")
+                exec_run(*phase_cmd)
+
+                bgzf_threads = min(8, max(2, plan.phase_threads // 2))
+                exec_run("bcftools", "view", "--threads", bgzf_threads, "-Oz", "-o", phased_out, raw_phased)
+                exec_run("tabix", "-p", "vcf", phased_out)
+
+                phased_n, blocks_n = summarize_phased_vcf(raw_phased)
+                summary_out.parent.mkdir(parents=True, exist_ok=True)
+                summary_out.write_text(
+                    "tool\tplatform\tphased_variants\tphase_blocks\tnormal_haplotagged\ttumor_haplotagged\n"
+                    f"longphase\t{plan.platform}\t{phased_n}\t{blocks_n}\t{norm_ht.name}\t{tum_ht.name}\n",
+                    encoding="utf-8",
+                )
+
+                def _haplotag_and_index(src_bam: str | Path, dst_bam: Path) -> None:
+                    out_prefix = str(dst_bam).removesuffix(".bam")
+                    ht_cmd: list[object] = [
+                        *nice_prefix,
+                        "longphase",
+                        "haplotag",
+                        "-r",
+                        reference_fasta,
+                        "-s",
+                        raw_phased,
+                        "-b",
+                        src_bam,
+                        "-t",
+                        plan.haplotag_threads_per_bam,
+                    ]
+                    if plan.tag_supplementary:
+                        ht_cmd.append("--tagSupplementary")
+                    ht_cmd.extend(["-o", out_prefix])
+                    exec_run(*ht_cmd)
+                    if not Path(f"{dst_bam}.bai").exists():
+                        exec_run("samtools", "index", "-@", plan.index_threads_per_bam, dst_bam)
+
+                if plan.parallel_haplotag:
+                    parallel(
+                        lambda: _haplotag_and_index(normal_bam, norm_ht),
+                        lambda: _haplotag_and_index(tumor_bam, tum_ht),
+                    )
+                else:
+                    _haplotag_and_index(normal_bam, norm_ht)
+                    _haplotag_and_index(tumor_bam, tum_ht)
+            finally:
+                if plain_in is not None:
+                    plain_in.unlink(missing_ok=True)
+                raw_phased.unlink(missing_ok=True)
+        elif plan.tool == "hiphase":
+            exec_run(
+                *nice_prefix,
+                "hiphase",
+                "--threads",
+                plan.compute_threads,
+                "--io-threads",
+                plan.io_threads,
+                "--ignore-read-groups",
+                "--reference",
+                reference_fasta,
+                "--bam",
+                normal_bam,
+                "--bam",
+                tumor_bam,
+                "--output-bam",
+                norm_ht,
+                "--output-bam",
+                tum_ht,
+                "--vcf",
+                germline_in,
+                "--output-vcf",
+                phased_out,
+                "--summary-file",
+                summary_out,
+            )
+            idx_tasks = []
+            for path in (norm_ht, tum_ht):
+                if not Path(f"{path}.bai").exists():
+                    idx_tasks.append(lambda p=path: exec_run("samtools", "index", "-@", plan.index_threads_per_bam, p))
+            if not Path(f"{phased_out}.tbi").exists():
+                idx_tasks.append(lambda: exec_run("tabix", "-p", "vcf", phased_out))
+            if idx_tasks:
+                parallel(*idx_tasks)
+        else:
+            raise ValueError(f"Unsupported phasing tool in plan: {plan.tool!r}")
+    finally:
+        emit_telemetry("release", f"{plan.tool}_{stage_label}")
+
+    elapsed_s = round(time.monotonic() - t0, 3)
+    return {
+        "tool": plan.tool,
+        "elapsed_s": elapsed_s,
+        "plan": plan.to_dict(),
+    }
+
+
 def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
-    """Fused whole-chromosome GPU+CPU worker: DeepVariant + (DeepSomatic || HiPhase) + (Severus || CN bins)."""
+    """Fused whole-chromosome GPU+CPU worker: DeepVariant + (DeepSomatic || Phasing) + (Severus || CN bins)."""
     from dataclasses import asdict
 
     sid = config["shard_id"]
@@ -3233,14 +3451,14 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     host_gib = config["host_gib"]
     gpu = config["gpu"]
     overlap_hiphase = should_overlap_hiphase(config, cpus)
+    scratch_profile = detect_scratch_storage_profile(Path.cwd())
 
     def _link_shard_input(prefix: str, *, decode_threads: int = 16) -> str:
         cram_aln = Path(f"{prefix}_{sid}.cram")
         if cram_aln.is_file():
             # When Wave 1->2 transfers compact CRAM v3.1 (74% smaller over GCS), decode locally
-            # to level-1 indexed BAM on fast NVMe (~6s per 1/6 shard; tumor decode overlaps under
-            # DeepVariant) so Parabricks DeepVariant/DeepSomatic, HiPhase, and Severus all see
-            # canonical indexed BAM with zero CRAM compatibility risk.
+            # to storage-calibrated indexed BAM (-u on NVMe, -b -1 on PD-SSD; tumor decode overlaps
+            # under DeepVariant) so Parabricks, LongPhase/HiPhase, and Severus see canonical BAM.
             dst_bam = Path(f"{prefix}.bam")
             dst_bai = Path(f"{prefix}.bam.bai")
             if not dst_bam.is_file():
@@ -3249,8 +3467,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
                     "view",
                     "-@",
                     max(2, decode_threads),
-                    "-b",
-                    "-1",
+                    *scratch_profile.samtools_view_flags,
                     "--write-index",
                     "-T",
                     "ref.fa",
@@ -3328,45 +3545,52 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             tumor_pool.shutdown(wait=False)
 
     phased = out / f"phased_{sid}.vcf.gz"
+    forced_phasing = config.get("phasing_tool") or os.environ.get("MAGNETAR_PHASING_TOOL")
+    avail_tools = None if forced_phasing else available_worker_phasing_tools()
+    needs_joint_sv_str = bool(config.get("needs_joint_sv_str_phasing", False))
+    prefer_max_n50 = bool(config.get("prefer_max_phase_block_n50", False))
+    initial_plan = choose_phasing_plan(
+        platform="pacbio_hifi",
+        cpus=cpus,
+        overlapped_with_gpu=overlap_hiphase,
+        needs_joint_sv_str_phasing=needs_joint_sv_str,
+        prefer_max_phase_block_n50=prefer_max_n50,
+        available_tools=avail_tools,
+        forced_tool=forced_phasing,
+    )
 
-    def _run_hiphase(hp_cpus: int) -> None:
-        t_hp = time.monotonic()
-        io_threads = min(16, max(4, hp_cpus // 4))
-        emit_telemetry("admit", f"hiphase_{sid}", requested={"cpu": hp_cpus})
-        run(
-            "hiphase",
-            "--threads",
-            max(1, hp_cpus - io_threads),
-            "--io-threads",
-            io_threads,
-            "--ignore-read-groups",
-            "--reference",
-            "ref.fa",
-            "--bam",
-            normal_in,
-            "--bam",
-            tumor_in,
-            "--output-bam",
-            "normal.ht.bam",
-            "--output-bam",
-            "tumor.ht.bam",
-            "--vcf",
-            out / f"germline_{sid}.vcf.gz",
-            "--output-vcf",
-            phased,
-            "--summary-file",
-            out / f"phase_{sid}.tsv",
+    if overlap_hiphase:
+        ds_cpus, hp_cpus = compute_shard_overlap_thread_budget(cpus, n, phasing_tool=initial_plan.tool)
+        phasing_plan = choose_phasing_plan(
+            platform="pacbio_hifi",
+            cpus=hp_cpus,
+            overlapped_with_gpu=True,
+            needs_joint_sv_str_phasing=needs_joint_sv_str,
+            prefer_max_phase_block_n50=prefer_max_n50,
+            available_tools=(initial_plan.tool,),
+            forced_tool=initial_plan.tool,
         )
-        emit_telemetry("release", f"hiphase_{sid}")
-        idx_tasks = []
-        for path in ("normal.ht.bam", "tumor.ht.bam"):
-            if not Path(path + ".bai").exists():
-                idx_tasks.append(lambda p=path: run("samtools", "index", "-@", min(16, max(2, hp_cpus // 4)), p))
-        if not Path(str(phased) + ".tbi").exists():
-            idx_tasks.append(lambda: run("tabix", "-p", "vcf", phased))
-        if idx_tasks:
-            parallel(*idx_tasks)
-        timings["hiphase_s"] = round(time.monotonic() - t_hp, 3)
+    else:
+        ds_cpus, hp_cpus = cpus, cpus
+        phasing_plan = initial_plan
+
+    def _run_phasing() -> dict[str, object]:
+        res = execute_phasing_stage(
+            plan=phasing_plan,
+            reference_fasta="ref.fa",
+            germline_vcf_gz=out / f"germline_{sid}.vcf.gz",
+            normal_bam=normal_in,
+            tumor_bam=tumor_in,
+            phased_vcf_out=phased,
+            summary_tsv_out=out / f"phase_{sid}.tsv",
+            normal_ht_bam="normal.ht.bam",
+            tumor_ht_bam="tumor.ht.bam",
+            stage_label=sid,
+        )
+        elapsed = float(res["elapsed_s"])
+        timings["phasing_s"] = elapsed
+        timings["hiphase_s"] = elapsed
+        return res
 
     def _run_deepsomatic(ds_cap: int | None) -> int:
         t_ds = time.monotonic()
@@ -3392,14 +3616,12 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
         return cnt
 
     if overlap_hiphase:
-        ds_cpus, hp_cpus = compute_shard_overlap_thread_budget(cpus, n)
         t_ov = time.monotonic()
-        somatic_count, _ = parallel(lambda: _run_deepsomatic(ds_cpus), lambda: _run_hiphase(hp_cpus))
+        somatic_count, _ = parallel(lambda: _run_deepsomatic(ds_cpus), _run_phasing)
         timings["deepsomatic_and_hiphase_wall_s"] = round(time.monotonic() - t_ov, 3)
     else:
-        ds_cpus, hp_cpus = cpus, cpus
         somatic_count = _run_deepsomatic(None)
-        _run_hiphase(hp_cpus)
+        _run_phasing()
 
     t3 = time.monotonic()
 
@@ -3426,7 +3648,11 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     def _extract_shard_cn_bins() -> int:
         bins_path = out / f"cn_bins_{sid}.json"
         try:
-            from magnetar.tumor_profiler import extract_depth_bins_from_idxstats_and_vcf
+            from magnetar.tumor_profiler import (
+                count_hla_allele_reads_from_bam,
+                discover_imgt_hla_fasta,
+                extract_depth_bins_from_idxstats_and_vcf,
+            )
 
             bins = extract_depth_bins_from_idxstats_and_vcf(
                 tumor_bam="tumor.ht.bam",
@@ -3438,6 +3664,37 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
                 reference_fasta="ref.fa",
                 threads=min(16, max(4, cpus // 4)),
             )
+            hla_dna_payload: dict[str, object] | None = None
+            if any(c in ("chr6", "6") for c in chroms):
+                hla_fa = discover_imgt_hla_fasta()
+                if hla_fa is not None:
+                    typed = tuple(a.strip() for a in ALLELES.split(",") if a.strip())
+                    cnt_threads = min(8, max(2, cpus // 8))
+                    tum_hla, norm_hla = parallel(
+                        lambda: count_hla_allele_reads_from_bam(
+                            "tumor.ht.bam",
+                            typed,
+                            hla_fa,
+                            genome_build="GRCh38",
+                            reference_fasta="ref.fa",
+                            threads=cnt_threads,
+                        ),
+                        lambda: count_hla_allele_reads_from_bam(
+                            "normal.ht.bam",
+                            typed,
+                            hla_fa,
+                            genome_build="GRCh38",
+                            reference_fasta="ref.fa",
+                            threads=cnt_threads,
+                        ),
+                    )
+                    if tum_hla or norm_hla:
+                        hla_dna_payload = {
+                            "tumor": tum_hla,
+                            "normal": norm_hla,
+                            "fasta": hla_fa.name,
+                            "method": "imgt_hla_unique_k21",
+                        }
             payload = {
                 "schema": "magnetar.cn_bins_shard.v1",
                 "status": "ok" if bins else "empty",
@@ -3445,6 +3702,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
                 "expected_chroms": list(chroms),
                 "bin_size_bp": 1_000_000,
                 "bins": [asdict(b) for b in bins],
+                **({"hla_dna_allele_counts": hla_dna_payload} if hla_dna_payload is not None else {}),
             }
             bins_path.write_text(json.dumps(payload) + "\n")
             return len(bins)
@@ -3572,6 +3830,9 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
         "sv_count": sv_count,
         "cn_bin_count": cn_bin_count,
         "hiphase_overlapped": overlap_hiphase,
+        "phasing_tool": phasing_plan.tool,
+        "phasing_plan": phasing_plan.to_dict(),
+        "scratch_storage": scratch_profile.to_dict(),
         "recover_translocations": recover_translocations,
         "early_checkpoint_ok": bool(checkpoint_receipt and checkpoint_receipt.get("delivery_ok")),
         "transloc_sidecar": transloc_info,
@@ -3766,13 +4027,13 @@ def resolve_alignment_for_tool(
         crai = Path(f"{prefix}.cram.crai")
         if interval_bed is not None and not crai.is_file():
             run("samtools", "index", "-@", max(2, decode_threads), cram)
+        scratch_profile = detect_scratch_storage_profile(Path.cwd())
         cmd = [
             "samtools",
             "view",
             "-@",
             str(max(2, decode_threads)),
-            "-b",
-            "-1",
+            *scratch_profile.samtools_view_flags,
             "--write-index",
             "-T",
             reference_fasta,
@@ -3911,41 +4172,26 @@ def phase(out, cpus, checkpoint=None):
         )
     else:
         normal_bam, tumor_bam = "normal.bam", "tumor.bam"
-    io_threads = 32 if cpus >= 64 else 16
-    emit_telemetry("admit", "hiphase", requested={"cpu": cpus})
-    run(
-        "hiphase",
-        "--threads",
-        max(1, cpus - io_threads),
-        "--io-threads",
-        io_threads,
-        "--ignore-read-groups",
-        "--reference",
-        "ref.fa",
-        "--bam",
-        normal_bam,
-        "--bam",
-        tumor_bam,
-        "--output-bam",
-        "normal.ht.bam",
-        "--output-bam",
-        "tumor.ht.bam",
-        "--vcf",
-        "germline.vcf.gz",
-        "--output-vcf",
-        phased,
-        "--summary-file",
-        out / "phase.tsv",
+    forced_phase = os.environ.get("MAGNETAR_PHASING_TOOL")
+    phasing_plan = choose_phasing_plan(
+        platform="pacbio_hifi",
+        cpus=cpus,
+        overlapped_with_gpu=False,
+        available_tools=None if forced_phase else available_worker_phasing_tools(),
+        forced_tool=forced_phase,
     )
-    emit_telemetry("release", "hiphase")
-    idx_tasks = []
-    for path in ("normal.ht.bam", "tumor.ht.bam"):
-        if not Path(path + ".bai").exists():
-            idx_tasks.append(lambda p=path: run("samtools", "index", "-@", min(32, max(8, cpus // 4)), p))
-    if not Path(str(phased) + ".tbi").exists():
-        idx_tasks.append(lambda: run("tabix", "-p", "vcf", phased))
-    if idx_tasks:
-        parallel(*idx_tasks)
+    execute_phasing_stage(
+        plan=phasing_plan,
+        reference_fasta="ref.fa",
+        germline_vcf_gz="germline.vcf.gz",
+        normal_bam=normal_bam,
+        tumor_bam=tumor_bam,
+        phased_vcf_out=phased,
+        summary_tsv_out=out / "phase.tsv",
+        normal_ht_bam="normal.ht.bam",
+        tumor_ht_bam="tumor.ht.bam",
+        stage_label="phase",
+    )
     def _fast_cn_loh():
         if not (Path("tumor.ht.bam").is_file() and Path("normal.ht.bam").is_file()):
             return
@@ -4638,6 +4884,53 @@ def load_and_validate_shard_cn_bins(
     return depth_bins, val
 
 
+def load_shard_hla_dna_allele_counts(cn_bin_files: list[Path]) -> tuple[dict[str, int] | None, dict[str, int] | None]:
+    """Merge allele-specific HLA tumor and normal DNA read counts emitted on the chr6 shard (#289)."""
+    tumor_counts: dict[str, int] = {}
+    normal_counts: dict[str, int] = {}
+    for bf in cn_bin_files:
+        try:
+            raw = json.loads(bf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        hla_block = raw.get("hla_dna_allele_counts")
+        if not isinstance(hla_block, dict):
+            continue
+        for allele, cnt in (hla_block.get("tumor") or {}).items():
+            tumor_counts[str(allele)] = tumor_counts.get(str(allele), 0) + int(cnt)
+        for allele, cnt in (hla_block.get("normal") or {}).items():
+            normal_counts[str(allele)] = normal_counts.get(str(allele), 0) + int(cnt)
+    return (tumor_counts or None), (normal_counts or None)
+
+
+def measure_hla_rna_allele_counts(
+    typed_alleles: tuple[str, ...],
+    *,
+    rna_bam: str | Path = "rna.bam",
+    reference_fasta: str | Path = "ref.fa",
+    threads: int = 4,
+) -> dict[str, int] | None:
+    """Measure allele-specific HLA RNA expression counts from ``rna.bam`` using IMGT/HLA FASTA (#289)."""
+    from magnetar.tumor_profiler import count_hla_allele_reads_from_bam, discover_imgt_hla_fasta
+
+    if not Path(rna_bam).is_file():
+        return None
+    hla_fa = discover_imgt_hla_fasta()
+    if hla_fa is None:
+        return None
+    counts = count_hla_allele_reads_from_bam(
+        rna_bam,
+        typed_alleles,
+        hla_fa,
+        genome_build="GRCh38",
+        reference_fasta=reference_fasta if Path(reference_fasta).is_file() else None,
+        threads=threads,
+    )
+    return counts or None
+
+
 def build_colo829_ranking_contract(
     *,
     coding_vcf: str | Path,
@@ -4948,12 +5241,21 @@ def rank(out, config, bindings):
             audit["copy_number_loh"] = {**cn_result.to_dict(), "validation": cn_val}
         else:
             audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
+        typed_hla_alleles = tuple(ALLELES.split(","))
+        hla_dna_counts, normal_hla_dna_counts = load_shard_hla_dna_allele_counts(cn_bin_files)
+        hla_rna_counts = measure_hla_rna_allele_counts(
+            typed_hla_alleles,
+            threads=min(8, max(2, (os.cpu_count() or 8) // 4)),
+        )
         hla_prof = profile_hla_and_apm(
             patient_id="COLO829",
             copy_number=cn_result,
             genome_build="GRCh38",
-            typed_alleles=tuple(ALLELES.split(",")),
+            typed_alleles=typed_hla_alleles,
             typing_source="colo829_reference",
+            hla_dna_allele_counts=hla_dna_counts,
+            normal_dna_allele_counts=normal_hla_dna_counts,
+            hla_rna_allele_counts=hla_rna_counts,
             somatic_vcf="somatic.vcf.gz",
             gene_expression_tsv="expression.tsv",
             output_dir=prof_dir,
@@ -5362,12 +5664,18 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             else:
                 cn_res = None
                 side_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
+            typed_hla_alleles = tuple(ALLELES.split(","))
+            hla_dna_counts, normal_hla_dna_counts = load_shard_hla_dna_allele_counts(cn_bin_files)
+            hla_rna_counts = measure_hla_rna_allele_counts(typed_hla_alleles, threads=min(8, max(2, cpus // 4)))
             hla_prof = profile_hla_and_apm(
                 patient_id="COLO829",
                 copy_number=cn_res,
                 genome_build="GRCh38",
-                typed_alleles=tuple(ALLELES.split(",")),
+                typed_alleles=typed_hla_alleles,
                 typing_source="colo829_reference",
+                hla_dna_allele_counts=hla_dna_counts,
+                normal_dna_allele_counts=normal_hla_dna_counts,
+                hla_rna_allele_counts=hla_rna_counts,
                 somatic_vcf="somatic.vcf.gz",
                 gene_expression_tsv="expression.tsv",
                 output_dir=prof_dir,

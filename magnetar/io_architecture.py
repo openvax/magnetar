@@ -53,6 +53,10 @@ from pathlib import Path
 from typing import Any
 
 INLINE_QC_SCHEMA = "magnetar.inline_qc.v1"
+SCRATCH_STORAGE_POLICY_SCHEMA = "magnetar.scratch_storage_policy.v1"
+PHASING_PLAN_SCHEMA = "magnetar.phasing_plan.v1"
+VALID_SCRATCH_DISK_KINDS: tuple[str, ...] = ("nvme", "ssd", "network")
+VALID_PHASING_TOOLS: tuple[str, ...] = ("longphase", "hiphase")
 
 ONCOVIRAL_CONTIG_LABELS: tuple[str, ...] = ("EBV", "HPV", "HBV", "HCV", "MCPyV", "KSHV", "CMV")
 
@@ -617,4 +621,393 @@ def merge_inline_qc_reports(reports: Iterable[InlineAlignmentQC]) -> InlineAlign
         reset_forward_reads=reset_fwd,
         reset_reverse_reads=reset_rev,
         viral_decoy_hits=viral,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Storage-aware scratch BAM policy & dynamic phasing selector
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ScratchStorageProfile:
+    """Storage-aware compression and inline indexing policy for transient scratch BAMs.
+
+    Calibrated against live GCE COLO829 HiFi ``chr20`` benchmarks:
+
+    - Local NVMe (``>= 2 GB/s``): uncompressed level-0 BAM (``-u``) with inline
+      ``--write-index`` avoids BGZF compression CPU and speeds downstream SV
+      readers (e.g. Severus) by ~15%.
+    - Bandwidth-capped persistent SSD (``pd-ssd``) or network storage: fast
+      level-1 BGZF (``-b -1``) with inline ``--write-index`` is ~2.7x faster to
+      write than uncompressed ``-u`` and ~2.2x faster than default level-6 BGZF.
+    """
+
+    disk_kind: str
+    scratch_bam_compression_level: int
+    samtools_view_flags: tuple[str, ...]
+    samtools_sort_level: int
+    use_inline_write_index: bool = True
+    mount_source: str = ""
+    rationale: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": SCRATCH_STORAGE_POLICY_SCHEMA,
+            "disk_kind": self.disk_kind,
+            "scratch_bam_compression_level": self.scratch_bam_compression_level,
+            "samtools_view_flags": list(self.samtools_view_flags),
+            "samtools_sort_level": self.samtools_sort_level,
+            "use_inline_write_index": self.use_inline_write_index,
+            "mount_source": self.mount_source,
+            "rationale": self.rationale,
+        }
+
+
+def normalize_scratch_disk_kind(raw: str) -> str:
+    """Normalize user or environment scratch storage hints to ``nvme``, ``ssd``, or ``network``.
+
+    Parameters
+    ----------
+    raw : str
+        Storage kind hint such as ``"nvme"``, ``"local-nvme"``, ``"pd-ssd"``,
+        ``"ssd"``, ``"nfs"``, or ``"gcsfuse"``.
+
+    Returns
+    -------
+    str
+        Canonical disk kind: ``"nvme"``, ``"ssd"``, or ``"network"``.
+    """
+    token = raw.strip().lower().replace("_", "-")
+    if token in ("nvme", "local-nvme", "local-ssd", "lssd", "tmpfs", "ramdisk"):
+        return "nvme"
+    if token in ("ssd", "pd-ssd", "pd-balanced", "pd-extreme", "hyperdisk", "ebs", "local"):
+        return "ssd"
+    if token in ("network", "nfs", "nfs4", "gcsfuse", "fuse", "cifs", "smb", "lustre", "gpfs"):
+        return "network"
+    raise ValueError(
+        f"Unsupported scratch disk kind {raw!r}; expected one of {VALID_SCRATCH_DISK_KINDS} "
+        "(or aliases like local-nvme, pd-ssd, nfs, gcsfuse)"
+    )
+
+
+def detect_scratch_storage_profile(
+    path: str | Path = ".",
+    *,
+    disk_kind_override: str | None = None,
+    proc_mounts_text: str | None = None,
+) -> ScratchStorageProfile:
+    """Detect the backing scratch storage tier for ``path`` and return BAM compression flags.
+
+    Parameters
+    ----------
+    path : str or Path, default="."
+        Working or scratch directory where transient BAMs will be written.
+    disk_kind_override : str, optional
+        Explicit storage kind override (``"nvme"``, ``"ssd"``, or ``"network"``).
+        Falls back to ``MAGNETAR_SCRATCH_DISK_TYPE`` when unset.
+    proc_mounts_text : str, optional
+        Explicit ``/proc/mounts`` table text (used in deterministic tests).
+        Reads ``/proc/mounts`` on Linux when omitted.
+
+    Returns
+    -------
+    ScratchStorageProfile
+        Storage-calibrated BAM compression and inline indexing flags.
+    """
+    env_override = os.environ.get("MAGNETAR_SCRATCH_DISK_TYPE", "").strip()
+    raw_override = disk_kind_override if disk_kind_override is not None else (env_override or None)
+    resolved = Path(path).expanduser().resolve()
+    mount_source = ""
+    if raw_override is not None:
+        disk_kind = normalize_scratch_disk_kind(raw_override)
+        mount_source = f"override:{raw_override.strip()}"
+    else:
+        mounts_text = proc_mounts_text
+        if mounts_text is None:
+            proc_mounts = Path("/proc/mounts")
+            if proc_mounts.is_file():
+                try:
+                    mounts_text = proc_mounts.read_text(encoding="utf-8")
+                except OSError:
+                    mounts_text = None
+        best_mp = ""
+        best_dev = ""
+        best_fs = ""
+        if mounts_text:
+            resolved_str = str(resolved)
+            for line in mounts_text.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                dev, mp, fstype = parts[0], parts[1].replace("\\040", " "), parts[2].lower()
+                if mp == "/":
+                    matches = resolved_str.startswith("/")
+                else:
+                    mp_clean = mp.rstrip("/")
+                    matches = resolved_str == mp_clean or resolved_str.startswith(mp_clean + "/")
+                if matches and len(mp) >= len(best_mp):
+                    best_mp, best_dev, best_fs = mp, dev, fstype
+        mount_source = f"{best_dev} ({best_fs}) on {best_mp}" if best_mp else str(resolved)
+        resolved_low = str(resolved).lower()
+        dev_low = best_dev.lower()
+        if (
+            resolved_low.startswith(("/mnt/magnetar-nvme", "/mnt/disks/nvme"))
+            or best_mp.lower().startswith(("/mnt/magnetar-nvme", "/mnt/disks/nvme"))
+            or dev_low.startswith(("/dev/nvme", "/dev/md"))
+            or best_fs in ("tmpfs", "ramfs")
+        ):
+            disk_kind = "nvme"
+        elif best_fs.startswith(("nfs", "fuse", "gcsfuse", "cifs", "smb", "lustre", "gpfs", "9p")):
+            disk_kind = "network"
+        else:
+            disk_kind = "ssd"
+
+    if disk_kind == "nvme":
+        return ScratchStorageProfile(
+            disk_kind="nvme",
+            scratch_bam_compression_level=0,
+            samtools_view_flags=("-u",),
+            samtools_sort_level=0,
+            use_inline_write_index=True,
+            mount_source=mount_source,
+            rationale=(
+                "Local NVMe / tmpfs detected: use uncompressed level-0 scratch BAM (-u) with "
+                "inline --write-index to eliminate BGZF compression and speed downstream BAM readers."
+            ),
+        )
+    if disk_kind == "network":
+        return ScratchStorageProfile(
+            disk_kind="network",
+            scratch_bam_compression_level=1,
+            samtools_view_flags=("-b", "-1"),
+            samtools_sort_level=1,
+            use_inline_write_index=True,
+            mount_source=mount_source,
+            rationale=(
+                "Network filesystem detected: use fast level-1 BGZF (-b -1) with inline "
+                "--write-index to cut write bytes without paying level-6 CPU overhead."
+            ),
+        )
+    return ScratchStorageProfile(
+        disk_kind="ssd",
+        scratch_bam_compression_level=1,
+        samtools_view_flags=("-b", "-1"),
+        samtools_sort_level=1,
+        use_inline_write_index=True,
+        mount_source=mount_source,
+        rationale=(
+            "Persistent SSD detected: use fast level-1 BGZF (-b -1) with inline "
+            "--write-index (~2.7x faster write+index than -u on bandwidth-capped PD-SSD)."
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class PhasingExecutionPlan:
+    """Dynamic phasing tool, flag, and thread-budget plan calibrated by platform and host CPUs."""
+
+    tool: str
+    platform: str
+    platform_flag: str
+    total_cpus: int
+    compute_threads: int
+    io_threads: int
+    phase_threads: int
+    haplotag_threads_per_bam: int
+    index_threads_per_bam: int
+    nice_increment: int
+    phase_indels: bool
+    tag_supplementary: bool
+    haplotag_both_bams: bool
+    parallel_haplotag: bool
+    rationale: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": PHASING_PLAN_SCHEMA,
+            "tool": self.tool,
+            "platform": self.platform,
+            "platform_flag": self.platform_flag,
+            "total_cpus": self.total_cpus,
+            "compute_threads": self.compute_threads,
+            "io_threads": self.io_threads,
+            "phase_threads": self.phase_threads,
+            "haplotag_threads_per_bam": self.haplotag_threads_per_bam,
+            "index_threads_per_bam": self.index_threads_per_bam,
+            "nice_increment": self.nice_increment,
+            "phase_indels": self.phase_indels,
+            "tag_supplementary": self.tag_supplementary,
+            "haplotag_both_bams": self.haplotag_both_bams,
+            "parallel_haplotag": self.parallel_haplotag,
+            "rationale": self.rationale,
+        }
+
+
+def normalize_phasing_platform(platform: str) -> str:
+    """Normalize a sequencing platform token for long-read phasing selection.
+
+    Parameters
+    ----------
+    platform : str
+        Platform name such as ``"pacbio_hifi"``, ``"hifi"``, ``"pb"``, or ``"ont"``.
+
+    Returns
+    -------
+    str
+        Canonical platform: ``"pacbio_hifi"`` or ``"ont"``.
+    """
+    token = platform.strip().lower().replace("-", "_")
+    if token in ("pacbio_hifi", "pacbio", "hifi", "pb"):
+        return "pacbio_hifi"
+    if token in ("ont", "nanopore", "oxford_nanopore"):
+        return "ont"
+    raise ValueError(
+        f"Unsupported long-read phasing platform {platform!r}; expected 'pacbio_hifi' or 'ont'"
+    )
+
+
+def choose_phasing_plan(
+    platform: str = "pacbio_hifi",
+    cpus: int = 16,
+    *,
+    overlapped_with_gpu: bool = False,
+    needs_joint_sv_str_phasing: bool = False,
+    prefer_max_phase_block_n50: bool = False,
+    available_tools: Mapping[str, str | None] | Iterable[str] | None = None,
+    forced_tool: str | None = None,
+) -> PhasingExecutionPlan:
+    """Select the optimal phasing tool and thread budget from platform, workload, and host CPUs.
+
+    On PacBio HiFi tumor/normal WGS feeding Severus, ``longphase`` (v2.1.2) is ~5-6x
+    faster than ``hiphase`` with 1.000 Severus SV F1 and 0.07% switch error when run
+    with ``--pb --indels`` and parallel normal+tumor ``haplotag --tagSupplementary``.
+    ``hiphase`` is selected when joint SV/STR phasing or maximum phase-block N50 is
+    explicitly requested, or as an automatic fallback when ``longphase`` is absent.
+
+    Parameters
+    ----------
+    platform : str, default="pacbio_hifi"
+        Sequencing platform (``"pacbio_hifi"`` or ``"ont"``).
+    cpus : int, default=16
+        CPU threads allocated to the phasing step.
+    overlapped_with_gpu : bool, default=False
+        Whether phasing runs concurrently alongside GPU variant calling (sets
+        ``nice_increment=10`` so Linux CFS prioritizes GPU feeder threads).
+    needs_joint_sv_str_phasing : bool, default=False
+        Prefer ``hiphase`` for PacBio joint SNV+SV+TRGT STR co-phasing.
+    prefer_max_phase_block_n50 : bool, default=False
+        Prefer ``hiphase`` for maximum HiFi phase-block N50 over wall-clock speed.
+    available_tools : Mapping or Iterable of str, optional
+        Explicit availability map/set for ``"longphase"`` and ``"hiphase"``.
+        Probes ``PATH`` via :func:`shutil.which` when omitted.
+    forced_tool : str, optional
+        Explicit tool override (``"longphase"``, ``"hiphase"``, or ``"auto"``).
+
+    Returns
+    -------
+    PhasingExecutionPlan
+        Resolved phasing tool, CLI flags, priority, and per-step thread counts.
+    """
+    norm_platform = normalize_phasing_platform(platform)
+    total = max(2, int(cpus))
+    if available_tools is None:
+        avail = {name: bool(shutil.which(name)) for name in VALID_PHASING_TOOLS}
+    elif isinstance(available_tools, Mapping):
+        avail = {name: bool(available_tools.get(name)) for name in VALID_PHASING_TOOLS}
+    else:
+        present = {str(name).strip().lower() for name in available_tools}
+        avail = {name: (name in present) for name in VALID_PHASING_TOOLS}
+
+    forced = forced_tool.strip().lower() if isinstance(forced_tool, str) and forced_tool.strip() else None
+    if forced == "auto":
+        forced = None
+
+    if forced is not None:
+        if forced not in VALID_PHASING_TOOLS:
+            raise ValueError(f"Unsupported forced phasing tool {forced_tool!r}; expected one of {VALID_PHASING_TOOLS} or 'auto'")
+        if forced == "hiphase" and norm_platform == "ont":
+            raise ValueError("hiphase supports PacBio HiFi only; use longphase for ONT")
+        if not avail.get(forced):
+            raise RuntimeError(f"Requested phasing tool {forced!r} is not installed or not on PATH")
+        tool = forced
+        rationale = f"Explicitly requested phasing tool {tool!r} for {norm_platform}."
+    elif norm_platform == "ont":
+        if not avail["longphase"]:
+            raise RuntimeError("ONT phasing requires 'longphase' on PATH, but it was not found")
+        tool = "longphase"
+        rationale = "ONT long-read phasing uses longphase (--ont --indels) with parallel normal+tumor haplotagging."
+    elif needs_joint_sv_str_phasing or prefer_max_phase_block_n50:
+        if avail["hiphase"]:
+            tool = "hiphase"
+            reason = "joint SV/STR co-phasing" if needs_joint_sv_str_phasing else "maximum phase-block N50"
+            rationale = f"PacBio HiFi {reason} requested: selected hiphase with compute-prioritized thread split."
+        elif avail["longphase"]:
+            tool = "longphase"
+            rationale = "hiphase unavailable on PATH; falling back to longphase (--pb --indels)."
+        else:
+            raise RuntimeError("Neither 'hiphase' nor 'longphase' is installed on PATH")
+    else:
+        if avail["longphase"]:
+            tool = "longphase"
+            rationale = (
+                "PacBio HiFi tumor/normal WGS + Severus: selected longphase (--pb --indels, "
+                "parallel normal+tumor haplotag --tagSupplementary; ~5-6x faster than hiphase "
+                "with 1.000 Severus SV F1)."
+            )
+        elif avail["hiphase"]:
+            tool = "hiphase"
+            rationale = (
+                "longphase not found on PATH; falling back to hiphase with compute-prioritized "
+                "thread split (capped at 20 compute + <=8 I/O threads)."
+            )
+        else:
+            raise RuntimeError("Neither 'longphase' nor 'hiphase' is installed on PATH")
+
+    nice_inc = 10 if overlapped_with_gpu else 0
+    idx_threads = min(16, max(2, total // 4))
+
+    if tool == "longphase":
+        phase_threads = min(16, max(2, total))
+        parallel_hap = total >= 8
+        hap_threads = max(2, total // 2) if parallel_hap else total
+        platform_flag = "--pb" if norm_platform == "pacbio_hifi" else "--ont"
+        return PhasingExecutionPlan(
+            tool="longphase",
+            platform=norm_platform,
+            platform_flag=platform_flag,
+            total_cpus=total,
+            compute_threads=phase_threads,
+            io_threads=0,
+            phase_threads=phase_threads,
+            haplotag_threads_per_bam=hap_threads,
+            index_threads_per_bam=idx_threads,
+            nice_increment=nice_inc,
+            phase_indels=True,
+            tag_supplementary=True,
+            haplotag_both_bams=True,
+            parallel_haplotag=parallel_hap,
+            rationale=rationale,
+        )
+
+    # HiPhase is 92% compute-bound (WFA/A*) and plateaus past ~20 compute threads;
+    # keep I/O threads <= 8 so compute threads are not starved.
+    io_threads = 1 if total <= 4 else min(8, max(2, total // 4))
+    compute_threads = min(20, max(1, total - io_threads))
+    return PhasingExecutionPlan(
+        tool="hiphase",
+        platform=norm_platform,
+        platform_flag="",
+        total_cpus=total,
+        compute_threads=compute_threads,
+        io_threads=io_threads,
+        phase_threads=compute_threads,
+        haplotag_threads_per_bam=0,
+        index_threads_per_bam=idx_threads,
+        nice_increment=nice_inc,
+        phase_indels=True,
+        tag_supplementary=True,
+        haplotag_both_bams=True,
+        parallel_haplotag=False,
+        rationale=rationale,
     )

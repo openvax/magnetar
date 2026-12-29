@@ -37,6 +37,9 @@ OARFISH_INSTALL = (
     "echo \"$sha  /tmp/oar.tar.xz\" | sha256sum -c -; "
     "tar -xJf /tmp/oar.tar.xz --strip-components=1 -C /usr/local/bin $pkg/oarfish; oarfish --version"
 )
+LONGPHASE_VERSION = "2.1.2"
+LONGPHASE_URL = f"https://github.com/twolinin/longphase/releases/download/v{LONGPHASE_VERSION}/longphase_linux-x64.tar.xz"
+LONGPHASE_SHA256 = "02fd88966d7d8e1a21a05e75bf135cdb1670c463c1700b16d06f9d2f69db89f1"
 TRUFFLEPIG_REQUIREMENT = "pirl-trufflepig==1.33.5"
 
 # Declarative container build layers for tools backed by base OS/Python images so compiled
@@ -296,6 +299,7 @@ TOOL_RESOURCE_URLS: dict[str, str] = {
     "hifiasm_repo": "https://github.com/chhylp123/hifiasm.git",
     "minisv_repo": "https://github.com/lh3/minisv.git",
     "k8_tar": "https://zenodo.org/records/11357203/files/k8-1.2.tar.bz2?download=1",
+    "longphase_tar": LONGPHASE_URL,
     "severus_vntr_grch38": "https://raw.githubusercontent.com/KolmogorovLab/Severus/main/vntrs/human_GRCh38_no_alt_analysis_set.trf.bed",
     "severus_vntr_grch37": "https://raw.githubusercontent.com/PacificBiosciences/pbsv/master/annotations/human_hs37d5.trf.bed",
     "lilac_jar": "https://github.com/hartwigmedical/hmftools/releases/download/lilac-v2.0.1/lilac_v2.0.1.jar",
