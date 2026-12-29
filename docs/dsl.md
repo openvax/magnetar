@@ -41,7 +41,7 @@ def somatic_dna(patient, chroms=("chr1", "chr17")):
 - **Bash-safe `sh(...)`**: `{var}` placeholders are shell-quoted automatically while Bash `${VAR}` and `awk '{print $1}'` stay untouched.
 - **Automatic DAG inference**: passing `t_aln.out` or `shards.out` into a downstream task wires `depends_on` and scatter-gather lists automatically.
 - **Local cleanup** removes `temp(...)` files after all declared consumers succeed. It does not delete remote copies. See the [proposed retention policy](execution-and-storage.md#reclaim-space-safely).
-- **Cohort fan-out**: compile the exact same `@workflow` over any variable list of patient YAML files via `somatic_dna.compile_cohort([pt1_yaml, pt2_yaml, ...], runtime="unc-slurm.yaml")`.
+- **Cohort fan-out**: compile the exact same `@workflow` over any variable list of patient YAML files via `somatic_dna.compile_cohort([pt1_yaml, pt2_yaml, ...], runtime="hpc-slurm.yaml")`.
 
 ## Decoupled Cluster / Cloud `RuntimeProfile` YAML
 

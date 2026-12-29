@@ -242,20 +242,20 @@ def test_colo829_audit_correctness_gates_reject_zero_controls_and_loh_leak():
         "all-five/ranked.csv": empty_ctrl_ranked,
         "all-five/isovar.csv": {"rows": 1, "peptides": [], "predicted_effect_peptides": []},
         "all-five/epitopes.tsv": {"rows": 1, "peptides": []},
-        "unc-loh/ranked.csv": {"rows": 1, "peptides": [], "observed_alleles": ["HLA-B*08:01"]},
+        "hla-loh/ranked.csv": {"rows": 1, "peptides": [], "observed_alleles": ["HLA-B*08:01"]},
         "final": "INCONCLUSIVE",
     }
     gate = colo_worker.evaluate_colo829_audit(bad_audit)
     assert gate["passed"] is False
     assert "control_recovery:all-five/ranked.csv" in gate["failed_gates"]
-    assert "loh_excluded_alleles_absent:unc-loh/ranked.csv" in gate["failed_gates"]
+    assert "loh_excluded_alleles_absent:hla-loh/ranked.csv" in gate["failed_gates"]
     assert "sleuth_qc" in gate["failed_gates"]
 
     good_audit = {
         "all-five/ranked.csv": {"rows": 216, "peptides": list(colo_worker.PEPTIDES[:3]), "observed_alleles": ["HLA-A*01:01", "HLA-B*08:01"]},
         "all-five/isovar.csv": {"rows": 487, "peptides": list(colo_worker.PEPTIDES[:3]), "predicted_effect_peptides": list(colo_worker.PEPTIDES)},
         "all-five/epitopes.tsv": {"rows": 1000, "peptides": list(colo_worker.PEPTIDES[:3])},
-        "unc-loh/ranked.csv": {"rows": 190, "peptides": list(colo_worker.PEPTIDES[:3]), "observed_alleles": ["HLA-A*01:01", "HLA-B*40:02"]},
+        "hla-loh/ranked.csv": {"rows": 190, "peptides": list(colo_worker.PEPTIDES[:3]), "observed_alleles": ["HLA-A*01:01", "HLA-B*40:02"]},
         "final": "PASS",
         "sleuth_checks": {
             "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},

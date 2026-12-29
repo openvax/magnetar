@@ -301,7 +301,7 @@ with DNA processing. Coding ±25 and nearby phased germline ±10 kb filtering pr
 `legacy` runs split CPU evidence extraction followed by concurrent dual-GPU
 `rank_all5` and `rank_loh` passes (`vaxrank==3.134.0`), whereas `fast` and
 `ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==3.165.0`)
-using a single primary `all-five` pass plus native `unc-loh` replay. Active
+using a single primary `all-five` pass plus native `hla-loh` replay. Active
 workers use Parabricks `4.8.0-1` (`worker.py:IMAGE`; historical Dec 18–20
 runs used Parabricks `4.6.0-1`). See the
 [Parabricks DeepSomatic documentation](https://docs.nvidia.com/clara/parabricks/latest/documentation/tooldocs/man_deepsomatic.html)

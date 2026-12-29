@@ -1370,11 +1370,11 @@ class PipelineTemplate:
     """Reusable, patient-agnostic scientific pipeline compiled dynamically over variable manifests.
 
     Keep scientific choices here (e.g. ``include_hifiasm_minisv``, ``scrna_quantifier``, ``vdj_caller``)
-    and bind cluster/GPU/mirror details at compile time via ``runtime="unc-slurm.yaml"`` or a
+    and bind cluster/GPU/mirror details at compile time via ``runtime="hpc-slurm.yaml"`` or a
     :class:`RuntimeProfile`::
 
         pipeline = PipelineTemplate(include_hifiasm_minisv=True)
-        wf = pipeline.compile("colo829.yaml", runtime="unc-slurm.yaml")
+        wf = pipeline.compile("patient.yaml", runtime="hpc-slurm.yaml")
     """
 
     include_hifiasm_minisv: bool = False

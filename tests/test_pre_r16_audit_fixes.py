@@ -414,7 +414,7 @@ def test_sanitize_sv_vcf_preserves_insseq_for_varcode(tmp_path: Path):
     assert del_cols[4] == "A"
 
 
-def test_evaluate_colo829_audit_validates_unc_loh_report_and_strict_sleuth_gates(tmp_path: Path):
+def test_evaluate_colo829_audit_validates_hla_loh_report_and_strict_sleuth_gates(tmp_path: Path):
     """#268, #272: Explicit LOH masking fields + strict Sleuth allowlist (sample_swap passed + SKCM confirmed)."""
     report_path = tmp_path / "tumor_board_report.yaml"
     report_doc = {
@@ -475,7 +475,7 @@ def test_evaluate_colo829_audit_validates_unc_loh_report_and_strict_sleuth_gates
             "predicted_effect_peptides": list(worker.PEPTIDES),
         },
         "all-five/epitopes.tsv": {"rows": 500, "peptides": list(worker.PEPTIDES[:3])},
-        "unc-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
+        "hla-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
         "final": "PASS",
         "sleuth_checks": valid_sleuth_checks,
         "sleuth_findings": [],
@@ -484,16 +484,16 @@ def test_evaluate_colo829_audit_validates_unc_loh_report_and_strict_sleuth_gates
     # Missing allele provenance MUST fail!
     no_prov = worker.evaluate_colo829_audit(dict(base_audit))
     assert no_prov["passed"] is False
-    assert "loh_excluded_alleles_absent:unc-loh/ranked.csv" in no_prov["failed_gates"]
+    assert "loh_excluded_alleles_absent:hla-loh/ranked.csv" in no_prov["failed_gates"]
 
-    # Valid unc-loh/tumor_board_report.yaml + verified Sleuth passes!
-    good_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": parsed})
+    # Valid hla-loh/tumor_board_report.yaml + verified Sleuth passes!
+    good_gate = worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": parsed})
     assert good_gate["passed"] is True
 
     # Skipped sample_swap MUST fail strict sleuth_qc gate!
     skipped_swap = {
         **base_audit,
-        "unc-loh/tumor_board_report.yaml": parsed,
+        "hla-loh/tumor_board_report.yaml": parsed,
         "sleuth_checks": {**valid_sleuth_checks, "sample_swap": {"status": "skipped"}},
     }
     skipped_gate = worker.evaluate_colo829_audit(skipped_swap)
@@ -503,7 +503,7 @@ def test_evaluate_colo829_audit_validates_unc_loh_report_and_strict_sleuth_gates
     # Missing/wrong inferred cancer type MUST fail strict sleuth_qc gate!
     wrong_ct = {
         **base_audit,
-        "unc-loh/tumor_board_report.yaml": parsed,
+        "hla-loh/tumor_board_report.yaml": parsed,
         "sleuth_checks": {
             **valid_sleuth_checks,
             "rna_expression": {"status": "passed", "inferred_cancer_type": "LUAD"},
@@ -512,17 +512,17 @@ def test_evaluate_colo829_audit_validates_unc_loh_report_and_strict_sleuth_gates
     assert worker.evaluate_colo829_audit(wrong_ct)["passed"] is False
 
     # Missing verdict (None) MUST fail strict sleuth_qc gate!
-    assert worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": parsed, "final": None})["passed"] is False
+    assert worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": parsed, "final": None})["passed"] is False
 
-    # Leaked excluded allele in unc-loh/tumor_board_report.yaml fails!
+    # Leaked excluded allele in hla-loh/tumor_board_report.yaml fails!
     leaked_report = {**parsed, "active_alleles": ["HLA-A*01:01", "HLA-B*08:01"], "observed_alleles": ["HLA-A*01:01", "HLA-B*08:01"]}
-    leaked_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": leaked_report})
+    leaked_gate = worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": leaked_report})
     assert leaked_gate["passed"] is False
-    assert "loh_excluded_alleles_absent:unc-loh/ranked.csv" in leaked_gate["failed_gates"]
+    assert "loh_excluded_alleles_absent:hla-loh/ranked.csv" in leaked_gate["failed_gates"]
 
-    # Incomplete masking in unc-loh/tumor_board_report.yaml fails!
+    # Incomplete masking in hla-loh/tumor_board_report.yaml fails!
     partial_mask = {**parsed, "masked_alleles": ["HLA-B*08:01"]}
-    partial_gate = worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": partial_mask})
+    partial_gate = worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": partial_mask})
     assert partial_gate["passed"] is False
 
 
@@ -651,7 +651,7 @@ def test_asymmetric_bnd_filter_dropped_cleanly_while_corrupt_orphan_raises(tmp_p
 def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heuristics(tmp_path: Path):
     """#272: Audit-retained masked LOH epitopes pass ONLY via explicit masked=True + mask_reason,
     never by score == 0.0 inference; positive-score leaks or missing mask_reason fail loudly."""
-    report_path = tmp_path / "unc_loh_report.yaml"
+    report_path = tmp_path / "hla_loh_report.yaml"
     write_yaml(
         {
             "vaxrank_version": "3.161.0",
@@ -719,8 +719,8 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
             "predicted_effect_peptides": list(worker.PEPTIDES),
         },
         "all-five/epitopes.tsv": {"rows": 500, "peptides": list(worker.PEPTIDES[:3])},
-        "unc-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
-        "unc-loh/tumor_board_report.yaml": parsed,
+        "hla-loh/ranked.csv": {"rows": 80, "peptides": list(worker.PEPTIDES[:3])},
+        "hla-loh/tumor_board_report.yaml": parsed,
         "final": "PASS",
         "sleuth_checks": {
             "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
@@ -732,7 +732,7 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
     assert worker.evaluate_colo829_audit(base_audit)["passed"] is True
 
     # Score == 0.0 WITHOUT explicit masked=True MUST fail (no brittle score == 0.0 inference!).
-    unmarked_path = tmp_path / "unc_loh_unmarked_zero.yaml"
+    unmarked_path = tmp_path / "hla_loh_unmarked_zero.yaml"
     write_yaml(
         {
             "candidate_count": 1,
@@ -749,10 +749,10 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
         unmarked_path,
     )
     unmarked = worker.audit_vaxrank_report(unmarked_path)
-    assert worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": unmarked})["passed"] is False
+    assert worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": unmarked})["passed"] is False
 
     # A masked allele with positive score MUST still be caught as a leak.
-    leaked_path = tmp_path / "unc_loh_leaked.yaml"
+    leaked_path = tmp_path / "hla_loh_leaked.yaml"
     write_yaml(
         {
             "candidate_count": 1,
@@ -780,7 +780,7 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
     )
     leaked = worker.audit_vaxrank_report(leaked_path)
     assert leaked["masked_positive_score_leaks"] == ["HLA-B*08:01"]
-    assert worker.evaluate_colo829_audit({**base_audit, "unc-loh/tumor_board_report.yaml": leaked})["passed"] is False
+    assert worker.evaluate_colo829_audit({**base_audit, "hla-loh/tumor_board_report.yaml": leaked})["passed"] is False
 
 
 def test_scheduler_auto_profile_and_ranked_csv_explicit_mhc_columns():

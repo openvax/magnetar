@@ -1,6 +1,6 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.2.75",
+  "report_version": "0.2.76",
   "updated_date": "2026-12-29",
   "engineering_target_seconds": 3600,
   "runs": [
@@ -179,7 +179,7 @@
         "gather_sv_and_translocations": 135.2,
         "fusion_reconcile_and_translate": 87.3,
         "vaxrank_all_five": 1284.1,
-        "vaxrank_unc_loh_replay": 455.9
+        "vaxrank_hla_loh": 455.9
       },
       "verified_counts": {
         "somatic_small_variants": 42426,
@@ -242,7 +242,7 @@
         "gather_sv_and_translocations": 143.0,
         "fusion_reconcile_and_translate": 10.4,
         "vaxrank_all_five": 1413.2,
-        "vaxrank_unc_loh_replay": 416.2
+        "vaxrank_hla_loh": 416.2
       },
       "verified_counts": {
         "somatic_small_variants": 42426,

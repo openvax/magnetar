@@ -97,7 +97,18 @@ def test_partition_rank_unified_bindings_defers_rna_alignment_and_preserves_imme
     assert rna_only == {"rna.bam": {"size": 100}} and def_rna_only == {}
 
 
-def test_worker_uses_plain_vaxrank_unc_loh_step_name():
+def test_worker_uses_plain_vaxrank_hla_loh_step_name():
     source = (REPO_ROOT / "examples" / "colo829" / "worker.py").read_text(encoding="utf-8")
-    assert 'tlog.step("vaxrank_unc_loh")' in source
-    assert 'tlog.step("vaxrank_unc_loh_replay")' not in source
+    assert 'tlog.step("vaxrank_hla_loh")' in source
+    assert "unc-loh" not in source and "unc_loh" not in source and "UNC_LOH" not in source
+
+
+def test_core_library_has_no_hardcoded_benchmark_fixtures_or_unc_naming():
+    import magnetar
+
+    assert not hasattr(magnetar, "colo829_reference_scenario")
+    assert not hasattr(magnetar, "PUBLIC_MATCHED_VALIDATION_DATASETS")
+    for py_path in sorted((REPO_ROOT / "magnetar").glob("*.py")):
+        text = py_path.read_text(encoding="utf-8")
+        for forbidden in ("colo829r", "colo829t", "unc-loh", "unc_loh", "UNC_LOH", "unc-slurm"):
+            assert forbidden not in text, f"{py_path.name} still contains {forbidden!r}"

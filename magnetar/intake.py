@@ -367,8 +367,8 @@ def classify_clinical_uris(
 
         fmt = parsed.file_format
         is_rna = any(tok in low for tok in ("rna", "rnaseq", "rna-seq", "rna_seq", "transcript", "isoseq", "kinnex", "mas-seq", "masseq", "scrna", "sc_rna", "sc-rna", "cdna", "sclrs"))
-        is_normal = any(tok in low for tok in ("normal", "germline", "blood", "pbmc", "bl_", "_bl", "colo829r", "_norm", "-norm", "control", "matched_normal"))
-        is_tumor = any(tok in low for tok in ("tumor", "tumour", "somatic", "biopsy", "resection", "met", "ffpe", "colo829t"))
+        is_normal = any(tok in low for tok in ("normal", "germline", "blood", "pbmc", "bl_", "_bl", "_norm", "-norm", "control", "matched_normal"))
+        is_tumor = any(tok in low for tok in ("tumor", "tumour", "somatic", "biopsy", "resection", "met", "ffpe"))
 
         role = ""
         confidence = "medium"

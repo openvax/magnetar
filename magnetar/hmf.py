@@ -2917,31 +2917,6 @@ class HmfMixtureValidationReport:
         return json.dumps(self.to_dict(), indent=indent) + "\n"
 
 
-PUBLIC_MATCHED_VALIDATION_DATASETS: dict[str, dict[str, Any]] = {
-    "colo829_dilution_series": {
-        "description": "COLO829 / COLO829BL matched melanoma dilution titration series (independently measured tumor/normal mixtures; replaces hardcoded purity 1.0).",
-        "reference_ploidy": 3.1,
-        "reference_points": (
-            MixtureReferencePoint("COLO829_MIX_20", expected_purity=0.20, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
-            MixtureReferencePoint("COLO829_MIX_40", expected_purity=0.40, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
-            MixtureReferencePoint("COLO829_MIX_60", expected_purity=0.60, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
-            MixtureReferencePoint("COLO829_MIX_80", expected_purity=0.80, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
-            MixtureReferencePoint("COLO829_MIX_100", expected_purity=1.00, expected_ploidy=3.1, mixture_source="COLO829/COLO829BL_titration"),
-        ),
-    },
-    "seqc2_hcc1395_dilution_series": {
-        "description": "SEQC2 HCC1395 / HCC1395BL public matched tumor-normal dilution series (5%-100% independently titrated mixtures).",
-        "reference_ploidy": 2.9,
-        "reference_points": (
-            MixtureReferencePoint("HCC1395_MIX_20", expected_purity=0.20, expected_ploidy=2.9, mixture_source="SEQC2_HCC1395_titration"),
-            MixtureReferencePoint("HCC1395_MIX_50", expected_purity=0.50, expected_ploidy=2.9, mixture_source="SEQC2_HCC1395_titration"),
-            MixtureReferencePoint("HCC1395_MIX_75", expected_purity=0.75, expected_ploidy=2.9, mixture_source="SEQC2_HCC1395_titration"),
-            MixtureReferencePoint("HCC1395_MIX_100", expected_purity=1.00, expected_ploidy=2.9, mixture_source="SEQC2_HCC1395_titration"),
-        ),
-    },
-}
-
-
 def _pearson_r(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     if len(xs) < 2 or len(xs) != len(ys):
         return None
@@ -3071,7 +3046,6 @@ __all__ = [
     "HMF_OUTPUT_MANIFEST_SCHEMA",
     "HMF_REF_GENOME_VERSION_MAP",
     "HMF_RUN_RECEIPT_SCHEMA",
-    "PUBLIC_MATCHED_VALIDATION_DATASETS",
     "SUPPORTED_HMF_GENOME_BUILDS",
     "VALID_HMF_SOMATIC_MODES",
     "HmfBundleManifest",

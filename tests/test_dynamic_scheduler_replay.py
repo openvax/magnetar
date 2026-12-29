@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 from io import StringIO
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -21,12 +23,23 @@ from magnetar import (
     WorkerCapacityLedger,
     WorkerSpec,
     WorkerTelemetry,
-    colo829_reference_scenario,
     compare_replays,
     compute_critical_path_scores,
     schedule_phases,
     split_stage_into_phases,
 )
+
+
+def _load_replay_fixture():
+    path = Path(__file__).resolve().parent / "fixtures" / "replay_scenarios.py"
+    spec = importlib.util.spec_from_file_location("magnetar_replay_fixtures", path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.colo829_reference_scenario
+
+
+colo829_reference_scenario = _load_replay_fixture()
 
 
 def test_split_stage_into_phases_automatic_and_conservative_custom():

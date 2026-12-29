@@ -371,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_wf_build.add_argument("--manifest", required=True, help="Path to a PatientManifest YAML/JSON file.")
     p_wf_build.add_argument("--scratch-root", help="Absolute scratch directory accessible on workers.")
     p_wf_build.add_argument("--max-workers", type=int, help="Maximum concurrent runplz calls, including shards (default 8).")
-    p_wf_build.add_argument("--profile", default=None, help="Path to a reusable cluster/cloud RuntimeProfile YAML/JSON file (e.g. unc-slurm.yaml).")
+    p_wf_build.add_argument("--profile", default=None, help="Path to a reusable cluster/cloud RuntimeProfile YAML/JSON file (e.g. hpc-slurm.yaml).")
     p_wf_build.add_argument("--mirror", default=None, help="Named storage mirror defined in manifest (e.g. 'r2' for Cloudflare R2 or 'gcp' for GCS).")
     p_wf_build.add_argument("--output", "-o", required=True, help="Directory to write rendered workflow artifacts.")
     p_wf_build.add_argument("--run-name", metavar="DESCRIPTION", help=run_name_help)

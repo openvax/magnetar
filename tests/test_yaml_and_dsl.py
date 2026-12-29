@@ -386,7 +386,7 @@ reference:
     )
 
     # Reusable cluster runtime profile kept completely separate from scientific workflow code
-    slurm_profile_path = tmp_path / "unc-slurm.yaml"
+    slurm_profile_path = tmp_path / "hpc-slurm.yaml"
     slurm_profile_path.write_text(
         """backend: slurm
 use_gpu: true
