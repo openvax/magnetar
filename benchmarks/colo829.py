@@ -218,13 +218,13 @@ def evaluate_colo829_benchmark_audit(
 
 
 def run_loh_counterfactual_rescore(
-    epitopes_tsv_gz: Path,
+    epitopes_path: Path,
     out_dir: Path,
     *,
     loh_alleles: Sequence[str],
     genome_build: str = "GRCh38",
 ) -> Path:
-    """Run an optional post-hoc local HLA-LOH counterfactual rescore on ``epitopes.tsv.gz``."""
+    """Run an optional post-hoc local HLA-LOH counterfactual rescore on ``epitopes.parquet`` or ``epitopes.tsv.gz``."""
     alleles = tuple(str(a).strip() for a in loh_alleles if str(a).strip())
     if not alleles:
         raise ValueError("loh_alleles must be non-empty for counterfactual rescore")
@@ -234,7 +234,7 @@ def run_loh_counterfactual_rescore(
         "-c",
         "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])",
         "--external-input",
-        str(epitopes_tsv_gz),
+        str(epitopes_path),
         "--external-policy",
         "keep",
         "--mhc-loh-alleles",
@@ -265,10 +265,66 @@ def _read_csv_rows(path: Path) -> list[dict[str, str]]:
 
 
 def _scan_epitopes_for_peptides(path: Path, query_peptides: set[str]) -> dict[str, dict[str, Any]]:
-    """Return best-seen allele/score summary from ``epitopes.tsv.gz`` for ``query_peptides``."""
+    """Return best-seen allele/score summary from ``epitopes.parquet`` or ``epitopes.tsv(.gz)``."""
     found: dict[str, dict[str, Any]] = {}
     if not path.is_file() or not query_peptides:
         return found
+
+    def _record_hit(pep: str, allele: str, ic50_raw: Any, score_raw: Any) -> None:
+        try:
+            score_val = float(score_raw) if score_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            score_val = None
+        try:
+            ic50_val = float(ic50_raw) if ic50_raw not in (None, "") else None
+        except (TypeError, ValueError):
+            ic50_val = None
+        prev = found.get(pep)
+        if prev is None:
+            found[pep] = {
+                "peptide": pep,
+                "alleles": [allele] if allele else [],
+                "best_allele": allele,
+                "best_epitope_score": score_val,
+                "best_ic50_nm": ic50_val,
+            }
+        else:
+            if allele and allele not in prev["alleles"]:
+                prev["alleles"].append(allele)
+            if score_val is not None and (prev["best_epitope_score"] is None or score_val > prev["best_epitope_score"]):
+                prev["best_epitope_score"] = score_val
+                if allele:
+                    prev["best_allele"] = allele
+            if ic50_val is not None and (prev["best_ic50_nm"] is None or ic50_val < prev["best_ic50_nm"]):
+                prev["best_ic50_nm"] = ic50_val
+
+    if path.suffix.lower() == ".parquet":
+        import importlib
+
+        pq = importlib.import_module("pyarrow.parquet")
+
+        pf = pq.ParquetFile(path)
+        names = set(pf.schema_arrow.names)
+        pep_col = next((c for c in ("peptide", "peptide_sequence") if c in names), None)
+        if pep_col is None:
+            return found
+        allele_col = next((c for c in ("allele", "best_allele", "mhc_allele") if c in names), None)
+        ic50_col = next((c for c in ("ic50", "affinity", "value") if c in names), None)
+        score_col = next((c for c in ("epitope_score", "score") if c in names), None)
+        read_cols = [c for c in (pep_col, allele_col, ic50_col, score_col) if c is not None]
+        for rg_idx in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg_idx, columns=read_cols)
+            peps = tbl.column(pep_col).to_pylist()
+            alleles = tbl.column(allele_col).to_pylist() if allele_col else [None] * len(peps)
+            ic50s = tbl.column(ic50_col).to_pylist() if ic50_col else [None] * len(peps)
+            scores = tbl.column(score_col).to_pylist() if score_col else [None] * len(peps)
+            for pep_raw, allele_raw, ic50_raw, score_raw in zip(peps, alleles, ic50s, scores, strict=True):
+                pep = str(pep_raw or "").strip()
+                if pep not in query_peptides:
+                    continue
+                _record_hit(pep, str(allele_raw or "").strip(), ic50_raw, score_raw)
+        return found
+
     opener = gzip.open if path.suffix == ".gz" else Path.open
     with opener(path, "rt", newline="", encoding="utf-8") as handle:  # type: ignore[call-overload]
         reader = csv.DictReader(handle, delimiter="\t")
@@ -279,32 +335,7 @@ def _scan_epitopes_for_peptides(path: Path, query_peptides: set[str]) -> dict[st
             allele = str(row.get("allele") or row.get("best_allele") or row.get("mhc_allele") or "").strip()
             ic50_raw = row.get("ic50") or row.get("affinity") or ""
             score_raw = row.get("epitope_score") or row.get("score") or ""
-            try:
-                score_val = float(score_raw) if score_raw != "" else None
-            except ValueError:
-                score_val = None
-            try:
-                ic50_val = float(ic50_raw) if ic50_raw != "" else None
-            except ValueError:
-                ic50_val = None
-            prev = found.get(pep)
-            if prev is None:
-                found[pep] = {
-                    "peptide": pep,
-                    "alleles": [allele] if allele else [],
-                    "best_allele": allele,
-                    "best_epitope_score": score_val,
-                    "best_ic50_nm": ic50_val,
-                }
-            else:
-                if allele and allele not in prev["alleles"]:
-                    prev["alleles"].append(allele)
-                if score_val is not None and (prev["best_epitope_score"] is None or score_val > prev["best_epitope_score"]):
-                    prev["best_epitope_score"] = score_val
-                    if allele:
-                        prev["best_allele"] = allele
-                if ic50_val is not None and (prev["best_ic50_nm"] is None or ic50_val < prev["best_ic50_nm"]):
-                    prev["best_ic50_nm"] = ic50_val
+            _record_hit(pep, allele, ic50_raw, score_raw)
     return found
 
 
@@ -580,20 +611,19 @@ def evaluate_rank_output_dir(
     loh_alleles = tuple(str(a).strip() for a in check_loh_alleles if str(a).strip())
 
     prefix = vaxrank_dir.strip("/")
-    for rel_name, audit_key in (
-        (f"{prefix}/ranked.csv", f"{prefix}/ranked.csv"),
-        (f"{prefix}/isovar.csv", f"{prefix}/isovar.csv"),
-        (f"{prefix}/epitopes.tsv.gz", f"{prefix}/epitopes.tsv"),
-    ):
+    for rel_name in (f"{prefix}/ranked.csv", f"{prefix}/isovar.csv"):
         table = base / rel_name
         if not table.is_file():
             continue
-        if rel_name.endswith(".tsv.gz"):
-            with gzip.open(table, "rt", newline="", encoding="utf-8") as handle:
-                audit[audit_key] = cloud_worker.audit_table(handle, "epitopes.tsv", expected_peptides=controls)
-        else:
-            with table.open(newline="", encoding="utf-8") as handle:
-                audit[audit_key] = cloud_worker.audit_table(handle, table.name, expected_peptides=controls)
+        with table.open(newline="", encoding="utf-8") as handle:
+            audit[rel_name] = cloud_worker.audit_table(handle, table.name, expected_peptides=controls)
+    epitopes_path = cloud_worker.resolve_epitopes_artifact(base / prefix)
+    epitopes_audit_key: str | None = None
+    if epitopes_path is not None:
+        epitopes_audit_key = (
+            f"{prefix}/epitopes.parquet" if epitopes_path.suffix.lower() == ".parquet" else f"{prefix}/epitopes.tsv"
+        )
+        audit[epitopes_audit_key] = cloud_worker.audit_epitopes_file(epitopes_path, expected_peptides=controls)
 
     report_path = base / f"{prefix}/tumor_board_report.yaml"
     if report_path.is_file():
@@ -601,9 +631,10 @@ def evaluate_rank_output_dir(
 
     loh_dir_name: str | None = None
     if loh_alleles:
-        epitopes_path = base / f"{prefix}/epitopes.tsv.gz"
-        if not epitopes_path.is_file():
-            raise FileNotFoundError(f"Cannot run HLA-LOH counterfactual rescore without {epitopes_path}")
+        if epitopes_path is None:
+            raise FileNotFoundError(
+                f"Cannot run HLA-LOH counterfactual rescore without epitopes.parquet or epitopes.tsv.gz in {base / prefix}"
+            )
         with tempfile.TemporaryDirectory(prefix="colo829_loh_eval_") as tmp:
             loh_out = run_loh_counterfactual_rescore(epitopes_path, Path(tmp) / "loh", loh_alleles=loh_alleles)
             loh_dir_name = "loh_counterfactual"
@@ -648,12 +679,11 @@ def evaluate_rank_output_dir(
     ranked_rows = _read_csv_rows(base / f"{prefix}/ranked.csv")
     passing_rows = _read_csv_rows(base / f"{prefix}/passing.csv")
     isovar_rows = _read_csv_rows(base / f"{prefix}/isovar.csv")
-    epitopes_gz = base / f"{prefix}/epitopes.tsv.gz"
     ms_and_candidates = evaluate_ms_and_searched_candidates(
         ranked_rows=ranked_rows,
         passing_rows=passing_rows,
         isovar_rows=isovar_rows,
-        epitopes_path=epitopes_gz if epitopes_gz.is_file() else None,
+        epitopes_path=epitopes_path,
         truth=truth,
         searched_candidates=searched_candidates,
     )
@@ -666,15 +696,15 @@ def evaluate_rank_output_dir(
             loh_found = len((audit.get(f"{loh_dir_name}/ranked.csv") or {}).get("peptides") or [])
             if loh_found < min_ranked:
                 extra_failures.append(f"ms_ranked_recovery:{loh_dir_name}/ranked.csv({loh_found}/{min_ranked})")
-        if f"{prefix}/epitopes.tsv" in audit:
+        if epitopes_audit_key and epitopes_audit_key in audit:
             ep_min = (
                 int(thresholds.get("min_epitopes_tsv_ms_epitopes", min_ranked))
                 if not validation_peptides and expected_min_peptides is None
                 else min_ranked
             )
-            ep_found = len((audit.get(f"{prefix}/epitopes.tsv") or {}).get("peptides") or [])
+            ep_found = len((audit.get(epitopes_audit_key) or {}).get("peptides") or [])
             if ep_found < ep_min:
-                extra_failures.append(f"ms_epitopes_recovery:{prefix}/epitopes.tsv({ep_found}/{ep_min})")
+                extra_failures.append(f"ms_epitopes_recovery:{epitopes_audit_key}({ep_found}/{ep_min})")
     sentinel_failures = (
         [
             f"sentinel_{s['name']}"
@@ -704,7 +734,7 @@ def evaluate_rank_output_dir(
             for key in (
                 f"{prefix}/ranked.csv",
                 f"{prefix}/isovar.csv",
-                f"{prefix}/epitopes.tsv",
+                *([epitopes_audit_key] if epitopes_audit_key else ()),
                 *([f"{loh_dir_name}/ranked.csv"] if loh_dir_name else ()),
             )
             if key in audit

@@ -332,11 +332,6 @@ def add_cloud_pipeline_option_groups(
         default=1,
         help="Double-buffered FASTQ chunk count overlapping CPU reset with GPU pbrun minimap2 (default: 1 = monolithic).",
     )
-    g_topo.add_argument(
-        "--use-gds",
-        action="store_true",
-        help="Pass --use-gds to NVIDIA Clara Parabricks 4.8 pbrun minimap2 (requires --gpu-align).",
-    )
 
     g_img = parser.add_argument_group("Worker image & data handling")
     g_img.add_argument(

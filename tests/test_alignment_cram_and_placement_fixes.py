@@ -277,7 +277,7 @@ def test_cram_and_bam_edge_contracts_across_legacy_fast_and_ultra(tmp_path: Path
 # ---------------------------------------------------------------------------
 
 
-def test_parabricks_48_interval_file_and_flag_probe():
+def test_parabricks_48_interval_file_and_flag_probe(tmp_path: Path):
     ds_bed = worker.pbrun(
         "deepsomatic", 2, host_gib=360, gpu="G4", cpus=96, sharded=True, interval_bed=Path("shard.bed")
     )
@@ -301,11 +301,17 @@ def test_parabricks_48_interval_file_and_flag_probe():
     with pytest.raises(ValueError, match="requires --gpuwrite"):
         worker.validate_parabricks_flags("minimap2", ["pbrun", "minimap2", "--use-gds"])
 
-    # CLI validation rejects --use-gds without --gpu-align.
-    with pytest.raises(ValueError, match="--use-gds requires --gpu-align"):
-        benchmark.validate_cloud_options(_make_cloud_args(use_gds=True, gpu_align=False))
-    # With --gpu-align, --use-gds is accepted.
-    benchmark.validate_cloud_options(_make_cloud_args(use_gds=True, gpu_align=True))
+    # Runtime GDS auto-detection requires both loaded nvidia_fs kernel module and local NVMe scratch.
+    from magnetar.io_architecture import ScratchStorageProfile, detect_gds_support
+
+    fake_sys = tmp_path / "sys_module"
+    fake_sys.mkdir()
+    nvme_prof = ScratchStorageProfile("nvme", 0, ("-u",), 0, False, "/dev/md0", "nvme")
+    ssd_prof = ScratchStorageProfile("ssd", 1, ("-b", "-1"), 1, True, "/dev/sda", "ssd")
+    assert detect_gds_support(tmp_path, sys_module_root=fake_sys, storage_profile=nvme_prof) is False
+    (fake_sys / "nvidia_fs").mkdir()
+    assert detect_gds_support(tmp_path, sys_module_root=fake_sys, storage_profile=ssd_prof) is False
+    assert detect_gds_support(tmp_path, sys_module_root=fake_sys, storage_profile=nvme_prof) is True
 
 
 # ---------------------------------------------------------------------------

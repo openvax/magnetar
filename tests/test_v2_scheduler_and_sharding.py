@@ -363,13 +363,13 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "3.166.1"
-    assert evidence.LATEST_PINS["isovar"] == "2.39.4"
-    assert evidence.LATEST_PINS["topiary"] == "6.51.0"
-    assert evidence.LATEST_PINS["mhctools"] == "4.52.30"
-    assert evidence.LATEST_PINS["varcode"] == "15.21.12"
-    assert evidence.LATEST_PINS["orfdata"] == "0.86.1"
-    assert evidence.LATEST_PINS["pyensembl"] == "2.48.7"
+    assert evidence.LATEST_PINS["vaxrank"] == "4.0.0"
+    assert evidence.LATEST_PINS["isovar"] == "2.39.6"
+    assert evidence.LATEST_PINS["topiary"] == "6.54.0"
+    assert evidence.LATEST_PINS["mhctools"] == "4.52.32"
+    assert evidence.LATEST_PINS["varcode"] == "15.21.13"
+    assert evidence.LATEST_PINS["orfdata"] == "0.88.0"
+    assert evidence.LATEST_PINS["pyensembl"] == "2.48.8"
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
@@ -680,7 +680,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
 
     data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
     benchmark.prepare_code(root / "code")
-    assert "runplz==5.27.0" in (root / "code/pyproject.toml").read_text()
+    assert "runplz==5.28.1" in (root / "code/pyproject.toml").read_text()
     for s in spec.stages:
         benchmark.bind_stage(root / "code", spec, s, args, data, links, stages)
     shard_plan = json.loads((root / "somatic_shard_00.plan.json").read_text())

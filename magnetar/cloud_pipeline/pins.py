@@ -22,10 +22,25 @@ PINS = {
     "pyensembl": "2.47.0", "mhcflurry": "2.5.45", "mhctools": "4.31.0", "orfdata": "0.70.0",
 }
 LATEST_PINS = {
-    "vaxrank": "3.166.1", "isovar": "2.39.4", "topiary": "6.51.0", "varcode": "15.21.12",
-    "pyensembl": "2.48.7", "mhcflurry": "2.5.45", "mhctools": "4.52.30", "orfdata": "0.86.1",
+    "vaxrank": "4.0.0", "isovar": "2.39.6", "topiary": "6.54.0", "varcode": "15.21.13",
+    "pyensembl": "2.48.8", "mhcflurry": "2.5.45", "mhctools": "4.52.32", "orfdata": "0.88.0",
 }
 MAX_BYTES = 8 << 30
+
+
+def vaxrank_supports_parquet(vaxrank_version: str | None = None) -> bool:
+    """Return True when the target ``vaxrank`` version supports native Parquet epitope datasets (v4.0+)."""
+    raw = str(vaxrank_version or LATEST_PINS["vaxrank"]).strip()
+    major_tok = raw.split(".", 1)[0]
+    try:
+        return int(major_tok) >= 4
+    except ValueError:
+        return False
+
+
+def rank_unified_epitopes_relpath(vaxrank_version: str | None = None) -> str:
+    """Return the canonical ``rank_unified`` epitope dataset relative path for ``vaxrank_version``."""
+    return "vaxrank/epitopes.parquet" if vaxrank_supports_parquet(vaxrank_version) else "vaxrank/epitopes.tsv.gz"
 
 
 class Extracted(Exception):

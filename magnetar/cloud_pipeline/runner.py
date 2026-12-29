@@ -115,7 +115,7 @@ FILES = {
     ],
     "rank_unified": [
         "vaxrank/ranked.csv",
-        "vaxrank/epitopes.tsv.gz",
+        pins.rank_unified_epitopes_relpath(),
         "vaxrank/isovar.csv",
         "vaxrank/tumor_board_report.yaml",
         "vaxrank/antigens.json",
@@ -945,11 +945,6 @@ def validate_cloud_options(args, *, roles: tuple[str, ...] | list[str] | None = 
             "--personal-normal-refine and --pangenome-gfa are not wired into the cloud runner DAG "
             "(use `magnetar workflow build` / `compile_manifest_to_workflow()` for personal-normal refinement; #104/#146)"
         )
-    if getattr(args, "use_gds", False) and not getattr(args, "gpu_align", False):
-        raise ValueError(
-            "--use-gds requires --gpu-align: Parabricks 4.8 documents --use-gds only for pbrun minimap2 "
-            "(with --gpuwrite), not deepvariant or deepsomatic (#144)"
-        )
     subset_contigs = sharding.parse_subset_contigs(getattr(args, "subset_contigs", None))
     if subset_contigs:
         if getattr(args, "mode", None) == "fixture":
@@ -1212,7 +1207,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship the magnetar package (including magnetar/cloud_pipeline worker modules & assets).
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    deps = ["runplz==5.27.0"]
+    deps = ["runplz==5.28.1"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -1501,10 +1496,10 @@ def refresh_native_worker_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.27.0`` + ``vaxrank==3.166.1`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.28.1`` + ``vaxrank==4.0.0`` + ``LATEST_PINS``,
     installs SHA256-verified ``longphase v2.1.2`` and IPD-IMGT/HLA ``3650`` ``hla_nuc.fasta``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 3.166.1`` mmap reference proteome caches, generates validated ``coding.bed``
+    persists ``vaxrank 4.0.0`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
     image_name = image or default_worker_image_name()
@@ -1532,26 +1527,26 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.27.0 + vaxrank==3.166.1 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.28.1 + vaxrank==4.0.0 stack..."
 PIP_PKGS=(
-  "runplz==5.27.0"
+  "runplz==5.28.1"
   "google-crc32c==1.9.1"
   "parakeet==2.1.0"
   "serializable==2.1.1"
   "datacache==2.1.1"
-  "mhcgnomes==3.107.2"
+  "mhcgnomes==3.108.0"
   "gtfparse==3.4.9"
   "oncoref==1.67.38"
   "hitlist==2.226.0"
   "pyyaml>=6.0"
-  "vaxrank==3.166.1"
-  "isovar==2.39.4"
-  "topiary==6.51.0"
-  "varcode==15.21.12"
-  "pyensembl==2.48.7"
+  "vaxrank==4.0.0"
+  "isovar==2.39.6"
+  "topiary==6.54.0"
+  "varcode==15.21.13"
+  "pyensembl==2.48.8"
   "mhcflurry==2.5.45"
-  "mhctools==4.52.30"
-  "orfdata==0.86.1"
+  "mhctools==4.52.32"
+  "orfdata==0.88.0"
   "pirlygenes==6.5.3"
 )
 if command -v uv >/dev/null 2>&1; then
@@ -1612,7 +1607,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 3.166.1 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank 4.0.0 persisted mmap reference proteome caches..."
 sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
@@ -2295,7 +2290,6 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "cpus": stage.resources.min_cpu,
         "host_gib": stage.resources.min_memory_gb,
         "stream_reads": role in ALIGN and getattr(args, "stream_reads", False),
-        "use_gds": bool(getattr(args, "use_gds", False)),
         "wgs_format": "bam" if local else (getattr(args, "wgs_format", "bam") or "bam"),
         "recover_translocations": bool(profile == "ultra" and not local and multi_chr_shards),
         "rna_antigen_subset": bool(getattr(args, "rna_antigen_subset", False)),
@@ -2321,6 +2315,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     if role in ("rank", "evidence", "rank_unified") or (role == "probe" and has_native):
         use_latest = getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
         config["pins"] = pins.LATEST_PINS if use_latest else pins.PINS
+        if role == "rank_unified":
+            config["epitopes_relpath"] = pins.rank_unified_epitopes_relpath(config["pins"].get("vaxrank"))
         baked_pkgs = None
         if baked is not None and isinstance(getattr(baked, "metadata", None), dict):
             baked_pkgs = baked.metadata.get("ranking_packages")
