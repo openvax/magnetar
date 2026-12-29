@@ -374,6 +374,7 @@ def gcp_machine_catalog(*, extra_offerings: Sequence[MachineOfferingSpec] = ()) 
             MachineOfferingSpec("g2-standard-96", 96, 384, gpu="L4", gpu_count=8, gpu_memory_gb=24, hourly_usd=8.01, family="g2-standard"),
             MachineOfferingSpec("a2-highgpu-4g", 48, 340, gpu="A100", gpu_count=4, gpu_memory_gb=40, hourly_usd=14.70, family="a2-highgpu"),
             MachineOfferingSpec("a2-highgpu-8g", 96, 680, gpu="A100", gpu_count=8, gpu_memory_gb=40, hourly_usd=29.39, family="a2-highgpu"),
+            MachineOfferingSpec("a3-highgpu-1g", 26, 234, gpu="H100", gpu_count=1, gpu_memory_gb=80, hourly_usd=7.00, family="a3-highgpu"),
             MachineOfferingSpec("a3-highgpu-2g", 52, 468, gpu="H100", gpu_count=2, gpu_memory_gb=80, hourly_usd=14.00, family="a3-highgpu"),
             MachineOfferingSpec("a3-highgpu-8g", 208, 1872, gpu="H100", gpu_count=8, gpu_memory_gb=80, hourly_usd=56.00, family="a3-highgpu"),
             MachineOfferingSpec("g4-standard-48", 48, 180, gpu="G4", gpu_count=1, gpu_memory_gb=96, hourly_usd=4.50, boot_disk_type="hyperdisk-balanced", family="g4-standard"),
