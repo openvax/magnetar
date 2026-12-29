@@ -360,10 +360,10 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "3.161.13"
-    assert evidence.LATEST_PINS["isovar"] == "2.35.0"
-    assert evidence.LATEST_PINS["topiary"] == "6.48.3"
-    assert evidence.LATEST_PINS["mhctools"] == "4.52.14"
+    assert evidence.LATEST_PINS["vaxrank"] == "3.164.0"
+    assert evidence.LATEST_PINS["isovar"] == "2.39.0"
+    assert evidence.LATEST_PINS["topiary"] == "6.49.0"
+    assert evidence.LATEST_PINS["mhctools"] == "4.52.22"
     assert evidence.LATEST_PINS["varcode"] == "15.21.10"
     assert evidence.LATEST_PINS["orfdata"] == "0.85.1"
     assert evidence.LATEST_PINS["pyensembl"] == "2.48.6"
@@ -677,7 +677,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
 
     data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
     benchmark.prepare_code(root / "code")
-    assert "runplz==5.25.19" in (root / "code/pyproject.toml").read_text()
+    assert "runplz==5.26.1" in (root / "code/pyproject.toml").read_text()
     for s in spec.stages:
         benchmark.bind_stage(root / "code", spec, s, args, data, links, stages)
     shard_plan = json.loads((root / "somatic_shard_00.plan.json").read_text())

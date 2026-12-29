@@ -1103,7 +1103,9 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
                 lp_bin = shutil.which("longphase")
                 if lp_bin is None:
-                    raise RuntimeError("longphase not found on PATH; install LongPhase or use container ajslee/longphase:2.0.1.")
+                    raise RuntimeError(
+                        "longphase not found on PATH; install LongPhase v2.1.2 or use container ajslee/longphase:2.0.1."
+                    )
                 lp_out = out_dir / "longphase"
                 lp_out.mkdir(exist_ok=True)
                 dna_plat = inputs.get("dna_platform")
@@ -1117,35 +1119,72 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
                 else:
                     lp_platform = "--ont"
                 phase_pref = lp_out / f"{sample}.normal.longphase"
-                run_cmd([
-                    lp_bin, "phase", "-s", str(germline_vcf_path), "-b", str(norm_full_bam),
-                    "-r", str(ref_fa), "-t", str(ncpu), "-o", str(phase_pref), lp_platform,
-                ])
-                raw_phased = Path(f"{phase_pref}.vcf")
-                phased_vcf = lp_out / f"{sample}.normal.longphase.phased.vcf.gz"
-                run_cmd(
-                    f"bcftools view -Oz -o {shlex.quote(str(phased_vcf))} {shlex.quote(str(raw_phased))} "
-                    f"&& tabix -p vcf {shlex.quote(str(phased_vcf))}"
-                )
-                phased_germline_vcf_path = phased_vcf
-                produced = [str(phased_vcf.relative_to(out_dir))]
-                for role, cur_bam in (("normal", norm_full_bam), ("tumor", tum_full_bam)):
-                    if cur_bam is None or not cur_bam.is_file():
-                        continue
-                    hap_pref = lp_out / f"{sample}_{role}.haplotagged"
+                phase_threads = min(16, max(2, ncpu))
+                germline_plain = None
+                phase_input_vcf = germline_vcf_path
+                try:
+                    if str(germline_vcf_path).endswith((".gz", ".bgz")):
+                        germline_plain = lp_out / f"{sample}.normal.germline.plain.vcf"
+                        run_cmd(["bcftools", "view", "-Ov", "-o", str(germline_plain), str(germline_vcf_path)])
+                        phase_input_vcf = germline_plain
                     run_cmd([
-                        lp_bin, "haplotag", "-r", str(ref_fa), "-s", str(phased_vcf),
-                        "-b", str(cur_bam), "-t", str(ncpu), "-o", str(hap_pref),
+                        lp_bin, "phase", "-s", str(phase_input_vcf), "-b", str(norm_full_bam),
+                        "-r", str(ref_fa), "-t", str(phase_threads), "-o", str(phase_pref),
+                        lp_platform, "--indels",
                     ])
-                    hap_bam = Path(f"{hap_pref}.bam")
-                    if hap_bam.is_file():
-                        run_cmd(["samtools", "index", "-@", str(ncpu), str(hap_bam)])
-                        if role == "normal":
-                            norm_full_bam = hap_bam
-                        else:
-                            tum_full_bam = hap_bam
-                        produced.append(str(hap_bam.relative_to(out_dir)))
-                manifest["stages"]["longphase"] = {"status": "ok", "elapsed_s": round(time.time() - st_t0, 1), "outputs": produced}
+                    raw_phased = Path(f"{phase_pref}.vcf")
+                    phased_vcf = lp_out / f"{sample}.normal.longphase.phased.vcf.gz"
+                    run_cmd(
+                        f"bcftools view -Oz -o {shlex.quote(str(phased_vcf))} {shlex.quote(str(raw_phased))} "
+                        f"&& tabix -p vcf {shlex.quote(str(phased_vcf))}"
+                    )
+                    phased_germline_vcf_path = phased_vcf
+                    produced = [str(phased_vcf.relative_to(out_dir))]
+                    hap_targets = [
+                        (role, cur_bam)
+                        for role, cur_bam in (("normal", norm_full_bam), ("tumor", tum_full_bam))
+                        if cur_bam is not None and cur_bam.is_file()
+                    ]
+                    hap_threads = max(1, ncpu // len(hap_targets)) if hap_targets else ncpu
+                    idx_threads = min(16, max(1, hap_threads // 2))
+
+                    def _haplotag_one(role_and_bam):
+                        role, cur_bam = role_and_bam
+                        hap_pref = lp_out / f"{sample}_{role}.haplotagged"
+                        run_cmd([
+                            lp_bin, "haplotag", "-r", str(ref_fa), "-s", str(raw_phased),
+                            "-b", str(cur_bam), "-t", str(hap_threads), "--tagSupplementary",
+                            "-o", str(hap_pref),
+                        ])
+                        hap_bam = Path(f"{hap_pref}.bam")
+                        if hap_bam.is_file():
+                            run_cmd(["samtools", "index", "-@", str(idx_threads), str(hap_bam)])
+                        return role, hap_bam
+
+                    if len(hap_targets) > 1:
+                        from concurrent.futures import ThreadPoolExecutor
+
+                        with ThreadPoolExecutor(max_workers=len(hap_targets)) as ex:
+                            hap_results = list(ex.map(_haplotag_one, hap_targets))
+                    else:
+                        hap_results = [_haplotag_one(item) for item in hap_targets]
+                    for role, hap_bam in hap_results:
+                        if hap_bam.is_file():
+                            if role == "normal":
+                                norm_full_bam = hap_bam
+                            else:
+                                tum_full_bam = hap_bam
+                            produced.append(str(hap_bam.relative_to(out_dir)))
+                finally:
+                    if germline_plain is not None and germline_plain.exists():
+                        germline_plain.unlink(missing_ok=True)
+                manifest["stages"]["longphase"] = {
+                    "status": "ok",
+                    "elapsed_s": round(time.time() - st_t0, 1),
+                    "indels": True,
+                    "tag_supplementary": True,
+                    "outputs": produced,
+                }
             except Exception as exc:
                 record_stage_error("longphase", exc)
 ''')
@@ -1534,9 +1573,9 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
             ref_dict = ref_fa.with_suffix(".dict")
             if not ref_dict.is_file() and shutil.which("samtools"):
                 run_cmd(["samtools", "dict", "-o", str(ref_dict), str(ref_fa)])
-            amber_jar = download_file(RESOURCE_URLS["amber_jar"], work_dir / "amber.jar")
-            cobalt_jar = download_file(RESOURCE_URLS["cobalt_jar"], work_dir / "cobalt.jar")
-            purple_jar = download_file(RESOURCE_URLS["purple_jar"], work_dir / "purple.jar")
+            amber_jar = download_file(RESOURCE_URLS["amber_jar"], tool_cache_dir / "amber.jar")
+            cobalt_jar = download_file(RESOURCE_URLS["cobalt_jar"], tool_cache_dir / "cobalt.jar")
+            purple_jar = download_file(RESOURCE_URLS["purple_jar"], tool_cache_dir / "purple.jar")
             hmf_res = (
                 Path(inputs["hmf_resources_dir"]).expanduser().resolve()
                 if inputs.get("hmf_resources_dir")
@@ -1767,7 +1806,7 @@ def _stage_blocks_for_plan(tools: set[str]) -> str:
         st_t0 = time.time()
         try:
             ref_fa = ensure_reference_fasta(genome_build, inputs.get("reference_fasta"), work_dir)
-            lilac_jar = download_file(RESOURCE_URLS["lilac_jar"], work_dir / "lilac_v2.0.1.jar")
+            lilac_jar = download_file(RESOURCE_URLS["lilac_jar"], tool_cache_dir / "lilac_v2.0.1.jar")
             hmf_dir = (
                 Path(inputs["hmf_resources_dir"]).expanduser().resolve()
                 if inputs.get("hmf_resources_dir")
@@ -3545,6 +3584,8 @@ def execute_stages(out_dir: Path, work_dir: Path, *, resume: bool, fail_fast: bo
     t0 = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     work_dir.mkdir(parents=True, exist_ok=True)
+    # Keep immutable static tool JAR caches across attempt-* retry dirs (#284).
+    tool_cache_dir = work_dir.parent if work_dir.name.startswith("attempt-") else work_dir
     _ACTIVE_LOG_DIR = out_dir / "_logs"
     _ACTIVE_LOG_DIR.mkdir(parents=True, exist_ok=True)
     ncpu = max(1, os.cpu_count() or 2)

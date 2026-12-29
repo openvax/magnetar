@@ -18,7 +18,7 @@ TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
 VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
 PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
 PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
-VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.161.13}"
+VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.164.0}"
 PREBAKE_PROGRESS_FILE="${PREBAKE_PROGRESS_FILE:-/tmp/prebake-progress.json}"
 PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
 PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
@@ -30,12 +30,18 @@ SPEARFISH_SHA256="e948b6ea05968383b4f45fbfb365c2630d6ccdc0e1e83202b07497633f84b7
 ISOBATH_VERSION="0.1.1"
 ISOBATH_URL="https://github.com/COMBINE-lab/isobath/releases/download/v${ISOBATH_VERSION}/isobath-cli-x86_64-unknown-linux-musl.tar.xz"
 ISOBATH_SHA256="1926b571fc5c8521941773bd554049b0a2554b40301460110d35fb8fabf8be23"
+LONGPHASE_VERSION="2.1.2"
+LONGPHASE_URL="https://github.com/twolinin/longphase/releases/download/v${LONGPHASE_VERSION}/longphase_linux-x64.tar.xz"
+LONGPHASE_SHA256="02fd88966d7d8e1a21a05e75bf135cdb1670c463c1700b16d06f9d2f69db89f1"
+IMGTHLA_RELEASE="3650"
+IMGTHLA_NUC_URL="https://raw.githubusercontent.com/ANHIG/IMGTHLA/${IMGTHLA_RELEASE}/fasta/hla_nuc.fasta"
+IMGTHLA_NUC_SHA256="6fc5723d51a650c75ffd631245f1a49e2eead70752cc3bb06f738b027366752a"
 PREBAKE_TOTAL_STEPS=6
 
 VENV_PACKAGES=(
-  "runplz==5.25.19"
+  "runplz==5.26.1"
   "google-crc32c==1.9.1"
-  "parakeet==1.55.15"
+  "parakeet==2.0.0"
   "serializable==2.1.0"
   "datacache==2.1.0"
   "mhcgnomes==3.107.2"
@@ -44,12 +50,12 @@ VENV_PACKAGES=(
   "hitlist==2.219.0"
   "pyyaml>=6.0"
   "$VAXRANK_PIP_SPEC"
-  "isovar==2.35.0"
-  "topiary==6.48.3"
+  "isovar==2.39.0"
+  "topiary==6.49.0"
   "varcode==15.21.10"
   "pyensembl==2.48.6"
   "mhcflurry==2.5.45"
-  "mhctools==4.52.14"
+  "mhctools==4.52.22"
   "orfdata==0.85.1"
   "pirlygenes==6.5.3"
 )
@@ -339,7 +345,7 @@ if [[ "$PULL_PARABRICKS" == "1" ]]; then
   PID_PARABRICKS=$!
 fi
 
-# 2D: Rob Patro / COMBINE-lab 2026 static Linux x86_64 Rust binaries (spearfish + isobath), SHA256-verified.
+# 2D: Static Linux x86_64 tools (COMBINE-lab spearfish + isobath, LongPhase v2.1.2), SHA256-verified.
 (
   tmp_rust="/tmp/prebake-combine-lab"
   rm -rf "$tmp_rust"
@@ -350,6 +356,11 @@ fi
   curl -fsSL --retry 3 "$ISOBATH_URL" -o "$tmp_rust/isobath.tar.xz"
   echo "${ISOBATH_SHA256}  $tmp_rust/isobath.tar.xz" | sha256sum -c -
   tar -xJf "$tmp_rust/isobath.tar.xz" -C "$tmp_rust"
+  curl -fsSL --retry 3 "$LONGPHASE_URL" -o "$tmp_rust/longphase.tar.xz"
+  echo "${LONGPHASE_SHA256}  $tmp_rust/longphase.tar.xz" | sha256sum -c -
+  tar -xJf "$tmp_rust/longphase.tar.xz" -C "$tmp_rust"
+  curl -fsSL --retry 3 "$IMGTHLA_NUC_URL" -o "$tmp_rust/hla_nuc.fasta"
+  echo "${IMGTHLA_NUC_SHA256}  $tmp_rust/hla_nuc.fasta" | sha256sum -c -
 ) >/tmp/prebake-job-combine-lab.log 2>&1 &
 PID_COMBINE_LAB=$!
 
@@ -361,9 +372,15 @@ wait_checked "$PID_COMBINE_LAB" "combine-lab-rust-tools" /tmp/prebake-job-combin
 export PATH="$TOOLS_DIR/tools/bin:$PATH"
 install -m 0755 /tmp/prebake-combine-lab/spearfish-cli-x86_64-unknown-linux-musl/spearfish "$TOOLS_DIR/tools/bin/spearfish"
 install -m 0755 /tmp/prebake-combine-lab/isobath-cli-x86_64-unknown-linux-musl/isobath "$TOOLS_DIR/tools/bin/isobath"
+install -m 0755 /tmp/prebake-combine-lab/longphase_linux-x64 "$TOOLS_DIR/tools/bin/longphase"
+install -m 0644 /tmp/prebake-combine-lab/hla_nuc.fasta "$PREBAKED_DIR/hla_nuc.fasta"
 rm -rf /tmp/prebake-combine-lab
 "$TOOLS_DIR/tools/bin/spearfish" --version
 "$TOOLS_DIR/tools/bin/isobath" --version
+lp_phase_help="$("$TOOLS_DIR/tools/bin/longphase" phase --help 2>&1 || true)"
+echo "$lp_phase_help" | grep -q -- "--indels"
+lp_ht_help="$("$TOOLS_DIR/tools/bin/longphase" haplotag --help 2>&1 || true)"
+echo "$lp_ht_help" | grep -q -- "--tagSupplementary"
 if [[ -f "$HERE/sa_stream_fix.c" ]]; then
   if [[ -f "$TOOLS_DIR/tools/include/htslib/sam.h" ]]; then
     gcc -std=c99 -O3 -Wall -Wextra -Werror -DUSE_HTSLIB \
@@ -793,11 +810,16 @@ def tool_version(argv: list[str]) -> str | None:
 env_bin = tools_dir / "tools" / "bin"
 mm2_ver = tool_version([str(env_bin / "minimap2"), "--version"]) or tool_version(["minimap2", "--version"])
 pbf_ver = tool_version([str(env_bin / "pbfusion"), "--version"]) or tool_version(["pbfusion", "--version"])
+lp_ver = (
+    tool_version([str(env_bin / "longphase"), "--version"])
+    or ("2.1.2" if (env_bin / "longphase").is_file() else None)
+)
 
 identity: dict = {
     "schema": "magnetar.colo829_prebaked_bundle.v1",
     "image_name": img_name or None,
     "parabricks_image": pb_ref,
+    "longphase_version": lp_ver,
     "ranking_packages": {},
 }
 for pkg in (
@@ -862,6 +884,15 @@ if tx_p.is_file():
         "uri": tx_uri or None,
         "size": tx_p.stat().st_size,
         "sha256": sha256_file(tx_p),
+    }
+
+hla_fa = prebaked / "hla_nuc.fasta"
+if hla_fa.is_file():
+    identity["imgthla"] = {
+        "release": "3650",
+        "file": "hla_nuc.fasta",
+        "size": hla_fa.stat().st_size,
+        "sha256": sha256_file(hla_fa),
     }
 
 (prebaked / "bundle-identity.json").write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")

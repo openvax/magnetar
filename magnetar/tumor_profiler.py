@@ -49,11 +49,14 @@ logger = logging.getLogger(__name__)
 import importlib
 import json
 import math
+import os
+import shutil
 import statistics
 import subprocess
 import time
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -896,12 +899,365 @@ def profile_copy_number_and_loh(
 # 2. Fast Unified HLA Typing + Somatic Variants + DNA LOH + RNA ASE + APM
 # ---------------------------------------------------------------------------
 
+IMGTHLA_RELEASE = "3650"
+IMGTHLA_NUC_FASTA_URL = f"https://raw.githubusercontent.com/ANHIG/IMGTHLA/{IMGTHLA_RELEASE}/fasta/hla_nuc.fasta"
+IMGTHLA_NUC_FASTA_SHA256 = "6fc5723d51a650c75ffd631245f1a49e2eead70752cc3bb06f738b027366752a"
+
+_DNA_COMPLEMENT = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+
 
 def _hla_gene_from_allele(allele: str) -> str:
+    """Resolve MHC gene name using ``mhcgnomes`` when installed (never HLA-only hacks)."""
     clean = allele.strip()
-    if clean.upper().startswith("HLA-"):
-        return clean.split("*", 1)[0].upper()
-    return f"HLA-{clean.split('*', 1)[0].upper()}"
+    with suppress(ImportError, AttributeError, TypeError, ValueError):
+        mhc = importlib.import_module("mhcgnomes")
+        parsed = mhc.parse(clean, raise_on_error=False)
+        if isinstance(parsed, mhc.Allele) and parsed.gene is not None:
+            return parsed.gene.to_string().upper()
+    if "*" in clean:
+        prefix = clean.split("*", 1)[0].upper()
+        if prefix.startswith("HLA-"):
+            return prefix
+        if "-" in prefix:
+            return prefix
+        return f"HLA-{prefix}"
+    return clean.upper()
+
+
+def normalize_mhc_allele_two_field(allele: str) -> str:
+    """Normalize an MHC allele name to canonical 2-field protein resolution.
+
+    Uses :mod:`mhcgnomes` whenever installed (handling human and non-human MHC
+    alleles cleanly), falling back to a stdlib 2-field parser otherwise.
+
+    Parameters
+    ----------
+    allele : str
+        Raw allele name such as ``"HLA-B*08:01:01:01"`` or ``"B*08:01"``.
+
+    Returns
+    -------
+    str
+        Canonical 2-field allele string such as ``"HLA-B*08:01"``.
+    """
+    clean = allele.strip()
+    with suppress(ImportError, AttributeError, TypeError, ValueError):
+        mhc = importlib.import_module("mhcgnomes")
+        parsed = mhc.parse(clean, raise_on_error=False)
+        if isinstance(parsed, mhc.Allele):
+            if len(parsed.allele_fields) > 2:
+                parsed = parsed.restrict_allele_fields(2)
+            return str(parsed.to_string())
+    if "*" not in clean:
+        return clean
+    gene_raw, fields_raw = clean.split("*", 1)
+    gene = gene_raw.upper()
+    if "-" not in gene:
+        gene = f"HLA-{gene}"
+    parts = fields_raw.split(":")
+    two_field = ":".join(parts[:2]) if len(parts) >= 2 else fields_raw
+    return f"{gene}*{two_field}"
+
+
+def discover_imgt_hla_fasta(explicit_path: str | Path | None = None) -> Path | None:
+    """Locate a local IPD-IMGT/HLA nucleotide FASTA (``hla_nuc.fasta``) if present.
+
+    Checks ``explicit_path``, ``MAGNETAR_HLA_NUC_FASTA``,
+    ``$MAGNETAR_PREBAKED_DIR/hla_nuc.fasta``, and ``/opt/magnetar-prebaked/hla_nuc.fasta``.
+    """
+    candidates: list[Path] = []
+    if explicit_path is not None:
+        candidates.append(Path(explicit_path))
+    env_fa = os.environ.get("MAGNETAR_HLA_NUC_FASTA", "").strip()
+    if env_fa:
+        candidates.append(Path(env_fa))
+    prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR", "").strip()
+    if prebaked:
+        candidates.append(Path(prebaked) / "hla_nuc.fasta")
+        candidates.append(Path(prebaked) / "hla_nuc.fasta.gz")
+    candidates.extend([Path("/opt/magnetar-prebaked/hla_nuc.fasta"), Path("/opt/magnetar-prebaked/hla_nuc.fasta.gz")])
+    for cand in candidates:
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return None
+
+
+def load_imgt_hla_allele_sequences(
+    fasta_path: str | Path,
+    typed_alleles: Sequence[str],
+) -> dict[str, str]:
+    """Load canonical IPD-IMGT/HLA nucleotide reference sequences for ``typed_alleles``.
+
+    Parses standard IPD-IMGT/HLA FASTA headers (e.g.
+    ``>HLA:HLA00146 B*08:01:01:01 1089 bp``) and maps each allele in
+    ``typed_alleles`` to its canonical full-length coding nucleotide sequence.
+
+    Parameters
+    ----------
+    fasta_path : str or Path
+        Path to IPD-IMGT/HLA ``hla_nuc.fasta`` (or ``.gz``).
+    typed_alleles : sequence of str
+        Patient typed alleles (e.g. ``("HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02")``).
+
+    Returns
+    -------
+    dict[str, str]
+        Mapping from caller-supplied allele label to uppercase nucleotide sequence.
+    """
+    p = Path(fasta_path)
+    if not p.is_file() or not typed_alleles:
+        return {}
+    wanted_by_norm: dict[str, list[str]] = {}
+    for raw in typed_alleles:
+        norm = normalize_mhc_allele_two_field(raw)
+        wanted_by_norm.setdefault(norm, []).append(raw)
+
+    # Select canonical representative per 2-field allele: prefer longest coding sequence,
+    # breaking ties by canonical low-numbered sub-allele (:01:01 before :01:02).
+    best_by_norm: dict[str, tuple[int, tuple[int, ...], str, str]] = {}
+
+    def _suballele_rank(raw_token: str) -> tuple[int, ...]:
+        parts = raw_token.split("*", 1)[-1].split(":")
+        ranks: list[int] = []
+        for tok in parts[2:]:
+            digits = "".join(ch for ch in tok if ch.isdigit())
+            ranks.append(int(digits) if digits else 9999)
+        return tuple(ranks) if ranks else (0,)
+
+    def _commit(raw_tok: str | None, norm_key: str | None, seq_chunks: list[str]) -> None:
+        if not raw_tok or not norm_key or norm_key not in wanted_by_norm:
+            return
+        seq = "".join(seq_chunks).upper().replace(" ", "")
+        if not seq:
+            return
+        cand = (-len(seq), _suballele_rank(raw_tok), raw_tok, seq)
+        prev = best_by_norm.get(norm_key)
+        if prev is None or cand[:3] < prev[:3]:
+            best_by_norm[norm_key] = cand
+
+    opener = gzip.open if str(p).endswith(".gz") else open
+    cur_raw: str | None = None
+    cur_norm: str | None = None
+    cur_chunks: list[str] = []
+    with opener(p, "rt", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(">"):
+                _commit(cur_raw, cur_norm, cur_chunks)
+                parts = line[1:].strip().split()
+                token = parts[1] if len(parts) >= 2 and "*" in parts[1] else (parts[0] if parts else "")
+                norm = normalize_mhc_allele_two_field(token) if "*" in token else ""
+                if norm in wanted_by_norm:
+                    cur_raw = token
+                    cur_norm = norm
+                    cur_chunks = []
+                else:
+                    cur_raw = None
+                    cur_norm = None
+                    cur_chunks = []
+            elif cur_norm is not None:
+                cur_chunks.append(line.strip())
+    _commit(cur_raw, cur_norm, cur_chunks)
+
+    resolved: dict[str, str] = {}
+    for norm, originals in wanted_by_norm.items():
+        found = best_by_norm.get(norm)
+        if found is None:
+            continue
+        for orig in originals:
+            resolved[orig] = found[3]
+    return resolved
+
+
+def count_allele_specific_hla_reads(
+    read_sequences: Iterable[str],
+    typed_alleles: Sequence[str],
+    allele_reference_seqs: Mapping[str, str],
+    *,
+    k: int = 21,
+    min_unique_hits: int = 1,
+) -> dict[str, int]:
+    """Count reads unambiguously supporting each typed HLA allele via unique k-mers (#289).
+
+    Excludes every k-mer shared with any other typed allele (sister allele or
+    paralogous HLA locus), evaluates both forward and reverse-complement strands,
+    and requires a >=2x margin over any competing allele so sequencing errors and
+    multi-mapping across ``HLA-A``/``B``/``C`` do not fabricate allele support.
+
+    Parameters
+    ----------
+    read_sequences : iterable of str
+        DNA or RNA read nucleotide sequences overlapping the MHC locus.
+    typed_alleles : sequence of str
+        Patient's inherited typed alleles.
+    allele_reference_seqs : mapping of str to str
+        Mapping from allele name to coding/genomic reference nucleotide sequence.
+    k : int, default=21
+        Discriminating k-mer length.
+    min_unique_hits : int, default=1
+        Minimum unique discriminating k-mer matches required to assign a read.
+
+    Returns
+    -------
+    dict[str, int]
+        Per-allele unambiguous read support counts for every allele in ``typed_alleles``
+        present in ``allele_reference_seqs``.
+    """
+    unique_typed = list(dict.fromkeys(typed_alleles))
+    seqs: dict[str, str] = {}
+    for allele in unique_typed:
+        ref = allele_reference_seqs.get(allele)
+        if ref is None:
+            norm = normalize_mhc_allele_two_field(allele)
+            for cand_a, cand_s in allele_reference_seqs.items():
+                if normalize_mhc_allele_two_field(cand_a) == norm:
+                    ref = cand_s
+                    break
+        if ref and len(ref.strip()) >= k:
+            seqs[allele] = ref.upper().strip()
+    if not seqs:
+        return {}
+
+    # Build k-mer sets per allele and retain ONLY k-mers unique to a single allele
+    # across all typed loci (eliminating sister-allele and paralogous cross-talk).
+    kmer_owners: dict[str, str | None] = {}
+    for allele, ref_seq in seqs.items():
+        seen_local: set[str] = set()
+        for i in range(len(ref_seq) - k + 1):
+            km = ref_seq[i : i + k]
+            if "N" in km or km in seen_local:
+                continue
+            seen_local.add(km)
+            if km not in kmer_owners:
+                kmer_owners[km] = allele
+            else:
+                kmer_owners[km] = None
+            rc = km.translate(_DNA_COMPLEMENT)[::-1]
+            if rc != km:
+                if rc not in kmer_owners:
+                    kmer_owners[rc] = allele
+                elif kmer_owners[rc] != allele:
+                    kmer_owners[rc] = None
+
+    unique_index: dict[str, str] = {km: owner for km, owner in kmer_owners.items() if owner is not None}
+    counts: dict[str, int] = dict.fromkeys(seqs, 0)
+    if not unique_index:
+        return counts
+
+    for raw_seq in read_sequences:
+        seq = raw_seq.upper().strip()
+        n = len(seq)
+        if n < k:
+            continue
+        hits: dict[str, int] = {}
+        # Dense scan for short reads (<= 300 bp); stride-2 scan for long reads (> 1 kb)
+        # still samples 100+ discriminating k-mers across exons 2-3 while staying ~2x faster.
+        step = 2 if n > 1000 else 1
+        for i in range(0, n - k + 1, step):
+            owner = unique_index.get(seq[i : i + k])
+            if owner is not None:
+                hits[owner] = hits.get(owner, 0) + 1
+        if not hits:
+            continue
+        ranked = sorted(hits.items(), key=lambda kv: (-kv[1], kv[0]))
+        best_allele, best_hits = ranked[0]
+        second_hits = ranked[1][1] if len(ranked) > 1 else 0
+        if best_hits >= min_unique_hits and (second_hits == 0 or best_hits >= 2 * second_hits):
+            counts[best_allele] += 1
+    return counts
+
+
+def count_hla_allele_reads_from_bam(
+    bam_path: str | Path,
+    typed_alleles: Sequence[str],
+    allele_fasta: str | Path,
+    *,
+    genome_build: str = "GRCh38",
+    reference_fasta: str | Path | None = None,
+    k: int = 21,
+    min_unique_hits: int = 2,
+    threads: int = 4,
+) -> dict[str, int]:
+    """Stream primary MHC-locus reads from an indexed BAM/CRAM and count per-allele support (#289).
+
+    Parameters
+    ----------
+    bam_path : str or Path
+        Coordinate-sorted, indexed DNA or RNA BAM/CRAM file.
+    typed_alleles : sequence of str
+        Patient's typed HLA alleles.
+    allele_fasta : str or Path
+        IPD-IMGT/HLA nucleotide FASTA (``hla_nuc.fasta``).
+    genome_build : str, default="GRCh38"
+        Reference genome build (``"GRCh38"`` or ``"GRCh37"``).
+    reference_fasta : str or Path, optional
+        Reference FASTA (required when ``bam_path`` is CRAM).
+    k : int, default=21
+        Discriminating k-mer length.
+    min_unique_hits : int, default=2
+        Minimum unique k-mer hits per read.
+    threads : int, default=4
+        Threads passed to ``samtools view``.
+
+    Returns
+    -------
+    dict[str, int]
+        Unambiguous read counts per typed allele.
+    """
+    bam = Path(bam_path)
+    if not bam.is_file() or not typed_alleles or not shutil.which("samtools"):
+        return {}
+    allele_seqs = load_imgt_hla_allele_sequences(allele_fasta, typed_alleles)
+    if not allele_seqs:
+        return {}
+
+    mhc_c, mhc_s, mhc_e = GRCH38_MHC_LOCUS if genome_build == "GRCh38" else GRCH37_MHC_LOCUS
+    hdr_cmd = ["samtools", "view", "-H"]
+    if reference_fasta is not None:
+        hdr_cmd.extend(["-T", str(reference_fasta)])
+    hdr_cmd.append(str(bam))
+    header = subprocess.check_output(hdr_cmd, text=True, stderr=subprocess.DEVNULL)
+    contigs = {
+        tok[3:]
+        for line in header.splitlines()
+        if line.startswith("@SQ\t")
+        for tok in line.split("\t")
+        if tok.startswith("SN:")
+    }
+    chrom = mhc_c if mhc_c in contigs else (mhc_c.removeprefix("chr") if mhc_c.removeprefix("chr") in contigs else None)
+    if chrom is None:
+        return {}
+
+    region = f"{chrom}:{mhc_s}-{mhc_e}"
+    # -F 0xF04 excludes unmapped (0x4), secondary (0x100), QC-fail (0x200), duplicate (0x400), supplementary (0x800).
+    view_cmd = ["samtools", "view", "-@", str(max(1, threads)), "-F", "0xF04"]
+    if reference_fasta is not None:
+        view_cmd.extend(["-T", str(reference_fasta)])
+    view_cmd.extend([str(bam), region])
+
+    proc = subprocess.Popen(view_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    assert proc.stdout is not None
+
+    def _iter_seqs() -> Iterable[str]:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            cols = line.split("\t", 11)
+            if len(cols) >= 10 and cols[9] and cols[9] != "*":
+                yield cols[9]
+
+    try:
+        counts = count_allele_specific_hla_reads(
+            _iter_seqs(),
+            typed_alleles,
+            allele_seqs,
+            k=k,
+            min_unique_hits=min_unique_hits,
+        )
+    finally:
+        proc.stdout.close()
+        rc = proc.wait()
+        if rc != 0:
+            logger.warning("samtools view %s %s exited with status %d during HLA allele counting", bam.name, region, rc)
+    return counts
 
 
 def score_hla_alleles_from_kmers(
@@ -1268,6 +1624,7 @@ def profile_hla_and_apm(
     typed_alleles: Sequence[str] = (),
     typing_source: str = "supplied",
     hla_dna_allele_counts: Mapping[str, int] | None = None,
+    normal_dna_allele_counts: Mapping[str, int] | None = None,
     hla_rna_allele_counts: Mapping[str, int] | None = None,
     somatic_vcf: str | Path | None = None,
     tumor_sample: str | None = None,
@@ -1314,6 +1671,7 @@ def profile_hla_and_apm(
     apm_tpm = {gene: round(tpm_all[gene], 3) for gene in regions if gene in tpm_all}
 
     dna_counts = dict(hla_dna_allele_counts or {})
+    norm_dna_counts = dict(normal_dna_allele_counts or {})
     rna_counts = dict(hla_rna_allele_counts or {})
 
     # Group alleles by HLA gene to call allele-specific LOH & RNA ASE within heterozygous pairs.
@@ -1338,10 +1696,24 @@ def profile_hla_and_apm(
         rna_tot = sum(rna_counts.get(a, 0) for a in alleles)
         is_het = len(set(alleles)) >= 2
 
+        # Calibrate tumor DNA allelic fractions against matched-normal allele balance when
+        # all alleles in a heterozygous pair have >=10 normal reads (removes GRCh38 ref bias).
+        norm_weights: dict[str, float] = {}
+        if is_het and norm_dna_counts and all(norm_dna_counts.get(a, 0) >= 10 for a in alleles):
+            mean_norm = sum(norm_dna_counts[a] for a in alleles) / len(alleles)
+            if mean_norm > 0:
+                for a in alleles:
+                    norm_weights[a] = min(4.0, max(0.25, norm_dna_counts[a] / mean_norm))
+        adj_dna_tot = sum(dna_counts.get(a, 0) / norm_weights.get(a, 1.0) for a in alleles) if dna_tot > 0 else 0.0
+
         for a in alleles:
             d_cnt = dna_counts.get(a, 0)
             r_cnt = rna_counts.get(a, 0)
-            d_frac = round(d_cnt / dna_tot, 4) if dna_tot > 0 else None
+            d_frac = (
+                round((d_cnt / norm_weights.get(a, 1.0)) / adj_dna_tot, 4)
+                if adj_dna_tot > 0
+                else None
+            )
             r_frac = round(r_cnt / rna_tot, 4) if rna_tot > 0 else None
 
             # Estimate per-allele DNA copy number only when allele-specific DNA counts AND CN exist (#137).
@@ -1955,7 +2327,13 @@ def run_unified_tumor_profile(
     typed_alleles: Sequence[str] = (),
     typing_source: str = "supplied",
     hla_dna_allele_counts: Mapping[str, int] | None = None,
+    normal_dna_allele_counts: Mapping[str, int] | None = None,
     hla_rna_allele_counts: Mapping[str, int] | None = None,
+    tumor_dna_bam: str | Path | None = None,
+    normal_dna_bam: str | Path | None = None,
+    rna_bam: str | Path | None = None,
+    reference_fasta: str | Path | None = None,
+    hla_allele_fasta: str | Path | None = None,
     somatic_vcf: str | Path | None = None,
     gene_expression_tsv: str | Path | None = None,
     clonality_matrix: PyCloneVIMatrix | None = None,
@@ -1967,6 +2345,43 @@ def run_unified_tumor_profile(
     cfg = config or TumorProfilerConfig()
     spec_id = specimen_id or patient_id
     backend_used = resolve_parakeet_clonality_backend(cfg.backend)
+
+    eff_dna_counts = dict(hla_dna_allele_counts) if hla_dna_allele_counts is not None else None
+    eff_norm_counts = dict(normal_dna_allele_counts) if normal_dna_allele_counts is not None else None
+    eff_rna_counts = dict(hla_rna_allele_counts) if hla_rna_allele_counts is not None else None
+    if typed_alleles and (eff_dna_counts is None or eff_rna_counts is None):
+        resolved_hla_fa = discover_imgt_hla_fasta(hla_allele_fasta)
+        if resolved_hla_fa is not None:
+            if eff_dna_counts is None and tumor_dna_bam is not None:
+                measured = count_hla_allele_reads_from_bam(
+                    tumor_dna_bam,
+                    typed_alleles,
+                    resolved_hla_fa,
+                    genome_build=genome_build,
+                    reference_fasta=reference_fasta,
+                )
+                if measured:
+                    eff_dna_counts = measured
+            if eff_norm_counts is None and normal_dna_bam is not None:
+                measured_n = count_hla_allele_reads_from_bam(
+                    normal_dna_bam,
+                    typed_alleles,
+                    resolved_hla_fa,
+                    genome_build=genome_build,
+                    reference_fasta=reference_fasta,
+                )
+                if measured_n:
+                    eff_norm_counts = measured_n
+            if eff_rna_counts is None and rna_bam is not None:
+                measured_r = count_hla_allele_reads_from_bam(
+                    rna_bam,
+                    typed_alleles,
+                    resolved_hla_fa,
+                    genome_build=genome_build,
+                    reference_fasta=reference_fasta,
+                )
+                if measured_r:
+                    eff_rna_counts = measured_r
 
     cn_res = profile_copy_number_and_loh(
         bins,
@@ -1982,8 +2397,9 @@ def run_unified_tumor_profile(
         genome_build=genome_build,
         typed_alleles=typed_alleles,
         typing_source=typing_source,
-        hla_dna_allele_counts=hla_dna_allele_counts,
-        hla_rna_allele_counts=hla_rna_allele_counts,
+        hla_dna_allele_counts=eff_dna_counts,
+        normal_dna_allele_counts=eff_norm_counts,
+        hla_rna_allele_counts=eff_rna_counts,
         somatic_vcf=somatic_vcf,
         gene_expression_tsv=gene_expression_tsv,
         config=cfg,
