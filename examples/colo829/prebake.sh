@@ -18,7 +18,7 @@ TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
 VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
 PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
 PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
-VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.164.0}"
+VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==3.165.0}"
 PREBAKE_PROGRESS_FILE="${PREBAKE_PROGRESS_FILE:-/tmp/prebake-progress.json}"
 PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
 PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
@@ -50,13 +50,13 @@ VENV_PACKAGES=(
   "hitlist==2.219.0"
   "pyyaml>=6.0"
   "$VAXRANK_PIP_SPEC"
-  "isovar==2.39.0"
-  "topiary==6.49.0"
-  "varcode==15.21.10"
+  "isovar==2.39.1"
+  "topiary==6.50.0"
+  "varcode==15.21.12"
   "pyensembl==2.48.6"
   "mhcflurry==2.5.45"
-  "mhctools==4.52.22"
-  "orfdata==0.85.1"
+  "mhctools==4.52.24"
+  "orfdata==0.86.0"
   "pirlygenes==6.5.3"
 )
 
@@ -470,7 +470,9 @@ rm -rf "$VAXRANK_REF_PEPTIDES_DIR" && mkdir -p "$VAXRANK_REF_PEPTIDES_DIR" && ch
 from pathlib import Path
 import parakeet
 from pyensembl import EnsemblRelease
+from vaxrank.cli.arg_parser import make_vaxrank_arg_parser
 from vaxrank.reference_proteome import prebake_reference_proteome
+assert make_vaxrank_arg_parser() is not None, 'vaxrank CLI parser failed to initialize'
 g = EnsemblRelease(115, species='homo_sapiens')
 summary = prebake_reference_proteome(g, include_cta=True, force=True)
 src_dir = Path(summary['source_proteome_dir'])
@@ -479,6 +481,7 @@ assert src_dir.is_dir() and any(src_dir.iterdir()), f'Missing persisted source p
 assert cta_path is not None and cta_path.is_file(), f'Missing persisted CTA cache: {cta_path}'
 print('Pre-baked persisted VXKMER01 full + CTA caches & Parakeet verified:', summary, parakeet.__file__)
 "
+"$VENV_DIR/bin/vaxrank" --help >/dev/null
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   "$VENV_DIR/bin/python" -c "import torch; assert torch.cuda.is_available(), 'CUDA unavailable in prebaked venv'; print('CUDA torch verified:', torch.cuda.get_device_name(0))"
 fi

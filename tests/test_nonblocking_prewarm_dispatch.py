@@ -285,3 +285,59 @@ def test_resolve_warm_state_uses_short_cooldown_for_quota_rejection(tmp_path: Pa
     t_now = time.monotonic()
     assert ledger.is_stocked_out(p_a100["candidates"][0], now=t_now + 30.0) is True
     assert ledger.is_stocked_out(p_a100["candidates"][0], now=t_now + 65.0) is False
+
+
+def test_stockout_of_2gpu_preserves_proven_availability_for_1gpu_same_family(tmp_path: Path):
+    """Stocking out 2x H100 after proving H100 keeps 1x H100 proven-available ahead of unverified A100/L4."""
+    ledger = StockoutLedger()
+    h100_2 = _make_plan("a3-highgpu-2g", "us-central1", "us-central1-a", gpu="H100", gpu_count=2)["candidates"][0]
+    h100_1 = _make_plan("a3-highgpu-1g", "us-central1", "us-central1-b", gpu="H100", gpu_count=1)["candidates"][0]
+    a100_4 = _make_plan("a2-highgpu-4g", "us-central1", "us-central1-a", gpu="A100", gpu_count=4, provisioning="on_demand")["candidates"][0]
+
+    ledger.mark_available(h100_2, now=100.0)
+    assert ledger.is_proven_available(h100_2, now=110.0) is True
+    assert ledger.is_proven_available(h100_1, now=110.0) is True
+
+    # Sibling shard hits capacity on 2x H100 -> 2x H100 is stocked out, but 1x H100 remains proven-available.
+    ledger.mark_stockout(h100_2, now=120.0)
+    assert ledger.is_stocked_out(h100_2, now=130.0) is True
+    assert ledger.is_proven_available(h100_2, now=130.0) is False
+    assert ledger.is_stocked_out(h100_1, now=130.0) is False
+    assert ledger.is_proven_available(h100_1, now=130.0) is True
+    assert ledger.is_proven_available(a100_4, now=130.0) is False
+
+    # Stocking out 1x H100 clears remaining proven-available state cleanly.
+    ledger.mark_stockout(h100_1, now=140.0)
+    assert ledger.is_proven_available(h100_1, now=150.0) is False
+
+
+def test_ultra_call_phase_shard_is_gpu_bound_and_ranks_1x_h100_ahead_of_l4():
+    """Ultra call_phase_shard uses gpu_bound ranking so a3-highgpu-1g outranks legacy L4 shapes."""
+    from examples.colo829.benchmark import fast_stage_profile, stage_max_per_family
+    from magnetar.cloud import GcpSite, resolve_gcp_candidates
+
+    prof = fast_stage_profile("call_phase_shard_00", preferred_gpu="G4", pipeline_profile="ultra")
+    assert prof.bottleneck == "gpu_bound"
+    home = GcpSite(
+        project="p",
+        region="us-east1",
+        zones=("us-east1-b", "us-east1-c", "us-east1-d"),
+        subnet="s",
+        is_home=True,
+        provisioning_by_gpu={"G4": "flex_start", "H100": "flex_start"},
+    )
+    remote = GcpSite(
+        project="p",
+        region="us-central1",
+        zones=("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+        subnet="s",
+        is_home=False,
+        provisioning_by_gpu={"G4": "flex_start", "H100": "flex_start"},
+    )
+    cands, _ = resolve_gcp_candidates(
+        prof, [home, remote], max_per_family=stage_max_per_family("call_phase_shard_00", "ultra")
+    )
+    names = [c.offering.name for c in cands]
+    assert names.index("a3-highgpu-2g") < names.index("a3-highgpu-1g")
+    assert names.index("a3-highgpu-1g") < names.index("g2-standard-96")
+    assert names.index("a3-highgpu-1g") < names.index("g2-standard-48")
