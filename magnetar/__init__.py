@@ -184,7 +184,7 @@ from .gpu_context import (
     PersistentTumorRankingContext,
     PolicyScoringResult,
 )
-from .handoff import combine_handoff_metrics
+from .handoff import combine_handoff_metrics, sync_companion_index_mtimes
 from .hla import build_hla_allele_status_bundle, parse_t1k_abundance, reconcile_hla
 from .hmf import (
     HMF_BUNDLE_SCHEMA,
@@ -680,6 +680,7 @@ from .sample_report import (
     SampleReport,
     VaccineCandidateRow,
     build_sample_report,
+    clean_gene_label,
     load_vaxrank_ranked_candidates,
     render_sample_report_html,
     write_sample_report,
@@ -1455,6 +1456,7 @@ __all__ = [
     "classify_clinical_uris",
     "classify_locus_quadrant",
     "classify_rna_read_retention",
+    "clean_gene_label",
     "collect_antigen_rna_target_intervals",
     "colo829_reference_scenario",
     "combine_handoff_metrics",
@@ -1716,6 +1718,7 @@ __all__ = [
     "summarize_bandwidth_and_stalls",
     "summarize_quota_events",
     "summarize_viral_decoy_hits",
+    "sync_companion_index_mtimes",
     "task",
     "temp",
     "tool_inputs_satisfied",

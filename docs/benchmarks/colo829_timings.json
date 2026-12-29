@@ -1,7 +1,7 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.2.67",
-  "updated_date": "2026-12-28",
+  "report_version": "0.2.75",
+  "updated_date": "2026-12-29",
   "engineering_target_seconds": 3600,
   "runs": [
     {
@@ -194,6 +194,70 @@
         "predicted_controls_recovered": 5
       },
       "notes": "First full cold comprehensive end-to-end verified completion on 6 balanced shards (3x n2d-standard-224, 6x a3-highgpu-2g, 1x a3-highgpu-1g). Follow-ups filed for <60m target: openvax/magnetar#286 (~24m Wave 3 L4 stockout wait before 96s H100 allocation) and openvax/vaxrank#1375 (359.2s score+self+wt_collect + 455.9s external-input LOH replay)."
+    },
+    {
+      "run_id": "colo829_ultra_r21_6shard_v0274",
+      "date_utc": "2026-12-29",
+      "status": "completed",
+      "profile": "auto_ultra",
+      "shard_count": 6,
+      "shard_size_mb_range": [508, 521],
+      "manifest": "examples/colo829/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.2.74",
+      "baked_image": "magnetar-colo829-gdc-v49-pb48-20261229-v8",
+      "runplz_version": "5.26.1",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "phasing_tool": "longphase_2.1.2",
+      "vaxrank_version": "3.165.0",
+      "isovar_version": "2.39.1",
+      "varcode_version": "15.21.12",
+      "topiary_version": "6.50.0",
+      "mhctools_version": "4.52.24",
+      "parakeet_version": "2.0.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "comprehensive_small_variant_sv_fusion",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "elapsed_submit_to_verified_seconds": 5478.0,
+      "wave1_and_wave2_complete_seconds": 3162.1,
+      "stage_wall_seconds": {
+        "tumor": 1714.9,
+        "normal": 1817.7,
+        "rna": 2476.2,
+        "call_phase_shard_01": 847.1,
+        "call_phase_shard_03": 955.3,
+        "call_phase_shard_00": 1022.0,
+        "call_phase_shard_04": 1096.4,
+        "call_phase_shard_02": 1159.5,
+        "call_phase_shard_05": 1188.2,
+        "rank_unified": 2315.9
+      },
+      "rank_unified_step_seconds": {
+        "setup_and_transfer": 165.9,
+        "gather_small_variants": 11.3,
+        "filter_for_evidence": 6.4,
+        "gather_germline_archive": 15.4,
+        "sleuth_and_profiler": 120.9,
+        "gather_sv_and_translocations": 143.0,
+        "fusion_reconcile_and_translate": 10.4,
+        "vaxrank_all_five": 1413.2,
+        "vaxrank_unc_loh_replay": 416.2
+      },
+      "verified_counts": {
+        "somatic_small_variants": 42426,
+        "phased_germline": 8084646,
+        "merged_somatic_sv": 163,
+        "recovered_cross_shard_bnd": 16,
+        "translated_rna_fusions": 16,
+        "ranked_windows": 168,
+        "epitopes_rows": 465605,
+        "masked_loh_epitopes": 156,
+        "required_controls_recovered": 5,
+        "predicted_controls_recovered": 5,
+        "unassessed_hla_alleles": 0
+      },
+      "notes": "Cold 6-shard run (3x n2d-standard-224, 5x a3-highgpu-2g + 1x g4-standard-48, prewarmed 1x a3-highgpu-1g). Wave 1+2 completed in 52m 42s with LongPhase v2.1.2 100% hidden behind DeepSomatic on all 6 shards; 5/5 DIA-MS controls recovered (incl. CDKN2A p14ARF + p16INK4a) and 0/5 unassessed HLA alleles. Remaining <60m gap is 30m 29s inside vaxrank 3.165.0 CPU phases (openvax/vaxrank#1387, #1389-#1391; openvax/isovar#1068-#1069; pirl-unc/runplz#473)."
     }
   ],
   "sv_ablations_svtype_strict": {

@@ -157,6 +157,51 @@ class ReceiptHandoff:
             self.receipts.append({"stage": key, "receipt": receipt.to_dict()})
 
 
+def sync_companion_index_mtimes(paths) -> list[str]:
+    """Ensure genomic index mtimes are never older than their companion data files.
+
+    Concurrent downloads (for example a 10 GiB ``rna.bam`` and its 3 MiB ``rna.bam.bai``)
+    typically finish writing the small index file minutes before the alignment finishes,
+    causing htslib to emit repeated ``The index file is older than the data file`` warnings.
+
+    Parameters
+    ----------
+    paths : Iterable[str | Path]
+        Local file paths materialized by a handoff batch.
+
+    Returns
+    -------
+    list[str]
+        String paths of index files whose modification times were updated.
+    """
+    index_suffixes = (".bai", ".csi", ".crai", ".tbi", ".fai")
+    alt_companions = {".bai": ".bam", ".crai": ".cram"}
+    updated: list[str] = []
+    for raw in paths:
+        idx_path = Path(raw)
+        if not idx_path.is_file():
+            continue
+        suffix = idx_path.suffix.lower()
+        if suffix not in index_suffixes:
+            continue
+        candidates = [idx_path.with_name(idx_path.name[: -len(suffix)])]
+        alt_ext = alt_companions.get(suffix)
+        if alt_ext is not None:
+            candidates.append(idx_path.with_suffix(alt_ext))
+        companion = next((c for c in candidates if c.is_file()), None)
+        if companion is None:
+            continue
+        idx_stat = idx_path.stat()
+        data_stat = companion.stat()
+        if idx_stat.st_mtime_ns < data_stat.st_mtime_ns:
+            os.utime(
+                idx_path,
+                ns=(max(idx_stat.st_atime_ns, data_stat.st_mtime_ns), data_stat.st_mtime_ns),
+            )
+            updated.append(str(idx_path))
+    return updated
+
+
 def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
     """Download at the consumer. Never trust a preexisting file in the work directory."""
     storage = import_module("runplz.storage")
@@ -213,6 +258,8 @@ def fetch_handoff(bindings, directory, workers=1, *, metrics=None):
         ordered = sorted(bindings, key=lambda name: -int(bindings[name].get("size") or 0))
         with ThreadPoolExecutor(max_workers=min(workers, len(ordered))) as pool:
             results = list(pool.map(fetch, ordered))
+    if results:
+        sync_companion_index_mtimes([path for _, path, _ in results])
     if metrics is not None and results:
         finished_wall = time.time()
         metrics.update(

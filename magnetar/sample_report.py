@@ -78,6 +78,23 @@ class VaccineCandidateRow:
         return asdict(self)
 
 
+def clean_gene_label(raw: str) -> str:
+    """Strip blank semicolon-delimited tokens from a gene label (e.g. ``';NUSAP1'`` -> ``'NUSAP1'``).
+
+    Parameters
+    ----------
+    raw : str
+        Raw gene string from a ranked vaccine candidate table.
+
+    Returns
+    -------
+    str
+        Cleaned semicolon-joined gene label without leading, trailing, or duplicate blanks.
+    """
+    parts = [tok.strip() for tok in str(raw or "").split(";") if tok.strip()]
+    return ";".join(parts)
+
+
 def load_vaxrank_ranked_candidates(
     ranked_csv: str | Path,
     *,
@@ -147,7 +164,7 @@ def load_vaxrank_ranked_candidates(
                     f"Vaxrank ranked table {rk_path} row {idx} has empty peptide sequence in column {seq_col!r}."
                 )
             src_id = (row.get("source_identifier") or "").strip()
-            gene = (row.get("gene_name") or row.get("gene") or row.get("genes") or "").strip()
+            gene = clean_gene_label(row.get("gene_name") or row.get("gene") or row.get("genes") or "")
             mutation = (row.get("variant") or row.get("mutation") or "").strip()
             if not mutation:
                 c_v = (row.get("chr") or row.get("contig") or "").strip()
