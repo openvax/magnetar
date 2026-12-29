@@ -24,7 +24,15 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Any
 
-from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, run_vaxrank
+from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, discover_existing_inputs, run_vaxrank
+from .cli_args import (
+    RUN_NAME_HELP,
+    add_json_output_arg,
+    add_purity_and_cancer_args,
+    add_specimen_selection_args,
+    add_stage_acceleration_args,
+    add_vaxrank_handoff_args,
+)
 from .cloud import GcpSite
 from .compare import benchmark_against_truth, compare_pipeline_runs
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
@@ -80,74 +88,307 @@ from .workflow import (
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="magnetar",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Modern OpenVax end-to-end input pipeline (minibwa, Mutect2, Manta/DELLY/Severus/SAVANA/nanomonsv SVs, "
-            "matched germline, STAR chimeric RNA, Arriba fusions with DNA SV -d wiring, LILAC + MHC-BAF, T1K, "
-            "piscem/oarfish Rust RNA quant) with local & cloud I/O and runplz execution."
+            "Multi-modality cancer NGS pipeline feeding Vaxrank, Topiary, and Isovar via runplz.\n"
+            "\n"
+            "Execution entrypoints:\n"
+            "  magnetar run              Plan or execute a single-manifest / direct-file preset run\n"
+            "                            (local host or single runplz worker; supports --dry-run & --intake).\n"
+            "  magnetar workflow build   Compile a multi-modality PatientManifest into workflow_spec.json\n"
+            "                            and a multi-container runplz script (add --submit to launch).\n"
+            "  magnetar cloud run|launch Execute or launch the sharded multi-wave GCP cloud pipeline\n"
+            "                            ('launch' provisions a self-terminating GCE controller VM).\n"
+        ),
+        epilog=(
+            "Other command groups:\n"
+            "  Planning & intake : intake, preflight, schedule, tools, presets, doctor\n"
+            "  Post-processing   : assemble, finalize, consensus, sleuth, purity, benchmark, compare,\n"
+            "                      sample-report, route-check, rna-subset\n"
+            "  Operations        : status, estimate, report, inventory, cleanup, smoke-test\n"
         ),
     )
     parser.add_argument("--version", action="version", version=f"magnetar {__version__}")
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
 
-    run_name_help = (
-        "Create a new UTC-dated subdirectory under --output and any cloud staging directory. "
-        "The directory name includes the description and de-identified sample or patient ID."
-    )
-
     from pathlib import Path
 
-    inventory = sub.add_parser("inventory", help="Read approved GCE and EC2 machine catalogs without launching workers.")
-    inventory.add_argument("sites", type=Path, help="JSON list of runplz scopes and allowed machines.")
-    inventory.add_argument("--workflow", type=Path, help="Compare an existing workflow directory using a site policy.")
-    status = sub.add_parser("status", help="Inspect a generated workflow directory.")
-    status.add_argument("--html", action="store_true", help="Write a local status.html timeline.")
-    status.add_argument("--stage", help="Show one stage and its decisions, keeping the overall run state.")
-    status.add_argument("--host", default="127.0.0.1", help="Bind host when --serve is enabled (default: 127.0.0.1).")
-    status.add_argument("--port", type=int, default=8765, help="Bind port when --serve is enabled (default: 8765).")
-    status.add_argument(
-        "--publish-uri",
-        default=None,
-        help="Optional local directory or gs:// URI to periodically publish index.html and status.json during --serve.",
+    # --- Execution entrypoints ---
+    # run
+    p_run = sub.add_parser(
+        "run",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="magnetar run -o OUTPUT [--manifest FILE | --intake SRC... | INPUT_FLAGS] [options]",
+        help="Plan, render, and optionally execute a preset pipeline locally or via runplz.",
+        description=(
+            "Plan, render, and optionally execute a preset Magnetar pipeline locally or on a single\n"
+            "runplz worker.\n"
+            "\n"
+            "Supported input forms (precedence: --manifest < --intake < --existing-dir < explicit flags):\n"
+            "  1. Multi-modality manifest : --manifest patient.yaml [--specimen-id / --site / --timepoint]\n"
+            "  2. Vendor/directory intake : --intake delivery.pdf [dir_or_uri ...]\n"
+            "  3. Direct raw/existing     : --tumor-dna-fastq-1 / --tumor-dna-bam / --rna-bam / --existing-dir\n"
+            "\n"
+            "Planning vs. execution:\n"
+            "  Pass --dry-run to write magnetar_plan.json and a runnable magnetar_pipeline.py script\n"
+            "  under --output (or --staging-dir for cloud outputs) without starting tools or workers.\n"
+        ),
     )
-    status.add_argument(
-        "--prebake-progress",
+
+    g_run_spec = p_run.add_argument_group("Specimen & manifest")
+    g_run_spec.add_argument("--manifest", default=None, help="Multi-modality PatientManifest YAML/JSON file.")
+    add_specimen_selection_args(g_run_spec)
+    g_run_spec.add_argument(
+        "--mirror",
         default=None,
-        help="Optional explicit path to prebake-progress.json or prebake-progress.jsonl.",
+        help="Named storage mirror defined in --manifest (e.g. 'r2' or 'gcp') to rewrite input URIs.",
     )
-    clock = status.add_mutually_exclusive_group()
-    clock.add_argument("--at", metavar="TIMESTAMP", help="Replay dispatch at an ISO 8601 time with zone (HTML writes status-at.html).")
-    clock.add_argument("--watch", action="store_true", help="Refresh until success or failure.")
-    clock.add_argument("--serve", action="store_true", help="Serve a live HTTP progress console with auto-updating JSON API.")
-    estimate = sub.add_parser("estimate", help="Simulate a workflow using offline rates and timings.")
-    estimate.add_argument("--rates", help="Site rate card JSON.")
-    for command in (status, estimate):
-        command.add_argument("directory", help="Directory containing workflow_spec.json.")
-        command.add_argument("--json", dest="output_json", action="store_true")
+    g_run_spec.add_argument(
+        "--dna-modality",
+        default=None,
+        help="Select DNA modality from --manifest (e.g. illumina_wgs, pacbio_hifi_wgs, ont_wgs).",
+    )
+    g_run_spec.add_argument(
+        "--rna-modality",
+        default=None,
+        help="Select RNA modality from --manifest (e.g. illumina_bulk_rna, pacbio_hifi_scrna).",
+    )
+    g_run_spec.add_argument(
+        "--intake",
+        nargs="+",
+        default=None,
+        metavar="SRC",
+        help="Vendor PDF(s), manifest(s), directories, or URIs to auto-classify into input slots.",
+    )
+    g_run_spec.add_argument("--pdf-password", default=None, help="Password for encrypted clinical PDFs passed to --intake.")
+    g_run_spec.add_argument("--sample", default=None, help="Sample/patient identifier override.")
+    g_run_spec.add_argument("--species", default="human", help="Host species (default: %(default)s).")
+    g_run_spec.add_argument("--genome-build", default="GRCh38", help="Reference build: GRCh37 or GRCh38 (default: %(default)s).")
 
-    cleanup = sub.add_parser("cleanup", help="Preview expiry of completed temporary handoffs.")
-    cleanup.add_argument("directory", help="Trusted, completed local submission directory.")
-    cleanup.add_argument("--hold", action="append", default=[], help="Protect a producer stage ID for this pass.")
-    cleanup.add_argument("--confirm", metavar="RUN_ID", help="Apply the preview rules to this exact run ID.")
+    g_run_raw = p_run.add_argument_group("Raw sequencing inputs")
+    g_run_raw.add_argument("--tumor-dna-fastq-1", default=None, help="Tumor DNA R1 (or single-end/long-read) FASTQ path or URI.")
+    g_run_raw.add_argument("--tumor-dna-fastq-2", default=None, help="Tumor DNA R2 paired-end FASTQ path or URI.")
+    g_run_raw.add_argument("--normal-dna-fastq-1", default=None, help="Matched normal DNA R1 (or single-end/long-read) FASTQ path or URI.")
+    g_run_raw.add_argument("--normal-dna-fastq-2", default=None, help="Matched normal DNA R2 paired-end FASTQ path or URI.")
+    g_run_raw.add_argument("--tumor-dna-bam", default=None, help="Tumor DNA aligned BAM or CRAM (local, s3://, gs://, https://).")
+    g_run_raw.add_argument("--normal-dna-bam", default=None, help="Matched normal DNA aligned BAM or CRAM (local, s3://, gs://, https://).")
+    g_run_raw.add_argument("--rna-fastq-1", default=None, help="Tumor RNA R1 (or single-end/long-read) FASTQ path or URI.")
+    g_run_raw.add_argument("--rna-fastq-2", default=None, help="Tumor RNA R2 paired-end FASTQ path or URI.")
+    g_run_raw.add_argument("--rna-sra-url", default=None, help="Tumor RNA SRA URL or bare SRR accession.")
+    g_run_raw.add_argument(
+        "--rna-bam",
+        default=None,
+        help=(
+            "Aligned tumor RNA BAM or CRAM. Reused directly for downstream fusion/HLA/Vaxrank stages "
+            "(skipping RNA alignment); manifest entries marked `realign: true` require --allow-realign."
+        ),
+    )
 
-    # tools
-    p_tools = sub.add_parser("tools", help="List curated optional bioinformatics tools.")
-    view = p_tools.add_mutually_exclusive_group()
-    view.add_argument("--versions", action="store_true", help="List workflow image references and target versions.")
-    view.add_argument("--workflow", metavar="SPEC", help="Inspect images and command templates in a saved workflow spec.")
-    p_tools.add_argument("--execution", action="store_true", help="Inspect CPU, GPU and read access policies.")
-    p_tools.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON.")
+    g_run_ref = p_run.add_argument_group("References & panels")
+    g_run_ref.add_argument("--reference-fasta", default=None, help="Reference genome FASTA (required for non-human alignment/CRAM).")
+    g_run_ref.add_argument("--transcriptome-fasta", default=None, help="Reference transcriptome FASTA for RNA quantification.")
+    g_run_ref.add_argument("--annotation-gtf", default=None, help="Gene annotation GTF(.gz) for STAR, Arriba, and fusion translation.")
+    g_run_ref.add_argument("--star-index", default=None, help="Pre-built STAR genome index directory.")
+    g_run_ref.add_argument("--fingerprint-panel-vcf", help="Small common-SNP panel VCF for pre-call tumor/normal concordance QC.")
+    g_run_ref.add_argument("--snp-panel-vcf", default=None, help="Common-SNP VCF for FACETS snp-pileup copy-number analysis.")
 
-    # presets
-    p_presets = sub.add_parser("presets", help="List named workflow presets.")
-    p_presets.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON.")
+    g_run_existing = p_run.add_argument_group("Existing results & priors")
+    g_run_existing.add_argument(
+        "--existing-dir",
+        default=None,
+        help=(
+            "Directory of pre-computed outputs (VCFs, RNA BAM, fusions, expression, HLA, CN/clonality/purity) "
+            "to auto-discover and skip redundant upstream stages; overridden by explicit --existing-* / --rna-bam flags."
+        ),
+    )
+    g_run_existing.add_argument("--existing-vcf", default=None, help="Pre-called somatic SNV/indel VCF(.gz); skips somatic SNV calling.")
+    g_run_existing.add_argument("--existing-sv-vcf", default=None, help="Pre-called somatic structural variant VCF(.gz); skips SV calling.")
+    g_run_existing.add_argument("--existing-germline-vcf", default=None, help="Pre-called matched germline VCF(.gz); skips germline calling.")
+    g_run_existing.add_argument("--existing-fusions", default=None, help="Pre-called translated fusion table (Arriba/STAR-Fusion/Isovar); skips fusion calling.")
+    g_run_existing.add_argument("--existing-mhc-alleles", default=None, help="Comma-separated pre-typed patient MHC alleles (e.g. HLA-A*01:01,HLA-B*08:01).")
+    g_run_existing.add_argument("--existing-mhc-status", default=None, help="Pre-computed mhc_allele_status.json file; skips DNA/RNA HLA typing.")
+    g_run_existing.add_argument("--existing-gene-expression", default=None, help="Pre-computed bulk RNA gene_expression.tsv; skips RNA quantification.")
+    g_run_existing.add_argument("--existing-clonality-input", default=None, help="Pre-computed clonality table/JSON (PURPLE/FACETS/PyClone-VI) for Vaxrank.")
+    g_run_existing.add_argument("--existing-cn-segments", default=None, help="Pre-computed copy-number segments TSV for Vaxrank.")
+    g_run_existing.add_argument("--existing-purity-evidence", default=None, help="Pre-computed purity_evidence.v1 JSON record.")
+    add_purity_and_cancer_args(g_run_existing, include_aliquot=True, include_suspected=True)
 
-    # doctor
-    p_doc = sub.add_parser("doctor", help="Check local/cloud environment readiness for magnetar tools and Vaxrank.")
-    p_doc.add_argument("--preset", default="openvax", choices=list(PRESETS))
-    p_doc.add_argument("--tools", default=None, help="Comma-separated tool override to check.")
-    p_doc.add_argument("--backend", default="local", choices=list(VALID_BACKENDS))
-    p_doc.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON.")
+    g_run_assay = p_run.add_argument_group("Assay-specific settings")
+    g_run_assay.add_argument("--long-reads", action="store_true", help="Use long-read aligner/SV/RNA quant (minimap2 + severus + oarfish).")
+    g_run_assay.add_argument(
+        "--minimap2-preset",
+        default=None,
+        choices=list(VALID_MINIMAP2_PRESETS),
+        help="Explicit minimap2 -x preset (default: auto-detects map-hifi vs map-ont).",
+    )
+    g_run_assay.add_argument(
+        "--deepsomatic-model",
+        default=None,
+        choices=list(VALID_DEEPSOMATIC_MODELS),
+        help="Explicit DeepSomatic --model_type (default: auto-detects WGS/WES/PACBIO/ONT + tumor-only).",
+    )
+    g_run_assay.add_argument("--clairs-platform", default=None, help="Explicit ClairS --platform (e.g. ont_r10_dorado_sup_5khz, hifi_revio, ilmn).")
+    g_run_assay.add_argument(
+        "--mutect2-chromosomes",
+        default=None,
+        help="Comma-separated chromosome intervals for parallel chromosome-scattered Mutect2 (e.g. chr1,chr2,...,chrX).",
+    )
+    g_run_assay.add_argument("--scrna-chemistry", default=None, help="10x scRNA chemistry (e.g. 10xv3, 10xv2, 5prime).")
+    g_run_assay.add_argument("--simpleaf-index", help="Worker-visible simpleaf index directory with a two-column gene map.")
+    g_run_assay.add_argument("--barcode-whitelist", default=None, help="10x cell barcode whitelist for STARsolo / PacBio isoseq.")
+    g_run_assay.add_argument("--kinnex-adapters", default=None, help="PacBio Kinnex MAS-Seq adapter FASTA for skera split.")
+    g_run_assay.add_argument("--isoseq-primers", default=None, help="PacBio Iso-Seq 5'/3' primer FASTA for lima / isoseq refine.")
+    g_run_assay.add_argument("--vdj-fastq-1", default=None, help="10x 5' V(D)J TCR repertoire R1 FASTQ.")
+    g_run_assay.add_argument("--vdj-fastq-2", default=None, help="10x 5' V(D)J TCR repertoire R2 FASTQ.")
+    g_run_assay.add_argument("--vdj-dir", default=None, help="Pre-built Cell Ranger / TRUST4 V(D)J directory feeding tcrsift.")
+    g_run_assay.add_argument("--gex-dir", default=None, help="Pre-built 10x GEX MEX directory feeding tcrsift.")
+    g_run_assay.add_argument("--vdj-reference", default=None, help="Cell Ranger V(D)J reference or TRUST4 IMGT reference FASTA.")
+    g_run_assay.add_argument("--tcrsift-context", default=None, help="tcrsift biological context (solid-tumor, blood, mpe, marrow, stimulated).")
 
+    g_run_tools = p_run.add_argument_group("Tools & presets")
+    g_run_tools.add_argument(
+        "--preset",
+        default="auto",
+        choices=list(PRESETS),
+        help="Named tool preset (default: %(default)s, inferred from supplied inputs; see `magnetar presets`).",
+    )
+    g_run_tools.add_argument("--tools", default=None, help="Comma-separated explicit tool list overriding --preset (e.g. minibwa,manta,lilac,piscem).")
+    g_run_tools.add_argument("--skip-tools", default=None, help="Comma-separated tool names to omit from the resolved preset.")
+
+    g_run_exec = p_run.add_argument_group("Execution")
+    g_run_exec.add_argument(
+        "--backend",
+        default="local",
+        choices=list(VALID_BACKENDS),
+        help="Execution backend (default: %(default)s; remote backends run via runplz).",
+    )
+    g_run_exec.add_argument("--worker-image", help="Complete runplz container image with the selected callers and dependencies.")
+    g_run_exec.add_argument("--gpu", dest="use_gpu", action="store_true", help="Enable GPU acceleration for Parabricks, DeepSomatic, ClairS, or Mutect2.")
+    g_run_exec.add_argument(
+        "--gpu-model",
+        "--gpu-type",
+        dest="gpu_type",
+        metavar="MODEL",
+        default=None,
+        help="GPU model requested when --gpu is enabled (e.g. G4, L4, A100, T4; defaults to L4 with --gpu; does not enable --gpu alone).",
+    )
+    g_run_exec.add_argument("--no-stream", dest="no_stream", action="store_true", help="Disable streaming cloud FASTQ downloads via FIFOs (stage locally first).")
+    g_run_exec.add_argument(
+        "--max-runtime-seconds",
+        type=int,
+        default=5400,
+        help="Per-worker timeout in seconds for remote runplz execution (default: %(default)s).",
+    )
+    g_run_exec.add_argument("--force", action="store_true", help="Re-run stages instead of resuming completed outputs.")
+    g_run_exec.add_argument("--fail-fast", action="store_true", help="Stop immediately on the first stage failure.")
+    g_run_exec.add_argument(
+        "--allow-realign",
+        action="store_true",
+        help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true` in --manifest.",
+    )
+    g_run_exec.add_argument("--dry-run", action="store_true", help="Write magnetar_plan.json and magnetar_pipeline.py without executing.")
+
+    g_run_out = p_run.add_argument_group("Outputs & Vaxrank handoff")
+    g_run_out.add_argument("--output", "-o", required=True, help="Output destination: local directory, s3://bucket/prefix, or gs://bucket/prefix.")
+    g_run_out.add_argument("--run-name", metavar="DESCRIPTION", help=RUN_NAME_HELP)
+    g_run_out.add_argument("--staging-dir", default=None, help="Local staging directory when --output is s3:// or gs://.")
+    add_vaxrank_handoff_args(
+        g_run_out,
+        run_vaxrank_help="Execute Vaxrank automatically on assembled outputs after pipeline stages finish (ignored under --dry-run).",
+        include_design_toggle=True,
+    )
+    add_json_output_arg(g_run_out)
+
+    # workflow (multi-modality PatientManifest -> workflow DAG + multi-container runplz script)
+    p_wf = sub.add_parser(
+        "workflow",
+        help="Compile a multi-modality PatientManifest into a readable workflow DAG + multi-container runplz script (Slurm/GCP/Modal/local).",
+    )
+    wf_sub = p_wf.add_subparsers(dest="workflow_command", metavar="ACTION")
+    p_wf_build = wf_sub.add_parser(
+        "build",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        usage="magnetar workflow build --manifest FILE -o OUTPUT [options]",
+        help="Compile a PatientManifest into workflow_spec.json and a multi-container runplz script.",
+        description=(
+            "Compile a multi-modality PatientManifest into workflow_spec.json and a runnable\n"
+            "multi-container runplz script.\n"
+            "\n"
+            "Plan vs. submission:\n"
+            "  By default this command only writes the local plan and script without launching workers.\n"
+            "  Pass --submit to run strict preflight checks and submit the compiled plan via runplz\n"
+            "  (optionally followed by --run-vaxrank to finalize delivered outputs on the driver).\n"
+        ),
+    )
+
+    g_wf_io = p_wf_build.add_argument_group("Manifest & output")
+    g_wf_io.add_argument("--manifest", required=True, help="Path to a PatientManifest YAML/JSON file.")
+    g_wf_io.add_argument("--output", "-o", required=True, help="Local directory to write rendered workflow artifacts.")
+    g_wf_io.add_argument("--run-name", metavar="DESCRIPTION", help=RUN_NAME_HELP)
+    g_wf_io.add_argument("--preflight", action="store_true", help="Run preflight file/header/reference sanity checks before compiling workflow.")
+    g_wf_io.add_argument(
+        "--allow-realign",
+        action="store_true",
+        help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true` in --manifest.",
+    )
+
+    g_wf_site = p_wf_build.add_argument_group("Site profile & storage")
+    g_wf_site.add_argument("--profile", default=None, help="Path to a reusable cluster/cloud RuntimeProfile YAML/JSON file (e.g. hpc-slurm.yaml).")
+    g_wf_site.add_argument("--mirror", default=None, help="Named storage mirror defined in --manifest (e.g. 'r2' or 'gcp').")
+    g_wf_site.add_argument("--scratch-root", help="Absolute scratch directory accessible on workers.")
+    g_wf_site.add_argument("--shared-fs-root", default=None, help="Cluster shared filesystem path (e.g. GPFS/Lustre root).")
+
+    g_wf_sched = p_wf_build.add_argument_group("Scheduling & tool selection")
+    g_wf_sched.add_argument("--max-workers", type=int, help="Maximum concurrent runplz calls, including shards (default: 8).")
+    g_wf_sched.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
+    g_wf_sched.add_argument(
+        "--gpu-model",
+        default=None,
+        help="Request a specific GPU model (automatically enables GPU stages; otherwise profile and backend decide placement).",
+    )
+    add_stage_acceleration_args(g_wf_sched)
+    g_wf_sched.add_argument("--scrna-quantifier", default="simpleaf", choices=("simpleaf", "starsolo"), help="Illumina 10x scRNA quantifier (default: %(default)s; starsolo adds cellsnp-lite).")
+    g_wf_sched.add_argument("--vdj-caller", default="cellranger-vdj", choices=("cellranger-vdj", "trust4"), help="10x 5' V(D)J TCR repertoire assembler feeding tcrsift (default: %(default)s).")
+    g_wf_sched.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
+    g_wf_sched.add_argument("--personal-normal-refine", action="store_true", help="Opt-in: run 100%%-read hifiasm diploid normal + Q3/Q4 competitive realignment & personal chr6p MHC extraction.")
+    g_wf_sched.add_argument("--pangenome-gfa", default=None, help="Opt-in: HPRC minigraph pangenome GFA path/URI for Q3/Q4 & SV refinement.")
+
+    g_wf_be = p_wf_build.add_argument_group("Backend overrides")
+    g_wf_be.add_argument("--backend", default=None, choices=list(VALID_BACKENDS), help="Execution backend override (default: from --profile or 'slurm').")
+    g_wf_be.add_argument("--slurm-partition", default=None, help="Slurm CPU partition name.")
+    g_wf_be.add_argument("--slurm-gpu-partition", default=None, help="Slurm GPU partition name.")
+    g_wf_be.add_argument("--slurm-host", default=None, help="Optional remote Slurm login host over SSH.")
+    g_wf_be.add_argument(
+        "--slurm-runtime",
+        default="apptainer",
+        choices=("apptainer", "singularity", "docker"),
+        help="Container runtime used on Slurm workers (default: %(default)s).",
+    )
+    g_wf_be.add_argument("--gcp-project", default=None, help="GCP project ID when --backend gcp.")
+    g_wf_be.add_argument("--gcp-zone", default=None, help="GCP zone when --backend gcp.")
+    g_wf_be.add_argument("--modal-volume", default=None, help="Modal Volume name mounted at /out when --backend modal.")
+
+    g_wf_sub = p_wf_build.add_argument_group("Submission & finalization")
+    g_wf_sub.add_argument("--submit", action="store_true", help="Run strict preflight and submit the compiled workflow via runplz.")
+    g_wf_sub.add_argument("--worker-lifetime-seconds", type=int, help="Require a provider-enforced GCP VM lifetime in seconds (requires --submit).")
+    g_wf_sub.add_argument("--run-vaxrank", action="store_true", help="After --submit completes, finalize delivered outputs and run Vaxrank on the driver (requires --submit).")
+    g_wf_sub.add_argument("--sample", help="Sample name for --run-vaxrank (defaults to patient ID; requires --submit --run-vaxrank).")
+    g_wf_sub.add_argument("--no-reconcile", action="store_true", help="Skip VCF consensus reconciliation during --run-vaxrank (requires --submit --run-vaxrank).")
+    add_json_output_arg(g_wf_sub)
+
+    # cloud
+    p_cloud = sub.add_parser(
+        "cloud",
+        help="Run or launch the multi-wave PacBio/WGS/RNA cloud pipeline via runplz (`cloud run` | `cloud launch`).",
+    )
+    p_cloud.add_argument(
+        "cloud_command",
+        choices=("run", "launch"),
+        help="'run' executes/plans locally or on a GCE controller; 'launch' provisions a self-terminating GCE controller VM.",
+    )
+    p_cloud.add_argument("cloud_args", nargs=argparse.REMAINDER, help="Arguments forwarded to `magnetar cloud run|launch`.")
+
+    # --- Planning & intake ---
     # intake
     p_intake = sub.add_parser(
         "intake",
@@ -162,259 +403,9 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Write a multi-modality OpenVax YAML (.yaml/.yml) or JSON PatientManifest to this path.",
     )
-    p_intake.add_argument("--json", dest="output_json", action="store_true", help="Print JSON report.")
+    add_json_output_arg(p_intake)
 
-    # run
-    p_run = sub.add_parser(
-        "run",
-        help="Plan, render, and optionally execute an magnetar pipeline via runplz or locally.",
-    )
-    p_run.add_argument("--specimen-id", help="Select one biopsy from the patient manifest.")
-    p_run.add_argument("--site", help="Select one anatomic site from the patient manifest.")
-    p_run.add_argument("--timepoint", help="Select one collection time from the patient manifest.")
-    p_run.add_argument("--manifest", default=None, help="Multi-modality PatientManifest JSON/YAML file.")
-    p_run.add_argument("--worker-image", help="Complete runplz container image with the selected callers and dependencies.")
-    p_run.add_argument("--mirror", default=None, help="Named storage mirror defined in --manifest (e.g. 'r2' or 'gcp') to rewrite input URIs.")
-    p_run.add_argument("--dna-modality", default=None, help="Select DNA modality from --manifest (e.g. illumina_wgs, pacbio_hifi_wgs, ont_wgs).")
-    p_run.add_argument("--rna-modality", default=None, help="Select RNA modality from --manifest (e.g. illumina_bulk_rna, pacbio_hifi_scrna).")
-    p_run.add_argument("--intake", nargs="+", default=None, metavar="SRC", help="Vendor PDF(s), manifest(s), dirs, or URIs to auto-classify.")
-    p_run.add_argument("--pdf-password", default=None, help="Password for encrypted clinical PDFs passed to --intake.")
-    p_run.add_argument("--sample", default=None, help="Sample identifier.")
-    p_run.add_argument("--species", default="human", help="Host species (default: %(default)s).")
-    p_run.add_argument("--genome-build", default="GRCh38", help="Reference build: GRCh37 or GRCh38 (default: %(default)s).")
-    p_run.add_argument("--long-reads", action="store_true", help="Use long-read aligner/SV/RNA quant (minimap2 + severus + oarfish).")
-    p_run.add_argument(
-        "--minimap2-preset",
-        default=None,
-        choices=list(VALID_MINIMAP2_PRESETS),
-        help="Explicit minimap2 -x preset (default: auto-detects map-hifi vs map-ont).",
-    )
-    p_run.add_argument("--no-stream", dest="no_stream", action="store_true", help="Disable streaming cloud FASTQ downloads via FIFOs (stage locally first).")
-    p_run.add_argument("--gpu", dest="use_gpu", action="store_true", help="Enable GPU acceleration for Parabricks, DeepSomatic, ClairS, or Mutect2.")
-    p_run.add_argument("--gpu-type", default=None, help="GPU model requested when --gpu is enabled (e.g. L4, A100, T4; default: L4).")
-    p_run.add_argument(
-        "--deepsomatic-model",
-        default=None,
-        choices=list(VALID_DEEPSOMATIC_MODELS),
-        help="Explicit DeepSomatic --model_type (default: auto-detects WGS/WES/PACBIO/ONT + tumor-only).",
-    )
-    p_run.add_argument("--clairs-platform", default=None, help="Explicit ClairS --platform (e.g. ont_r10_dorado_sup_5khz, hifi_revio, ilmn).")
-    p_run.add_argument(
-        "--mutect2-chromosomes",
-        default=None,
-        help="Comma-separated chromosome intervals for parallel chromosome-scattered Mutect2 (e.g. chr1,chr2,...,chrX).",
-    )
-    p_run.add_argument("--suspected-purity", type=float, help="Compare an expected tumor fraction with measured purity in QC.")
-    p_run.add_argument("--suspected-cancer-type", help="Compare a suspected lineage with independent RNA inference.")
-    p_run.add_argument("--tumor-purity", type=float, default=None, help="Tumor purity in [0, 1].")
-    p_run.add_argument("--tumor-dna-fastq-1", default=None)
-    p_run.add_argument("--tumor-dna-fastq-2", default=None)
-    p_run.add_argument("--normal-dna-fastq-1", default=None)
-    p_run.add_argument("--normal-dna-fastq-2", default=None)
-    p_run.add_argument("--tumor-dna-bam", default=None, help="Tumor DNA BAM or CRAM (local, s3://, gs://, https://).")
-    p_run.add_argument("--normal-dna-bam", default=None, help="Matched normal DNA BAM or CRAM (local, s3://, gs://, https://).")
-    p_run.add_argument("--rna-fastq-1", default=None)
-    p_run.add_argument("--rna-fastq-2", default=None)
-    p_run.add_argument("--rna-sra-url", default=None, help="RNA SRA URL or bare SRR accession.")
-    p_run.add_argument("--rna-bam", default=None, help="Aligned RNA BAM or CRAM.")
-    p_run.add_argument("--reference-fasta", default=None)
-    p_run.add_argument("--transcriptome-fasta", default=None)
-    p_run.add_argument("--annotation-gtf", default=None)
-    p_run.add_argument("--star-index", default=None)
-    p_run.add_argument("--fingerprint-panel-vcf", help="Small common-SNP panel for pre-call tumor/normal concordance QC.")
-    p_run.add_argument("--snp-panel-vcf", default=None, help="Common-SNP VCF for FACETS snp-pileup.")
-    p_run.add_argument("--scrna-chemistry", default=None, help="10x scRNA chemistry (e.g. 10xv3, 10xv2, 5prime).")
-    p_run.add_argument("--simpleaf-index", help="Worker-visible simpleaf index directory with a two-column gene map.")
-    p_run.add_argument("--barcode-whitelist", default=None, help="10x cell barcode whitelist for STARsolo / PacBio isoseq.")
-    p_run.add_argument("--kinnex-adapters", default=None, help="PacBio Kinnex MAS-Seq adapter FASTA for skera split.")
-    p_run.add_argument("--isoseq-primers", default=None, help="PacBio Iso-Seq 5'/3' primer FASTA for lima / isoseq refine.")
-    p_run.add_argument("--vdj-fastq-1", default=None, help="10x 5' V(D)J TCR repertoire R1 FASTQ.")
-    p_run.add_argument("--vdj-fastq-2", default=None, help="10x 5' V(D)J TCR repertoire R2 FASTQ.")
-    p_run.add_argument("--vdj-dir", default=None, help="Pre-built Cell Ranger / TRUST4 V(D)J directory feeding tcrsift.")
-    p_run.add_argument("--gex-dir", default=None, help="Pre-built 10x GEX MEX directory feeding tcrsift.")
-    p_run.add_argument("--vdj-reference", default=None, help="Cell Ranger V(D)J reference or TRUST4 IMGT reference FASTA.")
-    p_run.add_argument("--tcrsift-context", default=None, help="tcrsift biological context (solid-tumor, blood, mpe, marrow, stimulated).")
-    p_run.add_argument("--cancer-type", default=None, help="Optional cancer type (e.g. SKCM, LUAD) for Trufflepig and Vaxrank.")
-    p_run.add_argument("--existing-vcf", default=None)
-    p_run.add_argument("--existing-sv-vcf", default=None)
-    p_run.add_argument("--existing-germline-vcf", default=None)
-    p_run.add_argument("--existing-rna-bam", default=None)
-    p_run.add_argument("--existing-fusions", default=None)
-    p_run.add_argument("--existing-mhc-alleles", default=None)
-    p_run.add_argument("--existing-mhc-status", default=None)
-    p_run.add_argument("--existing-gene-expression", default=None)
-    p_run.add_argument("--existing-clonality-input", default=None)
-    p_run.add_argument("--existing-cn-segments", default=None)
-    p_run.add_argument("--existing-purity-evidence", default=None)
-    p_run.add_argument("--purity-aliquot-id", default=None, help="Target aliquot ID when resolving purity_evidence.json.")
-    p_run.add_argument(
-        "--allow-rna-purity-proxy",
-        action="store_true",
-        help="Explicitly authorize RNA-derived purity proxy fallback for Vaxrank direct DNA CCF.",
-    )
-    p_run.add_argument("--preset", default="auto", choices=list(PRESETS))
-    p_run.add_argument("--tools", default=None, help="Comma-separated tool override (e.g. minibwa,manta,lilac,piscem).")
-    p_run.add_argument("--skip-tools", default=None, help="Comma-separated tools to skip.")
-    p_run.add_argument("--backend", default="colab", choices=list(VALID_BACKENDS))
-    p_run.add_argument("--output", "-o", required=True, help="Output destination: local directory, s3://bucket/prefix, or gs://bucket/prefix.")
-    p_run.add_argument("--run-name", metavar="DESCRIPTION", help=run_name_help)
-    p_run.add_argument("--staging-dir", default=None, help="Local staging directory when --output is s3:// or gs://.")
-    p_run.add_argument("--runplz-bin", default=None)
-    p_run.add_argument("--max-runtime-seconds", type=int, default=5400)
-    p_run.add_argument("--no-high-mem", action="store_true")
-    p_run.add_argument("--force", action="store_true", help="Re-run stages instead of resuming completed outputs.")
-    p_run.add_argument("--fail-fast", action="store_true", help="Stop immediately on the first stage failure.")
-    p_run.add_argument(
-        "--allow-realign",
-        action="store_true",
-        help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true`.",
-    )
-    p_run.add_argument("--run-vaxrank", action="store_true", help="Execute Vaxrank automatically on assembled outputs after pipeline completion.")
-    p_run.add_argument("--no-vaccine-design", dest="design_vaccine", action="store_false", default=True, help="Run Vaxrank ranking only without vaccine construct design.")
-    p_run.add_argument("--vaxrank-bin", default=None, help="Optional explicit path to the vaxrank executable.")
-    p_run.add_argument("--vaxrank-output-dir", default=None, help="Output directory for Vaxrank when --run-vaxrank is set.")
-    p_run.add_argument("--vaxrank-arg", action="append", default=None, metavar="ARG", help="Extra flag/value forwarded to Vaxrank (repeatable).")
-    p_run.add_argument("--dry-run", action="store_true", help="Write plan and runplz script without executing.")
-    p_run.add_argument("--json", dest="output_json", action="store_true", help="Print JSON output.")
-
-    # assemble
-    p_asm = sub.add_parser("assemble", help="Assemble completed pipeline outputs into Vaxrank-ready inputs & flags.")
-    p_asm.add_argument("output_dir", help="Local directory containing completed tool outputs.")
-    p_asm.add_argument("--sample", default="patient")
-    p_asm.add_argument("--tumor-purity", type=float, default=None)
-    p_asm.add_argument("--purity-aliquot-id", default=None, help="Target aliquot ID when selecting from purity_evidence.json.")
-    p_asm.add_argument(
-        "--allow-rna-purity-proxy",
-        action="store_true",
-        help="Explicitly allow falling back to an RNA-derived purity proxy when no matched DNA purity exists.",
-    )
-    p_asm.add_argument(
-        "--reference-fallback",
-        default=None,
-        choices=("never", "rna_alt", "always"),
-        help="Explicit --reference-fallback policy emitted for Vaxrank (default: 'always' when pairing --bam with --gene-expression).",
-    )
-    p_asm.add_argument("--cancer-type", default=None, help="Optional cancer type forwarded to Vaxrank (--cancer-type).")
-    p_asm.add_argument(
-        "--reconcile-vcfs",
-        action="store_true",
-        help="Reconcile multiple somatic SNV/indel and SV VCFs into provenance-annotated consensus VCFs before Vaxrank handoff.",
-    )
-    p_asm.add_argument("--run-vaxrank", action="store_true", help="Invoke Vaxrank directly on the assembled inputs.")
-    p_asm.add_argument("--vaxrank-bin", default=None, help="Optional explicit path to the vaxrank executable.")
-    p_asm.add_argument("--vaxrank-output-dir", default=None, help="Output directory for Vaxrank when --run-vaxrank is set.")
-    p_asm.add_argument("--vaxrank-arg", action="append", default=None, metavar="ARG", help="Extra flag/value forwarded to Vaxrank (repeatable).")
-    p_asm.add_argument("--json", dest="output_json", action="store_true")
-
-    # finalize / postprocess (single unified command: consensus + sleuth + benchmark + assemble + vaxrank preserving isovar/topiary)
-    p_fin = sub.add_parser(
-        "finalize",
-        aliases=["postprocess"],
-        help="Single unified post-NGS command: reconcile VCFs, run sleuth QC + truth benchmark, assemble, and run Vaxrank preserving standalone Isovar/Topiary outputs.",
-    )
-    p_fin.add_argument("output_dir", help="Directory containing completed NGS outputs.")
-    p_fin.add_argument("--specimen-id", help="Select one biopsy from the patient manifest.")
-    p_fin.add_argument("--site", help="Select one anatomic site from the patient manifest.")
-    p_fin.add_argument("--timepoint", help="Select one collection time from the patient manifest.")
-    p_fin.add_argument("--manifest", default=None, help="Optional PatientManifest YAML/JSON providing patient HLA, cancer type, and truth VCFs.")
-    p_fin.add_argument("--sample", default=None, help="Sample/patient ID override.")
-    p_fin.add_argument("--cancer-type", default=None, help="Annotated cancer type (e.g. SKCM, LUAD).")
-    p_fin.add_argument("--specimen-type", default=None, help="Specimen type (e.g. cell_line, fresh_frozen, ffpe).")
-    p_fin.add_argument("--mhc-alleles", default=None, help="Comma-separated patient HLA alleles.")
-    p_fin.add_argument("--tumor-purity", type=float, default=None, help="Tumor purity in [0, 1].")
-    p_fin.add_argument("--suspected-purity", type=float, default=None, help="Suspected prior tumor purity in [0, 1] for QC comparison.")
-    p_fin.add_argument("--suspected-cancer-type", default=None, help="Suspected cancer type for independent RNA lineage comparison.")
-    p_fin.add_argument(
-        "--allow-rna-purity-proxy",
-        action="store_true",
-        help="Explicitly authorize RNA-derived purity proxy fallback for Vaxrank direct DNA CCF.",
-    )
-    p_fin.add_argument("--no-reconcile", dest="reconcile_vcfs", action="store_false", default=True)
-    p_fin.add_argument("--no-sleuth", dest="run_sleuth", action="store_false", default=True)
-    p_fin.add_argument("--run-vaxrank", action="store_true", help="Execute Vaxrank directly (preserving isovar/ and topiary/ outputs).")
-    p_fin.add_argument("--no-vaccine-design", dest="design_vaccine", action="store_false", default=True, help="Run Vaxrank ranking only without vaccine construct design.")
-    p_fin.add_argument("--vaxrank-bin", default=None)
-    p_fin.add_argument("--vaxrank-output-dir", default=None)
-    p_fin.add_argument("--mhc-predictor", default=None, help="MHC predictor for Vaxrank (default: mhcflurry).")
-    p_fin.add_argument("--vaxrank-arg", action="append", default=None, metavar="ARG")
-    p_fin.add_argument("--json", dest="output_json", action="store_true")
-
-    # purity
-    p_pur = sub.add_parser("purity", help="Inspect or resolve shared specimen/aliquot tumor purity evidence records.")
-    pur_sub = p_pur.add_subparsers(dest="purity_command", metavar="ACTION")
-
-    p_pur_ins = pur_sub.add_parser("inspect", help="Validate and summarize a purity_evidence.v1 JSON record.")
-    p_pur_ins.add_argument("record_path", help="Path to a purity_evidence.v1 JSON file.")
-    p_pur_ins.add_argument("--json", dest="output_json", action="store_true")
-
-    p_pur_sel = pur_sub.add_parser("select", help="Select a purity input for DNA CCF estimation from a purity evidence record.")
-    p_pur_sel.add_argument("record_path", help="Path to a purity_evidence.v1 JSON file.")
-    p_pur_sel.add_argument("--aliquot-id", default=None, help="Target DNA aliquot identifier.")
-    p_pur_sel.add_argument("--fraction", default=None, help="Target aliquot enrichment/fraction label.")
-    p_pur_sel.add_argument("--timepoint", default=None, help="Target collection timepoint.")
-    p_pur_sel.add_argument("--region", default=None, help="Target anatomic region.")
-    p_pur_sel.add_argument("--allow-rna-proxy", action="store_true", help="Explicitly opt into RNA-derived purity proxy fallback.")
-    p_pur_sel.add_argument("--rna-proxy-reason", default=None, help="Audit reason recorded when opting into RNA proxy fallback.")
-    p_pur_sel.add_argument("--allow-unmatched-dna-aliquot", action="store_true")
-    p_pur_sel.add_argument("--conflict-policy", default="fail_ambiguous", choices=list(VALID_CONFLICT_POLICIES))
-    p_pur_sel.add_argument("--include-ccf-sensitivity", action="store_true")
-    p_pur_sel.add_argument("--vaf", type=float, action="append", default=None, help="Variant VAF(s) for CCF sensitivity evaluation.")
-    p_pur_sel.add_argument("--json", dest="output_json", action="store_true")
-
-    # workflow (simple Python NGS workflow DSL -> single backend: runplz)
-    p_wf = sub.add_parser(
-        "workflow",
-        help="Compile a multi-modality PatientManifest into a readable workflow DAG + multi-container runplz script (Slurm/Modal/GCP/Colab).",
-    )
-    wf_sub = p_wf.add_subparsers(dest="workflow_command", metavar="ACTION")
-    p_wf_build = wf_sub.add_parser("build", help="Compile a PatientManifest into workflow_spec.json and a multi-container runplz script.")
-    p_wf_build.add_argument("--manifest", required=True, help="Path to a PatientManifest YAML/JSON file.")
-    p_wf_build.add_argument("--scratch-root", help="Absolute scratch directory accessible on workers.")
-    p_wf_build.add_argument("--max-workers", type=int, help="Maximum concurrent runplz calls, including shards (default 8).")
-    p_wf_build.add_argument("--profile", default=None, help="Path to a reusable cluster/cloud RuntimeProfile YAML/JSON file (e.g. hpc-slurm.yaml).")
-    p_wf_build.add_argument("--mirror", default=None, help="Named storage mirror defined in manifest (e.g. 'r2' for Cloudflare R2 or 'gcp' for GCS).")
-    p_wf_build.add_argument("--output", "-o", required=True, help="Directory to write rendered workflow artifacts.")
-    p_wf_build.add_argument("--run-name", metavar="DESCRIPTION", help=run_name_help)
-    p_wf_build.add_argument("--backend", default=None, choices=list(VALID_BACKENDS), help="Execution backend override (default: from --profile or 'slurm').")
-    p_wf_build.add_argument("--submit", action="store_true", help="Strictly preflight and submit a fresh plan via runplz.")
-    p_wf_build.add_argument("--run-vaxrank", action="store_true", help="After submission, finalize delivered files on the driver.")
-    p_wf_build.add_argument("--sample", help="Sample name for --run-vaxrank (defaults to the patient ID).")
-    p_wf_build.add_argument("--no-reconcile", action="store_true", help="Skip consensus during --run-vaxrank.")
-    p_wf_build.add_argument("--worker-lifetime-seconds", type=int, help="Require a provider-enforced GCP VM lifetime.")
-    p_wf_build.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
-    p_wf_build.add_argument(
-        "--force-gpu",
-        action="append",
-        default=None,
-        metavar="STAGE",
-        help="Force a specific stage ID or glob pattern (e.g. star_*, align_*) to its GPU implementation (repeatable).",
-    )
-    p_wf_build.add_argument(
-        "--force-cpu",
-        action="append",
-        default=None,
-        metavar="STAGE",
-        help="Force a specific stage ID or glob pattern (e.g. star_*, snv_*) to its CPU implementation (repeatable).",
-    )
-    p_wf_build.add_argument("--gpu-model", default=None, help="Request a specific GPU model. Otherwise, the profile and backend determine placement.")
-    p_wf_build.add_argument("--hifiasm-minisv", action="store_true", help="Include Heng Li hifiasm diploid normal assembly + lh3/minisv SV filtering.")
-    p_wf_build.add_argument("--personal-normal-refine", action="store_true", help="Opt-in (#104): run 100%%-read hifiasm diploid normal + Q3/Q4 competitive realignment & personal chr6p MHC extraction.")
-    p_wf_build.add_argument("--pangenome-gfa", default=None, help="Opt-in (#104): HPRC minigraph pangenome GFA path/URI for Q3/Q4 & SV refinement.")
-    p_wf_build.add_argument("--allow-realign", action="store_true", help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true`.")
-    p_wf_build.add_argument("--preflight", action="store_true", help="Run preflight file/header/reference sanity checks before compiling workflow.")
-    p_wf_build.add_argument("--scrna-quantifier", default="simpleaf", choices=("simpleaf", "starsolo"), help="Illumina 10x scRNA quantifier (default: simpleaf; starsolo adds cellsnp-lite).")
-    p_wf_build.add_argument("--vdj-caller", default="cellranger-vdj", choices=("cellranger-vdj", "trust4"), help="10x 5' V(D)J TCR repertoire assembler feeding tcrsift.")
-    p_wf_build.add_argument("--slurm-partition", default=None, help="Slurm CPU partition name.")
-    p_wf_build.add_argument("--slurm-gpu-partition", default=None, help="Slurm GPU partition name.")
-    p_wf_build.add_argument("--slurm-host", default=None, help="Optional remote Slurm login host over SSH.")
-    p_wf_build.add_argument("--slurm-runtime", default="apptainer", choices=("apptainer", "singularity", "docker"))
-    p_wf_build.add_argument("--gcp-project", default=None, help="GCP project ID when --backend gcp.")
-    p_wf_build.add_argument("--gcp-zone", default=None, help="GCP zone when --backend gcp.")
-    p_wf_build.add_argument("--modal-volume", default=None, help="Modal Volume name mounted at /out when --backend modal.")
-    p_wf_build.add_argument("--shared-fs-root", default=None, help="Cluster shared filesystem path (e.g. GPFS/Lustre root).")
-    p_wf_build.add_argument("--json", dest="output_json", action="store_true")
-
-    # preflight (expand patterns, check file presence/BGZF completeness, BAM/CRAM headers, build compatibility)
+    # preflight
     p_pre = sub.add_parser(
         "preflight",
         help="Run preflight sanity checks (pattern expansion, R1/R2 lockstep, file completeness, BAM/CRAM headers, reference build compatibility).",
@@ -424,9 +415,120 @@ def build_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--strict", action="store_true", help="Require verifiable remote metadata and alignment headers.")
     p_pre.add_argument("--allow-realign", action="store_true", help="Authorize realigning aligned BAM/CRAM files marked `realign: true`.")
     p_pre.add_argument("--resolve-out", default=None, help="Write frozen manifest with expanded file lists to this YAML/JSON path.")
-    p_pre.add_argument("--json", dest="output_json", action="store_true")
+    add_json_output_arg(p_pre)
 
-    # consensus (pure-Python cross-modality somatic SNV/indel + SV reconciler)
+    # schedule
+    p_sched = sub.add_parser(
+        "schedule",
+        help="Plan machines, sharding, and canonical CPU/GPU tool choices for a manifest under latency and budget constraints.",
+    )
+    p_sched.add_argument("manifest", help="Patient manifest YAML/JSON file.")
+    p_sched.add_argument("--output", "-o", default="./magnetar_out", help="Output root URI/directory for compiled workflow.")
+    p_sched.add_argument("--target-minutes", type=float, default=60.0, help="Target end-to-end wall-clock minutes (default: 60).")
+    p_sched.add_argument("--max-machines", type=int, default=12, help="Maximum concurrent worker machines allowed (default: 12).")
+    p_sched.add_argument("--budget-usd", type=float, default=200.0, help="Budget ceiling in USD (default: 200).")
+    p_sched.add_argument("--gcp-project", default=None, help="Optional GCP project ID to plan against live GCE catalog.")
+    p_sched.add_argument("--gcp-zone", default="us-east1-b", help="Primary GCE zone when --gcp-project is set.")
+    p_sched.add_argument("--gcp-subnet", default="default", help="VPC subnet when --gcp-project is set.")
+    p_sched.add_argument("--local-host", action="store_true", help="Auto-probe and schedule against the current local machine.")
+    add_stage_acceleration_args(p_sched)
+    p_sched.add_argument("--shard-verified", action="store_true", help="Enable verified disjoint genomic sharding + gather on supported stages.")
+    p_sched.add_argument("--emit-driver", action="store_true", help="Emit workflow_spec.json and runnable runplz driver directly from the resolved schedule into --out-dir.")
+    p_sched.add_argument("--out-dir", default=None, help="Optional directory to write schedule_plan.json, decisions.jsonl (and driver when --emit-driver is set).")
+    add_json_output_arg(p_sched, help_text="Emit machine-readable schedule plan JSON.")
+
+    # tools
+    p_tools = sub.add_parser("tools", help="List curated optional bioinformatics tools.")
+    view = p_tools.add_mutually_exclusive_group()
+    view.add_argument("--versions", action="store_true", help="List workflow image references and target versions.")
+    view.add_argument("--workflow", metavar="SPEC", help="Inspect images and command templates in a saved workflow spec.")
+    p_tools.add_argument("--execution", action="store_true", help="Inspect CPU, GPU and read access policies.")
+    add_json_output_arg(p_tools)
+
+    # presets
+    p_presets = sub.add_parser("presets", help="List named workflow presets.")
+    add_json_output_arg(p_presets)
+
+    # doctor
+    p_doc = sub.add_parser("doctor", help="Check local/cloud environment readiness for magnetar tools and Vaxrank.")
+    p_doc.add_argument(
+        "--preset",
+        default="openvax",
+        choices=list(PRESETS),
+        help="Named tool preset to inspect (default: %(default)s).",
+    )
+    p_doc.add_argument("--tools", default=None, help="Comma-separated tool override to check.")
+    p_doc.add_argument(
+        "--backend",
+        default="local",
+        choices=list(VALID_BACKENDS),
+        help="Execution backend whose prerequisites should be checked (default: %(default)s).",
+    )
+    add_json_output_arg(p_doc)
+
+    # --- Post-processing & QC ---
+    # assemble
+    p_asm = sub.add_parser("assemble", help="Assemble completed pipeline outputs into Vaxrank-ready inputs & flags.")
+    g_asm_in = p_asm.add_argument_group("Inputs & assembly")
+    g_asm_in.add_argument("output_dir", help="Local directory containing completed tool outputs.")
+    g_asm_in.add_argument("--sample", default="patient", help="Sample/patient identifier used for assembled filenames (default: %(default)s).")
+    g_asm_in.add_argument(
+        "--reconcile-vcfs",
+        action="store_true",
+        help="Reconcile multiple somatic SNV/indel and SV VCFs into provenance-annotated consensus VCFs before Vaxrank handoff.",
+    )
+    g_asm_in.add_argument(
+        "--reference-fallback",
+        default=None,
+        choices=("never", "rna_alt", "always"),
+        help="Explicit --reference-fallback policy emitted for Vaxrank (default: 'always' when pairing --bam with --gene-expression).",
+    )
+    g_asm_bio = p_asm.add_argument_group("Tumor purity & cancer type")
+    add_purity_and_cancer_args(
+        g_asm_bio,
+        include_aliquot=True,
+        include_suspected=False,
+        cancer_type_help="Optional cancer type forwarded to Vaxrank (--cancer-type).",
+    )
+    g_asm_vx = p_asm.add_argument_group("Vaxrank handoff")
+    add_vaxrank_handoff_args(
+        g_asm_vx,
+        run_vaxrank_help="Invoke Vaxrank directly on the assembled outputs in output_dir.",
+        include_design_toggle=True,
+    )
+    add_json_output_arg(g_asm_vx)
+
+    # finalize / postprocess
+    p_fin = sub.add_parser(
+        "finalize",
+        aliases=["postprocess"],
+        help="Single unified post-NGS command: reconcile VCFs, run sleuth QC + truth benchmark, assemble, and run Vaxrank preserving standalone Isovar/Topiary outputs.",
+    )
+    g_fin_in = p_fin.add_argument_group("Inputs & specimen selection")
+    g_fin_in.add_argument("output_dir", help="Directory containing completed NGS outputs.")
+    g_fin_in.add_argument("--manifest", default=None, help="Optional PatientManifest YAML/JSON providing patient HLA, cancer type, and truth VCFs.")
+    add_specimen_selection_args(g_fin_in)
+    g_fin_in.add_argument("--sample", default=None, help="Sample/patient ID override.")
+
+    g_fin_bio = p_fin.add_argument_group("Sample metadata & priors")
+    g_fin_bio.add_argument("--specimen-type", default=None, help="Specimen type (e.g. cell_line, fresh_frozen, ffpe).")
+    g_fin_bio.add_argument("--mhc-alleles", default=None, help="Comma-separated patient HLA alleles.")
+    add_purity_and_cancer_args(g_fin_bio, include_aliquot=False, include_suspected=True)
+
+    g_fin_steps = p_fin.add_argument_group("Post-processing steps")
+    g_fin_steps.add_argument("--no-reconcile", dest="reconcile_vcfs", action="store_false", default=True, help="Skip multi-assay somatic SNV/SV VCF consensus reconciliation.")
+    g_fin_steps.add_argument("--no-sleuth", dest="run_sleuth", action="store_false", default=True, help="Skip holistic sleuth biological QC checks.")
+
+    g_fin_vx = p_fin.add_argument_group("Vaxrank handoff")
+    add_vaxrank_handoff_args(
+        g_fin_vx,
+        run_vaxrank_help="Execute Vaxrank after reconciliation/sleuth/assembly (preserving standalone isovar/ and topiary/ outputs).",
+        include_design_toggle=True,
+        include_mhc_predictor=True,
+    )
+    add_json_output_arg(g_fin_vx)
+
+    # consensus
     p_cons = sub.add_parser(
         "consensus",
         help="Reconcile per-modality somatic SNV/indel and SV VCFs (ILMN WES/WGS + PacBio + ONT) into provenance-annotated consensus VCFs.",
@@ -450,40 +552,63 @@ def build_parser() -> argparse.ArgumentParser:
     p_cons.add_argument("--min-assays", type=int, default=1, help="Minimum supporting assays required per variant (default: 1).")
     p_cons.add_argument("--slop-bp", type=int, default=500, help="Breakpoint clustering tolerance in bp for SVs (default: 500).")
     p_cons.add_argument("--include-filtered", action="store_true", help="Include non-PASS VCF records during reconciliation.")
-    p_cons.add_argument("--json", dest="output_json", action="store_true")
+    add_json_output_arg(p_cons)
 
-    # compare (head-to-head sanity check, e.g. modern magnetar vs legacy openvax-v1)
-    p_cmp = sub.add_parser(
-        "compare",
-        help="Compare two pipeline output directories (e.g. modern magnetar vs legacy openvax-v1 baseline).",
-    )
-    p_cmp.add_argument("modern_dir", help="Modern magnetar run output directory.")
-    p_cmp.add_argument("baseline_dir", help="Baseline / legacy openvax-v1 run output directory.")
-    p_cmp.add_argument("--modern-label", default="modern")
-    p_cmp.add_argument("--baseline-label", default="openvax-v1")
-    p_cmp.add_argument("--output-md", default=None, help="Optional path to write Markdown comparison report.")
-    p_cmp.add_argument("--json", dest="output_json", action="store_true")
-
-    # sleuth (holistic sample-set QC: swaps, TiN, replicate concordance, multi-site clonality, RNA lineage & Trufflepig deconvolution)
+    # sleuth
     p_sl = sub.add_parser(
         "sleuth",
         help="Holistic sample-set biological QC (sample swaps, TiN, long-vs-short agreement, multi-site clonality, RNA lineage & Trufflepig deconvolution).",
     )
     p_sl.add_argument("--sample", default="patient", help="Patient / cohort identifier.")
     p_sl.add_argument("--cancer-type", default=None, help="Annotated cancer type (e.g. SKCM, LUAD, COAD); inferred from RNA if omitted.")
-    p_sl.add_argument("--specimen-type", default="tissue", help="Specimen type: tissue, cell_line (e.g. COLO829), pdx, organoid, liquid_biopsy.")
+    p_sl.add_argument("--specimen-type", default="tissue", help="Specimen type: tissue, cell_line, pdx, organoid, or liquid_biopsy.")
     p_sl.add_argument("--germline", action="append", default=None, metavar="LABEL=VCF", help="Germline/fingerprint VCF for swap checks (repeatable).")
     p_sl.add_argument("--somatic", action="append", default=None, metavar="LABEL=VCF", help="Per-assay somatic VCF for replicate/long-vs-short agreement & TiN check (repeatable).")
     p_sl.add_argument("--site", action="append", default=None, metavar="LABEL=VCF", help="Per-site or per-timepoint somatic VCF for clonal sharing & driver checks (repeatable).")
     p_sl.add_argument("--gene-expression", default=None, help="Bulk RNA gene_expression.tsv for lineage, contamination & MHC/APM sleuthing.")
     p_sl.add_argument("--trufflepig", default=None, help="Trufflepig output dir or JSON (deconvolution, purity, cancer-type inference; therapy recs excluded).")
     p_sl.add_argument("--output-dir", "-o", default=None, help="Directory to write <sample>.sleuth_report.json and .md.")
-    p_sl.add_argument("--json", dest="output_json", action="store_true")
+    add_json_output_arg(p_sl)
 
-    # benchmark (score somatic SNV/indel or SV calls against a truth set like COLO829)
+    # purity
+    p_pur = sub.add_parser("purity", help="Inspect or resolve shared specimen/aliquot tumor purity evidence records.")
+    pur_sub = p_pur.add_subparsers(dest="purity_command", metavar="ACTION")
+
+    p_pur_ins = pur_sub.add_parser("inspect", help="Validate and summarize a purity_evidence.v1 JSON record.")
+    p_pur_ins.add_argument("record_path", help="Path to a purity_evidence.v1 JSON file.")
+    add_json_output_arg(p_pur_ins)
+
+    p_pur_sel = pur_sub.add_parser("select", help="Select a purity input for DNA CCF estimation from a purity evidence record.")
+    p_pur_sel.add_argument("record_path", help="Path to a purity_evidence.v1 JSON file.")
+    p_pur_sel.add_argument("--aliquot-id", default=None, help="Target DNA aliquot identifier.")
+    p_pur_sel.add_argument("--fraction", default=None, help="Target aliquot enrichment/fraction label.")
+    p_pur_sel.add_argument("--timepoint", default=None, help="Target collection timepoint.")
+    p_pur_sel.add_argument("--region", default=None, help="Target anatomic region.")
+    p_pur_sel.add_argument("--allow-rna-proxy", action="store_true", help="Explicitly opt into RNA-derived purity proxy fallback.")
+    p_pur_sel.add_argument("--rna-proxy-reason", default=None, help="Audit reason recorded when opting into RNA proxy fallback.")
+    p_pur_sel.add_argument(
+        "--allow-unmatched-dna-aliquot",
+        action="store_true",
+        help="Allow falling back to a DNA purity estimate from another aliquot of the same specimen.",
+    )
+    p_pur_sel.add_argument(
+        "--conflict-policy",
+        default="fail_ambiguous",
+        choices=list(VALID_CONFLICT_POLICIES),
+        help="How to resolve conflicting DNA purity estimates (default: %(default)s).",
+    )
+    p_pur_sel.add_argument(
+        "--include-ccf-sensitivity",
+        action="store_true",
+        help="Compute CCF sensitivity intervals across the selected purity uncertainty range.",
+    )
+    p_pur_sel.add_argument("--vaf", type=float, action="append", default=None, help="Variant VAF(s) for CCF sensitivity evaluation.")
+    add_json_output_arg(p_pur_sel)
+
+    # benchmark
     p_bm = sub.add_parser(
         "benchmark",
-        help="Score called somatic SNV/indel or SV VCF against a benchmark truth set (e.g. COLO829 NYGC / Valle-Inclan).",
+        help="Score a called somatic SNV/indel or SV VCF against a reference truth-set VCF.",
     )
     p_bm.add_argument("called_vcf", help="Called somatic SNV/indel or SV VCF (.vcf or .vcf.gz).")
     p_bm.add_argument("truth_vcf", help="Reference truth-set VCF (.vcf or .vcf.gz).")
@@ -492,56 +617,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_bm.add_argument("--slop-bp", type=int, default=500, help="Breakpoint tolerance in bp when --sv is set (default: 500).")
     p_bm.add_argument("--label", default="called", help="Label for this benchmark run.")
     p_bm.add_argument("--output-md", default=None, help="Optional path to write Markdown benchmark summary.")
-    p_bm.add_argument("--json", dest="output_json", action="store_true")
+    add_json_output_arg(p_bm)
 
-    # schedule (autonomous hardware-aware machine + CPU/GPU tool + <1hr sharding planner)
-    p_sched = sub.add_parser(
-        "schedule",
-        help="Plan machines, sharding, and canonical CPU/GPU tool choices for a manifest under latency and budget constraints.",
+    # compare
+    p_cmp = sub.add_parser(
+        "compare",
+        help="Compare two pipeline output directories (e.g. modern magnetar vs legacy openvax-v1 baseline).",
     )
-    p_sched.add_argument("manifest", help="Patient manifest YAML/JSON file.")
-    p_sched.add_argument("--output", "-o", default="./magnetar_out", help="Output root URI/directory for compiled workflow.")
-    p_sched.add_argument("--target-minutes", type=float, default=60.0, help="Target end-to-end wall-clock minutes (default: 60).")
-    p_sched.add_argument("--max-machines", type=int, default=12, help="Maximum concurrent worker machines allowed (default: 12).")
-    p_sched.add_argument("--budget-usd", type=float, default=200.0, help="Budget ceiling in USD (default: 200).")
-    p_sched.add_argument("--gcp-project", default=None, help="Optional GCP project ID to plan against live GCE catalog.")
-    p_sched.add_argument("--gcp-zone", default="us-east1-b", help="Primary GCE zone when --gcp-project is set.")
-    p_sched.add_argument("--gcp-subnet", default="default", help="VPC subnet when --gcp-project is set.")
-    p_sched.add_argument("--local-host", action="store_true", help="Auto-probe and schedule against the current local machine.")
-    p_sched.add_argument("--force-gpu", action="append", default=None, metavar="STAGE", help="Force stage ID/glob to GPU (repeatable).")
-    p_sched.add_argument("--force-cpu", action="append", default=None, metavar="STAGE", help="Force stage ID/glob to CPU (repeatable).")
-    p_sched.add_argument("--shard-verified", action="store_true", help="Enable verified disjoint genomic sharding + gather on supported stages.")
-    p_sched.add_argument("--emit-driver", action="store_true", help="Emit workflow_spec.json and runnable runplz driver directly from the resolved schedule into --out-dir.")
-    p_sched.add_argument("--out-dir", default=None, help="Optional directory to write schedule_plan.json, decisions.jsonl (and driver when --emit-driver is set).")
-    p_sched.add_argument("--json", dest="output_json", action="store_true", help="Emit machine-readable schedule plan JSON.")
+    p_cmp.add_argument("modern_dir", help="Modern magnetar run output directory.")
+    p_cmp.add_argument("baseline_dir", help="Baseline / legacy openvax-v1 run output directory.")
+    p_cmp.add_argument("--modern-label", default="modern", help="Display label for modern_dir in reports (default: %(default)s).")
+    p_cmp.add_argument("--baseline-label", default="openvax-v1", help="Display label for baseline_dir in reports (default: %(default)s).")
+    p_cmp.add_argument("--output-md", default=None, help="Optional path to write Markdown comparison report.")
+    add_json_output_arg(p_cmp)
 
-    # report (comprehensive end-of-run report covering machines, tool choices, timings, and data processed)
-    p_rep = sub.add_parser(
-        "report",
-        help="Generate an end-of-run execution report (machines, tool choices, timings, and data processed).",
-    )
-    p_rep.add_argument("run_dir", help="Run directory containing workflow_spec.json, events.jsonl, and decisions.jsonl.")
-    p_rep.add_argument("--format", dest="report_format", choices=("md", "json", "html", "all"), default="md", help="Report format (default: md).")
-    p_rep.add_argument("--out-dir", default=None, help="Directory to write run_report.{json,md,html} (required for --format all, optional otherwise).")
-    p_rep.add_argument("--target-minutes", type=float, default=60.0, help="Target wall-clock SLA in minutes (default: 60).")
-    p_rep.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON report.")
-
-    # smoke-test (offline zero-cloud-spend validation harness for streaming, sharding, barriers & fallback)
-    p_smoke = sub.add_parser(
-        "smoke-test",
-        help="Run the offline reproducible mini-dataset smoke harness (streaming prefetch, shard reconciliation, commit barriers, staged fallback).",
-    )
-    p_smoke.add_argument("--work-dir", default=None, help="Optional directory to keep synthetic smoke artifacts.")
-    p_smoke.add_argument("--output", "-o", default=None, help="Optional path to write structured benchmark summary JSON.")
-    p_smoke.add_argument("--num-shards", type=int, default=4, help="Number of padded genomic shards to exercise (default: 4).")
-    p_smoke.add_argument("--padding-bp", type=int, default=250, help="Genomic boundary padding in bp (default: 250).")
-    p_smoke.add_argument("--read-pairs", type=int, default=200, help="Synthetic paired FASTQ read pairs (default: 200).")
-    p_smoke.add_argument("--seed", type=int, default=42, help="Deterministic random seed (default: 42).")
-    p_smoke.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON benchmark summary.")
-
+    # sample-report
     p_srep = sub.add_parser(
         "sample-report",
-        help="Build a self-contained zero-JS HTML/SVG + YAML 'Make Sense of the Sample' Report.",
+        help="Build a self-contained zero-JS HTML/SVG + YAML sample QC and tumor profile report.",
     )
     p_srep.add_argument("--patient", required=True, help="Patient / sample identifier.")
     p_srep.add_argument("--specimen", default=None, help="Optional specimen identifier.")
@@ -553,11 +646,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_srep.add_argument("--reference-fasta", default=None, help="Optional reference FASTA(.fai) for COSMIC SBS96 signatures.")
     p_srep.add_argument("--run-dir", default=None, help="Optional magnetar run directory for execution/I/O provenance.")
     p_srep.add_argument("--output-dir", "-o", required=True, help="Directory to write sample_report.html and sample_report.yaml.")
-    p_srep.add_argument("--json", dest="output_json", action="store_true", help="Print JSON summary to stdout.")
+    add_json_output_arg(p_srep, help_text="Print JSON summary to stdout.")
 
+    # route-check
     p_route = sub.add_parser(
         "route-check",
-        help="Validate a downstream bioinformatics consumer's read-subset safety contract (#105).",
+        help="Validate a downstream bioinformatics consumer's read-subset safety contract.",
     )
     p_route.add_argument("--consumer", required=True, choices=sorted(CONSUMER_SUBSET_CONTRACTS), help="Downstream tool/consumer name.")
     p_route.add_argument("--input-kind", required=True, choices=list(VALID_INPUT_KINDS), help="Read subset input kind.")
@@ -566,11 +660,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_route.add_argument("--pad-bp", type=int, default=0, help="Window padding in bp around target loci.")
     p_route.add_argument("--global-stats", default=None, help="Path to global_stats.json computed on 100%% of reads.")
     p_route.add_argument("--global-tpm", default=None, help="Path to whole-transcriptome expression.tsv computed on 100%% of RNA reads.")
-    p_route.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON result.")
+    add_json_output_arg(p_route)
 
+    # rna-subset
     p_rnasub = sub.add_parser(
         "rna-subset",
-        help="Emit an opt-in semantics-preserving antigen-locus RNA subset BAM/CRAM for isovar & Vaxrank (#106).",
+        help="Emit an opt-in semantics-preserving antigen-locus RNA subset BAM/CRAM for Isovar & Vaxrank.",
     )
     p_rnasub.add_argument("--rna-bam", required=True, help="Full aligned RNA BAM or CRAM path.")
     p_rnasub.add_argument("--expression-tsv", required=True, help="Global whole-transcriptome expression.tsv computed from 100%% of RNA reads.")
@@ -588,17 +683,70 @@ def build_parser() -> argparse.ArgumentParser:
     p_rnasub.add_argument("--somatic-pad-bp", type=int, default=500, help="Padding around somatic SNVs/indels in bp (default: 500).")
     p_rnasub.add_argument("--sv-fusion-pad-bp", type=int, default=5000, help="Padding around SV/fusion partner breakends in bp (default: 5000).")
     p_rnasub.add_argument("--threads", type=int, default=4, help="samtools compression/sorting threads (default: 4).")
-    p_rnasub.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON summary.")
-    p_cloud = sub.add_parser(
-        "cloud",
-        help="Run or launch the multi-wave PacBio/WGS/RNA cloud pipeline via runplz (`cloud run` | `cloud launch`).",
+    add_json_output_arg(p_rnasub, help_text="Emit structured JSON summary.")
+
+    # --- Operations & diagnostics ---
+    # status & estimate
+    status = sub.add_parser("status", help="Inspect a generated workflow directory or serve a live progress console.")
+    status.add_argument("--html", action="store_true", help="Write a local status.html timeline.")
+    status.add_argument("--stage", help="Show one stage and its decisions, keeping the overall run state.")
+    status.add_argument("--host", default="127.0.0.1", help="Bind host when --serve is enabled (default: 127.0.0.1).")
+    status.add_argument("--port", type=int, default=8765, help="Bind port when --serve is enabled (default: 8765).")
+    status.add_argument(
+        "--publish-uri",
+        default=None,
+        help="Optional local directory or gs:// URI to periodically publish index.html and status.json during --serve.",
     )
-    p_cloud.add_argument(
-        "cloud_command",
-        choices=("run", "launch"),
-        help="'run' executes/plans locally or on a GCE controller; 'launch' provisions a self-terminating GCE controller VM.",
+    status.add_argument(
+        "--prebake-progress",
+        default=None,
+        help="Optional explicit path to prebake-progress.json or prebake-progress.jsonl.",
     )
-    p_cloud.add_argument("cloud_args", nargs=argparse.REMAINDER, help="Arguments forwarded to `magnetar cloud run|launch`.")
+    clock = status.add_mutually_exclusive_group()
+    clock.add_argument("--at", metavar="TIMESTAMP", help="Replay dispatch at an ISO 8601 time with zone (HTML writes status-at.html).")
+    clock.add_argument("--watch", action="store_true", help="Refresh until success or failure.")
+    clock.add_argument("--serve", action="store_true", help="Serve a live HTTP progress console with auto-updating JSON API.")
+    estimate = sub.add_parser("estimate", help="Simulate a workflow using offline rates and timings.")
+    estimate.add_argument("--rates", help="Site rate card JSON.")
+    for command in (status, estimate):
+        command.add_argument("directory", help="Directory containing workflow_spec.json.")
+        add_json_output_arg(command)
+
+    # report
+    p_rep = sub.add_parser(
+        "report",
+        help="Generate an end-of-run execution report (machines, tool choices, timings, and data processed).",
+    )
+    p_rep.add_argument("run_dir", help="Run directory containing workflow_spec.json, events.jsonl, and decisions.jsonl.")
+    p_rep.add_argument("--format", dest="report_format", choices=("md", "json", "html", "all"), default="md", help="Report format (default: md).")
+    p_rep.add_argument("--out-dir", default=None, help="Directory to write run_report.{json,md,html} (required for --format all, optional otherwise).")
+    p_rep.add_argument("--target-minutes", type=float, default=60.0, help="Target wall-clock SLA in minutes (default: 60).")
+    add_json_output_arg(p_rep, help_text="Emit structured JSON report.")
+
+    # inventory
+    inventory = sub.add_parser("inventory", help="Read approved GCE and EC2 machine catalogs without launching workers.")
+    inventory.add_argument("sites", type=Path, help="JSON list of runplz scopes and allowed machines.")
+    inventory.add_argument("--workflow", type=Path, help="Compare an existing workflow directory using a site policy.")
+
+    # cleanup
+    cleanup = sub.add_parser("cleanup", help="Preview expiry of completed temporary handoffs.")
+    cleanup.add_argument("directory", help="Trusted, completed local submission directory.")
+    cleanup.add_argument("--hold", action="append", default=[], help="Protect a producer stage ID for this pass.")
+    cleanup.add_argument("--confirm", metavar="RUN_ID", help="Apply the preview rules to this exact run ID.")
+
+    # smoke-test
+    p_smoke = sub.add_parser(
+        "smoke-test",
+        help="Run the offline reproducible mini-dataset smoke harness (streaming prefetch, shard reconciliation, commit barriers, staged fallback).",
+    )
+    p_smoke.add_argument("--work-dir", default=None, help="Optional directory to keep synthetic smoke artifacts.")
+    p_smoke.add_argument("--output", "-o", default=None, help="Optional path to write structured benchmark summary JSON.")
+    p_smoke.add_argument("--num-shards", type=int, default=4, help="Number of padded genomic shards to exercise (default: 4).")
+    p_smoke.add_argument("--padding-bp", type=int, default=250, help="Genomic boundary padding in bp (default: 250).")
+    p_smoke.add_argument("--read-pairs", type=int, default=200, help="Synthetic paired FASTQ read pairs (default: 200).")
+    p_smoke.add_argument("--seed", type=int, default=42, help="Deterministic random seed (default: 42).")
+    add_json_output_arg(p_smoke, help_text="Emit JSON benchmark summary.")
+
     return parser
 
 
@@ -814,12 +962,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                     vaxrank_bin=args.vaxrank_bin,
                     output_dir=args.vaxrank_output_dir,
                     extra_args=args.vaxrank_arg or (),
+                    design_vaccine=bool(args.design_vaccine),
                 )
                 proc = run_vaxrank(
                     assembled,
                     vaxrank_bin=args.vaxrank_bin,
                     output_dir=args.vaxrank_output_dir,
                     extra_args=args.vaxrank_arg or (),
+                    design_vaccine=bool(args.design_vaccine),
                     check=True,
                 )
                 vaxrank_rc = proc.returncode
@@ -1516,6 +1666,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.intake:
             intake_report = intake_from_sources(args.intake, sample=args.sample, pdf_password=args.pdf_password)
             merged_kwargs.update(intake_report.slots_dict())
+        if args.existing_dir:
+            try:
+                merged_kwargs.update(discover_existing_inputs(args.existing_dir))
+            except (OSError, ValueError) as exc:
+                print(f"magnetar: error: {exc}", file=sys.stderr)
+                raise SystemExit(2) from exc
 
         explicit_fields = (
             "sample", "tumor_dna_fastq_1", "tumor_dna_fastq_2",
@@ -1523,7 +1679,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "rna_fastq_1", "rna_fastq_2", "rna_sra_url", "rna_bam", "reference_fasta",
             "transcriptome_fasta", "annotation_gtf", "star_index", "snp_panel_vcf", "fingerprint_panel_vcf",
             "minimap2_preset", "gpu_type", "deepsomatic_model", "clairs_platform", "cancer_type", "existing_vcf", "existing_sv_vcf", "existing_germline_vcf",
-            "existing_rna_bam", "existing_fusions", "existing_mhc_status",
+            "existing_fusions", "existing_mhc_status",
             "existing_gene_expression", "existing_clonality_input",
             "existing_cn_segments", "existing_purity_evidence",
             "tumor_purity", "purity_aliquot_id", "suspected_purity", "suspected_cancer_type",
@@ -1569,7 +1725,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tools=args.tools,
                 skip_tools=skip_tools,
                 backend=args.backend,
-                high_mem=not args.no_high_mem,
                 max_runtime_seconds=args.max_runtime_seconds,
                 local_staging_dir=args.staging_dir,
                 run_name=args.run_name,
@@ -1578,7 +1733,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = run_pipeline(
                 plan,
                 execute=not args.dry_run,
-                runplz_bin=args.runplz_bin,
                 resume=not args.force,
                 fail_fast=args.fail_fast,
                 execute_vaxrank=args.run_vaxrank,

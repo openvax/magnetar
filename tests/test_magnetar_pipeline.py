@@ -493,8 +493,13 @@ def test_cli_end_to_end_intake_and_cloud_dry_run(tmp_path, capsys):
     assert script_path.is_file()
     ast.parse(script_path.read_text(encoding="utf-8"))
 
-    # Missing runplz raises FileNotFoundError when execute=True
-    plan = build_plan(PipelineInputs(sample="P1", rna_fastq_1="/data/r1.fq.gz"), output=str(tmp_path / "o"), tools=("piscem",))
+    # Missing runplz raises FileNotFoundError when execute=True on a remote backend
+    plan = build_plan(
+        PipelineInputs(sample="P1", rna_fastq_1="/data/r1.fq.gz"),
+        output=str(tmp_path / "o"),
+        tools=("piscem",),
+        backend="gcp",
+    )
     with pytest.raises(FileNotFoundError, match="requires `runplz`"):
         run_pipeline(plan, execute=True, runplz_bin="/nonexistent/runplz")
 

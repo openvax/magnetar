@@ -32,126 +32,75 @@ from magnetar.cloud import (
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from magnetar.cli_args import add_cloud_pipeline_option_groups, add_json_output_arg
+
     parser = argparse.ArgumentParser(
         prog="magnetar cloud launch",
-        description="Launch a Magnetar patient manifest on an autonomous remote GCE controller VM with live progress console.",
+        usage="magnetar cloud launch --manifest FILE --project PROJECT --subnet SUBNET --storage GS_URI [options]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Launch a Magnetar patient manifest on an autonomous, self-terminating GCE controller VM\n"
+            "with a live progress console (`magnetar status --serve`) and GCS status mirroring.\n"
+        ),
     )
-    parser.add_argument("--project", required=True, help="GCP project ID.")
-    parser.add_argument("--subnet", required=True, help="Private VPC subnet for controller and workers.")
-    parser.add_argument("--storage", required=True, help="GCS output & scratch prefix (gs://bucket/prefix).")
-    parser.add_argument(
-        "--scratch-storage",
-        default=None,
-        help="Optional separate gs:// prefix (e.g. 0-day soft-delete bucket) for transient scratch handoffs (#204).",
+    groups = add_cloud_pipeline_option_groups(
+        parser,
+        manifest_required=True,
+        project_required=True,
+        subnet_required=True,
+        storage_required=True,
+        path_types=False,
+        zone_choices=None,
+        default_limit_usd=200.0,
     )
-    parser.add_argument("--zone", default="us-east1-b", help="GCE zone for controller & home workers (default: us-east1-b).")
-    parser.add_argument(
-        "--manifest",
-        required=True,
-        help="Path or gs:// URI to a patient manifest YAML (local paths outside the repo are staged to GCS automatically).",
+    groups["topology_accel"].add_argument(
+        "--mode",
+        choices=("plan", "probe", "full"),
+        default="full",
+        help="Execution mode run on the controller VM (default: %(default)s).",
     )
-    parser.add_argument("--mode", choices=("plan", "probe", "full"), default="full", help="Execution mode (default: full).")
-    parser.add_argument(
-        "--pipeline-profile",
-        choices=("auto", "ultra", "fast", "legacy"),
-        default="auto",
-        help="Execution topology: auto (default; scheduler selects balanced 6-shard ultra DAG), ultra, fast, or legacy.",
-    )
-    parser.add_argument(
-        "--accelerator",
-        choices=("auto", "G4", "L4", "A100", "T4", "H100"),
-        default="auto",
-        help="Worker accelerator mode (default: auto).",
-    )
-    parser.add_argument(
-        "--preferred-gpu",
-        choices=("G4", "A100", "L4", "T4", "H100"),
-        default="G4",
-        help="Soft GPU preference in fast auto mode (default: G4).",
-    )
-    parser.add_argument("--somatic-shards", type=int, default=None, help="Override scheduler-selected chromosome shard count (default: auto).")
-    parser.add_argument("--coding-first-shard", action="store_true", help="Enable coding-first priority shard (requires --coding-bed).")
-    parser.add_argument("--coding-bed", default=None, help="Local path or gs:// URI to 0-based coding BED required by --coding-first-shard.")
-    parser.add_argument("--h100-subnet", default=None, help="Optional us-central1 subnet for remote H100 fallback/colocation.")
-    parser.add_argument(
-        "--h100-provisioning",
-        choices=("flex_start", "spot"),
-        default="flex_start",
-        help="Provisioning model for H100 fallback/colocation workers (default: flex_start).",
-    )
-    parser.add_argument(
-        "--g4-provisioning",
-        choices=("flex_start", "spot", "on_demand"),
-        default="flex_start",
-        help="Provisioning model for G4 RTX PRO 6000 workers (default: flex_start).",
-    )
-    parser.add_argument("--gcs-composite-parts", type=int, default=0, help="Parallel GCS composite upload part count (0=disabled).")
-    parser.add_argument(
-        "--baked-env",
-        default=None,
-        help="Optional worker image receipt (.json, .yaml, or pointer YAML) path or gs:// URI.",
-    )
-    parser.add_argument("--native-image", default=None, help="Optional pre-baked GCE NativeEnvironment image name.")
-    parser.add_argument("--native-image-id", default=None, help="Optional immutable numeric GCE image ID.")
-    parser.add_argument("--fixture-receipt", default=None, help="Optional fixture receipt JSON path for --mode full.")
-    parser.add_argument("--gpu-align", action="store_true", help="Run Wave 1 normal/tumor/rna long-read alignments on GPU workers via Parabricks 4.8 pbrun minimap2.")
-    parser.add_argument("--gpu-align-chunks", type=int, default=1, help="Double-buffered chunk count overlapping CPU reset with GPU pbrun minimap2 (default: 1).")
-    parser.add_argument("--use-gds", action="store_true", help="Pass --use-gds to Parabricks 4.8 GPU stages.")
-    parser.add_argument("--wgs-format", choices=("bam", "cram"), default="bam", help="WGS alignment format across Wave 1->2 edges (default: bam).")
-    parser.add_argument("--rna-antigen-subset", action="store_true", help="Opt-in (#106): emit & use semantics-preserving antigen-locus RNA subset BAM for isovar/Vaxrank.")
-    parser.add_argument("--retain-rna-subset", action="store_true", help="Keep transient antigen-locus RNA subset BAM/BAI in published rank outputs.")
-    parser.add_argument("--personal-normal-refine", action="store_true", help="Opt-in (#104): enable 100%%-read hifiasm personal normal Q3/Q4 & chr6p MHC refinement.")
-    parser.add_argument("--pangenome-gfa", default=None, help="Opt-in (#104): HPRC minigraph pangenome GFA path/URI for Q3/Q4 refinement.")
-    parser.add_argument(
-        "--subset-contigs",
-        default=None,
-        help="Optional comma-separated GRCh38 contigs (e.g. 'chr20') for fast full-depth BAI-sliced end-to-end smoke validation.",
-    )
-    parser.add_argument("--stream-reads", action="store_true", help="Enable generation-pinned ranged streaming reads.")
-    parser.add_argument(
+    groups["budget_network"].add_argument(
         "--worker-ssh",
         choices=("internal", "iap"),
         default="internal",
         help=(
             "SSH transport from the GCE controller VM to private worker VMs: "
-            "'internal' uses direct in-VPC private IPs (--internal-ip, default, no IAP role required on compute SA); "
-            "'iap' tunnels controller->worker SSH through IAP (requires roles/iap.tunnelResourceAccessor)."
+            "'internal' uses direct in-VPC private IPs (--internal-ip, default); "
+            "'iap' tunnels controller->worker SSH through IAP."
         ),
     )
-    parser.add_argument("--prior-usd", type=float, default=0.0, help="Prior spend USD for budget cap.")
-    parser.add_argument("--limit-usd", type=float, default=200.0, help="Hard USD budget cap (default: 200.0).")
 
-    # Controller VM settings
-    parser.add_argument(
+    g_ctrl = parser.add_argument_group("Controller VM")
+    g_ctrl.add_argument(
         "--controller-machine-type",
         default="e2-standard-4",
-        help="Lightweight CPU machine type for the controller VM (default: e2-standard-4).",
+        help="Lightweight CPU machine type for the controller VM (default: %(default)s).",
     )
-    parser.add_argument("--controller-name", default=None, help="Optional explicit GCE controller VM name.")
-    parser.add_argument(
+    g_ctrl.add_argument("--controller-name", default=None, help="Optional explicit GCE controller VM name.")
+    g_ctrl.add_argument(
         "--controller-max-hours",
         type=float,
         default=4.0,
-        help="Hard GCE auto-delete ceiling in hours (default: 4.0; range 0.1..24.0).",
+        help="Hard GCE auto-delete ceiling in hours (default: %(default)s; range 0.1..24.0).",
     )
-    parser.add_argument("--controller-disk-gb", type=int, default=100, help="Controller boot disk GiB (default: 100).")
-    parser.add_argument("--console-port", type=int, default=8765, help="Live console port on controller VM (default: 8765).")
-    parser.add_argument("--service-account", default=None, help="Optional GCP service account email for controller VM.")
-    parser.add_argument(
+    g_ctrl.add_argument("--controller-disk-gb", type=int, default=100, help="Controller boot disk GiB (default: %(default)s).")
+    g_ctrl.add_argument("--console-port", type=int, default=8765, help="Live console port on controller VM (default: %(default)s).")
+    g_ctrl.add_argument("--service-account", default=None, help="Optional GCP service account email for controller VM.")
+    g_ctrl.add_argument(
         "--repo-url",
         default="https://github.com/openvax/magnetar.git",
-        help="Git URL cloned onto controller VM.",
+        help="Git URL cloned onto controller VM (default: %(default)s).",
     )
-    parser.add_argument("--repo-ref", default="main", help="Git branch/tag/commit checked out on controller VM.")
-    parser.add_argument(
+    g_ctrl.add_argument("--repo-ref", default="main", help="Git branch/tag/commit checked out on controller VM (default: %(default)s).")
+    g_ctrl.add_argument(
         "--keep-console-seconds",
         type=int,
         default=900,
-        help="Grace window after workflow finish before controller self-deletes (default: 900s).",
+        help="Grace window after workflow finish before controller self-deletes (default: %(default)ss).",
     )
-    parser.add_argument("--script-dir", type=Path, default=None, help="Optional local directory to save generated startup script.")
-    parser.add_argument("--dry-run", action="store_true", help="Print gcloud create command and connection handle without provisioning.")
-    parser.add_argument("--json", dest="output_json", action="store_true", help="Emit JSON output.")
+    g_ctrl.add_argument("--script-dir", type=Path, default=None, help="Optional local directory to save generated startup script.")
+    g_ctrl.add_argument("--dry-run", action="store_true", help="Print gcloud create command and connection handle without provisioning.")
+    add_json_output_arg(g_ctrl)
     return parser
 
 

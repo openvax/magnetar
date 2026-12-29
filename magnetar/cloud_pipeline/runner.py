@@ -2741,140 +2741,67 @@ def build_cloud_prewarm_controller(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from magnetar.cli_args import add_cloud_pipeline_option_groups
+
     parser = argparse.ArgumentParser(
         prog="magnetar cloud run",
-        description="Run a Magnetar patient manifest across multi-wave cloud workers via runplz.",
-    )
-    parser.add_argument("mode", choices=("fixture", "plan", "probe", "full"))
-    parser.add_argument("--directory", type=Path, required=True)
-    parser.add_argument("--manifest", type=Path)
-    parser.add_argument("--image", default="magnetar-smoke:local")
-    parser.add_argument("--project")
-    parser.add_argument("--storage")
-    parser.add_argument(
-        "--scratch-storage",
-        default=None,
-        help=(
-            "Optional separate gs:// prefix for transient Wave 1/2 scratch handoffs (defaults to --storage). "
-            "Pointing this at a 0-day soft-delete bucket unlocks --gcs-composite-parts while keeping retained results protected (#204)."
+        usage="magnetar cloud run {fixture,plan,probe,full} --directory DIR [options]",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Run or plan a multi-wave Magnetar cloud pipeline across GCE workers via runplz.\n"
+            "\n"
+            "Modes:\n"
+            "  fixture : Run local zero-cloud-spend verification harness and write fixture receipt.\n"
+            "  plan    : Verify inputs and emit workflow_spec.json / equivalence-plan.json without launching VMs.\n"
+            "  probe   : Run a single lightweight GCE worker smoke probe.\n"
+            "  full    : Execute all waves end-to-end across GCE workers (requires --fixture-receipt).\n"
         ),
     )
-    parser.add_argument("--subnet")
-    parser.add_argument("--zone", choices=["us-east1-b", "us-east1-c", "us-east1-d"], default="us-east1-b")
-    parser.add_argument("--accelerator", choices=("auto", "G4", "L4", "A100", "T4", "H100"), default="auto")
     parser.add_argument(
-        "--preferred-gpu", choices=("G4", "A100", "L4", "T4", "H100"), default="G4",
-        help="Soft GPU preference for fast property-driven scheduling (does not exclude property-equivalent GPUs when --accelerator auto).",
+        "mode",
+        choices=("fixture", "plan", "probe", "full"),
+        help="Execution mode: fixture (local smoke), plan (no cloud VMs), probe, or full.",
     )
-    parser.add_argument(
-        "--pipeline-profile", choices=("auto", "ultra", "fast", "legacy"), default="auto",
-        help="Execution topology: auto (default; scheduler selects balanced 6-shard ultra DAG for full WGS), ultra, fast, or legacy (Dec 20 split pins).",
+    groups = add_cloud_pipeline_option_groups(
+        parser,
+        manifest_required=False,
+        project_required=False,
+        subnet_required=False,
+        storage_required=False,
+        path_types=True,
+        zone_choices=("us-east1-b", "us-east1-c", "us-east1-d"),
+        default_limit_usd=0.0,
     )
-    parser.add_argument(
-        "--somatic-shards", type=int, default=None,
-        help="Override scheduler-selected chromosome shard count (default: auto-selected by scheduler, 6 for full WGS).",
+    groups["manifest_storage"].add_argument(
+        "--directory",
+        type=Path,
+        required=True,
+        help="Local controller/driver working directory where run logs, receipts, and specs are written.",
     )
-    parser.add_argument(
-        "--coding-first-shard", action="store_true",
-        help="In fast sharded mode, emit coding-region intervals (from --coding-bed) as priority shard_00_coding while covering 100%% of GRCh38.",
-    )
-    parser.add_argument(
-        "--coding-bed", type=Path, default=None,
-        help="Path to 0-based half-open coding intervals BED file required when --coding-first-shard is enabled.",
-    )
-    parser.add_argument(
-        "--gcs-composite-parts", type=int, default=0,
-        help="Enable runplz 5.13 parallel GCS composite uploads (2-32) when scratch bucket soft-delete is 0.",
-    )
-    parser.add_argument(
-        "--baked-env",
-        default=None,
-        help="Path or gs:// URI to a worker image receipt (.json, .yaml, or pointer YAML such as gs://magnetar-images-us-east1/latest-grch38-gencode49.yaml).",
-    )
-    parser.add_argument("--native-image", help="Pre-baked GCE NativeEnvironment image name (runplz 5.12+).")
-    parser.add_argument("--native-image-id", help="Immutable numeric GCE source image ID for NativeEnvironment.")
-    parser.add_argument("--native-python", default="/opt/magnetar-venv/bin/python", help="Interpreter path inside NativeEnvironment.")
-    parser.add_argument(
+    groups["topology_accel"].add_argument(
         "--deepvariant-max-partitions",
         type=int,
         choices=(2, 4),
         default=worker.DEFAULT_DV_PARTITIONS,
-        help="Limit simultaneous DeepVariant processes (default 2) while keeping all GPUs assigned.",
+        help="Limit simultaneous DeepVariant processes (default: %(default)s) while keeping all GPUs assigned.",
     )
-    parser.add_argument(
+    groups["topology_accel"].add_argument(
         "--deepvariant-t4-cpus",
         type=int,
         choices=(64, 96),
-        help="Select the four-T4 germline worker (default 96 vCPUs). The 64-vCPU host fits two processes.",
+        help="Select the four-T4 germline worker vCPU size (default: 96; 64-vCPU fits two processes; requires --accelerator T4).",
     )
-    parser.add_argument(
-        "--h100-subnet",
-        help="Authorize us-central1 H100 for a pinned job or as a final auto fallback. Max 256 GiB of inputs.",
+    groups["images_data"].add_argument(
+        "--image",
+        default="magnetar-smoke:local",
+        help="Local container image tag used in fixture mode (default: %(default)s).",
     )
-    parser.add_argument(
-        "--h100-provisioning", choices=("flex_start", "spot"), default="flex_start",
-        help="Use bounded Flex-start queues (660 seconds per zone), or explicitly allow interruptible Spot.",
+    groups["images_data"].add_argument(
+        "--native-python",
+        default="/opt/magnetar-venv/bin/python",
+        help="Python interpreter path inside NativeEnvironment workers (default: %(default)s).",
     )
-    parser.add_argument(
-        "--g4-provisioning", choices=("flex_start", "spot", "on_demand"), default="flex_start",
-        help="Provisioning model for G4 RTX PRO 6000 workers (default flex_start, matching PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS quota).",
-    )
-    parser.add_argument("--prior-usd", type=float, default=0)
-    parser.add_argument("--limit-usd", type=float, default=0)
-    parser.add_argument("--fixture-receipt", type=Path)
-    parser.add_argument(
-        "--gpu-align",
-        action="store_true",
-        help="Run Wave 1 normal/tumor/rna long-read alignments on GPU workers via Parabricks 4.8 pbrun minimap2 (--seeding-chaining-on-gpu on --eqx --md --gpusort --gpuwrite).",
-    )
-    parser.add_argument(
-        "--gpu-align-chunks",
-        type=int,
-        default=1,
-        help="Number of double-buffered FASTQ chunks overlapping CPU reset with GPU pbrun minimap2 (default 1 = monolithic; >=2 enables DoubleBufferedChunkStager).",
-    )
-    parser.add_argument(
-        "--use-gds",
-        action="store_true",
-        help="Pass --use-gds to NVIDIA Clara Parabricks 4.8 pbrun minimap2 (with --gpuwrite); requires --gpu-align.",
-    )
-    parser.add_argument(
-        "--wgs-format",
-        choices=("bam", "cram"),
-        default="bam",
-        help="WGS alignment handoff format between Wave 1 and Wave 2 ('cram' uses CRAM v3.1 cutting transfer size ~40-60%%; RNA stays BAM).",
-    )
-    parser.add_argument(
-        "--rna-antigen-subset",
-        action="store_true",
-        help="Opt-in (#106): feed isovar/Vaxrank a semantics-preserving antigen-locus RNA subset BAM (preserving all 5 mandatory read classes & 100%%-RNA expression.tsv).",
-    )
-    parser.add_argument(
-        "--retain-rna-subset",
-        action="store_true",
-        help="Keep the transient antigen-locus RNA subset BAM/BAI inside the published rank output directory (default: scoped scratch only; #174).",
-    )
-    parser.add_argument(
-        "--personal-normal-refine",
-        action="store_true",
-        help="Opt-in (#104): enable 100%%-read hifiasm diploid personal normal Q3/Q4 & chr6p MHC refinement.",
-    )
-    parser.add_argument(
-        "--pangenome-gfa",
-        default=None,
-        help="Opt-in (#104): HPRC minigraph pangenome GFA path or GCS URI for Q3/Q4 & minisv Tier 2/3 refinement.",
-    )
-    parser.add_argument(
-        "--subset-contigs",
-        default=None,
-        help="Optional comma-separated GRCh38 contigs (e.g. 'chr20' or 'chr7,chr20') for fast full-depth BAI-sliced end-to-end smoke validation.",
-    )
-    parser.add_argument(
-        "--stream-reads",
-        action="store_true",
-        help="Read generation-pinned ranges into samtools reset with whole-object verification.",
-    )
-    parser.add_argument(
+    groups["budget_network"].add_argument(
         "--internal-ssh",
         action="store_true",
         help="Connect from an in-VPC GCE controller directly to worker private IPs (--internal-ip) instead of IAP tunneling.",
