@@ -6,6 +6,7 @@ import base64
 import csv
 import gzip
 import hashlib
+import importlib
 import itertools
 import json
 import os
@@ -4438,7 +4439,7 @@ def audit_epitopes_file(path: str | Path, *, expected_peptides: Sequence[str] = 
     target = Path(path)
     if target.suffix.lower() == ".parquet":
         try:
-            import pyarrow.parquet as pq
+            pq = importlib.import_module("pyarrow.parquet")
         except ImportError as exc:
             raise ImportError(
                 "Auditing Parquet epitope datasets requires pyarrow (installed with magnetar[vaxrank])"

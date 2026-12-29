@@ -299,7 +299,9 @@ def _scan_epitopes_for_peptides(path: Path, query_peptides: set[str]) -> dict[st
                 prev["best_ic50_nm"] = ic50_val
 
     if path.suffix.lower() == ".parquet":
-        import pyarrow.parquet as pq
+        import importlib
+
+        pq = importlib.import_module("pyarrow.parquet")
 
         pf = pq.ParquetFile(path)
         names = set(pf.schema_arrow.names)

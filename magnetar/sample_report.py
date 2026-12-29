@@ -24,6 +24,7 @@ from __future__ import annotations
 import csv
 import gzip
 import html
+import importlib
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -120,7 +121,7 @@ def load_vaxrank_ranked_candidates(
         ep_p = Path(epitopes_tsv)
         if ep_p.suffix.lower() == ".parquet":
             try:
-                import pyarrow.parquet as pq
+                pq = importlib.import_module("pyarrow.parquet")
             except ImportError:
                 pq = None
             if pq is not None:
