@@ -14,6 +14,7 @@ import sys
 import time
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 PAYLOAD = "rna-evidence.bin"
 PINS = {
@@ -109,7 +110,7 @@ def consume(path, key, expected):
 
 
 def cli(args, *, mode, folder, expected, sources, metrics):
-    entry_point = importlib.import_module("vaxrank.cli.entry_point")
+    entry_point: Any = importlib.import_module("vaxrank.cli.entry_point")
 
     if mode not in ("extract", "score"):
         raise ValueError("Invalid evidence role")
