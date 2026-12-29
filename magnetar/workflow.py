@@ -1599,7 +1599,7 @@ def dna_alignment_stage(
         tool = "minimap2"
         gpu_command = (
             "pbrun", "minimap2", "--ref", "{ref}", "--in-fq", "{" + role + "_fq}",
-            "--preset", assay.minimap2_preset, "--eqx", "--md", "--seeding-chaining-on-gpu", "on",
+            "--preset", assay.minimap2_preset, "--eqx", "--md", "--seeding-chaining-on-gpu", "auto",
             "--num-threads", "{cpus}", "--max-queue-reads", "100000", "--gpusort", *gds, "--out-bam", bam,
         )
     else:

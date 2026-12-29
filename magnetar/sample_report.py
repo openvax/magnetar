@@ -113,32 +113,71 @@ def load_vaxrank_ranked_candidates(
     if not rk_path.is_file():
         raise FileNotFoundError(f"Vaxrank ranked CSV not found: {rk_path}")
 
-    # Optional presenting-allele lookup from epitopes.tsv(.gz)
+    # Optional presenting-allele lookup from epitopes.parquet or epitopes.tsv(.gz)
     alleles_by_source: dict[str, list[str]] = {}
     alleles_by_peptide: list[tuple[str, str]] = []
     if epitopes_tsv is not None and Path(epitopes_tsv).is_file():
         ep_p = Path(epitopes_tsv)
-        ep_open = gzip.open if ep_p.suffix == ".gz" else open
-        with ep_open(ep_p, "rt", encoding="utf-8", errors="replace", newline="") as efh:
-            ep_reader = csv.DictReader((ln for ln in efh if not ln.startswith("#")), delimiter="\t")
-            for erow in ep_reader:
-                al = (
-                    erow.get("allele")
-                    or erow.get("mhc_allele")
-                    or erow.get("best_allele")
-                    or erow.get("presenting_hla")
-                    or ""
-                ).strip()
-                if not al:
-                    continue
-                src_id = (erow.get("source_identifier") or erow.get("variant") or "").strip()
-                if src_id:
-                    bucket = alleles_by_source.setdefault(src_id, [])
-                    if al not in bucket:
-                        bucket.append(al)
-                pep = (erow.get("peptide") or "").strip()
-                if pep and len(alleles_by_peptide) < 50_000:
-                    alleles_by_peptide.append((pep, al))
+        if ep_p.suffix.lower() == ".parquet":
+            try:
+                import pyarrow.parquet as pq
+            except ImportError:
+                pq = None
+            if pq is not None:
+                pf = pq.ParquetFile(ep_p)
+                avail = set(pf.schema_arrow.names)
+                allele_cols = [c for c in ("allele", "mhc_allele", "best_allele", "presenting_hla") if c in avail]
+                src_cols = [c for c in ("source_identifier", "variant") if c in avail]
+                want_cols = list(dict.fromkeys([*allele_cols, *src_cols, *(["peptide"] if "peptide" in avail else [])]))
+                if allele_cols and want_cols:
+                    tbl = pf.read(columns=want_cols)
+                    cols_py = {c: tbl.column(c).to_pylist() for c in want_cols}
+                    for i in range(tbl.num_rows):
+                        al = ""
+                        for ac in allele_cols:
+                            val = cols_py[ac][i]
+                            if val is not None and str(val).strip():
+                                al = str(val).strip()
+                                break
+                        if not al:
+                            continue
+                        src_id = ""
+                        for sc in src_cols:
+                            val = cols_py[sc][i]
+                            if val is not None and str(val).strip():
+                                src_id = str(val).strip()
+                                break
+                        if src_id:
+                            bucket = alleles_by_source.setdefault(src_id, [])
+                            if al not in bucket:
+                                bucket.append(al)
+                        if "peptide" in cols_py and len(alleles_by_peptide) < 50_000:
+                            pep_v = cols_py["peptide"][i]
+                            pep = str(pep_v).strip() if pep_v is not None else ""
+                            if pep:
+                                alleles_by_peptide.append((pep, al))
+        else:
+            ep_open = gzip.open if ep_p.suffix == ".gz" else open
+            with ep_open(ep_p, "rt", encoding="utf-8", errors="replace", newline="") as efh:
+                ep_reader = csv.DictReader((ln for ln in efh if not ln.startswith("#")), delimiter="\t")
+                for erow in ep_reader:
+                    al = (
+                        erow.get("allele")
+                        or erow.get("mhc_allele")
+                        or erow.get("best_allele")
+                        or erow.get("presenting_hla")
+                        or ""
+                    ).strip()
+                    if not al:
+                        continue
+                    src_id = (erow.get("source_identifier") or erow.get("variant") or "").strip()
+                    if src_id:
+                        bucket = alleles_by_source.setdefault(src_id, [])
+                        if al not in bucket:
+                            bucket.append(al)
+                    pep = (erow.get("peptide") or "").strip()
+                    if pep and len(alleles_by_peptide) < 50_000:
+                        alleles_by_peptide.append((pep, al))
 
     rk_open = gzip.open if rk_path.suffix == ".gz" else open
     with rk_open(rk_path, "rt", encoding="utf-8", errors="replace", newline="") as fh:

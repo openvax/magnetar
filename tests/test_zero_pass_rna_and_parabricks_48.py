@@ -100,7 +100,7 @@ def test_parabricks_48_gpu_minimap2_dna_and_rna_commands(tmp_path: Path, monkeyp
     dna_cmd = worker.pbrun_minimap2("tumor", 2, 48, in_fq=Path("input.fq"), index_mmi=Path("ref.map-hifi.mmi"))
     assert dna_cmd[:2] == ["pbrun", "minimap2"]
     assert "--preset" in dna_cmd and dna_cmd[dna_cmd.index("--preset") + 1] == "map-hifi"
-    assert "--seeding-chaining-on-gpu" in dna_cmd and dna_cmd[dna_cmd.index("--seeding-chaining-on-gpu") + 1] == "on"
+    assert "--seeding-chaining-on-gpu" in dna_cmd and dna_cmd[dna_cmd.index("--seeding-chaining-on-gpu") + 1] == "auto"
     assert "--eqx" in dna_cmd and "--md" in dna_cmd
     assert "--gpusort" in dna_cmd and "--gpuwrite" in dna_cmd
     assert "--in-fq" in dna_cmd and dna_cmd[dna_cmd.index("--in-fq") + 1] == "/work/input.fq"

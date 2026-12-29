@@ -803,6 +803,38 @@ def detect_scratch_storage_profile(
     )
 
 
+def detect_gds_support(
+    path: str | Path = ".",
+    *,
+    sys_module_root: str | Path = "/sys/module",
+    storage_profile: ScratchStorageProfile | None = None,
+) -> bool:
+    """Detect whether the current worker host supports NVIDIA GPUDirect Storage (GDS).
+
+    GPUDirect Storage (``pbrun minimap2 --use-gds``) requires the ``nvidia_fs`` kernel
+    driver and local NVMe scratch storage; passing ``--use-gds`` on cloud VMs without
+    ``nvidia_fs`` (such as standard GCE Ubuntu accelerator images) exits non-zero.
+
+    Parameters
+    ----------
+    path : str or Path, default="."
+        Scratch working directory to inspect when ``storage_profile`` is not provided.
+    sys_module_root : str or Path, default="/sys/module"
+        Linux kernel module sysfs directory containing ``nvidia_fs`` when loaded.
+    storage_profile : ScratchStorageProfile, optional
+        Pre-computed scratch storage profile; detected from ``path`` when omitted.
+
+    Returns
+    -------
+    bool
+        ``True`` when ``nvidia_fs`` is loaded and scratch resides on local NVMe.
+    """
+    if not (Path(sys_module_root) / "nvidia_fs").exists():
+        return False
+    profile = storage_profile if storage_profile is not None else detect_scratch_storage_profile(path)
+    return profile.disk_kind == "nvme"
+
+
 @dataclass(frozen=True)
 class PhasingExecutionPlan:
     """Dynamic phasing tool, flag, and thread-budget plan calibrated by platform and host CPUs."""

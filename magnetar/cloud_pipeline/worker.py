@@ -33,6 +33,7 @@ from magnetar.io_architecture import (
     advise_path_dontneed,
     build_native_htslib_binary,
     choose_phasing_plan,
+    detect_gds_support,
     detect_scratch_storage_profile,
     merge_inline_qc_reports,
     parse_inline_qc_json,
@@ -859,11 +860,7 @@ def pbrun_minimap2(
     preset = "splice:hq" if rna else "map-hifi"
     ext = "bam" if rna else out_format
     target_out = out_name or f"{role}.{ext}"
-    enable_gds = (
-        bool(use_gds)
-        if use_gds is not None
-        else os.environ.get("MAGNETAR_USE_GDS", "").strip().lower() in ("1", "true", "yes")
-    )
+    enable_gds = bool(use_gds) if use_gds is not None else detect_gds_support(Path.cwd())
     cmd = [
         "pbrun",
         "minimap2",
@@ -874,7 +871,7 @@ def pbrun_minimap2(
         "--eqx",
         "--md",
         "--seeding-chaining-on-gpu",
-        "on",
+        "auto",
         "--gpusort",
         "--gpuwrite",
         *(("--gpuwrite-deflate-algo", "1") if ext == "bam" else ()),
@@ -1670,7 +1667,7 @@ def align_gpu(
     gpu_align_chunks: int = 1,
     patient: dict[str, Any] | None = None,
 ):
-    """Run Parabricks 4.8+ GPU minimap2 (--seeding-chaining-on-gpu on --eqx --md --gpusort --gpuwrite)."""
+    """Run Parabricks 4.8+ GPU minimap2 (--seeding-chaining-on-gpu auto --eqx --md --gpusort --gpuwrite)."""
     pctx = resolve_patient_context({"patient": patient} if patient else None)
     sample_id = pctx["normal_sample_id"] if role == "normal" else pctx["tumor_sample_id"]
     group_id = pctx["rna_sample_id"] if role == "rna" else sample_id
@@ -4422,6 +4419,88 @@ def audit_table(handle, name, *, expected_peptides: Sequence[str] = ()):
     return result
 
 
+def resolve_epitopes_artifact(vaxrank_dir: str | Path) -> Path | None:
+    """Return the preferred Vaxrank epitope dataset file in ``vaxrank_dir``, if present.
+
+    Prefers native Parquet (``epitopes.parquet``, Vaxrank 4.0+) over legacy TSV
+    (``epitopes.tsv.gz`` / ``epitopes.tsv``, Vaxrank 3.x).
+    """
+    folder = Path(vaxrank_dir)
+    for name in ("epitopes.parquet", "epitopes.tsv.gz", "epitopes.tsv"):
+        candidate = folder / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def audit_epitopes_file(path: str | Path, *, expected_peptides: Sequence[str] = ()) -> dict[str, Any]:
+    """Audit a Vaxrank epitope dataset in either native Parquet (v4.0+) or TSV/TSV.GZ (v3.x) format."""
+    target = Path(path)
+    if target.suffix.lower() == ".parquet":
+        try:
+            import pyarrow.parquet as pq
+        except ImportError as exc:
+            raise ImportError(
+                "Auditing Parquet epitope datasets requires pyarrow (installed with magnetar[vaxrank])"
+            ) from exc
+        pf = pq.ParquetFile(target)
+        names = list(pf.schema_arrow.names)
+        pep_col = next((c for c in ("peptide", "peptide_sequence") if c in names), None)
+        if pep_col is None:
+            raise ValueError(f"Missing peptide sequence column in {target.name}")
+        allele_col = next(
+            (c for c in ("active_mhc_alleles", "allele", "best_allele", "mhc_allele", "presenting_hla") if c in names),
+            None,
+        )
+        masked_col = "masked_mhc_alleles" if "masked_mhc_alleles" in names else None
+        read_cols = [c for c in (pep_col, allele_col, masked_col) if c is not None]
+        controls = {str(p).strip() for p in expected_peptides if str(p).strip()}
+        count = 0
+        hits: set[str] = set()
+        observed_alleles: set[str] = set()
+        masked_alleles: set[str] = set()
+        for rg_idx in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg_idx, columns=read_cols)
+            count += tbl.num_rows
+            if controls:
+                for raw in tbl.column(pep_col).to_pylist():
+                    if raw is not None:
+                        pep = str(raw).strip()
+                        if pep in controls:
+                            hits.add(pep)
+            if allele_col is not None:
+                for raw in tbl.column(allele_col).to_pylist():
+                    if raw is not None:
+                        val = str(raw).strip()
+                        if val:
+                            for tok in re.split(r"[,;\s]+", val):
+                                if tok:
+                                    observed_alleles.add(tok)
+            if masked_col is not None:
+                for raw in tbl.column(masked_col).to_pylist():
+                    if raw is not None:
+                        val = str(raw).strip()
+                        if val:
+                            for tok in re.split(r"[,;\s]+", val):
+                                if tok:
+                                    masked_alleles.add(tok)
+        if not count:
+            raise ValueError(f"Empty table {target.name}")
+        result: dict[str, Any] = {"rows": count, "column": pep_col}
+        if controls:
+            result["peptides"] = sorted(hits)
+        if allele_col is not None:
+            result["observed_alleles"] = sorted(observed_alleles)
+        if masked_col is not None:
+            result["masked_alleles"] = sorted(masked_alleles)
+        return result
+    if target.suffix.lower() == ".gz":
+        with gzip.open(target, "rt", newline="", encoding="utf-8") as handle:
+            return audit_table(handle, "epitopes.tsv", expected_peptides=expected_peptides)
+    with target.open(newline="", encoding="utf-8") as handle:
+        return audit_table(handle, "epitopes.tsv", expected_peptides=expected_peptides)
+
+
 def audit_vaxrank_report(path: str | Path) -> dict:
     """Extract explicit allele masking and active alleles from Vaxrank tumor_board_report.yaml (#268, #272).
 
@@ -4696,10 +4775,15 @@ def evaluate_ranking_audit(
     failed_gates: list[str] = []
     subset_scope = tuple(str(c) for c in (subset_contigs or ()) if str(c).strip())
     primary_prefix = vaxrank_dir.strip("/")
+    epitopes_audit_key = (
+        f"{primary_prefix}/epitopes.parquet"
+        if f"{primary_prefix}/epitopes.parquet" in audit
+        else f"{primary_prefix}/epitopes.tsv"
+    )
     primary_tables = (
         f"{primary_prefix}/ranked.csv",
         f"{primary_prefix}/isovar.csv",
-        f"{primary_prefix}/epitopes.tsv",
+        epitopes_audit_key,
     )
 
     def _rec(name: str, ok: bool, detail: str) -> None:
@@ -6186,6 +6270,13 @@ def rank_unified(
         vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
         vaxrank_dir = out / "vaxrank"
         vaxrank_dir.mkdir()
+        from magnetar.cloud_pipeline.pins import rank_unified_epitopes_relpath
+
+        target_vaxrank_ver = (config.get("pins") or {}).get("vaxrank")
+        epitopes_relpath = str(
+            config.get("epitopes_relpath") or rank_unified_epitopes_relpath(target_vaxrank_ver)
+        )
+        epitopes_path = out / epitopes_relpath
         vaxrank_args = [
             *vaxrank_cmd,
             *rna_args(
@@ -6204,7 +6295,7 @@ def rank_unified(
             "--output-csv", vaxrank_dir / "ranked.csv",
             "--output-isovar-csv", vaxrank_dir / "isovar.csv",
             "--output-tumor-board-report", vaxrank_dir / "tumor_board_report.yaml",
-            "--output-epitopes", vaxrank_dir / "epitopes.tsv.gz",
+            "--output-epitopes", epitopes_path,
             "--output-antigens", vaxrank_dir / "antigens.json",
             "--output-neoepitope-report", vaxrank_dir / "neoepitopes.csv.gz",
             "--output-passing-variants-csv", vaxrank_dir / "passing.csv",
@@ -6217,8 +6308,8 @@ def rank_unified(
         rna_in_bytes = Path(vaxrank_rna_bam).stat().st_size if Path(vaxrank_rna_bam).is_file() else None
         with tlog.step("vaxrank", input_bytes=rna_in_bytes) as st:
             run(*vaxrank_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
-            if (vaxrank_dir / "epitopes.tsv.gz").is_file():
-                st["output_bytes"] = (vaxrank_dir / "epitopes.tsv.gz").stat().st_size
+            if epitopes_path.is_file():
+                st["output_bytes"] = epitopes_path.stat().st_size
 
         if sv_future is not None:
             sv_cnt, transloc_stats = sv_resolved if sv_resolved is not None else sv_future.result()
@@ -6260,18 +6351,15 @@ def rank_unified(
         hla_typing_source=pctx["hla_typing_source"],
         tumor_purity=pctx["tumor_purity"],
     )
-    for name in (
-        "vaxrank/ranked.csv",
-        "vaxrank/isovar.csv",
-        "vaxrank/epitopes.tsv.gz",
-    ):
+    for name in ("vaxrank/ranked.csv", "vaxrank/isovar.csv"):
         table = out / name
-        if name.endswith(".tsv.gz"):
-            with gzip.open(table, "rt", newline="") as handle:
-                audit["vaxrank/epitopes.tsv"] = audit_table(handle, "epitopes.tsv")
-        else:
-            with table.open(newline="") as handle:
-                audit[name] = audit_table(handle, table.name)
+        with table.open(newline="") as handle:
+            audit[name] = audit_table(handle, table.name)
+    ep_target = epitopes_path if epitopes_path.is_file() else resolve_epitopes_artifact(vaxrank_dir)
+    if ep_target is None:
+        raise FileNotFoundError(f"Missing Vaxrank epitope output: {epitopes_path}")
+    ep_audit_key = "vaxrank/epitopes.parquet" if ep_target.suffix.lower() == ".parquet" else "vaxrank/epitopes.tsv"
+    audit[ep_audit_key] = audit_epitopes_file(ep_target)
     report_path = out / "vaxrank/tumor_board_report.yaml"
     if report_path.is_file():
         audit["vaxrank/tumor_board_report.yaml"] = audit_vaxrank_report(report_path)
@@ -6330,7 +6418,7 @@ def rank_unified(
         cands = (
             load_vaxrank_ranked_candidates(
                 vaxrank_dir / "ranked.csv",
-                epitopes_tsv=vaxrank_dir / "epitopes.tsv.gz",
+                epitopes_tsv=ep_target,
                 limit=25,
             )
             if (vaxrank_dir / "ranked.csv").is_file()

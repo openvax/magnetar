@@ -171,10 +171,6 @@ def build_cloud_workflow_command(
             "--personal-normal-refine and --pangenome-gfa are not wired into the cloud runner DAG "
             "(use `magnetar workflow build` / `compile_manifest_to_workflow()` instead; #104/#146)"
         )
-    if getattr(args, "use_gds", False) and not getattr(args, "gpu_align", False):
-        raise ValueError(
-            "--use-gds requires --gpu-align (Parabricks 4.8 documents --use-gds only for pbrun minimap2 with --gpuwrite; #144)"
-        )
     subset_raw = getattr(args, "subset_contigs", None)
     if subset_raw:
         from magnetar.cloud_pipeline.sharding import parse_subset_contigs
@@ -243,8 +239,6 @@ def build_cloud_workflow_command(
         argv.append("--gpu-align")
     if getattr(args, "gpu_align_chunks", 1) > 1:
         argv.extend(["--gpu-align-chunks", str(args.gpu_align_chunks)])
-    if getattr(args, "use_gds", False):
-        argv.append("--use-gds")
     if getattr(args, "wgs_format", "bam") == "cram":
         argv.extend(["--wgs-format", "cram"])
     if getattr(args, "rna_antigen_subset", False):
