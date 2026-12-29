@@ -27,7 +27,7 @@ JSON_OUTPUT_HELP = "Emit machine-readable JSON output."
 
 CLOUD_PIPELINE_PROFILES = ("auto", "ultra", "fast", "legacy")
 CLOUD_ACCELERATORS = ("auto", "G4", "L4", "A100", "T4", "H100")
-CLOUD_PREFERRED_GPUS = ("G4", "A100", "L4", "T4", "H100")
+CLOUD_PROVISIONING_MODES = ("auto", "flex_start", "spot", "on_demand")
 
 
 def add_json_output_arg(target: argparse._ActionsContainer, *, help_text: str = JSON_OUTPUT_HELP) -> None:
@@ -190,7 +190,7 @@ def add_cloud_pipeline_option_groups(
     storage_required: bool = False,
     path_types: bool = False,
     zone_choices: Sequence[str] | None = None,
-    default_limit_usd: float = 0.0,
+    default_limit_usd: float = 200.0,
 ) -> dict[str, argparse._ArgumentGroup]:
     """Register shared task-grouped options for ``magnetar cloud run`` and ``magnetar cloud launch``.
 
@@ -207,12 +207,12 @@ def add_cloud_pipeline_option_groups(
     storage_required : bool, optional
         Whether ``--storage`` is required at parse time.
     path_types : bool, optional
-        Use ``pathlib.Path`` converters for ``--manifest``, ``--coding-bed``, and ``--fixture-receipt``
+        Use ``pathlib.Path`` converters for ``--manifest`` and ``--fixture-receipt``
         (``cloud run`` reads local staged files; ``cloud launch`` accepts local paths or ``gs://`` URIs).
     zone_choices : Sequence[str] or None, optional
         Optional explicit zone allowlist (used by ``cloud run``).
     default_limit_usd : float, optional
-        Default hard spend cap for ``--limit-usd`` (0 disables limit in ``cloud run``; 200.0 in ``cloud launch``).
+        Default hard spend cap for ``--limit-usd`` (default 200.0; set 0 to disable cap).
 
     Returns
     -------
@@ -252,7 +252,7 @@ def add_cloud_pipeline_option_groups(
         default=None,
         help=(
             "Optional separate gs:// prefix for transient Wave 1/2 scratch handoffs (defaults to --storage). "
-            "A 0-day soft-delete scratch bucket unlocks --gcs-composite-parts while keeping retained results protected."
+            "A 0-day soft-delete scratch bucket automatically enables parallel GCS composite uploads while keeping retained results protected."
         ),
     )
     g_io.add_argument(
@@ -260,12 +260,6 @@ def add_cloud_pipeline_option_groups(
         default="us-east1-b",
         choices=list(zone_choices) if zone_choices is not None else None,
         help="Primary GCE zone for workers and home placement (default: %(default)s).",
-    )
-    g_io.add_argument(
-        "--gcs-composite-parts",
-        type=int,
-        default=0,
-        help="Enable runplz parallel GCS composite uploads (2-32; 0=disabled; requires 0-second soft-delete on scratch bucket).",
     )
 
     g_topo = parser.add_argument_group("Execution topology & accelerators")
@@ -279,13 +273,7 @@ def add_cloud_pipeline_option_groups(
         "--accelerator",
         choices=CLOUD_ACCELERATORS,
         default="auto",
-        help="Worker GPU placement policy: 'auto' chooses across property-equivalent GPUs, or pin a specific model (default: %(default)s).",
-    )
-    g_topo.add_argument(
-        "--preferred-gpu",
-        choices=CLOUD_PREFERRED_GPUS,
-        default="G4",
-        help="Soft GPU preference when --accelerator auto is active (does not exclude equivalent GPUs; default: %(default)s).",
+        help="Worker GPU placement policy: 'auto' chooses across property-equivalent GPUs using live availability, or pin a specific model (default: %(default)s).",
     )
     g_topo.add_argument(
         "--somatic-shards",
@@ -294,43 +282,15 @@ def add_cloud_pipeline_option_groups(
         help="Override scheduler-selected chromosome shard count (default: auto-selected by scheduler, 6 for full WGS).",
     )
     g_topo.add_argument(
-        "--coding-first-shard",
-        action="store_true",
-        help="In fast sharded mode, emit coding intervals from --coding-bed as priority shard_00_coding while covering 100%% of GRCh38.",
-    )
-    g_topo.add_argument(
-        "--coding-bed",
-        type=path_type,
-        default=None,
-        help="0-based half-open coding intervals BED file required when --coding-first-shard is enabled.",
-    )
-    g_topo.add_argument(
         "--h100-subnet",
         default=None,
-        help="Authorize us-central1 H100 placement for a pinned job or final auto fallback (max 256 GiB of inputs).",
+        help="Authorize secondary-region GPU/H100 spillover placement (e.g. us-central1; max 256 GiB of inputs).",
     )
     g_topo.add_argument(
-        "--h100-provisioning",
-        choices=("flex_start", "spot"),
-        default="flex_start",
-        help="Provisioning model for H100 workers: bounded Flex-start (default) or interruptible Spot.",
-    )
-    g_topo.add_argument(
-        "--g4-provisioning",
-        choices=("flex_start", "spot", "on_demand"),
-        default="flex_start",
-        help="Provisioning model for G4 RTX PRO 6000 workers (default: %(default)s).",
-    )
-    g_topo.add_argument(
-        "--gpu-align",
-        action="store_true",
-        help="Run Wave 1 normal/tumor/rna long-read alignments on GPU workers via Parabricks 4.8 pbrun minimap2.",
-    )
-    g_topo.add_argument(
-        "--gpu-align-chunks",
-        type=int,
-        default=1,
-        help="Double-buffered FASTQ chunk count overlapping CPU reset with GPU pbrun minimap2 (default: 1 = monolithic).",
+        "--provisioning",
+        choices=CLOUD_PROVISIONING_MODES,
+        default="auto",
+        help="Worker GPU provisioning policy: auto (default; Flex-Start for G4/H100, on-demand for others), flex_start, spot, or on_demand.",
     )
 
     g_img = parser.add_argument_group("Worker image & data handling")
@@ -353,18 +313,7 @@ def add_cloud_pipeline_option_groups(
         "--fixture-receipt",
         type=path_type,
         default=None,
-        help="Verified local fixture receipt JSON required before cloud submission in full/probe modes.",
-    )
-    g_img.add_argument(
-        "--wgs-format",
-        choices=("bam", "cram"),
-        default="bam",
-        help="WGS alignment handoff format between Wave 1 and Wave 2 ('cram' uses CRAM v3.1; RNA stays BAM; default: %(default)s).",
-    )
-    g_img.add_argument(
-        "--stream-reads",
-        action="store_true",
-        help="Stream generation-pinned GCS byte ranges into samtools reset with whole-object CRC32C verification.",
+        help="Optional verified local fixture receipt JSON (validated before cloud submission when supplied).",
     )
     g_img.add_argument(
         "--subset-contigs",
@@ -381,16 +330,6 @@ def add_cloud_pipeline_option_groups(
         action="store_true",
         help="Retain the transient antigen-locus RNA subset BAM/BAI in published rank outputs (default: scratch only).",
     )
-    g_img.add_argument(
-        "--personal-normal-refine",
-        action="store_true",
-        help="Unsupported in cloud runner (rejected loudly); use `magnetar workflow build --personal-normal-refine` instead.",
-    )
-    g_img.add_argument(
-        "--pangenome-gfa",
-        default=None,
-        help="Unsupported in cloud runner (rejected loudly); use `magnetar workflow build --pangenome-gfa` instead.",
-    )
 
     g_budget = parser.add_argument_group("Budget & networking")
     g_budget.add_argument(
@@ -403,10 +342,7 @@ def add_cloud_pipeline_option_groups(
         "--limit-usd",
         type=float,
         default=default_limit_usd,
-        help=(
-            f"Hard USD spend cap for this run (default: {default_limit_usd:g}"
-            + ("; 0 disables cap)." if default_limit_usd == 0 else ").")
-        ),
+        help=f"Hard USD spend cap for this run (default: {default_limit_usd:g}; 0 disables cap).",
     )
 
     return {

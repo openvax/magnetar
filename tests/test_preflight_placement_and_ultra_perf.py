@@ -406,15 +406,14 @@ def test_ultra_perf_sort_mem_oarfish_threads_no_redundant_shard_checkpoint_and_s
     for i in range(6):
         assert "checkpoint" not in links[f"call_phase_shard_{i:02d}"]
 
-    # launch_remote forwards --scratch-storage cleanly.
+    # launch_remote forwards --scratch-storage cleanly (composite parts are auto-decided from scratch soft-delete).
     lr_args = launch_remote.build_parser().parse_args([
         "--manifest", "patient.yaml",
         "--project", "demo-proj",
         "--subnet", "private-east",
         "--storage", "gs://protected-results-bucket/patient",
         "--scratch-storage", "gs://zero-softdelete-scratch/patient",
-        "--gcs-composite-parts", "8",
     ])
     lr_cmd = launch_remote.build_cloud_workflow_command(lr_args)
     assert "--scratch-storage gs://zero-softdelete-scratch/patient" in lr_cmd
-    assert "--gcs-composite-parts 8" in lr_cmd
+    assert "--gcs-composite-parts" not in lr_cmd

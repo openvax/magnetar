@@ -25,7 +25,29 @@ LATEST_PINS = {
     "vaxrank": "4.0.0", "isovar": "2.39.6", "topiary": "6.54.0", "varcode": "15.21.13",
     "pyensembl": "2.48.8", "mhcflurry": "2.5.45", "mhctools": "4.52.32", "orfdata": "0.88.0",
 }
+WORKER_BASE_PINS = {
+    "runplz": "5.28.1",
+    "google-crc32c": "1.9.1",
+    "parakeet": "2.1.0",
+    "serializable": "2.1.1",
+    "datacache": "2.1.1",
+    "mhcgnomes": "3.108.0",
+    "gtfparse": "3.4.9",
+    "oncoref": "1.67.38",
+    "hitlist": "2.226.0",
+    "pirlygenes": "6.5.3",
+}
 MAX_BYTES = 8 << 30
+
+
+def worker_pip_specs(ranking_pins: dict[str, str] | None = None) -> tuple[str, ...]:
+    """Return the complete pinned ``pip`` specification tuple for prebaked cloud workers."""
+    active_ranking = LATEST_PINS if ranking_pins is None else ranking_pins
+    specs = [f"{pkg}=={ver}" for pkg, ver in WORKER_BASE_PINS.items() if pkg != "pirlygenes"]
+    specs.append("pyyaml>=6.0")
+    specs.extend(f"{pkg}=={ver}" for pkg, ver in active_ranking.items())
+    specs.append(f"pirlygenes=={WORKER_BASE_PINS['pirlygenes']}")
+    return tuple(specs)
 
 
 def vaxrank_supports_parquet(vaxrank_version: str | None = None) -> bool:

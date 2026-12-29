@@ -1047,11 +1047,22 @@ class PlacementPool:
                     self.selected = None
                     raise
             if scope_key not in snapshots:
-                if provider == "aws":
-                    aws_scope = self._resolve_aws_scope(fn)
-                    snapshots[scope_key] = quota.snapshot(candidate, scope=aws_scope)
-                else:
-                    snapshots[scope_key] = quota.snapshot(candidate)
+                try:
+                    if provider == "aws":
+                        aws_scope = self._resolve_aws_scope(fn)
+                        snapshots[scope_key] = quota.snapshot(candidate, scope=aws_scope)
+                    else:
+                        snapshots[scope_key] = quota.snapshot(candidate)
+                except (OSError, RuntimeError, TimeoutError, ValueError) as exc:
+                    self.record(
+                        "quota snapshot error",
+                        region=region,
+                        detail=f"{type(exc).__name__}: {exc}"[:240],
+                        eligible=False,
+                    )
+                    quota_unknown.append((fn, plan))
+                    self.selected = None
+                    continue
             if self.check_quota(plan, snapshots[scope_key], priority):
                 if self.discover:
                     plan = self.arrange(fn, plan, args)
@@ -1579,78 +1590,97 @@ class PrewarmController:
         self, upstream_stage: str, target_stage: str, fn: object
     ) -> tuple[str, object] | None:
         try:
-            target_fn, cand_dict, pool_obj, skip_reason = self._resolve_warm_target(
-                target_stage, fn
-            )
-            if target_fn is None:
-                with self._lock:
-                    self._record_skip_locked(
-                        target_stage, upstream_stage, skip_reason or "no warm target"
-                    )
-                return None
-            if self.budget_guard is not None:
-                allowed, why = self.budget_guard(target_stage, target_fn)
-                if not allowed:
-                    with self._lock:
-                        self._record_skip_locked(target_stage, upstream_stage, why)
-                    return None
-            pool = self._pool_for(target_fn)
-            if pool is None or not callable(getattr(pool, "warm", None)):
-                reason = "no active runplz worker_pool on target app"
-                with self._lock:
-                    self.unsupported[target_stage] = reason
-                    self._record_skip_locked(
-                        target_stage, upstream_stage, reason, event_kind="prewarm unsupported"
-                    )
-                return None
-            with self._lock:
-                if target_stage in self._spawned_targets or target_stage in self._released_targets:
-                    return None
-                req = self.required_parents.get(target_stage)
-                failed_deps = (
-                    (req & self.failed_parents)
-                    if req
-                    else ({upstream_stage} & self.failed_parents)
+            max_tries = 1 + self.max_fallback_attempts
+            for _ in range(max_tries):
+                target_fn, cand_dict, pool_obj, skip_reason = self._resolve_warm_target(
+                    target_stage, fn
                 )
-                if failed_deps:
-                    self._record_skip_locked(
-                        target_stage,
-                        upstream_stage,
-                        f"upstream parent failed: {sorted(failed_deps)}",
-                    )
+                if target_fn is None:
+                    with self._lock:
+                        self._record_skip_locked(
+                            target_stage, upstream_stage, skip_reason or "no warm target"
+                        )
                     return None
-            try:
-                future = pool.warm(target_fn)
-            except (OSError, ValueError, RuntimeError) as exc:
+                if self.budget_guard is not None:
+                    allowed, why = self.budget_guard(target_stage, target_fn)
+                    if not allowed:
+                        with self._lock:
+                            self._record_skip_locked(target_stage, upstream_stage, why)
+                        return None
+                pool = self._pool_for(target_fn)
+                if pool is None or not callable(getattr(pool, "warm", None)):
+                    reason = "no active runplz worker_pool on target app"
+                    with self._lock:
+                        self.unsupported[target_stage] = reason
+                        self._record_skip_locked(
+                            target_stage, upstream_stage, reason, event_kind="prewarm unsupported"
+                        )
+                    return None
                 with self._lock:
-                    self._record_skip_locked(target_stage, upstream_stage, str(exc))
-                return None
-            now = time.monotonic()
-            machine = cand_dict.get("machine") if isinstance(cand_dict, dict) else None
-            with self._lock:
-                self.warm_failed.pop(target_stage, None)
-                self.warmed[target_stage] = future
-                self._warmed_fn[target_stage] = target_fn
-                self._warmed_machine[target_stage] = machine
-                self._warmed_candidate[target_stage] = cand_dict
-                self._warm_attempts[target_stage] = self._warm_attempts.get(target_stage, 0) + 1
-                self._warm_upstream[target_stage] = upstream_stage
-                self._warm_default_fn[target_stage] = fn
-                self.warm_started_at[target_stage] = now
-                if pool_obj is not None:
-                    pool_obj.register_warm_future(target_fn, future)
-                attempt_entry: dict[str, Any] = {
-                    "stage": target_stage,
-                    "upstream": upstream_stage,
-                    "at": time.time(),
-                }
-                if machine:
-                    attempt_entry["machine"] = machine
-                self.attempted.append(attempt_entry)
-                if self.record:
-                    self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
-            self._attach_warm_callback(target_stage, target_fn, cand_dict, future)
-            return (target_stage, future)
+                    if target_stage in self._spawned_targets or target_stage in self._released_targets:
+                        return None
+                    req = self.required_parents.get(target_stage)
+                    failed_deps = (
+                        (req & self.failed_parents)
+                        if req
+                        else ({upstream_stage} & self.failed_parents)
+                    )
+                    if failed_deps:
+                        self._record_skip_locked(
+                            target_stage,
+                            upstream_stage,
+                            f"upstream parent failed: {sorted(failed_deps)}",
+                        )
+                        return None
+                try:
+                    future = pool.warm(target_fn)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    is_stockout = is_capacity_stockout_error(exc, require_explicit_uncreated=False)
+                    is_quota_reject = is_quota_insert_rejection_error(exc)
+                    if (is_stockout or is_quota_reject) and pool_obj is not None:
+                        if self.stockout_ledger is not None and cand_dict is not None:
+                            self.stockout_ledger.mark_stockout(
+                                cand_dict,
+                                ttl_seconds=60.0 if (is_quota_reject and not is_stockout) else None,
+                            )
+                        with self._lock:
+                            self._failed_warm_fn_ids.setdefault(target_stage, set()).add(id(target_fn))
+                            self.warm_failed[target_stage] = f"{type(exc).__name__}: {exc}"
+                            self._warm_attempts[target_stage] = self._warm_attempts.get(target_stage, 0) + 1
+                            if self.record:
+                                with suppress(Exception):
+                                    self.record(target_stage, "prewarm stockout", str(exc)[:240])
+                        continue
+                    with self._lock:
+                        self._record_skip_locked(target_stage, upstream_stage, str(exc))
+                    return None
+                now = time.monotonic()
+                machine = cand_dict.get("machine") if isinstance(cand_dict, dict) else None
+                with self._lock:
+                    self.warm_failed.pop(target_stage, None)
+                    self.warmed[target_stage] = future
+                    self._warmed_fn[target_stage] = target_fn
+                    self._warmed_machine[target_stage] = machine
+                    self._warmed_candidate[target_stage] = cand_dict
+                    self._warm_attempts[target_stage] = self._warm_attempts.get(target_stage, 0) + 1
+                    self._warm_upstream[target_stage] = upstream_stage
+                    self._warm_default_fn[target_stage] = fn
+                    self.warm_started_at[target_stage] = now
+                    if pool_obj is not None:
+                        pool_obj.register_warm_future(target_fn, future)
+                    attempt_entry: dict[str, Any] = {
+                        "stage": target_stage,
+                        "upstream": upstream_stage,
+                        "at": time.time(),
+                    }
+                    if machine:
+                        attempt_entry["machine"] = machine
+                    self.attempted.append(attempt_entry)
+                    if self.record:
+                        self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
+                self._attach_warm_callback(target_stage, target_fn, cand_dict, future)
+                return (target_stage, future)
+            return None
         finally:
             with self._lock:
                 self._warming.discard(target_stage)

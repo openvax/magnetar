@@ -341,17 +341,17 @@ def test_ultra_profile_build_budget_rna_224_and_1to1_shard_handoffs(tmp_path: Pa
     assert len(stage_map["tumor"].outputs) == 12
     assert "emit_chr_shards_json" in stage_map["normal"].params
 
-    # Exact 1-to-1 shard input wiring via plan_handoff (each shard pulls ONLY its own 4 BAM/BAI files).
+    # Exact 1-to-1 shard input wiring via plan_handoff (each shard pulls ONLY its own 4 CRAM/CRAI files).
     stages_dict = {s.stage_id: s.to_dict() for s in spec.stages}
     plans = plan_handoff(stages_dict, spec.runtime.handoff_root, "ultra-test-01")
     for idx in range(6):
         role = f"call_phase_shard_{idx:02d}"
         sid = f"shard_{idx:02d}"
         assert sorted(stage_map[role].inputs) == sorted([
-            f"normal_{sid}.bam", f"normal_{sid}.bam.bai", f"tumor_{sid}.bam", f"tumor_{sid}.bam.bai",
+            f"normal_{sid}.cram", f"normal_{sid}.cram.crai", f"tumor_{sid}.cram", f"tumor_{sid}.cram.crai",
         ])
-        assert sorted(plans["normal"]["files"][role]["None"]) == [f"normal_{sid}.bam", f"normal_{sid}.bam.bai"]
-        assert sorted(plans["tumor"]["files"][role]["None"]) == [f"tumor_{sid}.bam", f"tumor_{sid}.bam.bai"]
+        assert sorted(plans["normal"]["files"][role]["None"]) == [f"normal_{sid}.cram", f"normal_{sid}.cram.crai"]
+        assert sorted(plans["tumor"]["files"][role]["None"]) == [f"tumor_{sid}.cram", f"tumor_{sid}.cram.crai"]
 
     # rank_unified publishes all 4 canonical gathered VCFs (+ .tbi) alongside Vaxrank tables.
     rank_out = set(stage_map["rank_unified"].outputs.values())

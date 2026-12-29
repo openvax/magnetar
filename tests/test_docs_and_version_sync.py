@@ -104,11 +104,16 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
 
     assert RemoteControllerSpec(project="demo-project", workflow_command="true").install_runplz_spec == f"runplz=={worker_runplz}"
 
-    # Verify refresh_colo829_native_image in benchmark.py and prebake.sh match every LATEST_PINS entry
-    for pkg, ver in ev_mod.LATEST_PINS.items():
+    # Verify pins.worker_pip_specs() (used by runner.py refresh) and prebake.sh match every LATEST_PINS & WORKER_BASE_PINS entry
+    worker_specs = set(ev_mod.worker_pip_specs())
+    assert "pins.worker_pip_specs()" in bm_py
+    for pkg, ver in {**ev_mod.WORKER_BASE_PINS, **ev_mod.LATEST_PINS}.items():
         pin = f"{pkg}=={ver}"
-        assert pin in prebake_sh, f"Missing {pin} in magnetar/cloud_pipeline/prebake.sh"
-        assert pin in bm_py, f"Missing {pin} in magnetar/cloud_pipeline/runner.py (refresh_colo829_native_image)"
+        assert pin in worker_specs, f"Missing {pin} in pins.worker_pip_specs()"
+        if pkg != "vaxrank":
+            assert pin in prebake_sh, f"Missing {pin} in magnetar/cloud_pipeline/prebake.sh"
+        else:
+            assert f'VAXRANK_PIP_SPEC:-{pin}' in prebake_sh, f"Missing {pin} in magnetar/cloud_pipeline/prebake.sh"
 
     # Verify Parabricks image tag in worker.py matches prebake.sh and compatibility.md
     m_img = re.search(r'IMAGE\s*=\s*"([^"]+)"', worker_py)

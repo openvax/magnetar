@@ -112,8 +112,9 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
     assert "normal_shard_00.cram" in st_map["call_phase_shard_00"].inputs
     assert "tumor_shard_00.cram.crai" in st_map["call_phase_shard_00"].inputs
 
-    # Verify launch_remote forwards --wgs-format cram & --gpu-align-chunks, and no longer exposes
-    # hardware/scheduler-decided knobs (--use-gds, --overlap-hiphase, --recover-translocations, --include-sv-fusion-candidates).
+    # Verify launch_remote no longer exposes hardware/transport/scheduler-decided knobs
+    # (CRAM v3.1, composite uploads, read streaming, GDS, HiPhase overlap, translocation recovery,
+    # SV/fusion candidates, preferred GPU, per-GPU provisioning, coding-first shard, dead workflow flags).
     parser = launch_remote.build_parser()
     parsed = parser.parse_args(
         [
@@ -122,22 +123,46 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
             "--subnet", "private",
             "--storage", "gs://bucket/prefix",
             "--pipeline-profile", "ultra",
-            "--gpu-align",
-            "--gpu-align-chunks", "4",
-            "--wgs-format", "cram",
         ]
     )
     cmd_str = launch_remote.build_cloud_workflow_command(parsed)
-    assert "--gpu-align-chunks 4" in cmd_str
-    assert "--use-gds" not in cmd_str
-    assert "--wgs-format cram" in cmd_str
-    assert "--overlap-hiphase" not in cmd_str
-    assert "--recover-translocations" not in cmd_str
-    assert "--include-sv-fusion-candidates" not in cmd_str
+    for omitted in (
+        "--use-gds",
+        "--wgs-format",
+        "--gcs-composite-parts",
+        "--stream-reads",
+        "--gpu-align",
+        "--gpu-align-chunks",
+        "--overlap-hiphase",
+        "--recover-translocations",
+        "--include-sv-fusion-candidates",
+        "--preferred-gpu",
+        "--g4-provisioning",
+        "--h100-provisioning",
+    ):
+        assert omitted not in cmd_str
 
-    for removed_flag in ("--use-gds", "--overlap-hiphase", "--no-overlap-hiphase", "--recover-translocations", "--include-sv-fusion-candidates"):
+    for removed_flag in (
+        "--use-gds",
+        "--wgs-format",
+        "--gcs-composite-parts",
+        "--stream-reads",
+        "--gpu-align",
+        "--gpu-align-chunks",
+        "--overlap-hiphase",
+        "--no-overlap-hiphase",
+        "--recover-translocations",
+        "--include-sv-fusion-candidates",
+        "--preferred-gpu",
+        "--g4-provisioning",
+        "--h100-provisioning",
+        "--coding-first-shard",
+        "--coding-bed",
+        "--personal-normal-refine",
+        "--pangenome-gfa",
+    ):
         with pytest.raises(SystemExit):
-            parser.parse_args(["--project", "p", "--subnet", "s", "--storage", "gs://b/p", removed_flag])
+            parser.parse_args(["--manifest", "p.yaml", "--project", "p", "--subnet", "s", "--storage", "gs://b/p", removed_flag])
 
 
 def test_should_overlap_hiphase_auto_policy(monkeypatch: pytest.MonkeyPatch):
