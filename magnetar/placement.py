@@ -1119,7 +1119,12 @@ class PlacementPool:
         else:
             self.record("zone_unavailable", detail=str(exc)[:240])
         if self.stockout_ledger is not None and self._last_candidate is not None:
-            self.stockout_ledger.mark_stockout(self._last_candidate)
+            # Transient sibling quota collisions (e.g. 6x 4-A100 vs 16-A100 regional limit) get a
+            # short 60s cooldown so they advance immediately without blacklisting the family for 30m.
+            self.stockout_ledger.mark_stockout(
+                self._last_candidate,
+                ttl_seconds=60.0 if (is_quota_reject and not is_capacity) else None,
+            )
         self.release_reservation()
         self.selected = None
         self._last_candidate = None
@@ -1191,7 +1196,7 @@ class PrewarmController:
         stockout_ledger: StockoutLedger | None = None,
         placement_pools: dict[str, PlacementPool] | None = None,
         scope_registry: Any = None,
-        max_fallback_attempts: int = 2,
+        max_fallback_attempts: int = 4,
     ):
         self.pool = pool
         self.triggers = {k: tuple(v) for k, v in triggers.items()}
@@ -1350,11 +1355,14 @@ class PrewarmController:
             if exc is None:
                 return
             detail = f"{type(exc).__name__}: {exc}"
-            is_stockout_or_quota = is_capacity_stockout_error(
-                exc, require_explicit_uncreated=False
-            ) or is_quota_insert_rejection_error(exc)
+            is_stockout = is_capacity_stockout_error(exc, require_explicit_uncreated=False)
+            is_quota_reject = is_quota_insert_rejection_error(exc)
+            is_stockout_or_quota = is_stockout or is_quota_reject
             if is_stockout_or_quota and self.stockout_ledger is not None and candidate is not None:
-                self.stockout_ledger.mark_stockout(candidate)
+                self.stockout_ledger.mark_stockout(
+                    candidate,
+                    ttl_seconds=60.0 if (is_quota_reject and not is_stockout) else None,
+                )
             should_retry = False
             upstream_stage = ""
             default_fn: object = target_fn

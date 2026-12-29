@@ -441,22 +441,23 @@ def fast_stage_profile(
         )
         # Ultra sub-1hr profile requires Gen3+ Tensor Core GPUs (G4/H100/A100/L4) unless T4 is explicitly pinned,
         # preventing slow 4xT4 Haswell fallbacks (~51m straggler in r13). For 1/6 balanced ultra shards (~508 Mb,
-        # measured r13 DeepSomatic peak 99.6-112.2 GiB), 48+ vCPUs and 192+ GiB RAM comfortably fit
-        # DeepVariant/DeepSomatic||HiPhase/Severus while unlocking high-availability 4xL4 (g2-standard-48, 192 GiB).
+        # LongPhase phasing ~2-3m, DeepSomatic peak ~100-112 GiB), allowing 1+ Gen3 GPU with >=64 GiB total VRAM,
+        # >=24 vCPUs, and >=180 GiB RAM keeps 2-GPU G4/H100 primaries on top while unlocking high-availability
+        # 1xG4 (g4-standard-48, 48 vCPU, 180 GiB) and 1xH100 (a3-highgpu-1g, 26 vCPU, 234 GiB) fallbacks.
         min_tc_gen = 3 if (is_ultra_shard and pinned_gpu != "T4") else 2
         return ResourceProfile(
-            min_cpu=48,
-            desired_cpu=48 if is_ultra_shard else (96 if is_shard else 192),
-            min_memory_gb=192 if is_ultra_shard else 340,
-            desired_memory_gb=192 if is_ultra_shard else (360 if is_shard else 720),
-            min_gpus=2,
+            min_cpu=24 if is_ultra_shard else 48,
+            desired_cpu=52 if is_ultra_shard else (96 if is_shard else 192),
+            min_memory_gb=180 if is_ultra_shard else 340,
+            desired_memory_gb=360 if is_ultra_shard else (360 if is_shard else 720),
+            min_gpus=1 if is_ultra_shard else 2,
             desired_gpus=2 if is_shard else 4,
             min_gpu_memory_gb=16,
             desired_gpu_memory_gb=80,
             min_total_vram_gb=64,
-            min_tensor_cores=640,
+            min_tensor_cores=320 if is_ultra_shard else 640,
             min_tensor_core_gen=min_tc_gen,
-            min_gpu_tflops=250.0,
+            min_gpu_tflops=200.0 if is_ultra_shard else 250.0,
             min_vcpu_per_gpu=12.0,
             max_hourly_usd=15.0 if is_ultra_shard else (18.0 if is_shard else 20.0),
             gpu=pinned_gpu,
@@ -495,10 +496,30 @@ def fast_stage_profile(
     raise ValueError(f"Unknown fast stage role: {role!r}")
 
 
+def rotate_zones_for_shard(role: str, zones: tuple[str, ...]) -> tuple[str, ...]:
+    """Rotate sibling shard zone order by shard index so Wave 2 spreads evenly across zones."""
+    if len(zones) <= 1 or not (is_call_phase_shard(role) or is_somatic_shard(role)):
+        return zones
+    suffix = role.rsplit("_", 1)[-1]
+    if not suffix.isdigit():
+        return zones
+    idx = int(suffix)
+    # Keep us-central1-f (A100-only overflow zone) at the tail while rotating the 3 primary zones evenly.
+    if len(zones) == 4 and zones[-1].endswith("-f"):
+        head = zones[:3]
+        shift = idx % len(head)
+        return head[shift:] + head[:shift] + (zones[3],)
+    shift = idx % len(zones)
+    return zones[shift:] + zones[:shift]
+
+
 def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     """Build approved GcpSite list for a stage from CLI arguments."""
     zone = getattr(args, "zone", "us-east1-b") or "us-east1-b"
-    home_zones = (zone, *(z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != zone))
+    home_zones = rotate_zones_for_shard(
+        role,
+        (zone, *(z for z in ("us-east1-b", "us-east1-c", "us-east1-d") if z != zone)),
+    )
     prov_map = {
         "G4": getattr(args, "g4_provisioning", "flex_start"),
         "H100": getattr(args, "h100_provisioning", "flex_start"),
@@ -517,10 +538,14 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
     if not h100_subnet:
         return [home_site]
     pkey = _profile_key(role)
+    remote_zones = rotate_zones_for_shard(
+        role,
+        ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+    )
     remote_site = GcpSite(
         project=args.project or "example",
         region="us-central1",
-        zones=("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+        zones=remote_zones,
         subnet=h100_subnet,
         iap_tunnel=use_iap,
         provisioning_by_gpu=prov_map,
@@ -535,12 +560,10 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
 
 
 def stage_max_per_family(role: str, pipeline_profile: str) -> int:
-    """Allow multiple right-sized offerings per GPU family (e.g., 8xL4 + 4xL4 + 2xL4, 4xA100 + 2xA100) in ultra mode."""
+    """Allow multiple right-sized offerings per GPU family (e.g., 2xG4+1xG4, 2xH100+1xH100, 8xL4+4xL4) in ultra mode."""
     if pipeline_profile == "ultra":
         pkey = _profile_key(role)
-        if pkey == "call_phase_shard":
-            return 2
-        if pkey == "rank_unified":
+        if pkey in ("call_phase_shard", "rank_unified"):
             return 3
     return 1
 

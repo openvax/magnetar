@@ -2799,8 +2799,9 @@ def caller_memory_gib(tool, host_gib, *, sharded=False):
         # Measured peak on r13 largest shard (1,139 Mb) was 82.99 GiB; 192 GiB g2-standard-48 gives 148 GiB container + 44 GiB host reserve.
         minimum = 128 if sharded else DEEPVARIANT_BUDGET_GIB[2]
     elif tool == "deepsomatic":
-        # Measured peak on r13 shards (320-1,139 Mb) was 99.6-122.6 GiB; whole-genome peaked at 236.13 GiB.
-        minimum = 148 if sharded else 276
+        # Measured peak on 6 balanced shards (~508 Mb) is ~100-112 GiB (r13 4-shard max 122.6 GiB);
+        # 132 GiB minimum fits 180 GiB g4-standard-48 (136 GiB available) and 192 GiB g2-standard-48 (148 GiB).
+        minimum = 132 if sharded else 276
     else:
         raise ValueError(tool)
     if available < minimum:
@@ -2826,9 +2827,17 @@ def caller_plan(
     """Use the same memory and GPU allocation at plan time and on the worker."""
     is_a100 = gpu in ("A100", "A100-40GB", "A100-80GB")
     dual_h100 = gpu == "H100" and n == 2
+    sharded_h100 = sharded and gpu == "H100" and n in (1, 2, 4)
+    sharded_a100_2g = sharded and is_a100 and n == 2
     g4_shape = gpu in ("G4", "RTX PRO 6000") and n in (1, 2, 4)
     allowed_partitions = (1, 2, 4) if sharded else (2, 4)
-    if (not dual_h100 and not g4_shape and n not in (4, 8)) or max_partitions not in allowed_partitions:
+    if (
+        not dual_h100
+        and not sharded_h100
+        and not sharded_a100_2g
+        and not g4_shape
+        and n not in (4, 8)
+    ) or max_partitions not in allowed_partitions:
         raise ValueError("Unsupported COLO829 caller shape or partition count")
     limit = caller_memory_gib(tool, host_gib, sharded=sharded)
     partitions = streams = 1
@@ -2837,19 +2846,31 @@ def caller_plan(
         # Keep one native caller. Extra streams multiply host-side buffers.
         # Bound CPU and RAM separately for each tested machine layout.
         if is_a100:
-            if n not in (4, 8) or not cpus or cpus < 12 * n:
-                raise ValueError("A100 profile requires 4 or 8 devices and at least 12 CPUs per GPU")
-            threads = 10 if n == 4 else 8
+            allowed_a100_n = (2, 4, 8) if sharded else (4, 8)
+            if n not in allowed_a100_n or not cpus or cpus < 12 * n:
+                raise ValueError("A100 profile requires 4 or 8 devices (or 2 sharded) and at least 12 CPUs per GPU")
+            threads = 10 if n in (2, 4) else 8
         elif dual_h100:
             if not cpus or cpus < 52 or host_gib < 468:
                 raise ValueError("Two H100s require at least 52 CPUs and 468 GiB RAM")
             streams, threads, limit = 2, 10, 384
+        elif sharded_h100 and n == 1:
+            if not cpus or cpus < 24 or host_gib < 200:
+                raise ValueError("Sharded 1xH100 requires at least 24 CPUs and 200 GiB RAM")
+            streams, threads = 2, 8
+            limit = min(190, limit)
+        elif sharded_h100 and n == 4:
+            if not cpus or cpus < 96 or host_gib < 800:
+                raise ValueError("Sharded 4xH100 requires at least 96 CPUs and 800 GiB RAM")
+            streams, threads = 2, 10
+            limit = min(512, host_gib - HOST_RESERVE_GIB)
         elif gpu in ("G4", "RTX PRO 6000"):
             if not cpus or cpus < 48 * n or host_gib < 180 * n:
                 raise ValueError("G4 profile requires at least 48 Turin vCPUs and 180 GiB RAM per GPU")
             streams = 2
             threads = min(16, max(8, (cpus - 8) // (n * streams)))
-            limit = min(560, host_gib - HOST_RESERVE_GIB)
+            reserve = 44 if (sharded and host_gib < 256) else HOST_RESERVE_GIB
+            limit = min(560, host_gib - reserve)
         elif gpu == "L4":
             if cpus and cpus >= 48:
                 threads = min(12, max(6, (cpus - 8) // max(1, streams * n)))
