@@ -2828,9 +2828,16 @@ def caller_plan(
     is_a100 = gpu in ("A100", "A100-40GB", "A100-80GB")
     dual_h100 = gpu == "H100" and n == 2
     sharded_h100 = sharded and gpu == "H100" and n in (1, 2, 4)
+    sharded_a100_2g = sharded and is_a100 and n == 2
     g4_shape = gpu in ("G4", "RTX PRO 6000") and n in (1, 2, 4)
     allowed_partitions = (1, 2, 4) if sharded else (2, 4)
-    if (not dual_h100 and not sharded_h100 and not g4_shape and n not in (4, 8)) or max_partitions not in allowed_partitions:
+    if (
+        not dual_h100
+        and not sharded_h100
+        and not sharded_a100_2g
+        and not g4_shape
+        and n not in (4, 8)
+    ) or max_partitions not in allowed_partitions:
         raise ValueError("Unsupported COLO829 caller shape or partition count")
     limit = caller_memory_gib(tool, host_gib, sharded=sharded)
     partitions = streams = 1
@@ -2839,9 +2846,10 @@ def caller_plan(
         # Keep one native caller. Extra streams multiply host-side buffers.
         # Bound CPU and RAM separately for each tested machine layout.
         if is_a100:
-            if n not in (4, 8) or not cpus or cpus < 12 * n:
-                raise ValueError("A100 profile requires 4 or 8 devices and at least 12 CPUs per GPU")
-            threads = 10 if n == 4 else 8
+            allowed_a100_n = (2, 4, 8) if sharded else (4, 8)
+            if n not in allowed_a100_n or not cpus or cpus < 12 * n:
+                raise ValueError("A100 profile requires 4 or 8 devices (or 2 sharded) and at least 12 CPUs per GPU")
+            threads = 10 if n in (2, 4) else 8
         elif dual_h100:
             if not cpus or cpus < 52 or host_gib < 468:
                 raise ValueError("Two H100s require at least 52 CPUs and 468 GiB RAM")

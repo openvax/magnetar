@@ -83,6 +83,10 @@ def test_call_phase_shard_unlocks_1gpu_g4_and_h100_fallbacks_with_safe_caller_pl
     assert g4_1g["streams_per_gpu"] == 2
     assert g4_1g["container_gib"] == 136
 
+    a100_2g = worker.caller_plan("deepvariant", 2, 340, 1, gpu="A100-80GB", cpus=24, sharded=True)
+    assert a100_2g["cpu_threads_per_stream"] == 10
+    assert a100_2g["container_gib"] == 276
+
     # Non-sharded 1xH100 remains rejected
     with pytest.raises(ValueError, match="Unsupported COLO829 caller shape"):
         worker.caller_plan("deepsomatic", 1, 234, 2, gpu="H100", cpus=26, sharded=False)
