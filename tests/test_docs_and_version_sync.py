@@ -73,8 +73,11 @@ def test_documented_pacbio_non_spending_commands_succeed_and_preserve_inputs(tmp
     assert lr_defaults.pipeline_profile == "auto"
     assert lr_defaults.somatic_shards is None
     assert lr_defaults.mode == "full"
-    bm_text = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "runner.py").read_text(encoding="utf-8")
-    assert 'choices=("auto", "ultra", "fast", "legacy"), default="auto"' in bm_text
+    from magnetar.cloud_pipeline import runner as cloud_runner
+
+    runner_defaults = cloud_runner.build_parser().parse_args(["plan", "--directory", "."])
+    assert runner_defaults.pipeline_profile == "auto"
+    assert runner_defaults.somatic_shards is None
     assert "--pipeline-profile auto" in readme and "--pipeline-profile legacy" in readme
     assert "legacy" in compat and "fast" in compat and "ultra" in compat
 

@@ -177,6 +177,14 @@ class PipelineInputs:
             if lanes[1] and lanes[0] != lanes[1]:
                 raise ValueError(f"Mismatched FASTQ lane counts for {library}")
 
+        if self.existing_rna_bam:
+            if self.rna_bam and self.rna_bam != self.existing_rna_bam:
+                raise ValueError(
+                    "Conflicting rna_bam and existing_rna_bam supplied; pass a single rna_bam path."
+                )
+            if not self.rna_bam:
+                object.__setattr__(self, "rna_bam", self.existing_rna_bam)
+
         if self.rna_sra_url:
             object.__setattr__(self, "rna_sra_url", expand_sra_accession(self.rna_sra_url))
 
@@ -317,7 +325,7 @@ class PipelinePlan:
     missing_vaxrank_inputs: tuple[str, ...]
     output: OutputLocation
     preset: str = "auto"
-    backend: str = "colab"
+    backend: str = "local"
     runtime_profile: str = "cpu"
     worker_image: str | None = None
     gpu_type: str | None = None
@@ -402,15 +410,15 @@ def build_plan(
     preset: str = "auto",
     tools: Sequence[str] | str | None = None,
     skip_tools: Sequence[str] = (),
-    backend: str = "colab",
-    high_mem: bool = True,
+    backend: str = "local",
+    high_mem: bool | None = None,
     max_runtime_seconds: int = 5400,
     local_staging_dir: str | None = None,
     run_name: str | None = None,
     worker_image: str | None = None,
 ) -> PipelinePlan:
     """Resolve raw local/cloud inputs + preset/tools into a validated :class:`PipelinePlan`."""
-    backend_norm = str(backend or "colab").strip().lower()
+    backend_norm = str(backend or "local").strip().lower()
     if backend_norm not in VALID_BACKENDS:
         raise ValueError(f"Unknown backend {backend!r}; choose from: {', '.join(VALID_BACKENDS)}")
     if isinstance(max_runtime_seconds, bool) or not isinstance(max_runtime_seconds, int) or max_runtime_seconds < 60:
@@ -810,7 +818,7 @@ def build_plan(
         runtime_profile=runtime_profile,
         worker_image=worker_image,
         gpu_type=effective_gpu_type,
-        high_mem=bool(high_mem),
+        high_mem=(peak_ram_gb > 12) if high_mem is None else bool(high_mem),
         max_runtime_seconds=int(max_runtime_seconds),
         recommended_ram_gb=peak_ram_gb,
         notes=tuple(notes),

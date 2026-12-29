@@ -102,7 +102,7 @@ def build_command(
     script_path: str | Path,
     *,
     staging_dir: str | Path,
-    backend: str = "colab",
+    backend: str = "local",
     runplz_bin: str | None = None,
     resume: bool = True,
     fail_fast: bool = False,
@@ -110,7 +110,7 @@ def build_command(
     """Return the argv tuple used to execute a rendered ``magnetar`` script."""
     script_str = str(Path(script_path))
     out_str = str(Path(staging_dir))
-    backend_norm = str(backend or "colab").strip().lower()
+    backend_norm = str(backend or "local").strip().lower()
     if backend_norm not in VALID_BACKENDS:
         raise ValueError(f"Unknown backend {backend!r}; choose from: {', '.join(VALID_BACKENDS)}")
     if backend_norm == "local":
@@ -4159,7 +4159,7 @@ def run_pipeline(
         if resolved_exe is None:
             raise FileNotFoundError(
                 f"Remote backend {plan.backend!r} requires `runplz` on PATH "
-                f"(or --runplz-bin / MAGNETAR_RUNPLZ_BIN). Script saved to {script_path}; "
+                f"(or MAGNETAR_RUNPLZ_BIN). Script saved to {script_path}; "
                 f"run `{shlex.join(cmd)}` from an environment with runplz."
             )
 

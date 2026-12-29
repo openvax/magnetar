@@ -749,6 +749,86 @@ def discover_outputs(output_dir: str | Path) -> dict[str, list[Path]]:
     return found
 
 
+def discover_existing_inputs(existing_dir: str | Path) -> dict[str, Any]:
+    """Discover pre-computed downstream artifacts in ``existing_dir`` for ``PipelineInputs``.
+
+    Reuses :func:`discover_outputs` (honoring ``magnetar_manifest.json`` when
+    present) and scans top-level/sub-directory HLA summaries so callers can
+    supply a single ``--existing-dir`` instead of repeating individual
+    ``--existing-*`` flags.
+
+    Parameters
+    ----------
+    existing_dir : str or Path
+        Local directory containing pre-computed VCFs, RNA alignments, fusions,
+        expression tables, HLA calls, copy-number segments, clonality, or purity
+        evidence.
+
+    Returns
+    -------
+    dict[str, Any]
+        Mapping of populated :class:`~magnetar.planner.PipelineInputs` field
+        names (such as ``existing_vcf``, ``rna_bam``, ``existing_mhc_alleles``)
+        to discovered file paths or allele tuples.
+    """
+    root = Path(existing_dir).expanduser().resolve()
+    found = discover_outputs(root)
+    manifest_file = root / "magnetar_manifest.json"
+    if manifest_file.is_file():
+        manifest_doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if isinstance(manifest_doc, dict) and manifest_doc.get("status") != "ok":
+            return {}
+    slots: dict[str, Any] = {}
+
+    single_slot_map = (
+        ("existing_vcf", "somatic_vcf"),
+        ("existing_sv_vcf", "sv_vcf"),
+        ("existing_germline_vcf", "germline_vcf"),
+        ("rna_bam", "rna_bam"),
+        ("existing_fusions", "fusions"),
+        ("existing_gene_expression", "gene_expression"),
+        ("existing_cn_segments", "cn_segments"),
+        ("existing_clonality_input", "clonality"),
+    )
+    for field_name, bucket in single_slot_map:
+        if found[bucket]:
+            slots[field_name] = str(found[bucket][0])
+
+    purity_json = next((p for p in found["purity_evidence"] if p.name.lower().endswith(".json")), None)
+    if purity_json is not None:
+        slots["existing_purity_evidence"] = str(purity_json)
+
+    excluded_dirs = frozenset({"_work", "_staging", "_tmp", ".tmp"})
+    status_candidates: list[Path] = []
+    allele_candidates: list[Path] = []
+    for path in sorted(root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel_parts = path.relative_to(root).parts
+        if any(p in excluded_dirs or p.startswith(("_staging", "failed_")) for p in rel_parts):
+            continue
+        name_l = path.name.lower()
+        if name_l == "mhc_allele_status.json" or name_l.endswith(".mhc_allele_status.json"):
+            status_candidates.append(path)
+        elif name_l == "mhc_alleles.txt" or name_l.endswith(".mhc_alleles.txt"):
+            allele_candidates.append(path)
+
+    if status_candidates:
+        slots["existing_mhc_status"] = str(status_candidates[0])
+    if allele_candidates:
+        raw_text = allele_candidates[0].read_text(encoding="utf-8")
+        alleles = tuple(
+            tok.strip()
+            for line in raw_text.splitlines()
+            for tok in line.split(",")
+            if tok.strip() and not tok.strip().startswith("#")
+        )
+        if alleles:
+            slots["existing_mhc_alleles"] = alleles
+
+    return slots
+
+
 def _extract_alleles_from_lilac_fallback(lilac_path: Path) -> list[str]:
     alleles: list[str] = []
     with open(lilac_path, encoding="utf-8") as fh:
