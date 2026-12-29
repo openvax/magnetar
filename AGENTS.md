@@ -52,7 +52,7 @@ Guide for coding agents working in `openvax/magnetar`. Read this before touching
 
 Before considering any task complete:
 
-1. **`./lint.sh`** — runs `ruff check magnetar tests` (CI also checks `examples/colo829`) and `ty check --error-on-warning magnetar` (must pass)
+1. **`./lint.sh`** — runs `ruff check magnetar tests benchmarks` and `ty check --error-on-warning magnetar` (must pass)
 2. **`./test.sh`** — runs `pytest -q tests/` (must pass)
 3. For a PR: **CI (`checks.yml` across Python 3.11–3.14) must be green on GitHub** before merge.
 ---

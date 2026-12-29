@@ -9,12 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import benchmark, worker
 from magnetar import Pipeline
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 from magnetar.operations import submission_status
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SA_STREAM_FIX_C = REPO_ROOT / "examples" / "colo829" / "sa_stream_fix.c"
+SA_STREAM_FIX_C = REPO_ROOT / "magnetar" / "cloud_pipeline" / "sa_stream_fix.c"
 
 
 def test_sa_stream_fix_c_compiles_and_matches_fusion_input_semantics(tmp_path: Path):
@@ -317,7 +318,7 @@ def test_gpu_align_auto_mode_appends_cpu_nvme_fallback_strictly_after_gpus(tmp_p
 def test_samtools_view_never_uses_library_filter_l_flag_and_collated_cat_preserves_records(tmp_path: Path):
     # Regression for COLO829 r7: `samtools view -b -l 1` filters to library LB:1 (dropping 100% of reads),
     # whereas `-1` sets fast compression level 1.
-    worker_src = (REPO_ROOT / "examples" / "colo829" / "worker.py").read_text(encoding="utf-8")
+    worker_src = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "worker.py").read_text(encoding="utf-8")
     assert "samtools view -b -l " not in worker_src
     assert "samtools view -b -1 " in worker_src
 

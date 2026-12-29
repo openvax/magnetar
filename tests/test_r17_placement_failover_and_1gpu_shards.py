@@ -6,7 +6,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, worker
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 from magnetar.placement import PlacementPool, StockoutLedger
 
 
@@ -88,7 +89,7 @@ def test_call_phase_shard_unlocks_1gpu_g4_and_h100_fallbacks_with_safe_caller_pl
     assert a100_2g["container_gib"] == 276
 
     # Non-sharded 1xH100 remains rejected
-    with pytest.raises(ValueError, match="Unsupported COLO829 caller shape"):
+    with pytest.raises(ValueError, match="Unsupported caller shape"):
         worker.caller_plan("deepsomatic", 1, 234, 2, gpu="H100", cpus=26, sharded=False)
 
 

@@ -13,8 +13,8 @@ from types import SimpleNamespace
 import pytest
 from runplz import quota
 
-from examples.colo829 import benchmark
 from magnetar.cloud import DEFAULT_FLEX_START_WAIT_SECONDS
+from magnetar.cloud_pipeline import runner as benchmark
 from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.operations import estimate_dag_eta_with_source, resolve_stage_estimated_duration, submission_status
 from magnetar.placement import (
@@ -423,7 +423,7 @@ def test_run_report_includes_quota_events_and_bandwidth_stall_attribution(tmp_pa
 
 def test_default_flex_start_wait_is_180_seconds_and_prewarm_helper_validates_pool():
     assert DEFAULT_FLEX_START_WAIT_SECONDS == 180
-    assert benchmark.build_colo829_prewarm_controller(None, {}, {}) is None
+    assert benchmark.build_cloud_prewarm_controller(None, {}, {}) is None
 
 
 def test_spillover_stockout_preserves_quota_blocked_candidates_and_waits_for_sibling_release(tmp_path: Path, monkeypatch):

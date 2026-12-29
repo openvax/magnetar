@@ -21,7 +21,6 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import launch_remote as colo_launch
 from magnetar import (
     GLOBAL_STATS_SCHEMA,
     RNA_SUBSET_SCHEMA,
@@ -40,6 +39,7 @@ from magnetar import (
     verify_rna_subset_equivalence,
 )
 from magnetar.cli import main as cli_main
+from magnetar.cloud_pipeline import remote as colo_launch
 
 
 def test_target_intervals_and_pure_python_read_classifier_cover_all_five_classes(tmp_path: Path):
@@ -166,9 +166,10 @@ def test_verify_rna_subset_equivalence_and_opt_in_cli_flag(tmp_path: Path):
     assert eq_bad["ok"] is False
 
     launch_args = colo_launch.build_parser().parse_args([
+        "--manifest", "patient.yaml",
         "--project", "p", "--subnet", "s", "--storage", "gs://b/p", "--rna-antigen-subset",
     ])
-    assert "--rna-antigen-subset" in colo_launch.build_colo829_workflow_command(launch_args)
+    assert "--rna-antigen-subset" in colo_launch.build_cloud_workflow_command(launch_args)
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")

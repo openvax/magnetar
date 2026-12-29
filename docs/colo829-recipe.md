@@ -1,17 +1,17 @@
 # Run the paired COLO829 benchmark
 
-Use the checkout's [benchmark driver](https://github.com/openvax/magnetar/tree/main/examples/colo829)
-for the v7 comparison. The generic PacBio manifest example also explores
-other callers. Its stage set is different. The dedicated recipe keeps
-the original stock, normal, splice junctions, caller modes, HLA sets
-and both ranking passes. The goal and baseline are in the
-[speed plan](colo829-speed-plan.md). This is a research integration test.
+Use the standalone [COLO829 benchmark script](../benchmarks/colo829.py) (which
+invokes the general-purpose `magnetar.cloud_pipeline` engine on
+[`benchmarks/colo829-gdc-v49.yaml`](../benchmarks/colo829-gdc-v49.yaml) and
+evaluates COLO829 DIA-MS controls externally) for the v7 comparison. The generic
+PacBio manifest example also explores other callers. The goal and baseline are in
+the [speed plan](colo829-speed-plan.md). This is a research integration benchmark.
 
 ## Verify the environment
 
 Use Python 3.12, an editable Magnetar checkout, and `runplz==5.26.1`,
-matching the benchmark workers (`examples/colo829/benchmark.py`,
-`examples/colo829/prebake.sh`) and CI (`.github/workflows/checks.yml`).
+matching the cloud pipeline workers (`magnetar/cloud_pipeline/runner.py`,
+`magnetar/cloud_pipeline/prebake.sh`) and CI (`.github/workflows/checks.yml`).
 See [tool versions and compatibility](compatibility.md) for the full
 version matrix across install floors, worker pins, and historical runs.
 The driver uses a static cost guard.
@@ -27,26 +27,26 @@ with samtools, minimap2, and `runplz==5.26.1` for the paired test.
 
 ## Profile selection (`auto`, `ultra`, `fast`, `legacy`)
 
-- Both `python -m examples.colo829.benchmark` and
-  `python -m examples.colo829.launch_remote` default to `--pipeline-profile auto`,
+- Both `magnetar cloud run` / `benchmarks/colo829.py run` and
+  `magnetar cloud launch` / `benchmarks/colo829.py launch` default to `--pipeline-profile auto`,
   which lets the scheduler select the balanced 6-shard `ultra` DAG automatically
   for full WGS runs: balanced whole-chromosome sharded alignment -> 6
-  `call_phase_shard_*` workers (DeepVariant + DeepSomatic + HiPhase + Severus +
+  `call_phase_shard_*` workers (DeepVariant + DeepSomatic + LongPhase/HiPhase + Severus +
   CN bins + `±10 kb` translocation sidecars, with early small-variant
   checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==3.165.0` pass +
-  native LOH replay + Sleuth with paired DNA/RNA donor fingerprinting + YAML
-  reports & audit).
+  Sleuth with paired DNA/RNA donor fingerprinting + YAML reports & audit). Post-hoc
+  COLO829 DIA-MS peptide recovery and optional HLA-LOH counterfactual checks run
+  via `python benchmarks/colo829.py evaluate <rank_dir> [--check-loh-rescore]`.
 - `--pipeline-profile fast` runs whole-genome alignment + sharded `DeepSomatic`
   -> `somatic_gather` -> single-GPU `rank_unified` (`vaxrank==3.165.0`).
 - `--pipeline-profile legacy` preserves the historical Dec 20 split CPU
-  `evidence` -> concurrent dual-GPU `rank_all5` / `rank_loh` parity baseline
-  (`vaxrank==3.134.0`).
-- Active COLO829 workers run Clara Parabricks `4.8.0-1`
+  `evidence` -> GPU `rank` parity baseline (`vaxrank==3.134.0`).
+- Active cloud workers run Clara Parabricks `4.8.0-1`
   (`nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b...3c`);
   historical Dec 18–20 runs used Parabricks `4.6.0-1`.
 
 ```sh
-python -m examples.colo829.benchmark fixture --directory "$directory" --image magnetar-smoke:local
+python benchmarks/colo829.py run fixture --directory "$directory" --image magnetar-smoke:local
 ```
 
 This runs three isolated workers, streams reset reads to two mapping
@@ -179,7 +179,7 @@ capacity, zero automatic workflow retries and provider-enforced deletion.
 options=(--directory "$directory" --project "$project" --subnet "$subnet"
   --storage "gs://$bucket/benchmarks" --manifest "$manifest" --limit-usd 200
   --zone us-east1-b --accelerator A100)
-python -m examples.colo829.benchmark plan "${options[@]}"
+python benchmarks/colo829.py run plan "${options[@]}"
 ```
 
 The static cost guard assumes on-demand Linux in us-east1 and rounds
@@ -286,8 +286,8 @@ billable submission. Choose the hardware only after verifying capacity.
 The following commands are examples for an authorized benchmark budget.
 
 ```sh
-python -m examples.colo829.benchmark probe "${options[@]}" --fixture-receipt "$receipt" --prior-usd "$prior"
-python -m examples.colo829.benchmark full "${options[@]}" --fixture-receipt "$receipt" --prior-usd "$updated_prior"
+python benchmarks/colo829.py run probe "${options[@]}" --fixture-receipt "$receipt" --prior-usd "$prior"
+python benchmarks/colo829.py run full "${options[@]}" --fixture-receipt "$receipt" --prior-usd "$updated_prior"
 magnetar status "$directory/$run_id" --watch --html
 ```
 

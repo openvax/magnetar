@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.2.76` (updated 2026-12-29)**
+> **Living Technical Report — `magnetar v0.3.0` (updated 2026-12-29)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -104,7 +104,7 @@ Every benchmark entry in this report distinguishes **engineering targets**, **co
 |---|---|
 | **Run status** | **FAILED / INCOMPLETE** (no verified ranking or bucket endpoint) |
 | **Code revision** | Pre-`#121` 4-shard `ultra` (`magnetar` prior to `v0.2.17`–`v0.2.25` correctness/latency fixes) |
-| **Invocation & manifest** | `examples/colo829/launch_remote.py --pipeline-profile ultra` on [`examples/colo829/colo829-gdc-v49.yaml`](../examples/colo829/colo829-gdc-v49.yaml) (`GRCh38.d1.vd1` + `GENCODE v49`, ~125 GiB reset PacBio HiFi WGS + Kinnex FLNC RNA) |
+| **Invocation & manifest** | `examples/colo829/launch_remote.py --pipeline-profile ultra` on [`benchmarks/colo829-gdc-v49.yaml`](../benchmarks/colo829-gdc-v49.yaml) (`GRCh38.d1.vd1` + `GENCODE v49`, ~125 GiB reset PacBio HiFi WGS + Kinnex FLNC RNA) |
 | **Worker stack** | `runplz==5.21.2`, `clara-parabricks:4.8.0-1` (`sha256:44206e2b...3c`), `vaxrank==3.140.1`, `isovar==2.19.0`, `topiary==6.27.0` |
 | **Cold/warm & resume** | Fresh cold run (no resumed patient artifacts); worker prewarming effectively inactive (`6m 50s` rank submit-to-start gap, fixed in `#159`) |
 | **Omitted evidence classes** | `coding_small_variants_baseline` ranking scope (SV/fusion candidates not fed to Vaxrank); 4 unbalanced shards (`320–1,139 Mb`) without cross-shard translocation recovery |
@@ -139,7 +139,7 @@ Independent recomputation of whole-chromosome shard genomic lengths after the `#
 |---|---|
 | **Run status** | **COMPLETED & VERIFIED** (`correctness_gates.passed == True`, `scope: whole_genome`, `failed_gates: []`, zero stage retries) |
 | **Run ID / revision** | `2026-12-29-07h13m48s-pacbio-full-colo829-6af8b1707e` on `magnetar v0.2.74` (`8891724`) + prebaked image `magnetar-colo829-gdc-v49-pb48-20261229-v8` (`id: 7126884583011709226`) |
-| **Invocation & manifest** | `examples/colo829/launch_remote.py --pipeline-profile auto --stream-reads --gcs-composite-parts 8` on [`examples/colo829/colo829-gdc-v49.yaml`](../examples/colo829/colo829-gdc-v49.yaml) (fresh cold storage prefix `gs://igi-sbx-984037-results/magnetar-colo829-r21`) |
+| **Invocation & manifest** | `examples/colo829/launch_remote.py --pipeline-profile auto --stream-reads --gcs-composite-parts 8` on [`benchmarks/colo829-gdc-v49.yaml`](../benchmarks/colo829-gdc-v49.yaml) (fresh cold storage prefix `gs://igi-sbx-984037-results/magnetar-colo829-r21`) |
 | **Worker stack** | `runplz==5.26.1`, `clara-parabricks:4.8.0-1`, `LongPhase v2.1.2`, IPD-IMGT/HLA `3650`, `vaxrank==3.165.0`, `isovar==2.39.1`, `topiary==6.50.0`, `varcode==15.21.12`, `mhctools==4.52.24`, `orfdata==0.86.0`, `parakeet==2.0.0`, `mhcflurry==2.5.45`, `pirlygenes==6.5.3` |
 | **Wall clock** | **`1h 31m 18s` (`5,478.0s`)** cold end-to-end (`-35m 43s` vs `r16`); **Wave 1 + Wave 2 finished in `52m 42s` (`3,162.1s`)** |
 | **Wave 1 (`3x n2d-standard-224`, `us-east1-b`, `--stream-reads`)** | `tumor` **28m 35s** (`1,714.9s` stage / `21m 40s` compute), `normal` **30m 18s** (`1,817.7s` stage / `23m 06s` compute), `rna` **41m 16s** (`2,476.2s` stage / `38m 22s` compute; 100% hidden behind Wave 2) |
@@ -154,7 +154,7 @@ Independent recomputation of whole-chromosome shard genomic lengths after the `#
 |---|---|
 | **Run status** | **COMPLETED & VERIFIED** (`correctness_gates.passed == True`, `scope: whole_genome`, `failed_gates: []`) |
 | **Run ID / revision** | `2026-12-28-17h00m52s-pacbio-full-colo829-b338ac783b` on `magnetar v0.2.66` (`a3c56ca`) + prebaked image `magnetar-colo829-gdc-v49-pb48-20261228-v6` (`id: 2257140655809576846`) |
-| **Invocation & manifest** | `examples/colo829/launch_remote.py --pipeline-profile auto --stream-reads --gcs-composite-parts 8` on [`examples/colo829/colo829-gdc-v49.yaml`](../examples/colo829/colo829-gdc-v49.yaml) (zero manual placement/overlap/translocation flags; fresh cold storage prefix `gs://igi-sbx-984037-results/magnetar-colo829-r16`) |
+| **Invocation & manifest** | `examples/colo829/launch_remote.py --pipeline-profile auto --stream-reads --gcs-composite-parts 8` on [`benchmarks/colo829-gdc-v49.yaml`](../benchmarks/colo829-gdc-v49.yaml) (zero manual placement/overlap/translocation flags; fresh cold storage prefix `gs://igi-sbx-984037-results/magnetar-colo829-r16`) |
 | **Worker stack** | `runplz==5.25.19`, `clara-parabricks:4.8.0-1`, `vaxrank==3.161.13`, `isovar==2.35.0`, `topiary==6.48.3`, `varcode==15.21.10`, `mhctools==4.52.14`, `pyensembl==2.48.6`, `datacache==2.1.0`, `parakeet==1.55.15`, `mhcflurry==2.5.45`, `pirlygenes==6.5.3` |
 | **Wall clock** | **`2h 07m 01s` (`7,621.5s`)** submit-to-verified-delivery (`17:02:20Z` -> `19:09:21Z`); **`2h 03m 01s` (`7,381.1s`)** first-download-to-delivery |
 | **Wave 1 (`3x n2d-standard-224`, `us-east1-b`, `--stream-reads`)** | `tumor` **32m 04s** wall (`22m 29s` compute, `60.66 GB` published), `normal` **32m 44s** wall (`22m 51s` compute, `61.13 GB` published), `rna` **44m 51s** wall (`39m 29s` compute, `11.15 GB` published; 100% hidden behind Wave 2) |

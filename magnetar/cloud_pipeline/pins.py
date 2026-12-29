@@ -1,4 +1,4 @@
-"""Exact-release Isovar fan-out for the trusted COLO829 workers.
+"""Exact-release Isovar fan-out and ranking package pins for Magnetar cloud workers.
 
 This is an internal transport between jobs from one invocation. Never
 deserialize a user-supplied input, a cache hit or a bucket-provided digest.

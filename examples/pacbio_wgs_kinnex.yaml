@@ -3,7 +3,7 @@
 # Non-spending planning checks:
 #   magnetar run --manifest examples/pacbio_wgs_kinnex.yaml --gpu --dry-run -o ./pacbio_plan
 #   magnetar workflow build --manifest examples/pacbio_wgs_kinnex.yaml --gpu -o ./pacbio_wf
-# For the dedicated COLO829 benchmark on public inputs, use examples/colo829/colo829-gdc-v49.yaml
+# For the standalone COLO829 benchmark on public inputs, use benchmarks/colo829.py with benchmarks/colo829-gdc-v49.yaml
 # and follow docs/colo829-recipe.md.
 
 patient:

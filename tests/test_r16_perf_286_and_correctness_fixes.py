@@ -41,7 +41,7 @@ from magnetar.workflow import ResourceProfile
 
 def _load_colo829_worker():
     root = Path(__file__).resolve().parents[1]
-    worker_path = root / "examples" / "colo829" / "worker.py"
+    worker_path = root / "magnetar" / "cloud_pipeline" / "worker.py"
     spec = importlib.util.spec_from_file_location("colo829_worker_r16_fixes", worker_path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)

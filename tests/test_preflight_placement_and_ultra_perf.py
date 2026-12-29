@@ -11,7 +11,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, launch_remote, worker
 from magnetar import (
     PREFLIGHT_PLACEMENT_SCHEMA,
     PlacementPool,
@@ -19,6 +18,9 @@ from magnetar import (
     compute_stage_waves,
     preflight_gcp_placements,
 )
+from magnetar.cloud_pipeline import remote as launch_remote
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 
 
 def _sha256_prefixed(path: Path) -> str:
@@ -406,12 +408,13 @@ def test_ultra_perf_sort_mem_oarfish_threads_no_redundant_shard_checkpoint_and_s
 
     # launch_remote forwards --scratch-storage cleanly.
     lr_args = launch_remote.build_parser().parse_args([
+        "--manifest", "patient.yaml",
         "--project", "demo-proj",
         "--subnet", "private-east",
-        "--storage", "gs://protected-results-bucket/colo829",
-        "--scratch-storage", "gs://zero-softdelete-scratch/colo829",
+        "--storage", "gs://protected-results-bucket/patient",
+        "--scratch-storage", "gs://zero-softdelete-scratch/patient",
         "--gcs-composite-parts", "8",
     ])
-    lr_cmd = launch_remote.build_colo829_workflow_command(lr_args)
-    assert "--scratch-storage gs://zero-softdelete-scratch/colo829" in lr_cmd
+    lr_cmd = launch_remote.build_cloud_workflow_command(lr_args)
+    assert "--scratch-storage gs://zero-softdelete-scratch/patient" in lr_cmd
     assert "--gcs-composite-parts 8" in lr_cmd

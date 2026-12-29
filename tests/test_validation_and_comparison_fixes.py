@@ -4,24 +4,18 @@ from __future__ import annotations
 
 import json
 import shutil
-import sys
 from io import StringIO
 from pathlib import Path
 
 import pytest
 
+from magnetar.cloud_pipeline import runner as colo_bench
+from magnetar.cloud_pipeline import worker as colo_worker
 from magnetar.compare import benchmark_against_truth
 from magnetar.consensus import reconcile_somatic_vcfs
 from magnetar.postprocess import run_postprocess_pipeline
 from magnetar.sleuth import run_holistic_sleuth
 from magnetar.translocation_recovery import benchmark_sv_vcf_against_truth
-
-COLO829_DIR = Path(__file__).resolve().parents[1] / "examples" / "colo829"
-if str(COLO829_DIR) not in sys.path:
-    sys.path.insert(0, str(COLO829_DIR))
-
-import benchmark as colo_bench
-import worker as colo_worker
 
 
 def test_sv_benchmark_rejects_del_vs_dup_reversed_bnd_and_is_order_independent(tmp_path: Path):
@@ -232,30 +226,43 @@ def test_postprocess_benchmarks_exact_effective_callset_and_refuses_missing_bed(
     assert len(bm["called_vcfs"]) == 2
 
 
-def test_colo829_audit_correctness_gates_reject_zero_controls_and_loh_leak():
+def test_ranking_audit_correctness_gates_reject_zero_controls_and_loh_leak():
     """#140: Valid-header zero-control tables and leaked LOH alleles fail machine-checkable audit gates."""
-    empty_ctrl_ranked = colo_worker.audit_table(StringIO("gene,amino_acids,allele\nBRAF,AAAAAAAAAAAA,HLA-A*01:01\n"), "ranked.csv")
+    controls = ("TESTPEPONE", "TESTPEPTWO", "TESTPEPTHREE", "TESTPEPFOUR", "TESTPEPFIVE")
+    empty_ctrl_ranked = colo_worker.audit_table(
+        StringIO("gene,amino_acids,allele\nBRAF,AAAAAAAAAAAA,HLA-A*01:01\n"),
+        "ranked.csv",
+        expected_peptides=controls,
+    )
     assert empty_ctrl_ranked["peptides"] == []
     assert empty_ctrl_ranked["observed_alleles"] == ["HLA-A*01:01"]
 
     bad_audit = {
-        "all-five/ranked.csv": empty_ctrl_ranked,
-        "all-five/isovar.csv": {"rows": 1, "peptides": [], "predicted_effect_peptides": []},
-        "all-five/epitopes.tsv": {"rows": 1, "peptides": []},
-        "hla-loh/ranked.csv": {"rows": 1, "peptides": [], "observed_alleles": ["HLA-B*08:01"]},
+        "vaxrank/ranked.csv": empty_ctrl_ranked,
+        "vaxrank/isovar.csv": {"rows": 1, "peptides": [], "predicted_effect_peptides": []},
+        "vaxrank/epitopes.tsv": {"rows": 1, "peptides": []},
+        "loh/ranked.csv": {"rows": 1, "peptides": [], "observed_alleles": ["HLA-B*08:01"]},
         "final": "INCONCLUSIVE",
     }
-    gate = colo_worker.evaluate_colo829_audit(bad_audit)
+    gate = colo_worker.evaluate_ranking_audit(
+        bad_audit,
+        vaxrank_dir="vaxrank",
+        loh_dir="loh",
+        expected_cancer_type="SKCM",
+        expected_min_peptides=3,
+        expected_min_predicted_peptides=5,
+        loh_excluded_alleles=("HLA-B*08:01", "HLA-C*07:06"),
+    )
     assert gate["passed"] is False
-    assert "control_recovery:all-five/ranked.csv" in gate["failed_gates"]
-    assert "loh_excluded_alleles_absent:hla-loh/ranked.csv" in gate["failed_gates"]
+    assert "control_recovery:vaxrank/ranked.csv" in gate["failed_gates"]
+    assert "loh_excluded_alleles_absent:loh/ranked.csv" in gate["failed_gates"]
     assert "sleuth_qc" in gate["failed_gates"]
 
     good_audit = {
-        "all-five/ranked.csv": {"rows": 216, "peptides": list(colo_worker.PEPTIDES[:3]), "observed_alleles": ["HLA-A*01:01", "HLA-B*08:01"]},
-        "all-five/isovar.csv": {"rows": 487, "peptides": list(colo_worker.PEPTIDES[:3]), "predicted_effect_peptides": list(colo_worker.PEPTIDES)},
-        "all-five/epitopes.tsv": {"rows": 1000, "peptides": list(colo_worker.PEPTIDES[:3])},
-        "hla-loh/ranked.csv": {"rows": 190, "peptides": list(colo_worker.PEPTIDES[:3]), "observed_alleles": ["HLA-A*01:01", "HLA-B*40:02"]},
+        "vaxrank/ranked.csv": {"rows": 216, "peptides": list(controls[:3]), "observed_alleles": ["HLA-A*01:01", "HLA-B*08:01"]},
+        "vaxrank/isovar.csv": {"rows": 487, "peptides": list(controls[:3]), "predicted_effect_peptides": list(controls)},
+        "vaxrank/epitopes.tsv": {"rows": 1000, "peptides": list(controls[:3])},
+        "loh/ranked.csv": {"rows": 190, "peptides": list(controls[:3]), "observed_alleles": ["HLA-A*01:01", "HLA-B*40:02"]},
         "final": "PASS",
         "sleuth_checks": {
             "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
@@ -264,9 +271,16 @@ def test_colo829_audit_correctness_gates_reject_zero_controls_and_loh_leak():
         },
         "sleuth_findings": [],
     }
-    good_gate = colo_worker.evaluate_colo829_audit(good_audit)
+    good_gate = colo_worker.evaluate_ranking_audit(
+        good_audit,
+        vaxrank_dir="vaxrank",
+        loh_dir="loh",
+        expected_cancer_type="SKCM",
+        expected_min_peptides=3,
+        expected_min_predicted_peptides=5,
+        loh_excluded_alleles=("HLA-B*08:01", "HLA-C*07:06"),
+    )
     assert good_gate["passed"] is True
-    assert good_gate["isovar_shared_from_all_five"] is True
 
 
 @pytest.mark.skipif(not (shutil.which("samtools") and shutil.which("minimap2")), reason="requires samtools and minimap2")

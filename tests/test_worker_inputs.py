@@ -42,7 +42,7 @@ def test_mixed_aligned_and_fastq_pair(platform, use_gpu, aligned):
 @pytest.mark.parametrize("platform", ["pacbio_hifi", "ont"])
 def test_two_real_cpu_alignments(tmp_path, monkeypatch, platform):
     pytest.importorskip("runplz")
-    from examples.colo829.benchmark import fixture
+    from magnetar.cloud_pipeline.runner import fixture
 
     fixture(tmp_path)
     ref = tmp_path / "ref.fa"

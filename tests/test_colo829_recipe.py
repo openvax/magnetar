@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import worker
+from magnetar.cloud_pipeline import worker
 
 
 def test_somatic_avoids_oom_partition_and_covers_whole_genome():
@@ -43,7 +43,7 @@ def test_gencode_windows_and_junctions(tmp_path, monkeypatch):
 
 def test_realization_without_submission(tmp_path):
     pytest.importorskip("runplz", minversion="5.10.0")
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     for bad in (math.nan, -1, 190):
@@ -167,7 +167,7 @@ def test_object_generation_and_checksum(monkeypatch, tmp_path):
 
 
 def test_sa_cigar_from_observed_alignment():
-    from examples.colo829.fusion_input import rewrite_links
+    from magnetar.cloud_pipeline.fusion_input import rewrite_links
 
     entries = {("chr1", "7", "-"): [("5S3=1X1=", 30, 1)]}
     assert rewrite_links("chr1,7,-,5S5M,30,1;", entries) == "chr1,7,-,5S3=1X1=,30,1;"
@@ -179,7 +179,7 @@ def test_sa_cigar_from_observed_alignment():
 
 def test_rebuild_sa_does_not_modify_original(tmp_path):
     pysam = pytest.importorskip("pysam")
-    from examples.colo829.fusion_input import convert
+    from magnetar.cloud_pipeline.fusion_input import convert
 
     path = tmp_path / "in.bam"
     dest = tmp_path / "out.bam"
@@ -223,17 +223,23 @@ def test_fusion_rejects_partial_bed_despite_success(tmp_path, monkeypatch):
 def test_peptide_evidence_is_column_specific():
     from io import StringIO
 
-    table = StringIO("#metadata=AELLLLHGGAQL\npeptide\tcontext\nXAEAATLYGI\tFIDSEPALV\nAELLLLHGGAQL\tFIDSEPALV\n")
-    result = worker.audit_table(table, "epitopes.tsv")
-    assert result == {"rows": 2, "peptides": ["AELLLLHGGAQL"], "column": "peptide"}
-    iso = StringIO("protein_sequence,predicted_effect_mutant_protein_sequence\nXAEAATLYGI,AELLLLHGGAQL\n")
-    result = worker.audit_table(iso, "isovar.csv")
-    assert result["peptides"] == ["AEAATLYGI"]
-    assert result["predicted_effect_peptides"] == ["AELLLLHGGA", "AELLLLHGGAQL"]
-    assert worker.audit_table(StringIO("gene,amino_acids\nFIDSEPALV,XAEAATLYGI\n"), "ranked.csv")["peptides"] == [
-        "AEAATLYGI"
-    ]
-    for bad in ("other\nFIDSEPALV\n", "peptide\n", "peptide\tpeptide\nX\tY\n", "peptide\nA\tB\n"):
+    controls = ("ALPHAONE", "BETATWO", "GAMMATHREE", "ALPHA")
+    table = StringIO("#metadata=ALPHAONE\npeptide\tcontext\nXBETATWO\tGAMMATHREE\nALPHAONE\tGAMMATHREE\n")
+    result = worker.audit_table(table, "epitopes.tsv", expected_peptides=controls)
+    assert result == {"rows": 2, "peptides": ["ALPHAONE"], "column": "peptide"}
+    iso = StringIO("protein_sequence,predicted_effect_mutant_protein_sequence\nXBETATWO,ALPHAONE\n")
+    result = worker.audit_table(iso, "isovar.csv", expected_peptides=controls)
+    assert result["peptides"] == ["BETATWO"]
+    assert result["predicted_effect_peptides"] == ["ALPHA", "ALPHAONE"]
+    assert worker.audit_table(
+        StringIO("gene,amino_acids\nGAMMATHREE,XBETATWO\n"),
+        "ranked.csv",
+        expected_peptides=controls,
+    )["peptides"] == ["BETATWO"]
+    # Without expected_peptides, audit_table validates structure without hardcoded peptide scanning.
+    plain = worker.audit_table(StringIO("gene,amino_acids\nBRAF,XBETATWO\n"), "ranked.csv")
+    assert plain == {"rows": 1, "column": "amino_acids"}
+    for bad in ("other\nGAMMATHREE\n", "peptide\n", "peptide\tpeptide\nX\tY\n", "peptide\nA\tB\n"):
         with pytest.raises(ValueError):
             worker.audit_table(StringIO(bad), "epitopes.tsv")
 
@@ -275,7 +281,7 @@ def test_replaced_bam_during_preflight(monkeypatch):
     from types import SimpleNamespace
 
     pytest.importorskip("runplz.storage")
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     assays = [
         SimpleNamespace(assay_type=kind, role=role, bam=f"gs://example/{role}", realign=True)
@@ -329,7 +335,7 @@ def test_caller_memory_boundaries_and_concurrency():
 )
 def test_t4_caller_profiles(tmp_path, cpus, maximum, partitions, peak):
     pytest.importorskip("runplz", minversion="5.10.0")
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     args = Namespace(
         mode="plan", project="example", subnet="example", storage="gs://example/results",
@@ -355,7 +361,7 @@ def test_t4_caller_profiles(tmp_path, cpus, maximum, partitions, peak):
 
 def test_t4_cpu_selection_rejects_unknown_or_unrelated_shapes():
     pytest.importorskip("runplz", minversion="5.10.0")
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     for gpu, cpus in (("T4", 32), ("L4", 64), ("A100", 96)):
         with pytest.raises(ValueError, match="CPU selection"):

@@ -7,7 +7,6 @@ import importlib.util
 import json
 import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,15 +38,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load_colo829_module(name: str):
-    mod_path = REPO_ROOT / "examples" / "colo829" / f"{name}.py"
-    colo_dir = str(mod_path.parent)
-    if colo_dir not in sys.path:
-        sys.path.insert(0, colo_dir)
-    spec = importlib.util.spec_from_file_location(f"colo829_{name}_b3", mod_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    mapped = {"benchmark": "runner", "launch_remote": "remote", "evidence": "pins"}.get(name, name)
+    return importlib.import_module(f"magnetar.cloud_pipeline.{mapped}")
 
 
 def _read_vcf_records(path: Path) -> list[list[str]]:
@@ -412,11 +404,11 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     bench = _load_colo829_module("benchmark")
     worker = _load_colo829_module("worker")
 
-    # #129 & #174: RNA binds pbfusion groups and rank_unified requires all promised deliverables including LOH report
+    # #129 & #174: RNA binds pbfusion groups and rank_unified requires all promised patient deliverables under vaxrank/
     assert "pbfusion.breakpoints.groups.bed" in bench.FILES["rna"]
-    for req in ("hla-loh/tumor_board_report.yaml", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
+    for req in ("vaxrank/tumor_board_report.yaml", "vaxrank/antigens.json", "vaxrank/passing.csv", "vaxrank/report.json"):
         assert req in bench.FILES["rank_unified"]
-    for req in ("hla-loh/dossier.json", "all-five/antigens.json", "all-five/passing.csv", "all-five/report.json"):
+    for req in ("vaxrank/dossier.json", "vaxrank/antigens.json", "vaxrank/passing.csv", "vaxrank/report.json"):
         assert req in bench.FILES["rank"]
 
     # #129: Ranking contract explicitly documents baseline vs comprehensive SV/fusion scope & HLA/purity sources
@@ -424,7 +416,7 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     sv_file.write_bytes(b"SV")
     fus_file = tmp_path / "pbfusion.breakpoints.groups.bed"
     fus_file.write_text("chr1\t100\t200\tchr2\t300\t400\n", encoding="utf-8")
-    base_contract = worker.build_colo829_ranking_contract(
+    base_contract = worker.build_ranking_contract(
         coding_vcf="coding.vcf.gz",
         germline_context_vcf="germline-context.vcf",
         rna_bam="rna.bam",
@@ -436,7 +428,7 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     )
     assert base_contract["scope"] == "coding_small_variants_baseline"
     assert len(base_contract["unranked_evidence_artifacts"]) == 2
-    comp_contract = worker.build_colo829_ranking_contract(
+    comp_contract = worker.build_ranking_contract(
         coding_vcf="coding.vcf.gz",
         germline_context_vcf="germline-context.vcf",
         rna_bam="rna.bam",
@@ -450,7 +442,7 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     assert comp_contract["scope"] == "small_variants_and_sv"
     assert any(s["kind"] == "somatic_sv" and s["ranked"] for s in comp_contract["candidate_sources"])
     assert any(s["kind"] == "rna_fusions" and not s["ranked"] for s in comp_contract["unranked_evidence_artifacts"])
-    full_contract = worker.build_colo829_ranking_contract(
+    full_contract = worker.build_ranking_contract(
         coding_vcf="coding.vcf.gz",
         germline_context_vcf="germline-context.vcf",
         rna_bam="rna.bam",
@@ -464,13 +456,13 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     )
     assert full_contract["scope"] == "comprehensive_small_variant_sv_fusion"
 
-    # #174: Publication output verifier catches missing LOH report AND near-limit overflow once metrics.yaml is counted
+    # #174: Publication output verifier catches missing report AND near-limit overflow once metrics.yaml is counted
     pub_dir = tmp_path / "pub"
     pub_dir.mkdir()
     (pub_dir / "a.txt").write_bytes(b"x" * 900)
-    with pytest.raises(RuntimeError, match="hla-loh/tumor_board_report.yaml"):
+    with pytest.raises(RuntimeError, match="vaxrank/tumor_board_report.yaml"):
         worker.verify_stage_publication_outputs(
-            pub_dir, role="rank_unified", required_files=["a.txt", "hla-loh/tumor_board_report.yaml"]
+            pub_dir, role="rank_unified", required_files=["a.txt", "vaxrank/tumor_board_report.yaml"]
         )
     with pytest.raises(ValueError, match="exceeds the per-stage publication budget"):
         worker.verify_stage_publication_outputs(
@@ -598,22 +590,36 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     monkeypatch.setattr(rs_mod, "build_antigen_locus_rna_subset", fake_subset)
     monkeypatch.setattr(sleuth_mod, "run_holistic_sleuth", lambda **kw: SimpleNamespace(verdict="PASS", check_statuses={}))
 
+    patient_cfg = {
+        "patient_id": "PT_DEMO",
+        "cancer_type": "SKCM",
+        "hla_alleles": ["HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:06"],
+    }
     # Default rank_unified fails loudly when correctness gates fail while still persisting audit.yaml (#219)
-    with pytest.raises(RuntimeError, match="COLO829 correctness gates failed"):
-        worker.rank_unified(out, {"cpus": 8, "rna_antigen_subset": True, "retain_rna_subset": False}, {"pbfusion.breakpoints.groups.bed": {}})
+    with pytest.raises(RuntimeError, match="PT_DEMO correctness gates failed"):
+        worker.rank_unified(
+            out,
+            {"cpus": 8, "rna_antigen_subset": True, "retain_rna_subset": False, "patient": patient_cfg},
+            {"pbfusion.breakpoints.groups.bed": {}},
+        )
     assert (out / "audit.yaml").is_file()
     # SV barrier completed BEFORE RNA subset started, saw sv.vcf.gz, and kept subset BAM OUTSIDE out/!
     assert timeline == ["sv_ready", "subset_saw_sv=True", "subset_in_out=False"]
     # Re-run cleanly with allow_failed_correctness_gates=True on this synthetic 1-row mock fixture
-    for stale in ("all-five", "hla-loh"):
-        shutil.rmtree(out / stale, ignore_errors=True)
+    shutil.rmtree(out / "vaxrank", ignore_errors=True)
     for gathered in ("somatic.vcf.gz", "germline.vcf.gz", "phased.vcf.gz", "sv.vcf.gz"):
         (work / gathered).unlink(missing_ok=True)
         (out / gathered).unlink(missing_ok=True)
     timeline.clear()
     rows = worker.rank_unified(
         out,
-        {"cpus": 8, "rna_antigen_subset": True, "retain_rna_subset": False, "allow_failed_correctness_gates": True},
+        {
+            "cpus": 8,
+            "rna_antigen_subset": True,
+            "retain_rna_subset": False,
+            "allow_failed_correctness_gates": True,
+            "patient": patient_cfg,
+        },
         {"pbfusion.breakpoints.groups.bed": {}},
     )
     assert rows == 1

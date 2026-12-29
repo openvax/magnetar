@@ -24,9 +24,9 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import benchmark as colo_bench
-from examples.colo829 import worker
 from magnetar.align_scanner import count_primary_reads_with_scanner, ensure_align_profile_scan
+from magnetar.cloud_pipeline import runner as colo_bench
+from magnetar.cloud_pipeline import worker
 from magnetar.fusion_reconcile import load_gtf_coding_transcripts
 from magnetar.genomics_interpretation import extract_sbs96_spectrum_from_vcf
 from magnetar.read_router import compute_global_alignment_stats

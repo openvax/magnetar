@@ -6,7 +6,6 @@ import gzip
 import importlib.util
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,15 +23,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _load_colo829_module(name: str):
-    mod_path = REPO_ROOT / "examples" / "colo829" / f"{name}.py"
-    colo_dir = str(mod_path.parent)
-    if colo_dir not in sys.path:
-        sys.path.insert(0, colo_dir)
-    spec = importlib.util.spec_from_file_location(f"colo829_{name}_b4", mod_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    mapped = {"benchmark": "runner", "launch_remote": "remote", "evidence": "pins"}.get(name, name)
+    return importlib.import_module(f"magnetar.cloud_pipeline.{mapped}")
 
 
 def _sam_to_indexed_bam(sam_text: str, out_bam: Path) -> Path:

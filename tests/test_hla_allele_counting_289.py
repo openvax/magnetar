@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 
-from examples.colo829 import benchmark, worker
 from magnetar import (
     IMGTHLA_NUC_FASTA_SHA256,
     IMGTHLA_RELEASE,
@@ -27,6 +26,8 @@ from magnetar import (
     profile_hla_and_apm,
     run_unified_tumor_profile,
 )
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 
 
 def _revcomp(seq: str) -> str:
@@ -339,7 +340,7 @@ def test_count_hla_allele_reads_from_bam_real_samtools_and_worker_shard_roundtri
 
 def test_prebake_and_refresh_pin_verified_imgthla_3650_fasta():
     prebake_text = (Path(benchmark.__file__).resolve().parent / "prebake.sh").read_text(encoding="utf-8")
-    refresh_src = inspect.getsource(benchmark.refresh_colo829_native_image_stack)
+    refresh_src = inspect.getsource(benchmark.refresh_native_worker_image_stack)
     for text in (prebake_text, refresh_src):
         assert IMGTHLA_RELEASE in text
         assert IMGTHLA_NUC_FASTA_SHA256 in text

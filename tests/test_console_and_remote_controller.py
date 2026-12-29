@@ -11,7 +11,6 @@ from urllib.request import urlopen
 
 import pytest
 
-from examples.colo829 import launch_remote
 from magnetar import (
     PREBAKE_PROGRESS_SCHEMA,
     Pipeline,
@@ -27,10 +26,11 @@ from magnetar import (
     serve_dashboard,
 )
 from magnetar.cli import main as magnetar_cli_main
+from magnetar.cloud_pipeline import remote as launch_remote
 from magnetar.operations import submission_status
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-PREBAKE_SH = REPO_ROOT / "examples" / "colo829" / "prebake.sh"
+PREBAKE_SH = REPO_ROOT / "magnetar" / "cloud_pipeline" / "prebake.sh"
 
 
 def _make_sample_workflow(tmp_path: Path):
@@ -457,7 +457,7 @@ def test_remote_controller_spec_command_startup_and_safety_guards(tmp_path: Path
         zone="us-east1-b",
         subnet="private-us-east1",
         instance_name="magnetar-ctrl-colo829",
-        workflow_command="python -m examples.colo829.benchmark full --directory \"$MAGNETAR_CONTROLLER_RUN_DIR\"",
+        workflow_command="python -m magnetar.cloud_pipeline.runner full --directory \"$MAGNETAR_CONTROLLER_RUN_DIR\"",
         gcs_console_uri="gs://openvax-runs/console/colo829",
         gcs_log_uri="gs://openvax-runs/console/colo829/controller.log",
         env={"PULL_PARABRICKS": "1"},
@@ -539,6 +539,7 @@ def test_remote_controller_spec_command_startup_and_safety_guards(tmp_path: Path
 
 def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     rc = launch_remote.main([
+        "--manifest", "benchmarks/colo829-gdc-v49.yaml",
         "--project", "openvax-prod",
         "--subnet", "private-us-east1",
         "--storage", "gs://openvax-colo829/runs",
@@ -564,7 +565,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     assert "--instance-termination-action=DELETE" in cmd
     assert "--boot-disk-auto-delete" in cmd
     assert any("magnetar-role=controller" in tok and "magnetar-workflow=colo829" in tok for tok in cmd)
-    assert "examples.colo829.benchmark" in payload["startup_script"]
+    assert "magnetar.cloud_pipeline.runner" in payload["startup_script"]
     assert "--colocate-dna-region" not in payload["startup_script"]
     assert "--g4-provisioning flex_start" in payload["startup_script"]
     assert "--h100-provisioning flex_start" in payload["startup_script"]
@@ -574,7 +575,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     # Verify gcp_sites_for_stage propagates internal_ssh -> iap_tunnel=False on both home and remote sites.
     from types import SimpleNamespace
 
-    from examples.colo829 import benchmark as colo_benchmark
+    from magnetar.cloud_pipeline import runner as colo_benchmark
 
     sites_internal = colo_benchmark.gcp_sites_for_stage(
         "somatic_shard_00",
@@ -604,6 +605,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     local_receipt = tmp_path / "submission.json"
     local_receipt.write_text('{"state": "completed"}\n', encoding="utf-8")
     assert launch_remote.main([
+        "--manifest", "benchmarks/colo829-gdc-v49.yaml",
         "--project", "openvax-prod",
         "--subnet", "private-us-east1",
         "--storage", "gs://openvax-colo829/runs",
@@ -627,8 +629,9 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     staged_file.write_text(staged_script, encoding="utf-8")
     subprocess.run(["bash", "-n", str(staged_file)], check=True)
 
-    # Human summary output also succeeds cleanly.
+    # Human summary output also succeeds cleanly (both directly and through `magnetar cloud launch`).
     assert launch_remote.main([
+        "--manifest", "benchmarks/colo829-gdc-v49.yaml",
         "--project", "openvax-prod",
         "--subnet", "private-us-east1",
         "--storage", "gs://openvax-colo829/runs",
@@ -636,10 +639,20 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     ]) == 0
     summary = capsys.readouterr().out
     assert "SSH tunnel (IAP)" in summary and "http://127.0.0.1:8765" in summary
+    assert magnetar_cli_main([
+        "cloud", "launch",
+        "--manifest", "benchmarks/colo829-gdc-v49.yaml",
+        "--project", "openvax-prod",
+        "--subnet", "private-us-east1",
+        "--storage", "gs://openvax-colo829/runs",
+        "--dry-run",
+    ]) == 0
+    assert "SSH tunnel (IAP)" in capsys.readouterr().out
 
     # Guard against accidental GPU controller or excessive lifetime via CLI.
     with pytest.raises(SystemExit) as bad_gpu:
         launch_remote.main([
+            "--manifest", "benchmarks/colo829-gdc-v49.yaml",
             "--project", "openvax-prod",
             "--subnet", "private-us-east1",
             "--storage", "gs://openvax-colo829/runs",
@@ -650,6 +663,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
 
     with pytest.raises(SystemExit) as bad_hours:
         launch_remote.main([
+            "--manifest", "benchmarks/colo829-gdc-v49.yaml",
             "--project", "openvax-prod",
             "--subnet", "private-us-east1",
             "--storage", "gs://openvax-colo829/runs",

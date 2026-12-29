@@ -19,7 +19,7 @@ from magnetar.handoff import fetch_handoff
 @pytest.fixture
 def recipe(tmp_path):
     pytest.importorskip("runplz", minversion="5.10.0")
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     args = Namespace(
         mode="plan", project="example", subnet="example", storage="gs://example/data",
@@ -270,7 +270,7 @@ def test_evidence_can_finish_first_but_cannot_hide_late_failure(checkpoint, outc
 
 def test_unavailable_gcloud_marker_is_never_a_success(monkeypatch):
     pytest.importorskip("runplz", minversion="5.10.0")
-    from examples.colo829 import benchmark as b
+    from magnetar.cloud_pipeline import runner as b
 
     marker = SimpleNamespace(uri="gs://example/.runplz-manifest.json")
     calls = []

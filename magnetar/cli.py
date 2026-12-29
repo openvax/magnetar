@@ -589,6 +589,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_rnasub.add_argument("--sv-fusion-pad-bp", type=int, default=5000, help="Padding around SV/fusion partner breakends in bp (default: 5000).")
     p_rnasub.add_argument("--threads", type=int, default=4, help="samtools compression/sorting threads (default: 4).")
     p_rnasub.add_argument("--json", dest="output_json", action="store_true", help="Emit structured JSON summary.")
+    p_cloud = sub.add_parser(
+        "cloud",
+        help="Run or launch the multi-wave PacBio/WGS/RNA cloud pipeline via runplz (`cloud run` | `cloud launch`).",
+    )
+    p_cloud.add_argument(
+        "cloud_command",
+        choices=("run", "launch"),
+        help="'run' executes/plans locally or on a GCE controller; 'launch' provisions a self-terminating GCE controller VM.",
+    )
+    p_cloud.add_argument("cloud_args", nargs=argparse.REMAINDER, help="Arguments forwarded to `magnetar cloud run|launch`.")
     return parser
 
 
@@ -623,6 +633,17 @@ def _show_tool_targets(workflow: str | None, output_json: bool) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if len(raw_argv) >= 2 and raw_argv[0] == "cloud" and raw_argv[1] in ("run", "launch"):
+        if raw_argv[1] == "run":
+            from .cloud_pipeline import runner as cloud_runner
+
+            cloud_runner.main(raw_argv[2:])
+            return 0
+        from .cloud_pipeline import remote as cloud_remote
+
+        return int(cloud_remote.main(raw_argv[2:]))
+
     parser = build_parser()
     try:
         argcomplete_mod = importlib.import_module("argcomplete")

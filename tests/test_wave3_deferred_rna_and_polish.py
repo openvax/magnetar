@@ -25,7 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_worker_module():
-    path = REPO_ROOT / "examples" / "colo829" / "worker.py"
+    path = REPO_ROOT / "magnetar" / "cloud_pipeline" / "worker.py"
     spec = importlib.util.spec_from_file_location("colo829_worker_wave3_test", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
@@ -97,10 +97,28 @@ def test_partition_rank_unified_bindings_defers_rna_alignment_and_preserves_imme
     assert rna_only == {"rna.bam": {"size": 100}} and def_rna_only == {}
 
 
-def test_worker_uses_plain_vaxrank_hla_loh_step_name():
-    source = (REPO_ROOT / "examples" / "colo829" / "worker.py").read_text(encoding="utf-8")
-    assert 'tlog.step("vaxrank_hla_loh")' in source
-    assert "unc-loh" not in source and "unc_loh" not in source and "UNC_LOH" not in source
+def test_cloud_pipeline_is_patient_agnostic_with_single_vaxrank_pass():
+    """#299: magnetar/cloud_pipeline runs a single general-purpose Vaxrank pass with zero COLO829/MS hardcoding."""
+    worker_src = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "worker.py").read_text(encoding="utf-8")
+    assert 'tlog.step("vaxrank"' in worker_src
+    assert 'tlog.step("vaxrank_hla_loh")' not in worker_src
+    assert 'tlog.step("vaxrank_all_five"' not in worker_src
+    for py_path in sorted((REPO_ROOT / "magnetar" / "cloud_pipeline").glob("*.py")):
+        text = py_path.read_text(encoding="utf-8")
+        for forbidden in (
+            "COLO829",
+            "colo829",
+            "all-five",
+            "hla-loh",
+            "AELLLLHGGAQL",
+            "AEAATLYGI",
+            "FIDSEPALV",
+            "LLESGGREDLTY",
+            "unc-loh",
+            "unc_loh",
+            "UNC_LOH",
+        ):
+            assert forbidden not in text, f"{py_path.name} still contains hardcoded {forbidden!r}"
 
 
 def test_core_library_has_no_hardcoded_benchmark_fixtures_or_unc_naming():
@@ -108,7 +126,137 @@ def test_core_library_has_no_hardcoded_benchmark_fixtures_or_unc_naming():
 
     assert not hasattr(magnetar, "colo829_reference_scenario")
     assert not hasattr(magnetar, "PUBLIC_MATCHED_VALIDATION_DATASETS")
-    for py_path in sorted((REPO_ROOT / "magnetar").glob("*.py")):
+    for py_path in sorted((REPO_ROOT / "magnetar").rglob("*.py")):
         text = py_path.read_text(encoding="utf-8")
         for forbidden in ("colo829r", "colo829t", "unc-loh", "unc_loh", "UNC_LOH", "unc-slurm"):
-            assert forbidden not in text, f"{py_path.name} still contains {forbidden!r}"
+            assert forbidden not in text, f"{py_path} still contains {forbidden!r}"
+
+
+def test_general_patient_manifest_flows_through_cloud_pipeline_and_standalone_benchmark_script(tmp_path: Path):
+    """#299: Arbitrary patient manifests work through magnetar.cloud_pipeline; benchmarks/colo829.py loads external MS files."""
+    import gzip
+    import importlib.util
+    from types import SimpleNamespace
+
+    from magnetar.cloud_pipeline import runner
+    from magnetar.manifest import load_patient_manifest
+    from magnetar.yaml_io import write_yaml
+
+    manifest_path = tmp_path / "patient_luad.yaml"
+    manifest_path.write_text(
+        """
+patient:
+  id: PT_LUAD_42
+  cancer_type: LUAD
+  hla: [HLA-A*02:01, HLA-B*07:02, HLA-C*07:02]
+
+reference:
+  build: GRCh38
+  genome: gs://bucket/ref.fa
+  gtf: gs://bucket/genes.gtf
+
+samples:
+  - id: pt42_tumor_dna
+    role: tumor
+    specimen_id: SPEC_T1
+    specimen_type: fresh_frozen
+    platform: pacbio_hifi
+    assay: wgs
+    bam: gs://bucket/t.bam
+    realign: true
+  - id: pt42_normal_dna
+    role: normal
+    specimen_id: SPEC_N1
+    specimen_type: whole_blood
+    platform: pacbio_hifi
+    assay: wgs
+    bam: gs://bucket/n.bam
+    realign: true
+  - id: pt42_tumor_rna
+    role: tumor
+    specimen_id: SPEC_T1
+    specimen_type: fresh_frozen
+    platform: pacbio_hifi
+    assay: bulk_rna
+    bam: gs://bucket/r.bam
+    realign: true
+""",
+        encoding="utf-8",
+    )
+    manifest = load_patient_manifest(manifest_path)
+    pctx = runner.extract_patient_config(manifest)
+    assert pctx["patient_id"] == "PT_LUAD_42"
+    assert pctx["specimen_id"] == "SPEC_T1"
+    assert pctx["normal_sample_id"] == "SPEC_N1"
+    assert pctx["cancer_type"] == "LUAD"
+    assert pctx["specimen_type"] == "fresh_frozen"
+    assert pctx["normal_specimen_type"] == "whole_blood"
+    assert pctx["hla_alleles"] == ["HLA-A*02:01", "HLA-B*07:02", "HLA-C*07:02"]
+    assert pctx["tumor_purity"] is None
+
+    args = SimpleNamespace(
+        mode="plan",
+        pipeline_profile="ultra",
+        accelerator="auto",
+        preferred_gpu="G4",
+        project="p",
+        zone="us-east1-b",
+        subnet="sub",
+        storage="gs://bucket/out",
+        scratch_storage=None,
+        h100_subnet=None,
+        g4_provisioning="flex_start",
+        h100_provisioning="flex_start",
+        wgs_format="bam",
+        image="ubuntu:24.04",
+        coding_first_shard=False,
+        coding_bed=None,
+        subset_contigs=None,
+        stream_reads=False,
+        gpu_align=False,
+        use_gds=False,
+    )
+    spec = runner.build(tmp_path / "run", runner.ultra_roles(2), args, {"run_id": "r1"}, patient=pctx)
+    assert spec.patient_id == "PT_LUAD_42"
+    assert spec.name == "magnetar-pt_luad_42"
+    assert spec.metadata["patient"]["cancer_type"] == "LUAD"
+
+    # Load standalone benchmarks/colo829.py and verify external validation-peptides evaluation (zero hardcoded MS list).
+    bench_path = REPO_ROOT / "benchmarks" / "colo829.py"
+    spec_mod = importlib.util.spec_from_file_location("colo829_oneoff_bench", bench_path)
+    assert spec_mod is not None and spec_mod.loader is not None
+    bench_mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(bench_mod)
+
+    peps_file = tmp_path / "local_ms_peptides.txt"
+    peps_file.write_text("# local MS experiment peptides\nSYNTHPEPONE\nSYNTHPEPTWO\n", encoding="utf-8")
+    loaded_peps = bench_mod.load_validation_peptides(peps_file)
+    assert loaded_peps == ("SYNTHPEPONE", "SYNTHPEPTWO")
+
+    rank_dir = tmp_path / "rank_out"
+    vdir = rank_dir / "vaxrank"
+    vdir.mkdir(parents=True)
+    (vdir / "ranked.csv").write_text("gene,amino_acids\nG1,XSYNTHPEPONEX\nG2,XSYNTHPEPTWOX\n", encoding="utf-8")
+    (vdir / "isovar.csv").write_text(
+        "protein_sequence,predicted_effect_mutant_protein_sequence\n"
+        "XSYNTHPEPONEX,XSYNTHPEPONEX\n"
+        "XSYNTHPEPTWOX,XSYNTHPEPTWOX\n",
+        encoding="utf-8",
+    )
+    with gzip.open(vdir / "epitopes.tsv.gz", "wt", encoding="utf-8") as gz:
+        gz.write("peptide\tcontext\nSYNTHPEPONE\tc1\nSYNTHPEPTWO\tc2\n")
+    write_yaml(
+        {
+            "final": "PASS",
+            "sleuth_checks": {
+                "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
+                "sample_swap": {"status": "passed"},
+                "somatic_drivers": {"status": "passed"},
+            },
+            "sleuth_findings": [],
+        },
+        rank_dir / "audit.yaml",
+    )
+    res = bench_mod.evaluate_rank_output_dir(rank_dir, validation_peptides=loaded_peps)
+    assert res["correctness_gates"]["passed"] is True
+    assert res["controls_recovered"]["vaxrank/ranked.csv"] == ["SYNTHPEPONE", "SYNTHPEPTWO"]

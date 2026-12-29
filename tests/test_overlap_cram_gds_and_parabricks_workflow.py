@@ -9,13 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import benchmark, launch_remote, worker
 from magnetar import (
     AssayInput,
     BackendRuntimeConfig,
     PatientManifest,
     compile_manifest_to_workflow,
 )
+from magnetar.cloud_pipeline import remote as launch_remote
+from magnetar.cloud_pipeline import runner as benchmark
+from magnetar.cloud_pipeline import worker
 
 
 def test_shard_overlap_thread_budget_and_pbrun_gds_cram_flags():
@@ -115,6 +117,7 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
     parser = launch_remote.build_parser()
     parsed = parser.parse_args(
         [
+            "--manifest", "patient.yaml",
             "--project", "lccc-rubinsteyn-vincent-labs",
             "--subnet", "private",
             "--storage", "gs://bucket/prefix",
@@ -125,7 +128,7 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
             "--wgs-format", "cram",
         ]
     )
-    cmd_str = launch_remote.build_colo829_workflow_command(parsed)
+    cmd_str = launch_remote.build_cloud_workflow_command(parsed)
     assert "--gpu-align-chunks 4" in cmd_str
     assert "--use-gds" in cmd_str
     assert "--wgs-format cram" in cmd_str

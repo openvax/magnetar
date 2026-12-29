@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.colo829 import evidence, worker
+from magnetar.cloud_pipeline import pins as evidence
+from magnetar.cloud_pipeline import worker
 
 
 def test_opaque_results_preserve_negative_evidence_and_read_provenance(tmp_path, monkeypatch):
@@ -32,7 +33,11 @@ def test_opaque_results_preserve_negative_evidence_and_read_provenance(tmp_path,
 
 
 def test_contract_keys_all_extraction_inputs(monkeypatch):
-    config = {"inputs": {"ref": "ref", "gtf": "annotation"}, "pins": evidence.PINS}
+    config = {
+        "inputs": {"ref": "ref", "gtf": "annotation"},
+        "pins": evidence.PINS,
+        "patient": {"patient_id": "PT01", "hla_alleles": ["HLA-A*02:01", "HLA-B*07:02"]},
+    }
     bindings = {
         name: {"version": str(n), "sha256": f"sha256:{n:064x}"}
         for n, name in enumerate(["rna.bam", "rna.bam.bai", "expression.tsv", "somatic.vcf.gz", "phased.vcf.gz"])
@@ -56,7 +61,7 @@ def test_contract_keys_all_extraction_inputs(monkeypatch):
 
 def test_driver_requires_producer_digest_independent_of_bucket(tmp_path):
     pytest.importorskip("runplz", minversion="5.10.0")
-    from examples.colo829.benchmark import Delivery
+    from magnetar.cloud_pipeline.runner import Delivery
 
     plans = {"evidence": {"files": {"rank": {"None": [evidence.PAYLOAD]}}}}
     driver = Delivery(tmp_path, plans, {"rank": {"depends_on": ["evidence"]}}, False)
