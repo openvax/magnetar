@@ -543,11 +543,64 @@ def bake_native_image(
     return baked
 
 
-def load_baked_environment(path: Path):
-    """Load a ``runplz 5.21+`` ``BakedEnvironment`` JSON artifact."""
+def default_worker_image_name(
+    reference_tag: str = "grch38-gencode49",
+    *,
+    stack_tags: Sequence[str] = ("pb48", "lp212"),
+    date_utc: str | None = None,
+) -> str:
+    """Return a descriptive, patient-agnostic, GCE-compliant prebaked worker image name."""
+
+    def _slug(tok: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", str(tok).strip().lower()).strip("-")
+
+    date_tok = _slug(date_utc or datetime.now(UTC).strftime("%Y%m%d"))
+    parts = ["magnetar", "worker", _slug(reference_tag), *(_slug(t) for t in stack_tags), date_tok]
+    name = "-".join(p for p in parts if p)
+    return name[:63].rstrip("-")
+
+
+def _read_receipt_text(source: Path | str) -> tuple[str, str]:
+    """Read receipt text from a local file path or ``gs://`` URI."""
+    raw = str(source).strip()
+    if raw.startswith("gs://"):
+        try:
+            from runplz import storage as rp_storage
+
+            with rp_storage.ref(raw, kind="file").open("rb") as handle:
+                text = handle.read().decode("utf-8")
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
+            text = subprocess.check_output(["gcloud", "storage", "cat", raw], text=True)
+        return text, raw
+    p = Path(raw).expanduser().resolve()
+    return p.read_text(encoding="utf-8"), str(p)
+
+
+def load_baked_environment(path: Path | str, *, _depth: int = 0):
+    """Load a ``runplz 5.21+`` ``BakedEnvironment`` from JSON, YAML, or a pointer YAML receipt."""
     from runplz.readiness import BakedEnvironment, NativeEnvironment, Receipt
 
-    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    from magnetar.yaml_io import loads_yaml
+
+    if _depth > 3:
+        raise ValueError(f"Worker image receipt pointer cycle or excessive depth at {path}")
+    text, resolved_label = _read_receipt_text(path)
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError:
+        raw = loads_yaml(text)
+    if not isinstance(raw, dict):
+        raise TypeError(f"Expected mapping in worker image receipt: {resolved_label}")
+    if "native_environment" not in raw:
+        target = raw.get("active_receipt_yaml") or raw.get("active_receipt_json")
+        if target:
+            target_s = str(target).strip()
+            if not target_s.startswith("gs://") and not str(path).strip().startswith("gs://"):
+                tp = Path(target_s)
+                if not tp.is_absolute():
+                    target_s = str(Path(resolved_label).parent / tp)
+            return load_baked_environment(target_s, _depth=_depth + 1)
+        raise KeyError(f"Worker image receipt missing 'native_environment': {resolved_label}")
     native_raw = raw["native_environment"]
     native = NativeEnvironment(
         image=native_raw["image"],

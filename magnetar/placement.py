@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import ExitStack, suppress
 from types import TracebackType
@@ -1327,6 +1327,10 @@ class PrewarmController:
         self._warm_upstream: dict[str, str] = {}
         self._warm_default_fn: dict[str, object] = {}
         self._failed_warm_fn_ids: dict[str, set[int]] = {}
+        self._warmed_worker_id: dict[str, Any] = {}
+        self._pending_prestage: dict[str, dict[str, dict[str, Any]]] = {}
+        self._prestaged_keys: dict[str, set[str]] = {}
+        self.prestaged: list[dict[str, Any]] = []
         self.warm_failed: dict[str, str] = {}
         self.seen_parents: dict[str, set[str]] = {}
         self.failed_parents: set[str] = set()
@@ -1455,6 +1459,22 @@ class PrewarmController:
             if exc is None:
                 if self.stockout_ledger is not None and candidate is not None:
                     self.stockout_ledger.mark_available(candidate)
+                worker_id = None
+                with suppress(Exception):
+                    if callable(getattr(fut, "result", None)):
+                        worker_id = fut.result()
+                pending_batch: dict[str, dict[str, Any]] = {}
+                with self._lock:
+                    if worker_id is not None:
+                        self._warmed_worker_id[target_stage] = worker_id
+                    if (
+                        worker_id is not None
+                        and target_stage not in self._released_targets
+                        and target_stage not in self._spawned_targets
+                    ):
+                        pending_batch = self._pending_prestage.pop(target_stage, {})
+                if worker_id is not None and pending_batch:
+                    self._submit_prestage(target_stage, target_fn, worker_id, pending_batch, source_stage="queued")
                 return
             detail = f"{type(exc).__name__}: {exc}"
             is_stockout = is_capacity_stockout_error(exc, require_explicit_uncreated=False)
@@ -1704,6 +1724,94 @@ class PrewarmController:
                     started.append(res)
         return started
 
+    def _submit_prestage(
+        self,
+        target_stage: str,
+        target_fn: object,
+        worker_id: Any,
+        bindings: dict[str, dict[str, Any]],
+        *,
+        source_stage: str | None = None,
+    ) -> Any | None:
+        pool = self._pool_for(target_fn)
+        prestage_fn = getattr(pool, "prestage", None) if pool is not None else None
+        if not callable(prestage_fn):
+            return None
+        with self._lock:
+            if target_stage in self._released_targets or target_stage in self._spawned_targets:
+                return None
+            seen = self._prestaged_keys.setdefault(target_stage, set())
+            fresh = {k: v for k, v in bindings.items() if k not in seen}
+            if not fresh:
+                return None
+            seen.update(fresh)
+        try:
+            future = prestage_fn(worker_id, fresh)
+        except (OSError, RuntimeError, ValueError) as exc:
+            with self._lock:
+                seen = self._prestaged_keys.get(target_stage)
+                if seen is not None:
+                    seen.difference_update(fresh)
+                if self.record:
+                    with suppress(Exception):
+                        self.record(target_stage, "prestage skipped", f"{type(exc).__name__}: {exc}"[:240])
+            return None
+        total_bytes = sum(int(item.get("size") or 0) for item in fresh.values() if isinstance(item, Mapping))
+        entry: dict[str, Any] = {
+            "stage": target_stage,
+            "worker_id": str(worker_id),
+            "files": sorted(fresh),
+            "bytes": total_bytes,
+            "at": time.time(),
+        }
+        if source_stage:
+            entry["source"] = source_stage
+        with self._lock:
+            self.prestaged.append(entry)
+            if self.record:
+                with suppress(Exception):
+                    self.record(
+                        target_stage,
+                        "prestage",
+                        f"queued {len(fresh)} verified file(s) from {source_stage or 'upstream'}",
+                    )
+        return future
+
+    def prestage_inputs(
+        self,
+        target_stage: str,
+        bindings: Mapping[str, Any],
+        *,
+        source_stage: str | None = None,
+    ) -> Any | None:
+        """Queue SHA-256-verified handoff bindings onto an idle warmed worker (runplz 5.28+ #473).
+
+        If ``target_stage`` is still warming, buffers the verified bindings and flushes them
+        as soon as the warm future yields ``worker_id``. Safe no-op on older ``runplz`` pools
+        without ``WorkerPool.prestage`` or once ``target_stage`` has already been spawned.
+        """
+        verified: dict[str, dict[str, Any]] = {}
+        for name, item in (bindings or {}).items():
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("uri") and item.get("sha256"):
+                verified[str(name)] = dict(item)
+        if not verified:
+            return None
+        with self._lock:
+            if target_stage in self._released_targets or target_stage in self._spawned_targets:
+                return None
+            seen = self._prestaged_keys.get(target_stage, set())
+            fresh = {k: v for k, v in verified.items() if k not in seen}
+            if not fresh:
+                return None
+            worker_id = self._warmed_worker_id.get(target_stage)
+            target_fn = self._warmed_fn.get(target_stage)
+            if worker_id is None or target_fn is None:
+                self._pending_prestage.setdefault(target_stage, {}).update(fresh)
+                return None
+        return self._submit_prestage(target_stage, target_fn, worker_id, fresh, source_stage=source_stage)
+
     def _record_miss_locked(
         self,
         target_stage: str,
@@ -1854,12 +1962,14 @@ class PrewarmController:
                 "skipped_count": len(self.skipped),
                 "reused_count": len(self.reused),
                 "missed_count": len(self.missed),
+                "prestaged_count": len(self.prestaged),
                 "warm_failed_count": len(self.warm_failed),
                 "unsupported_count": len(self.unsupported),
                 "attempted": list(self.attempted),
                 "skipped": list(self.skipped),
                 "reused": list(self.reused),
                 "missed": list(self.missed),
+                "prestaged": list(self.prestaged),
                 "warm_failed": dict(self.warm_failed),
                 "unsupported": dict(self.unsupported),
                 "idle_seconds": idle_map,
