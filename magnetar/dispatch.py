@@ -376,6 +376,7 @@ def dispatch_ready(
     active = []
     completed = set()
     deferred = {}
+    warm_wait = {}
     waiting = set()
     stalled_since = None
     early = getattr(handoff, "try_early_handoff", None)
@@ -467,12 +468,21 @@ def dispatch_ready(
         for key, parents in deps.items():
             if parents:
                 explain(key, "waiting", "dependencies", parents=len(parents))
-        while ready or active or deferred:
+        while ready or active or deferred or warm_wait:
             now = time.monotonic()
             for pending_key, retry_at in list(deferred.items()):
                 if now >= retry_at:
                     ready.append(pending_key)
                     del deferred[pending_key]
+            for pending_key, (retry_at, warm_fut) in list(warm_wait.items()):
+                done_fn = getattr(warm_fut, "done", None) if warm_fut is not None else None
+                if callable(done_fn):
+                    if done_fn():
+                        ready.append(pending_key)
+                        del warm_wait[pending_key]
+                elif now >= retry_at:
+                    ready.append(pending_key)
+                    del warm_wait[pending_key]
             # Round-robin ready stages so a scatter cannot monopolize every slot.
             while ready and len(active) < max_workers:
                 if len(ready) <= max_workers - len(active) and not any(x is not None for x in limits or ()):
@@ -511,6 +521,12 @@ def dispatch_ready(
                     except Exception as exc:
                         if quota is not None and token is not None:
                             quota.release(token)
+                        if getattr(exc, "is_warm_in_flight", False):
+                            if (key, shard) not in waiting:
+                                explain(key, "waiting", "prewarm in flight")
+                                waiting.add((key, shard))
+                            warm_wait[key] = (time.monotonic() + 0.5, getattr(exc, "future", None))
+                            continue
                         if getattr(exc, "is_quota_backpressure", False):
                             if (key, shard) not in waiting:
                                 explain(key, "waiting", "quota backpressure")
@@ -558,7 +574,7 @@ def dispatch_ready(
             if decide and len(active) >= max_workers:
                 for pending in ready:
                     explain(pending, "waiting", "worker limit")
-            if deferred and not active:
+            if deferred and not active and not warm_wait:
                 wait_limit = quota.wait_seconds if quota is not None else quota_wait_seconds
                 if stalled_since is None:
                     stalled_since = time.monotonic()
