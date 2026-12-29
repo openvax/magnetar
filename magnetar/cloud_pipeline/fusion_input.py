@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import sys
 from collections import Counter, defaultdict
@@ -32,7 +33,7 @@ def rewrite_links(links, alignments):
 
 
 def convert(source, target, threads):
-    import pysam
+    pysam = importlib.import_module("pysam")
 
     def identity(record):
         return record.query_name, record.get_tag("RG") if record.has_tag("RG") else None
