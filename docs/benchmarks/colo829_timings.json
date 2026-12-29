@@ -1,6 +1,6 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.3.0",
+  "report_version": "0.3.1",
   "updated_date": "2026-12-29",
   "engineering_target_seconds": 3600,
   "runs": [
@@ -257,7 +257,7 @@
         "predicted_controls_recovered": 5,
         "unassessed_hla_alleles": 0
       },
-      "notes": "Cold 6-shard run (3x n2d-standard-224, 5x a3-highgpu-2g + 1x g4-standard-48, prewarmed 1x a3-highgpu-1g). Wave 1+2 completed in 52m 42s with LongPhase v2.1.2 100% hidden behind DeepSomatic on all 6 shards; 5/5 DIA-MS controls recovered (incl. CDKN2A p14ARF + p16INK4a) and 0/5 unassessed HLA alleles. Remaining <60m gap is 30m 29s inside vaxrank 3.165.0 CPU phases (openvax/vaxrank#1387, #1389-#1391; openvax/isovar#1068-#1069; pirl-unc/runplz#473)."
+      "notes": "Cold 6-shard run (3x n2d-standard-224, 5x a3-highgpu-2g + 1x g4-standard-48, prewarmed 1x a3-highgpu-1g). Wave 1+2 completed in 52m 42s with LongPhase v2.1.2 100% hidden behind DeepSomatic on all 6 shards; 5/5 DIA-MS controls recovered (incl. CDKN2A p14ARF + p16INK4a) and 5/5 HLA alleles intact. Remaining <60m gap is 30m 29s inside vaxrank 3.165.0 CPU phases (openvax/vaxrank#1387, #1389-#1391; openvax/isovar#1068-#1069; pirl-unc/runplz#473)."
     }
   ],
   "sv_ablations_svtype_strict": {

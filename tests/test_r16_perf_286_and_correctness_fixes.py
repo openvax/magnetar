@@ -541,7 +541,7 @@ def test_sample_report_hla_badge_reports_unassessed_alleles_truthfully():
         },
     )
     hla_intact = next(b for b in rep_intact.badges if b.label == "HLA-LOH & APM")
-    assert hla_intact.value == "All typed HLA intact"
+    assert hla_intact.value == "2/2 HLA alleles intact"
     assert hla_intact.status == "pass"
 
     # 4. Mixed LOH + unassessed

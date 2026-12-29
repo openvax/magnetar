@@ -477,7 +477,9 @@ def build_sample_report(
                 if ret_a
                 else f"{len(unass_a)} allele(s) unassessed"
             )
-        elif ret_a or hla.get("cn_evidence_available") is not False:
+        elif ret_a:
+            val = f"{len(ret_a)}/{len(ret_a)} HLA alleles intact"
+        elif hla.get("cn_evidence_available") is not False:
             val = "All typed HLA intact"
         else:
             val = "HLA LOH unassessed"

@@ -30,6 +30,7 @@ from magnetar.cloud import (
     GcpSite,
     bake_native_image,
     check_gcs_soft_delete,
+    default_worker_image_name,
     gpu_vram_gb,
     load_baked_environment,
     preflight_gcp_placements,
@@ -1211,7 +1212,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship the magnetar package (including magnetar/cloud_pipeline worker modules & assets).
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    deps = ["runplz==5.26.1"]
+    deps = ["runplz==5.27.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -1361,7 +1362,7 @@ PREBAKED_IMPORTS = (
 def bake_native_worker_image(
     cfg,
     *,
-    image: str,
+    image: str | None = None,
     output_path: Path | None = None,
     ref_gcs_uri: str | None = None,
     gtf_gcs_uri: str | None = None,
@@ -1376,9 +1377,10 @@ def bake_native_worker_image(
     profile=None,
 ):
     """Bake a verified Magnetar GCE NativeEnvironment image via ``magnetar.cloud.bake_native_image``."""
+    image_name = image or default_worker_image_name()
     env = {
         "PULL_PARABRICKS": "1" if pull_parabricks else "0",
-        "PREBAKE_IMAGE_NAME": image,
+        "PREBAKE_IMAGE_NAME": image_name,
     }
     if ref_gcs_uri:
         env["REF_GCS_URI"] = ref_gcs_uri
@@ -1400,7 +1402,7 @@ def bake_native_worker_image(
         assets["align_profile_scan.c"] = native_scan_c
     return bake_native_image(
         cfg,
-        image=image,
+        image=image_name,
         setup_script=(HERE / "prebake.sh").read_text(encoding="utf-8"),
         python=python,
         imports=PREBAKED_IMPORTS,
@@ -1486,7 +1488,7 @@ echo "Incremental native htslib binary refresh complete."
 def refresh_native_worker_image_stack(
     cfg,
     *,
-    image: str,
+    image: str | None = None,
     ref_gcs_uri: str,
     gtf_gcs_uri: str,
     transcripts_gcs_uri: str | None = None,
@@ -1499,12 +1501,13 @@ def refresh_native_worker_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.26.1`` + ``vaxrank==3.165.0`` + ``LATEST_PINS``,
+    ``/opt/magnetar-venv`` to ``runplz==5.27.0`` + ``vaxrank==3.166.1`` + ``LATEST_PINS``,
     installs SHA256-verified ``longphase v2.1.2`` and IPD-IMGT/HLA ``3650`` ``hla_nuc.fasta``,
     recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 3.165.0`` mmap reference proteome caches, generates validated ``coding.bed``
+    persists ``vaxrank 3.166.1`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
+    image_name = image or default_worker_image_name()
     native_scan_c = Path(magnetar.__file__).resolve().parent / "native" / "align_profile_scan.c"
     assets = {
         "sa_stream_fix.c": HERE / "sa_stream_fix.c",
@@ -1512,7 +1515,7 @@ def refresh_native_worker_image_stack(
         "align_profile_scan.c": native_scan_c,
     }
     env = {
-        "PREBAKE_IMAGE_NAME": image,
+        "PREBAKE_IMAGE_NAME": image_name,
         "REF_GCS_URI": ref_gcs_uri,
         "GTF_GCS_URI": gtf_gcs_uri,
         "TRANSCRIPTS_GCS_URI": transcripts_gcs_uri or "",
@@ -1529,26 +1532,26 @@ export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
 
-echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.26.1 + vaxrank==3.165.0 stack..."
+echo "[1/5] Upgrading /opt/magnetar-venv to runplz==5.27.0 + vaxrank==3.166.1 stack..."
 PIP_PKGS=(
-  "runplz==5.26.1"
+  "runplz==5.27.0"
   "google-crc32c==1.9.1"
-  "parakeet==2.0.0"
-  "serializable==2.1.0"
-  "datacache==2.1.0"
+  "parakeet==2.1.0"
+  "serializable==2.1.1"
+  "datacache==2.1.1"
   "mhcgnomes==3.107.2"
-  "gtfparse==3.4.8"
+  "gtfparse==3.4.9"
   "oncoref==1.67.38"
-  "hitlist==2.219.0"
+  "hitlist==2.226.0"
   "pyyaml>=6.0"
-  "vaxrank==3.165.0"
-  "isovar==2.39.1"
-  "topiary==6.50.0"
+  "vaxrank==3.166.1"
+  "isovar==2.39.4"
+  "topiary==6.51.0"
   "varcode==15.21.12"
-  "pyensembl==2.48.6"
+  "pyensembl==2.48.7"
   "mhcflurry==2.5.45"
-  "mhctools==4.52.24"
-  "orfdata==0.86.0"
+  "mhctools==4.52.30"
+  "orfdata==0.86.1"
   "pirlygenes==6.5.3"
 )
 if command -v uv >/dev/null 2>&1; then
@@ -1609,7 +1612,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 3.165.0 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank 3.166.1 persisted mmap reference proteome caches..."
 sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"
@@ -1905,7 +1908,7 @@ echo "Incremental Magnetar stack refresh complete."
 """
     return bake_native_image(
         cfg,
-        image=image,
+        image=image_name,
         setup_script=setup_script,
         python=python,
         imports=PREBAKED_IMPORTS,
@@ -2181,7 +2184,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         raise ValueError("Use --baked-env instead of --native-image / --native-image-id")
     if bool(native_image) != bool(native_image_id):
         raise ValueError("Specify both --native-image and --native-image-id for NativeEnvironment")
-    baked = load_baked_environment(Path(baked_env_path)) if (baked_env_path and not local) else None
+    baked = load_baked_environment(baked_env_path) if (baked_env_path and not local) else None
     has_native = bool(baked or (native_image and native_image_id and not local))
     remote = stage.params.get("compute_region")
     provision = "on_demand"
@@ -2783,7 +2786,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--gcs-composite-parts", type=int, default=0,
         help="Enable runplz 5.13 parallel GCS composite uploads (2-32) when scratch bucket soft-delete is 0.",
     )
-    parser.add_argument("--baked-env", type=Path, help="Path to runplz 5.21+ BakedEnvironment JSON from bake_native_worker_image.")
+    parser.add_argument(
+        "--baked-env",
+        default=None,
+        help="Path or gs:// URI to a worker image receipt (.json, .yaml, or pointer YAML such as gs://magnetar-images-us-east1/latest-grch38-gencode49.yaml).",
+    )
     parser.add_argument("--native-image", help="Pre-baked GCE NativeEnvironment image name (runplz 5.12+).")
     parser.add_argument("--native-image-id", help="Immutable numeric GCE source image ID for NativeEnvironment.")
     parser.add_argument("--native-python", default="/opt/magnetar-venv/bin/python", help="Interpreter path inside NativeEnvironment.")
@@ -3056,6 +3063,17 @@ def main(argv: Sequence[str] | None = None):
                 prewarm.on_spawn(stage_key, spawned_fn=spawned_fn, machine=machine)
 
             def _on_stage_done(stage_key, _shard=None, *, ok: bool = True):
+                if ok and prewarm is not None:
+                    stage_plan = delivery.plans.get(str(stage_key)) or {}
+                    for child, shard_files in (stage_plan.get("files") or {}).items():
+                        names = shard_files.get("None") or ()
+                        batch = {
+                            name: delivery.artifacts[name]
+                            for name in names
+                            if name in delivery.artifacts
+                        }
+                        if batch:
+                            prewarm.prestage_inputs(str(child), batch, source_stage=str(stage_key))
                 if prewarm_stack is not None:
                     prewarm_stack.close_stage(str(stage_key))
 

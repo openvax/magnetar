@@ -86,7 +86,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Provisioning model for G4 RTX PRO 6000 workers (default: flex_start).",
     )
     parser.add_argument("--gcs-composite-parts", type=int, default=0, help="Parallel GCS composite upload part count (0=disabled).")
-    parser.add_argument("--baked-env", default=None, help="Optional BakedEnvironment JSON path or gs:// URI.")
+    parser.add_argument(
+        "--baked-env",
+        default=None,
+        help="Optional worker image receipt (.json, .yaml, or pointer YAML) path or gs:// URI.",
+    )
     parser.add_argument("--native-image", default=None, help="Optional pre-baked GCE NativeEnvironment image name.")
     parser.add_argument("--native-image-id", default=None, help="Optional immutable numeric GCE image ID.")
     parser.add_argument("--fixture-receipt", default=None, help="Optional fixture receipt JSON path for --mode full.")
@@ -178,8 +182,14 @@ def _plan_staged_inputs(
                 local_uploads.append((resolved_m, dest_uri))
                 remote_paths["manifest"] = "$MAGNETAR_CONTROLLER_RUN_DIR/inputs/manifest.yaml"
 
+    raw_baked = getattr(args, "baked_env", None)
+    baked_remote_name = (
+        "baked-env.yaml"
+        if raw_baked and str(raw_baked).strip().lower().endswith((".yaml", ".yml"))
+        else "baked-env.json"
+    )
     for attr, remote_name in (
-        ("baked_env", "baked-env.json"),
+        ("baked_env", baked_remote_name),
         ("fixture_receipt", "fixture-receipt.json"),
         ("coding_bed", "coding.bed"),
     ):

@@ -340,3 +340,147 @@ samples:
     assert dropped_res["correctness_gates"]["passed"] is False
     assert any("ms_ranked_recovery" in g for g in dropped_res["correctness_gates"]["failed_gates"])
     assert "sentinel_CDKN2A_dual_reading_frame" in dropped_res["correctness_gates"]["failed_gates"]
+
+
+def test_yaml_and_pointer_worker_image_receipts_and_patient_agnostic_names(tmp_path: Path):
+    """v0.3.1: load_baked_environment loads YAML receipts and pointer YAMLs; image names stay patient-agnostic."""
+    from types import SimpleNamespace
+
+    from magnetar.cloud import default_worker_image_name, load_baked_environment
+    from magnetar.cloud_pipeline import remote
+    from magnetar.yaml_io import write_yaml
+
+    img_name = default_worker_image_name("GRCh38_GENCODE49", stack_tags=("pb48", "lp212"), date_utc="20261229")
+    assert img_name == "magnetar-worker-grch38-gencode49-pb48-lp212-20261229"
+    assert len(img_name) <= 63
+    assert "colo829" not in img_name
+
+    receipt_yaml = tmp_path / f"{img_name}.yaml"
+    write_yaml(
+        {
+            "schema": "magnetar.worker_image_receipt.v1",
+            "image_project": "demo-project",
+            "native_environment": {
+                "image": img_name,
+                "image_id": "1234567890",
+                "python": "/opt/magnetar-venv/bin/python",
+                "imports": ["runplz", "vaxrank"],
+            },
+            "readiness_receipt": None,
+        },
+        receipt_yaml,
+    )
+    pointer_yaml = tmp_path / "latest-grch38-gencode49.yaml"
+    write_yaml(
+        {
+            "schema": "magnetar.worker_image_pointer.v1",
+            "active_receipt_yaml": receipt_yaml.name,
+        },
+        pointer_yaml,
+    )
+
+    direct = load_baked_environment(receipt_yaml)
+    assert direct.image_project == "demo-project"
+    assert direct.native_environment.image == img_name
+    assert direct.native_environment.image_id == "1234567890"
+
+    deref = load_baked_environment(pointer_yaml)
+    assert deref.image_project == "demo-project"
+    assert deref.native_environment.image == img_name
+    assert deref.native_environment.image_id == "1234567890"
+
+    # Remote controller staging preserves .yaml suffix on --baked-env receipts.
+    args = SimpleNamespace(
+        manifest=None,
+        baked_env="gs://magnetar-images-us-east1/latest-grch38-gencode49.yaml",
+        fixture_receipt=None,
+        coding_bed=None,
+    )
+    gcs_files, _uploads, remote_paths = remote._plan_staged_inputs(
+        args, gcs_console_uri="gs://magnetar-experiments-us-east1/run/console"
+    )
+    assert gcs_files["baked-env.yaml"] == "gs://magnetar-images-us-east1/latest-grch38-gencode49.yaml"
+    assert remote_paths["baked_env"].endswith("/inputs/baked-env.yaml")
+
+
+def test_prewarm_controller_prestage_queues_flushes_deduplicates_and_degrades_safely():
+    """pirl-unc/runplz#473: PrewarmController pre-stages verified handoffs onto idle warmed workers."""
+    from concurrent.futures import Future
+
+    from magnetar.placement import PrewarmController
+
+    class _FakePool:
+        def __init__(self, *, support_prestage: bool = True, fail_prestage: bool = False):
+            self.warm_future: Future[str] = Future()
+            self.prestage_calls: list[tuple[str, dict]] = []
+            self._fail_prestage = fail_prestage
+            if support_prestage:
+                self.prestage = self._prestage  # type: ignore[method-assign]
+
+        def warm(self, _fn):
+            return self.warm_future
+
+        def _prestage(self, worker_id, bindings):
+            if self._fail_prestage:
+                raise RuntimeError("WorkerLost")
+            self.prestage_calls.append((worker_id, dict(bindings)))
+            fut: Future[None] = Future()
+            fut.set_result(None)
+            return fut
+
+    pool = _FakePool()
+    target_fn = object()
+    ctrl = PrewarmController(pool, {"rna": [("rank_unified", target_fn)]})
+
+    # Queue verified RNA handoffs BEFORE warm finishes; unverified entries are skipped.
+    rna_bindings = {
+        "rna.bam": {"uri": "gs://b/rna.bam", "sha256": "sha256:" + "a" * 64, "size": 10_000},
+        "unverified.tmp": {"uri": "gs://b/tmp"},
+    }
+    ctrl.prestage_inputs("rank_unified", rna_bindings, source_stage="rna")
+    assert pool.prestage_calls == []
+
+    # Trigger warm and resolve worker_id -> queued RNA batch flushes immediately.
+    ctrl.on_publication("rna")
+    pool.warm_future.set_result("worker-h100-01")
+    assert len(pool.prestage_calls) == 1
+    assert pool.prestage_calls[0][0] == "worker-h100-01"
+    assert set(pool.prestage_calls[0][1]) == {"rna.bam"}
+
+    # Re-submitting rna.bam is deduplicated; submitting a fresh shard batch fires immediately.
+    ctrl.prestage_inputs(
+        "rank_unified",
+        {
+            "rna.bam": {"uri": "gs://b/rna.bam", "sha256": "sha256:" + "a" * 64, "size": 10_000},
+            "somatic_shard_00.vcf.gz": {"uri": "gs://b/s0.vcf.gz", "sha256": "sha256:" + "b" * 64, "size": 500},
+        },
+        source_stage="call_phase_shard_00",
+    )
+    assert len(pool.prestage_calls) == 2
+    assert set(pool.prestage_calls[1][1]) == {"somatic_shard_00.vcf.gz"}
+    summary = ctrl.summary()
+    assert summary["prestaged_count"] == 2
+    assert summary["prestaged"][0]["bytes"] == 10_000
+
+    # Once spawned, further pre-staging is ignored cleanly.
+    ctrl.on_spawn("rank_unified")
+    ctrl.prestage_inputs(
+        "rank_unified",
+        {"late.vcf.gz": {"uri": "gs://b/late.vcf.gz", "sha256": "sha256:" + "c" * 64, "size": 100}},
+    )
+    assert len(pool.prestage_calls) == 2
+
+    # Pools without WorkerPool.prestage (runplz <= 5.27) or raising WorkerLost never crash.
+    old_pool = _FakePool(support_prestage=False)
+    old_ctrl = PrewarmController(old_pool, {"rna": [("rank_unified", object())]})
+    old_ctrl.on_publication("rna")
+    old_pool.warm_future.set_result("worker-old")
+    assert old_ctrl.prestage_inputs("rank_unified", rna_bindings) is None
+    assert old_ctrl.summary()["prestaged_count"] == 0
+
+    err_pool = _FakePool(fail_prestage=True)
+    err_ctrl = PrewarmController(err_pool, {"rna": [("rank_unified", object())]})
+    err_ctrl.on_publication("rna")
+    err_pool.warm_future.set_result("worker-gone")
+    assert err_ctrl.prestage_inputs("rank_unified", rna_bindings) is None
+    assert err_ctrl.summary()["prestaged_count"] == 0
