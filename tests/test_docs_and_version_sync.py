@@ -94,12 +94,15 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     prebake_sh = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "prebake.sh").read_text(encoding="utf-8")
     worker_py = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "worker.py").read_text(encoding="utf-8")
 
-    # Extract worker runplz pin from benchmark.py and verify CI + prebake.sh + compatibility.md match it
+    # Extract worker runplz pin from benchmark.py and verify CI + prebake.sh + controller spec + compatibility.md match it
     m_pin = re.search(r'"runplz==([0-9.]+)"', bm_py)
     assert m_pin is not None
     worker_runplz = m_pin.group(1)
     assert f"runplz=={worker_runplz}" in ci_yml
     assert f"runplz=={worker_runplz}" in prebake_sh
+    from magnetar.cloud import RemoteControllerSpec
+
+    assert RemoteControllerSpec(project="demo-project", workflow_command="true").install_runplz_spec == f"runplz=={worker_runplz}"
 
     # Verify refresh_colo829_native_image in benchmark.py and prebake.sh match every LATEST_PINS entry
     for pkg, ver in ev_mod.LATEST_PINS.items():
