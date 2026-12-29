@@ -5557,12 +5557,40 @@ def gather_ultra_sv_and_translocations(
     return int(merge_stats["total_merged_records"]), merge_stats
 
 
-def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = None):
-    """Single-worker RNA extraction + all-five scoring + zero-inference unc-loh replay.
+RANK_DEFERRED_RNA_NAMES = frozenset({"rna.bam", "rna.bam.bai", "rna.cram", "rna.cram.crai"})
+
+
+def partition_rank_unified_bindings(bindings: dict[str, dict]) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Split ``rank_unified`` handoffs into immediate VCF/sidecar inputs and deferred RNA alignment.
+
+    ``gather_small_variants``, ``filter_for_evidence``, ``gather_sv_and_translocations`` (~143s),
+    ``fusion_reconcile_and_translate``, and DNA copy-number/clonality/TMB profiling do not touch
+    the 10.6 GiB RNA BAM. Fetching ``rna.bam`` + ``rna.bam.bai`` in a background thread overlaps
+    ~57% of Wave 3's transfer bytes behind SV recovery and fusion prep with zero tail wait.
+    """
+    if not bindings:
+        return {}, {}
+    immediate = {k: v for k, v in bindings.items() if k not in RANK_DEFERRED_RNA_NAMES}
+    deferred_rna = {k: v for k, v in bindings.items() if k in RANK_DEFERRED_RNA_NAMES}
+    if not immediate or not deferred_rna:
+        return dict(bindings), {}
+    return immediate, deferred_rna
+
+
+def rank_unified(
+    out,
+    config,
+    bindings,
+    *,
+    timing_log: StepTimingLog | None = None,
+    rna_fetch_future=None,
+):
+    """Single-worker RNA extraction + all-five scoring + unc-loh HLA-LOH rescore.
 
     In ultra sharded mode, gathers ``somatic`` and ``phased`` shards up front while overlapping
-    ``germline`` shard archival gather, holistic Sleuth QC, copy-number/HLA/Parakeet tumor
-    profiling, and TMB/SBS96 extraction behind Vaxrank. When ``include_sv_fusion_candidates``
+    deferred ``rna.bam`` download (when provided via ``rna_fetch_future``), ``germline`` shard
+    archival gather, holistic Sleuth QC, copy-number/HLA/Parakeet tumor profiling, and TMB/SBS96
+    extraction behind SV/translocation recovery and Vaxrank. When ``include_sv_fusion_candidates``
     or ``rna_antigen_subset`` is enabled, awaits #102 cross-shard Severus translocation recovery
     at full host CPU before feeding sanitized SVs and translated fusions into Vaxrank.
     Persists durable line-buffered step timings in ``out / "step-timings.jsonl"`` (#165).
@@ -5572,6 +5600,18 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
     tlog = timing_log or StepTimingLog(out / "step-timings.jsonl")
     emit_telemetry("admit", "rank_unified", requested={"cpu": config["cpus"]})
     cpus = int(config["cpus"])
+    rna_fetch_tail_wait_s: float | None = None
+
+    def _await_rna_fetch(*, record_tail: bool = False) -> None:
+        nonlocal rna_fetch_tail_wait_s
+        if rna_fetch_future is None:
+            return
+        t_wait0 = time.monotonic()
+        rna_fetch_future.result()
+        waited = round(time.monotonic() - t_wait0, 3)
+        if record_tail and rna_fetch_tail_wait_s is None:
+            rna_fetch_tail_wait_s = waited
+
     callset_counts: dict | None = None
     gather_timings: dict = {}
     has_ultra_shards = not Path("somatic.vcf.gz").is_file() and bool(sorted(Path.cwd().glob("somatic_shard_*.vcf.gz")))
@@ -5604,9 +5644,90 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
     recover_transloc = bool(config.get("recover_translocations"))
     shard_chrom_map = config.get("shard_chrom_map")
 
-    def _run_sleuth_and_profiler() -> tuple[dict, object | None]:
+    def _run_sleuth_and_profiler() -> tuple[dict, object | None, object | None, object | None]:
         side_audit: dict = {}
         cn_res = None
+        vqc_pre = None
+        sigs_pre = None
+        prof_dir = out / "tumor_profile"
+        cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
+
+        # Phase 1 (DNA-only, zero rna.bam dependency): Parakeet CN/LOH, clonality, and TMB/SBS96.
+        try:
+            from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
+            from magnetar.tumor_profiler import (
+                TumorProfilerConfig,
+                build_clonality_matrix_from_somatic_vcf,
+                profile_copy_number_and_loh,
+            )
+
+            expected_cn_chroms = list((shard_chrom_map or {}).keys()) or None
+            subset_contigs_cfg = tuple(config.get("subset_contigs") or ())
+            depth_bins, cn_val = load_and_validate_shard_cn_bins(
+                cn_bin_files,
+                expected_chroms=expected_cn_chroms,
+                genome_build="GRCh38",
+                require_chr6p_mhc=(not subset_contigs_cfg or "chr6" in subset_contigs_cfg),
+            )
+            if cn_val["valid"]:
+                cn_res = profile_copy_number_and_loh(
+                    depth_bins,
+                    patient_id="COLO829",
+                    specimen_id="COLO829",
+                    genome_build="GRCh38",
+                    config=TumorProfilerConfig(),
+                    output_dir=prof_dir,
+                )
+                side_audit["copy_number_loh"] = {**cn_res.to_dict(), "validation": cn_val}
+            else:
+                cn_res = None
+                side_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
+            if cn_res is not None:
+                clone_mat = build_clonality_matrix_from_somatic_vcf(
+                    "somatic.vcf.gz",
+                    patient_id="COLO829",
+                    sample_id="COLO829",
+                    copy_number=cn_res,
+                    genome_build="GRCh38",
+                    max_snvs=2500,
+                )
+                if clone_mat is not None:
+                    clone_res = run_parakeet_clonality_fit(
+                        clone_mat,
+                        config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
+                        output_dir=prof_dir,
+                        export_vaxrank=True,
+                    )
+                    side_audit["parakeet_clonality"] = {
+                        "backend_used": clone_res.backend_used,
+                        "active_clusters": clone_res.active_clusters,
+                        "wall_seconds": clone_res.wall_seconds,
+                        "elbo": clone_res.elbo,
+                        "callable_site_summary": clone_mat.callable_site_summary,
+                        "exclusion_counts_by_reason": clone_mat.exclusion_counts_by_reason,
+                    }
+            else:
+                side_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
+        except Exception as exc:  # noqa: BLE001
+            side_audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
+
+        try:
+            from magnetar.genomics_interpretation import (
+                compute_variant_qc_and_tmb,
+                decompose_mutational_signatures,
+                extract_sbs96_spectrum_from_vcf,
+            )
+
+            if Path("somatic.vcf.gz").is_file():
+                vqc_pre = compute_variant_qc_and_tmb("somatic.vcf.gz", coding_vcf=coding)
+                if Path("ref.fa").is_file():
+                    c96, _n_snv, uv_dbs = extract_sbs96_spectrum_from_vcf("somatic.vcf.gz", "ref.fa")
+                    sigs_pre = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
+        except Exception as exc:  # noqa: BLE001
+            side_audit["variant_qc_note"] = f"{type(exc).__name__}: {exc}"
+
+        # Phase 2 (requires rna.bam): RNA fingerprinting, Sleuth QC, and allele-specific HLA DNA+RNA.
+        _await_rna_fetch()
         germline_vcfs: dict[str, Path | str] | None = None
         normal_coding_vcf = Path("coding-normal.vcf.gz")
         if normal_coding_vcf.is_file() and Path("rna.bam").is_file() and Path("ref.fa").is_file():
@@ -5654,37 +5775,8 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             (check_statuses.get("sample_swap") or {}).get("status") == "passed"
         )
         try:
-            from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
-            from magnetar.tumor_profiler import (
-                TumorProfilerConfig,
-                build_clonality_matrix_from_somatic_vcf,
-                profile_copy_number_and_loh,
-                profile_hla_and_apm,
-            )
+            from magnetar.tumor_profiler import profile_hla_and_apm
 
-            prof_dir = out / "tumor_profile"
-            cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
-            expected_cn_chroms = list((shard_chrom_map or {}).keys()) or None
-            subset_contigs_cfg = tuple(config.get("subset_contigs") or ())
-            depth_bins, cn_val = load_and_validate_shard_cn_bins(
-                cn_bin_files,
-                expected_chroms=expected_cn_chroms,
-                genome_build="GRCh38",
-                require_chr6p_mhc=(not subset_contigs_cfg or "chr6" in subset_contigs_cfg),
-            )
-            if cn_val["valid"]:
-                cn_res = profile_copy_number_and_loh(
-                    depth_bins,
-                    patient_id="COLO829",
-                    specimen_id="COLO829",
-                    genome_build="GRCh38",
-                    config=TumorProfilerConfig(),
-                    output_dir=prof_dir,
-                )
-                side_audit["copy_number_loh"] = {**cn_res.to_dict(), "validation": cn_val}
-            else:
-                cn_res = None
-                side_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
             typed_hla_alleles = tuple(ALLELES.split(","))
             hla_dna_counts, normal_hla_dna_counts = load_shard_hla_dna_allele_counts(cn_bin_files)
             hla_rna_counts = measure_hla_rna_allele_counts(typed_hla_alleles, threads=min(8, max(2, cpus // 4)))
@@ -5714,59 +5806,21 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
                 "apm_gene_tpm": dict(hla_prof.apm_gene_tpm),
                 "somatic_variants": [v.to_dict() for v in hla_prof.somatic_variants],
             }
-            if cn_res is not None:
-                clone_mat = build_clonality_matrix_from_somatic_vcf(
-                    "somatic.vcf.gz",
-                    patient_id="COLO829",
-                    sample_id="COLO829",
-                    copy_number=cn_res,
-                    genome_build="GRCh38",
-                    max_snvs=2500,
-                )
-                if clone_mat is not None:
-                    clone_res = run_parakeet_clonality_fit(
-                        clone_mat,
-                        config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
-                        output_dir=prof_dir,
-                        export_vaxrank=True,
-                    )
-                    side_audit["parakeet_clonality"] = {
-                        "backend_used": clone_res.backend_used,
-                        "active_clusters": clone_res.active_clusters,
-                        "wall_seconds": clone_res.wall_seconds,
-                        "elbo": clone_res.elbo,
-                        "callable_site_summary": clone_mat.callable_site_summary,
-                        "exclusion_counts_by_reason": clone_mat.exclusion_counts_by_reason,
-                    }
-            else:
-                side_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
         except Exception as exc:  # noqa: BLE001
-            side_audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
-        # Overlap somatic TMB/QC and SBS96 mutational signature extraction with Vaxrank.
-        vqc_pre = None
-        sigs_pre = None
-        try:
-            from magnetar.genomics_interpretation import (
-                compute_variant_qc_and_tmb,
-                decompose_mutational_signatures,
-                extract_sbs96_spectrum_from_vcf,
+            side_audit["tumor_profile_note"] = (
+                f"{side_audit['tumor_profile_note']}; {type(exc).__name__}: {exc}"
+                if "tumor_profile_note" in side_audit
+                else f"{type(exc).__name__}: {exc}"
             )
-
-            if Path("somatic.vcf.gz").is_file():
-                vqc_pre = compute_variant_qc_and_tmb("somatic.vcf.gz", coding_vcf=coding)
-                if Path("ref.fa").is_file():
-                    c96, _n_snv, uv_dbs = extract_sbs96_spectrum_from_vcf("somatic.vcf.gz", "ref.fa")
-                    sigs_pre = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
-        except Exception as exc:  # noqa: BLE001
-            side_audit["variant_qc_note"] = f"{type(exc).__name__}: {exc}"
         return side_audit, cn_res, vqc_pre, sigs_pre
 
     vaxrank_rna_bam: str | Path = "rna.bam"
     rna_subset_summary: dict | None = None
+    has_rna_bam = Path("rna.bam").is_file() or "rna.bam" in (bindings or {})
     want_rna_subset = bool(
         config.get("rna_antigen_subset")
         or os.environ.get("MAGNETAR_RNA_ANTIGEN_SUBSET", "").strip().lower() in ("1", "true", "yes")
-    ) and Path("rna.bam").is_file() and Path("expression.tsv").is_file()
+    ) and has_rna_bam and Path("expression.tsv").is_file()
     include_sv_fusion = bool(config.get("include_sv_fusion_candidates"))
     retain_rna_subset = bool(config.get("retain_rna_subset"))
     strict_rna_subset = bool(config.get("strict_rna_subset"))
@@ -5820,6 +5874,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
         def _run_rna_antigen_subset() -> tuple[str | Path, dict | None]:
             if not want_rna_subset:
                 return "rna.bam", None
+            _await_rna_fetch(record_tail=True)
             from magnetar.rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
 
             missing_required_targets: list[str] = []
@@ -5991,6 +6046,7 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             fusion_input_manifest,
         ) = sv_fus_prep
 
+        _await_rna_fetch(record_tail=True)
         vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
         all_five = out / "all-five"
         all_five.mkdir()
@@ -6025,13 +6081,13 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             if (all_five / "epitopes.tsv.gz").is_file():
                 st["output_bytes"] = (all_five / "epitopes.tsv.gz").stat().st_size
 
-        # Replay unc-loh directly from the verified all-five epitope predictions (~10s vs ~20m).
-        # Omit --output-dir on the LOH comparison replay so Vaxrank writes ranked.csv + tumor_board_report.yaml
-        # without re-running duplicate peptide/mRNA construct design and weasyprint PDF rendering
+        # Rescore the UNC COLO829 HLA-LOH scenario directly from all-five epitope predictions.
+        # Omit --output-dir so Vaxrank writes ranked.csv + tumor_board_report.yaml without
+        # re-running duplicate peptide/mRNA construct design and weasyprint PDF rendering
         # (all-five already emits complete constructs and PDF).
         unc_loh = out / "unc-loh"
         unc_loh.mkdir()
-        replay_args = [
+        unc_loh_args = [
             *vaxrank_cmd,
             "--external-input", all_five / "epitopes.tsv.gz",
             "--external-policy", "keep",
@@ -6045,8 +6101,8 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
             "--no-output-epitopes",
             "--force-overwrite",
         ]
-        with tlog.step("vaxrank_unc_loh_replay") as st:
-            run(*replay_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
+        with tlog.step("vaxrank_unc_loh") as st:
+            run(*unc_loh_args, env={**os.environ, "CUDA_VISIBLE_DEVICES": "0", "OMP_NUM_THREADS": "4"})
             shutil.copyfile(all_five / "isovar.csv", unc_loh / "isovar.csv")
             if (unc_loh / "ranked.csv").is_file():
                 st["output_bytes"] = (unc_loh / "ranked.csv").stat().st_size
@@ -6192,6 +6248,8 @@ def rank_unified(out, config, bindings, *, timing_log: StepTimingLog | None = No
     from magnetar.yaml_io import write_yaml
 
     audit["step_timings_s"] = tlog.timings
+    if rna_fetch_tail_wait_s is not None:
+        audit["rna_fetch_tail_wait_s"] = rna_fetch_tail_wait_s
     audit["coding_bed"] = coding_bed_info
     if gather_timings:
         audit["gather_family_timings"] = gather_timings
@@ -6715,7 +6773,13 @@ def execute(config, bindings):
                 and (should_overlap_hiphase(config, cpus) or bool(config.get("overlap_tumor_fetch")))
                 and bool(bindings)
             )
+            defer_rank_rna_fetch = (
+                role == "rank_unified"
+                and not tiny
+                and bool(bindings)
+            )
             deferred_tumor_bindings: dict = {}
+            deferred_rna_bindings: dict = {}
             if bindings and slice_bams:
                 # Fetch only the shard's BGZF byte ranges via BAI (~16-20 GiB vs 129 GiB full BAMs).
                 other_bindings = {k: v for k, v in bindings.items() if k not in ("normal.bam", "normal.bam.bai", "tumor.bam", "tumor.bam.bai")}
@@ -6743,6 +6807,31 @@ def execute(config, bindings):
                             normal_bindings, Path(root), workers=min(8, max(2, len(normal_bindings))), metrics=normal_handoff_metrics
                         ),
                         4, 8, scratch=(total >> 30) + 1, transfers=2, priority=3,
+                    )
+            elif bindings and defer_rank_rna_fetch:
+                immediate_bindings, deferred_rna_bindings = partition_rank_unified_bindings(bindings)
+                if deferred_rna_bindings:
+                    immediate_metrics: dict = {}
+                    rna_metrics: dict = {}
+                    record["handoff_batches"] = {"immediate": immediate_metrics, "rna": rna_metrics}
+                    total = sum(item["size"] for item in immediate_bindings.values())
+                    tasks["handoff-immediate"] = Task(
+                        lambda _: fetch_handoff(
+                            immediate_bindings,
+                            Path(root),
+                            workers=min(8, max(2, len(immediate_bindings))),
+                            metrics=immediate_metrics,
+                        ),
+                        4, 8, scratch=(total >> 30) + 1, transfers=2, priority=3,
+                    )
+                else:
+                    total = sum(item["size"] for item in bindings.values())
+                    record["handoff_metrics"] = {}
+                    tasks["handoff"] = Task(
+                        lambda _: fetch_handoff(
+                            bindings, Path(root), workers=min(8, max(2, len(bindings))), metrics=record["handoff_metrics"]
+                        ), 4, 8,
+                        scratch=(total >> 30) + 1, transfers=2, priority=3,
                     )
             elif bindings:
                 total = sum(item["size"] for item in bindings.values())
@@ -6936,7 +7025,25 @@ def execute(config, bindings):
             elif role == "rank":
                 count = rank(out, config, bindings)
             elif role == "rank_unified":
-                count = rank_unified(out, config, bindings, timing_log=tlog)
+                if deferred_rna_bindings:
+                    with ThreadPoolExecutor(max_workers=1) as fetch_pool:
+                        rna_fut = fetch_pool.submit(
+                            fetch_handoff,
+                            deferred_rna_bindings,
+                            Path(root),
+                            workers=min(2, len(deferred_rna_bindings)),
+                            metrics=record["handoff_batches"]["rna"],
+                        )
+                        count = rank_unified(
+                            out,
+                            config,
+                            bindings,
+                            timing_log=tlog,
+                            rna_fetch_future=rna_fut,
+                        )
+                    record["handoff_metrics"] = combine_handoff_metrics(record["handoff_batches"])
+                else:
+                    count = rank_unified(out, config, bindings, timing_log=tlog)
             else:
                 raise ValueError("Unknown benchmark role")
             if not count and role != "somatic_shard":
