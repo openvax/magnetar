@@ -1276,7 +1276,7 @@ def build_remote_controller_startup_script(
         upload_log_block = (
             f'gcloud storage cp "$RUN_DIR/controller.log" {shlex.quote(spec.gcs_log_uri)} '
             ">/dev/null 2>&1 || true\n"
-            f'  for _f in submission.json handoffs.json prewarm-summary.json decisions.jsonl events.jsonl preflight-placement.json budget.json; do\n'
+            f'  for _f in submission.json handoffs.json scratch-cleanup.json prewarm-summary.json decisions.jsonl events.jsonl preflight-placement.json budget.json; do\n'
             f'    if [[ -f "$RUN_DIR/$_f" ]]; then\n'
             f'      gcloud storage cp "$RUN_DIR/$_f" {shlex.quote(log_parent)}/"$_f" >/dev/null 2>&1 || true\n'
             f'    fi\n'

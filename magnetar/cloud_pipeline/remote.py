@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -211,8 +212,9 @@ def build_cloud_workflow_command(
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
     if args.h100_subnet:
         argv.extend(["--h100-subnet", args.h100_subnet])
-    if getattr(args, "scratch_storage", None):
-        argv.extend(["--scratch-storage", str(args.scratch_storage)])
+    scratch_arg = getattr(args, "scratch_storage", None) or os.environ.get("MAGNETAR_SCRATCH_STORAGE", "").strip()
+    if scratch_arg:
+        argv.extend(["--scratch-storage", str(scratch_arg)])
     baked_env_arg = staged.get("baked_env") or args.baked_env
     if baked_env_arg:
         argv.extend(["--baked-env", baked_env_arg])
@@ -259,7 +261,7 @@ def build_controller_spec(
     """Construct and validate the :class:`RemoteControllerSpec` and any local GCS input uploads."""
     if not args.storage.startswith("gs://"):
         raise ValueError(f"--storage must be a gs:// URI (got {args.storage!r})")
-    scratch = getattr(args, "scratch_storage", None)
+    scratch = getattr(args, "scratch_storage", None) or os.environ.get("MAGNETAR_SCRATCH_STORAGE", "").strip() or None
     if scratch and not str(scratch).startswith("gs://"):
         raise ValueError(f"--scratch-storage must be a gs:// URI (got {scratch!r})")
     baked_env = getattr(args, "baked_env", None)
