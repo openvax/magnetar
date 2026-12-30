@@ -321,6 +321,22 @@
         "normal_cram_gb": 15.55,
         "tumor_cram_gb": 15.68
       },
+      "rna_antigen_subset_ab_parity_106": {
+        "full_bam_bytes": 11137301357,
+        "subset_bam_bytes": 569730728,
+        "compression_ratio": 19.55,
+        "size_reduction_pct": 94.88,
+        "subset_build_seconds": 75.73,
+        "total_input_reads": 17215158,
+        "total_retained_reads": 837602,
+        "target_interval_count": 633,
+        "skipped_resort": true,
+        "isovar_exact_match": true,
+        "ranked_exact_match": true,
+        "passing_exact_match": true,
+        "hla_rna_counts_exact_match": true,
+        "parquet_rows_match": true
+      },
       "notes": "Cold 6-shard CRAM v3.1 + vaxrank 4.0.0 Parquet v2 run (3x n2d-standard-224, 4x a3-highgpu-2g + 2x a3-highgpu-1g, prewarmed 1x a3-highgpu-1g). CRAM v3.1 cut WGS handoffs by 74.4% (15.55/15.68 GB vs 61.13/60.66 GB), Wave 2 transfer 3.5x (27.5-36.5s), fastest shard to 9m 20s compute / 11m 03s wall; Wave 3 dropped 16m (38m 36s -> 22m 37s) and Parquet LOH rescore dropped 10x (41.8s). Wave 2 Flex-Start contention (+26m) addressed in v0.3.6; remaining vaxrank 4.0.0 CPU bottlenecks filed in openvax/vaxrank#1397."
     }
   ],
