@@ -29,6 +29,7 @@ import magnetar
 from magnetar.cloud import (
     DEFAULT_FLEX_START_WAIT_SECONDS,
     GcpSite,
+    MachineOfferingSpec,
     bake_native_image,
     check_gcs_soft_delete,
     default_worker_image_name,
@@ -48,7 +49,7 @@ from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
 from magnetar.locality import Flow, Locality, Route, Site
 from magnetar.manifest import load_patient_manifest
-from magnetar.matching import capability_rank_key, plan_dag_locality
+from magnetar.matching import capability_rank_key, gpu_capabilities, plan_dag_locality
 from magnetar.operations import worker_decision
 from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger, build_prewarm_triggers
 from magnetar.preflight import run_preflight_checks
@@ -854,32 +855,188 @@ def stage_max_per_family(role: str, pipeline_profile: str) -> int:
     return 1
 
 
-def expected_stage_minutes(
+DEFAULT_INPUT_GIB: dict[str, float] = {
+    "normal": 55.0,
+    "tumor": 55.0,
+    "rna": 23.0,
+}
+
+
+def subset_genome_fraction(subset_contigs: Sequence[str] | None) -> float:
+    """Return fraction of GRCh38 primary assembly length covered by ``subset_contigs`` (1.0 for full genome)."""
+    if not subset_contigs:
+        return 1.0
+    lengths = sharding.GRCH38_CONTIG_LENGTHS
+    total_bp = sum(lengths.values())
+    if total_bp <= 0:
+        return 1.0
+    matched_bp = 0
+    seen: set[str] = set()
+    for raw in subset_contigs:
+        contig = str(raw).strip()
+        if not contig:
+            continue
+        if contig not in lengths and f"chr{contig}" in lengths:
+            contig = f"chr{contig}"
+        if contig in lengths and contig not in seen:
+            seen.add(contig)
+            matched_bp += lengths[contig]
+    if matched_bp <= 0:
+        return 1.0
+    return max(0.005, min(1.0, matched_bp / total_bp))
+
+
+def effective_parallel_speedup(
+    units: float,
+    *,
+    reference_units: float,
+    serial_fraction: float = 0.08,
+) -> float:
+    """Amdahl-law relative throughput multiplier normalized to ``1.0`` at ``units == reference_units``."""
+    u = max(float(units), 1e-6)
+    ref = max(float(reference_units), 1e-6)
+    s = max(0.0, min(0.95, float(serial_fraction)))
+    return 1.0 / (s + (1.0 - s) * (ref / u))
+
+
+def estimate_stage_duration_minutes(
     role: str,
     *,
+    offering: MachineOfferingSpec,
+    input_gib: Mapping[str, float] | None = None,
+    genome_fraction: float = 1.0,
+    shard_count: int = 1,
     pipeline_profile: str = "ultra",
     gpu_align: bool = False,
-) -> float:
-    """Return calibrated expected runtime (minutes) for cost estimation, distinct from kill timeouts (#323)."""
+    empirical_durations: Mapping[str, float] | None = None,
+) -> tuple[float, str]:
+    """Estimate stage runtime (minutes) from input size, machine specs, parallelism, and empirical timings.
+
+    Parameters
+    ----------
+    role : str
+        Workflow stage identifier (e.g. ``"normal"``, ``"rna"``, ``"call_phase_shard_00"``, ``"rank_unified"``).
+    offering : MachineOfferingSpec
+        Candidate machine specification providing vCPUs, GPU model/count, and RAM.
+    input_gib : Mapping[str, float], optional
+        Input dataset sizes in GiB keyed by ``"normal"``, ``"tumor"``, and ``"rna"``.
+    genome_fraction : float
+        Fraction of genome targeted (1.0 for full WGS; <1.0 for ``--subset-contigs``).
+    shard_count : int
+        Number of parallel genomic calling shards across which DNA calling/phasing is partitioned.
+    pipeline_profile : str
+        Execution profile (``"ultra"``, ``"fast"``, ``"legacy"``).
+    gpu_align : bool
+        Whether Wave 1 alignment executes on GPUs (``pbrun minimap2``) instead of CPU ``minimap2``.
+    empirical_durations : Mapping[str, float], optional
+        Observed durations in seconds keyed by stage ID or stage family; overrides analytical throughput
+        estimates when present.
+
+    Returns
+    -------
+    tuple[float, str]
+        ``(estimated_minutes, source)`` where ``source`` is ``"empirical"`` or ``"throughput_model"``.
+    """
     pkey = _profile_key(role)
-    ultra = pipeline_profile == "ultra"
-    if gpu_align and pkey in ("normal", "tumor", "rna"):
-        return 20.0 if pkey == "rna" else 15.0
-    table = {
-        "normal": 25.0 if ultra else 30.0,
-        "tumor": 25.0 if ultra else 30.0,
-        "rna": 32.0 if ultra else 45.0,
-        "call_phase_shard": 10.0 if ultra else 25.0,
-        "rank_unified": 12.0 if ultra else 25.0,
-        "somatic_shard": 15.0,
-        "somatic_gather": 3.0,
-        "germline": 25.0,
-        "somatic": 90.0,
-        "phase": 15.0,
-        "probe": 6.0,
-        "verify": 4.0,
-    }
-    return table.get(pkey, 20.0)
+    if empirical_durations:
+        for key in (role, pkey):
+            raw = empirical_durations.get(key)
+            if isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0:
+                return round(float(raw) / 60.0, 2), "empirical"
+
+    sizes = {**DEFAULT_INPUT_GIB, **{k: float(v) for k, v in (input_gib or {}).items() if v is not None and float(v) > 0}}
+    gfrac = max(0.005, min(1.0, float(genome_fraction)))
+    shards = max(1, int(shard_count))
+    vcpus = max(1.0, float(offering.vcpus or 16))
+    gpu_caps = gpu_capabilities(offering.gpu) if offering.gpu else None
+    total_tflops = (
+        float(gpu_caps.tflops_fp16) * max(1, int(offering.gpu_count))
+        if (gpu_caps is not None and offering.gpu_count > 0)
+        else 0.0
+    )
+    # GPU inference + CPU pileup/postprocessing relative to 2x G4 Blackwell (990 FP16 TFLOPS).
+    gpu_speed = effective_parallel_speedup(max(total_tflops, 65.0), reference_units=990.0, serial_fraction=0.20)
+    normal_gib = sizes["normal"] * gfrac
+    tumor_gib = sizes["tumor"] * gfrac
+    rna_gib = sizes["rna"] * gfrac
+
+    if pkey in ("normal", "tumor"):
+        data_gib = normal_gib if pkey == "normal" else tumor_gib
+        if gpu_align and total_tflops > 0:
+            minutes = 1.5 + data_gib / (4.5 * gpu_speed)
+        else:
+            # Empirically calibrated from PacBio HiFi WGS minimap2 + CRAM merge (~2.50 GiB/min at 224 vCPU).
+            cpu_speed = effective_parallel_speedup(vcpus, reference_units=224.0, serial_fraction=0.08)
+            minutes = 1.2 + data_gib / (2.50 * cpu_speed)
+    elif pkey == "rna":
+        if gpu_align and total_tflops > 0:
+            minutes = 2.0 + rna_gib / (1.8 * gpu_speed)
+        else:
+            # Spliced Kinnex minimap2 (~0.80 GiB/min at 224 vCPU) + multi-threaded spearfish/pbfusion (~0.9m per 23 GiB).
+            cpu_speed = effective_parallel_speedup(vcpus, reference_units=224.0, serial_fraction=0.08)
+            minutes = 1.2 + rna_gib / (0.80 * cpu_speed) + 0.9 * (rna_gib / 23.0)
+    elif pkey == "call_phase_shard":
+        n_shard = normal_gib / shards
+        t_shard = tumor_gib / shards
+        dna_shard = n_shard + t_shard
+        # DeepVariant (GPU) -> max(DeepSomatic GPU, LongPhase CPU) -> Severus + CN + sidecar (CPU).
+        dv_m = n_shard / (9.0 * gpu_speed)
+        ds_m = dna_shard / (5.8 * gpu_speed)
+        lp_cpus = max(4.0, vcpus / 3.0)
+        lp_m = dna_shard / (8.5 * effective_parallel_speedup(lp_cpus, reference_units=32.0, serial_fraction=0.12))
+        sev_m = dna_shard / (9.5 * effective_parallel_speedup(min(vcpus, 64.0), reference_units=64.0, serial_fraction=0.15))
+        minutes = 1.0 + dv_m + max(ds_m, lp_m) + sev_m
+    elif pkey == "rank_unified":
+        # Fixed startup/model load/writers (~2.5m) + Isovar/SV/fusion CPU scaling + batched GPU MHCflurry scoring.
+        rank_cpu = effective_parallel_speedup(min(vcpus, 48.0), reference_units=48.0, serial_fraction=0.22)
+        work_scale = (0.70 * (rna_gib / 23.0)) + (0.30 * ((normal_gib + tumor_gib) / 110.0))
+        mhc_m = (0.40 * max(0.25, work_scale)) / gpu_speed if total_tflops > 0 else 2.5 * max(0.25, work_scale)
+        minutes = 2.5 + (6.8 * work_scale) / rank_cpu + mhc_m
+    elif pkey == "germline":
+        minutes = 1.5 + normal_gib / (2.4 * gpu_speed)
+    elif pkey == "somatic":
+        minutes = 2.0 + (normal_gib + tumor_gib) / (1.4 * gpu_speed)
+    elif pkey == "somatic_shard":
+        dna_shard = (normal_gib + tumor_gib) / shards
+        minutes = 1.0 + dna_shard / (5.5 * gpu_speed)
+    elif pkey == "phase":
+        cpu_speed = effective_parallel_speedup(min(vcpus, 128.0), reference_units=128.0, serial_fraction=0.15)
+        minutes = 1.2 + (normal_gib + tumor_gib) / (8.5 * cpu_speed)
+    elif pkey == "somatic_gather":
+        minutes = 1.0 + 1.5 * gfrac
+    elif pkey == "probe":
+        minutes = 4.0
+    elif pkey == "verify":
+        minutes = 2.0 + 1.5 * gfrac
+    else:
+        minutes = 15.0 * max(0.2, gfrac)
+    return round(max(1.0, minutes), 2), "throughput_model"
+
+
+def estimate_storage_and_network_usd(
+    *,
+    input_gib: Mapping[str, float] | None = None,
+    genome_fraction: float = 1.0,
+    allow_remote: bool = False,
+    wgs_format: str = "cram",
+    rate_usd_per_gib: float = 0.02,
+) -> tuple[float, float]:
+    """Estimate GCS storage/ops plus cross-region handoff egress USD from dataset size and format.
+
+    Returns
+    -------
+    tuple[float, float]
+        ``(storage_and_network_usd, cross_region_egress_gib)``.
+    """
+    sizes = {**DEFAULT_INPUT_GIB, **{k: float(v) for k, v in (input_gib or {}).items() if v is not None and float(v) > 0}}
+    gfrac = max(0.005, min(1.0, float(genome_fraction)))
+    dna_gib = (sizes["normal"] + sizes["tumor"]) * gfrac
+    total_gib = dna_gib + sizes["rna"] * gfrac
+    handoff_scale = 0.32 if str(wgs_format or "cram").strip().lower() == "cram" else 1.15
+    egress_gib = round(dna_gib * handoff_scale + 0.5 * gfrac, 2) if allow_remote else 0.0
+    egress_usd = egress_gib * float(rate_usd_per_gib)
+    storage_ops_usd = max(0.05, 0.002 * total_gib)
+    return round(egress_usd + storage_ops_usd, 2), egress_gib
 
 
 def budget(
@@ -894,6 +1051,10 @@ def budget(
     preferred_gpu="G4",
     gpu_align=False,
     max_limit_usd: float | None = 200.0,
+    input_sizes_bytes: Mapping[str, int | float] | None = None,
+    subset_contigs: Sequence[str] | None = None,
+    wgs_format: str = "cram",
+    empirical_durations: Mapping[str, float] | None = None,
 ):
     if not all(math.isfinite(x) and x >= 0 for x in (prior, limit)):
         raise ValueError("Invalid spending limit")
@@ -915,9 +1076,24 @@ def budget(
             subnet="remote",
             is_home=False,
         )
+        input_gib = {
+            **DEFAULT_INPUT_GIB,
+            **{
+                k: round(float(v) / float(1 << 30), 3)
+                for k, v in (input_sizes_bytes or {}).items()
+                if isinstance(v, (int, float)) and v > 0
+            },
+        }
+        gfrac = subset_genome_fraction(subset_contigs)
+        shard_count = max(
+            1,
+            sum(1 for r in roles if is_call_phase_shard(r) or is_somatic_shard(r)),
+        )
         pinned = None if accelerator == "auto" else accelerator
-        expected_workers = {}
-        costs = {}
+        expected_workers: dict[str, float] = {}
+        expected_minutes: dict[str, float] = {}
+        stage_models: dict[str, dict[str, Any]] = {}
+        costs: dict[str, float] = {}
         for role in roles:
             pkey = _profile_key(role)
             prof = fast_stage_profile(
@@ -939,8 +1115,29 @@ def budget(
             cands, _ = resolve_gcp_candidates(prof, sites, max_per_family=stage_max_per_family(role, pipeline_profile))
             if not cands:
                 raise ValueError(f"No eligible GCP offering satisfies {role} resource requirements")
-            exp_min = expected_stage_minutes(role, pipeline_profile=pipeline_profile, gpu_align=gpu_align)
-            expected_workers[role] = cands[0].estimate_usd(min(exp_min * 60.0, float(prof.timeout_seconds)))
+            primary = cands[0]
+            exp_min, dur_source = estimate_stage_duration_minutes(
+                role,
+                offering=primary.offering,
+                input_gib=input_gib,
+                genome_fraction=gfrac,
+                shard_count=shard_count,
+                pipeline_profile=pipeline_profile,
+                gpu_align=gpu_align,
+                empirical_durations=empirical_durations,
+            )
+            capped_min = min(exp_min, prof.timeout_seconds / 60.0)
+            expected_minutes[role] = round(capped_min, 2)
+            expected_workers[role] = primary.estimate_usd(capped_min * 60.0)
+            stage_models[role] = {
+                "primary_machine": primary.offering.name,
+                "vcpus": primary.offering.vcpus,
+                "gpu": primary.offering.gpu,
+                "gpu_count": primary.offering.gpu_count,
+                "estimated_minutes": round(capped_min, 2),
+                "source": dur_source,
+                "expected_usd": expected_workers[role],
+            }
             max_cost = max(c.upper_usd(prof.timeout_seconds) for c in cands)
             if gpu_align and pinned is None and pkey in ("normal", "tumor", "rna"):
                 cpu_prof = fast_stage_profile(role, gpu_align=False, pipeline_profile=pipeline_profile)
@@ -948,7 +1145,12 @@ def budget(
                 if cpu_cands:
                     max_cost = max(max_cost, max(c.upper_usd(cpu_prof.timeout_seconds) for c in cpu_cands))
             costs[role] = max_cost
-        storage_net_usd = 1.50 if allow_remote else 0.50
+        storage_net_usd, egress_gib = estimate_storage_and_network_usd(
+            input_gib=input_gib,
+            genome_fraction=gfrac,
+            allow_remote=allow_remote,
+            wgs_format=wgs_format,
+        )
         expected_compute = sum(expected_workers.values())
         contingency_usd = round(max(2.0, 0.25 * expected_compute), 2)
         expected_total = round(expected_compute + prior + storage_net_usd, 2)
@@ -962,6 +1164,7 @@ def budget(
             )
         return {
             "expected_workers_usd": expected_workers,
+            "expected_stage_minutes": expected_minutes,
             "workers_usd": costs,
             "prior_usd": prior,
             "storage_and_network_usd": storage_net_usd,
@@ -971,6 +1174,15 @@ def budget(
             "planned_expected_usd": planned_expected,
             "planned_upper_usd": worst_case_ceiling,
             "limit_usd": limit if cap_enabled else None,
+            "cost_model": {
+                "input_gib": input_gib,
+                "input_sizes_source": "verified_manifest" if input_sizes_bytes else "default_reference",
+                "genome_fraction": round(gfrac, 4),
+                "shard_count": shard_count,
+                "wgs_format": wgs_format,
+                "cross_region_egress_gib": egress_gib,
+                "stages": stage_models,
+            },
         }
     sizes = allocations(accelerator, deepvariant_t4_cpus=deepvariant_t4_cpus, pipeline_profile=pipeline_profile)
 
@@ -3275,16 +3487,6 @@ def main(argv: Sequence[str] | None = None):
                 print(f"WARNING: {soft_delete_warn}", flush=True)
         else:
             args.gcs_composite_parts = 0
-        cap = budget(
-            roles,
-            args.accelerator,
-            args.prior_usd,
-            args.limit_usd,
-            allow_remote=bool(args.h100_subnet),
-            pipeline_profile=args.pipeline_profile,
-        )
-        print(cap, flush=True)
-        (root / "budget.json").write_text(json.dumps(cap, indent=2))
         home_region = region_from_zone(args.zone, default="us-east1")
         data = verify_sources(
             args.manifest,
@@ -3293,6 +3495,24 @@ def main(argv: Sequence[str] | None = None):
             require_bai=bool(subset_contigs),
             region=home_region,
         )
+        verified_sizes = {
+            name: int(data[name]["size"])
+            for name in ALIGN
+            if isinstance(data.get(name), dict) and isinstance(data[name].get("size"), (int, float))
+        }
+        cap = budget(
+            roles,
+            args.accelerator,
+            args.prior_usd,
+            args.limit_usd,
+            allow_remote=bool(args.h100_subnet),
+            pipeline_profile=args.pipeline_profile,
+            input_sizes_bytes=verified_sizes or None,
+            subset_contigs=subset_contigs,
+            wgs_format=args.wgs_format,
+        )
+        print(cap, flush=True)
+        (root / "budget.json").write_text(json.dumps(cap, indent=2))
         args.stream_reads = should_stream_reads(local=False, subset_contigs=subset_contigs, sources=data)
         if args.mode != "plan" and args.fixture_receipt:
             check = json.loads(args.fixture_receipt.read_text())

@@ -679,17 +679,27 @@ def resolve_stage_estimated_duration(
 
 
 def load_scheduled_durations(root: Path) -> dict[str, float]:
-    """Read per-stage ``estimated_duration_s`` from ``schedule_plan.json`` when present."""
+    """Read per-stage ``estimated_duration_s`` from ``schedule_plan.json`` (falling back to ``budget.json``)."""
+    out: dict[str, float] = {}
+    budget_path = root / "budget.json"
+    if budget_path.is_file():
+        try:
+            bdoc = json.loads(budget_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            bdoc = {}
+        if isinstance(bdoc, dict) and isinstance(bdoc.get("expected_stage_minutes"), dict):
+            for sid, mins in bdoc["expected_stage_minutes"].items():
+                if isinstance(sid, str) and isinstance(mins, (int, float)) and mins > 0:
+                    out[sid] = round(float(mins) * 60.0, 2)
     plan_path = root / "schedule_plan.json"
     if not plan_path.is_file():
-        return {}
+        return out
     try:
         doc = json.loads(plan_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {}
+        return out
     if not isinstance(doc, dict):
-        return {}
-    out: dict[str, float] = {}
+        return out
     for entry in doc.get("stage_decisions") or ():
         if not isinstance(entry, dict):
             continue
