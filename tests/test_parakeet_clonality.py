@@ -24,8 +24,12 @@ import pytest
 from magnetar import (
     PARAKEET_CLONALITY_SCHEMA,
     ParakeetClonalityConfig,
+    ParakeetClonalityRunResult,
     PyCloneVIMatrix,
     PyCloneVIMatrixRow,
+    PyCloneVIResultRow,
+    PyCloneVIResults,
+    check_clonality_fit_health,
     compute_matrix_sensitivity,
     resolve_parakeet_clonality_backend,
     run_parakeet_clonality_fit,
@@ -245,3 +249,90 @@ def test_parakeet_clonality_numpy_and_parakeet_backend_parity():
         assert par_run.active_clusters == 3
         assert _cluster_purity(par_run.results.rows, truth) >= 0.95
         assert abs(par_run.elbo - py_run.elbo) < 2.5
+
+
+def test_parakeet_clonality_single_sample_large_n_no_symmetry_collapse():
+    """#314: Single-sample large-N WGS fit must not collapse onto 1/K symmetric posteriors."""
+    rng = random.Random(314)
+    rows: list[PyCloneVIMatrixRow] = []
+    mut_ids: list[str] = []
+    # 480 clonal SNVs (CCF=0.95) + 120 subclonal SNVs (CCF=0.45) at 100% purity, CN=2 (1+1).
+    for idx in range(480):
+        mid = f"chr1:{100_000 + idx * 500}:A:G"
+        mut_ids.append(mid)
+        dp = 60
+        alt = sum(1 for _ in range(dp) if rng.random() < 0.475)
+        rows.append(PyCloneVIMatrixRow(mid, "TUMOR", dp - alt, alt, major_cn=1, minor_cn=1, normal_cn=2, tumour_content=1.0))
+    for idx in range(120):
+        mid = f"chr2:{100_000 + idx * 500}:C:T"
+        mut_ids.append(mid)
+        dp = 60
+        alt = sum(1 for _ in range(dp) if rng.random() < 0.225)
+        rows.append(PyCloneVIMatrixRow(mid, "TUMOR", dp - alt, alt, major_cn=1, minor_cn=1, normal_cn=2, tumour_content=1.0))
+
+    matrix = PyCloneVIMatrix(
+        patient_id="PT_SINGLE_WGS",
+        genome_build="GRCh38",
+        sample_ids=("TUMOR",),
+        retained_mutation_ids=tuple(sorted(mut_ids)),
+        rows=tuple(rows),
+        excluded_loci=(),
+        exclusion_counts_by_reason={},
+        callable_site_summary={"total_union_loci": len(rows), "callable_loci": len(rows), "excluded_loci": 0},
+        sensitivity=compute_matrix_sensitivity(rows),
+        validation_errors=(),
+        input_provenance={"source": "single_sample_regression_314"},
+    )
+    cfg = ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50, seed=42, backend="auto")
+    fit = run_parakeet_clonality_fit(matrix, config=cfg, export_vaxrank=False)
+    health = check_clonality_fit_health(fit)
+    assert health["healthy"] is True
+    assert health["symmetry_collapse"] is False
+    assert health["median_assignment_prob"] >= 0.80
+    assert fit.active_clusters >= 2
+    assert fit.provenance["fit_health"] == health
+
+    # Verify clonal (~0.95) and subclonal (~0.45) modes are recovered cleanly.
+    cluster_ccfs = sorted({round(r.cellular_prevalence, 3) for r in fit.results.rows})
+    assert any(abs(c - 0.95) <= 0.08 for c in cluster_ccfs), f"Missing clonal peak in {cluster_ccfs}"
+    assert any(abs(c - 0.45) <= 0.10 for c in cluster_ccfs), f"Missing subclonal peak in {cluster_ccfs}"
+
+
+def test_check_clonality_fit_health_detects_one_over_k_collapse():
+    """#314: Explicitly reject collapsed fits where every mutation sits at ~1/K assignment prob."""
+    collapsed_rows = tuple(
+        PyCloneVIResultRow(
+            mutation_id=f"chr1:{1000 + i}:A:G",
+            sample_id="TUMOR",
+            cluster_id="0",
+            cellular_prevalence=0.99,
+            cellular_prevalence_std=0.0,
+            cluster_assignment_prob=0.127287,
+        )
+        for i in range(50)
+    )
+    res = PyCloneVIResults(
+        patient_id="PT_BAD",
+        genome_build="GRCh38",
+        sample_ids=("TUMOR",),
+        rows=collapsed_rows,
+        fit_provenance={"config": {"num_clusters": 8}},
+        input_provenance={},
+        ancestry_inferred=False,
+    )
+    run = ParakeetClonalityRunResult(
+        patient_id="PT_BAD",
+        results=res,
+        backend_used="parakeet:openmp",
+        elbo=-9000.0,
+        best_restart=0,
+        iterations=2,
+        converged=True,
+        wall_seconds=1.0,
+        active_clusters=1,
+        provenance={"config": {"num_clusters": 8}},
+    )
+    health = check_clonality_fit_health(run)
+    assert health["healthy"] is False
+    assert health["symmetry_collapse"] is True
+    assert any("posterior_symmetry_collapse" in issue for issue in health["issues"])

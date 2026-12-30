@@ -4961,6 +4961,45 @@ def evaluate_ranking_audit(
             ),
         )
 
+    cn_audit = audit.get("copy_number_loh")
+    if isinstance(cn_audit, dict) and cn_audit.get("status") != "unavailable":
+        cn_purity = cn_audit.get("purity")
+        cn_ploidy = cn_audit.get("ploidy")
+        cn_segs_n = int(cn_audit.get("num_segments", 0) or 0)
+        cn_ok = (
+            isinstance(cn_purity, (int, float))
+            and 0.0 < float(cn_purity) <= 1.0
+            and isinstance(cn_ploidy, (int, float))
+            and 1.0 <= float(cn_ploidy) <= 8.0
+            and cn_segs_n > 0
+        )
+        _rec(
+            "copy_number_sanity",
+            cn_ok,
+            (
+                f"purity={cn_purity}, ploidy={cn_ploidy}, segments={cn_segs_n}, sex={cn_audit.get('inferred_sex', 'unknown')}"
+                if cn_ok
+                else f"invalid CN profile (purity={cn_purity}, ploidy={cn_ploidy}, segments={cn_segs_n})"
+            ),
+        )
+
+    clone_audit = audit.get("parakeet_clonality")
+    if isinstance(clone_audit, dict) and clone_audit.get("status") != "skipped":
+        fit_health = clone_audit.get("fit_health")
+        if isinstance(fit_health, dict):
+            clone_ok = bool(fit_health.get("healthy"))
+            clone_issues = fit_health.get("issues") or []
+            _rec(
+                "parakeet_clonality_health",
+                clone_ok,
+                (
+                    f"active_clusters={clone_audit.get('active_clusters')}, "
+                    f"median_assignment_prob={fit_health.get('median_assignment_prob')}"
+                    if clone_ok
+                    else f"unhealthy clonality fit: {clone_issues}"
+                ),
+            )
+
     result: dict[str, Any] = {
         "passed": len(failed_gates) == 0,
         "scope": "subset_contigs" if subset_scope else "whole_genome",
@@ -5017,6 +5056,9 @@ def rna_args(
     hla_alleles: Sequence[str] | str,
     genome_build: str = "GRCh38",
     tumor_purity: float | None = None,
+    purity_evidence: str | Path | None = None,
+    cn_segments: str | Path | None = None,
+    clonality_input: str | Path | None = None,
     rna_bam: str | Path = "rna.bam",
     extra_vcfs: tuple[str | Path, ...] = (),
     input_manifest: str | Path | None = None,
@@ -5031,7 +5073,15 @@ def rna_args(
     for extra in extra_vcfs:
         vcf_args.extend(["--vcf", extra])
     manifest_args: list[object] = ["--input-manifest", str(input_manifest)] if input_manifest is not None else []
-    purity_args: list[object] = ["--tumor-purity", str(tumor_purity)] if tumor_purity is not None else []
+    # Vaxrank treats --tumor-purity and --purity-evidence as mutually exclusive.
+    if tumor_purity is not None:
+        purity_args: list[object] = ["--tumor-purity", str(tumor_purity)]
+    elif purity_evidence is not None:
+        purity_args = ["--purity-evidence", str(purity_evidence)]
+    else:
+        purity_args = []
+    cn_args: list[object] = ["--cn-segments", str(cn_segments)] if cn_segments is not None else []
+    clone_args: list[object] = ["--clonality-input", str(clonality_input)] if clonality_input is not None else []
     return [
         *vcf_args,
         *manifest_args,
@@ -5050,6 +5100,8 @@ def rna_args(
         "--mhc-alleles",
         ",".join(alleles),
         *purity_args,
+        *cn_args,
+        *clone_args,
         "--genome",
         genome_build,
     ]
@@ -5174,6 +5226,9 @@ def build_ranking_contract(
     deduplicated_dna_sv_count: int | None = None,
     fusions_ranked: bool = False,
     cn_measured: bool = False,
+    cn_segments_passed_to_vaxrank: bool = False,
+    clonality_passed_to_vaxrank: bool = False,
+    purity_evidence_passed_to_vaxrank: bool = False,
     hla_alleles: Sequence[str] = (),
     hla_typing_source: str = "manifest",
     tumor_purity: float | None = None,
@@ -5289,8 +5344,15 @@ def build_ranking_contract(
         },
         "purity_evidence_source": {
             "vaxrank_cli_parameter": tumor_purity,
-            "vaxrank_cli_basis": "manifest_tumor_purity" if tumor_purity is not None else "measured_cn_or_default",
+            "vaxrank_cli_basis": (
+                "manifest_tumor_purity"
+                if tumor_purity is not None
+                else ("parakeet_purity_evidence" if purity_evidence_passed_to_vaxrank else "default")
+            ),
             "measured_cn_purity_available": cn_measured,
+            "cn_segments_passed_to_vaxrank": cn_segments_passed_to_vaxrank,
+            "clonality_passed_to_vaxrank": clonality_passed_to_vaxrank,
+            "purity_evidence_passed_to_vaxrank": purity_evidence_passed_to_vaxrank,
         },
     }
 
@@ -5533,6 +5595,7 @@ def rank(out, config, bindings):
                     "active_clusters": clone_res.active_clusters,
                     "wall_seconds": clone_res.wall_seconds,
                     "elbo": clone_res.elbo,
+                    "fit_health": clone_res.provenance.get("fit_health"),
                     "callable_site_summary": clone_mat.callable_site_summary,
                     "exclusion_counts_by_reason": clone_mat.exclusion_counts_by_reason,
                 }
@@ -5863,15 +5926,16 @@ def rank_unified(
     recover_transloc = bool(config.get("recover_translocations"))
     shard_chrom_map = config.get("shard_chrom_map")
 
-    def _run_sleuth_and_profiler() -> tuple[dict, object | None, object | None, object | None]:
-        side_audit: dict = {}
+    def _run_dna_tumor_profile() -> tuple[dict, object | None, object | None, object | None, object | None]:
+        """Phase 1 (DNA-only, ~2-3s, zero rna.bam dependency): Parakeet CN/LOH, clonality, and TMB/SBS96 (#314)."""
+        dna_audit: dict = {}
         cn_res = None
+        clone_res = None
         vqc_pre = None
         sigs_pre = None
         prof_dir = out / "tumor_profile"
         cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
 
-        # Phase 1 (DNA-only, zero rna.bam dependency): Parakeet CN/LOH, clonality, and TMB/SBS96.
         try:
             from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
             from magnetar.tumor_profiler import (
@@ -5897,10 +5961,10 @@ def rank_unified(
                     config=TumorProfilerConfig(),
                     output_dir=prof_dir,
                 )
-                side_audit["copy_number_loh"] = {**cn_res.to_dict(), "validation": cn_val}
+                dna_audit["copy_number_loh"] = {**cn_res.to_dict(), "validation": cn_val}
             else:
                 cn_res = None
-                side_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
+                dna_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
             if cn_res is not None:
                 clone_mat = build_clonality_matrix_from_somatic_vcf(
                     "somatic.vcf.gz",
@@ -5917,18 +5981,19 @@ def rank_unified(
                         output_dir=prof_dir,
                         export_vaxrank=True,
                     )
-                    side_audit["parakeet_clonality"] = {
+                    dna_audit["parakeet_clonality"] = {
                         "backend_used": clone_res.backend_used,
                         "active_clusters": clone_res.active_clusters,
                         "wall_seconds": clone_res.wall_seconds,
                         "elbo": clone_res.elbo,
+                        "fit_health": clone_res.provenance.get("fit_health"),
                         "callable_site_summary": clone_mat.callable_site_summary,
                         "exclusion_counts_by_reason": clone_mat.exclusion_counts_by_reason,
                     }
             else:
-                side_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
+                dna_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
         except Exception as exc:  # noqa: BLE001
-            side_audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
+            dna_audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
 
         try:
             from magnetar.genomics_interpretation import (
@@ -5943,10 +6008,17 @@ def rank_unified(
                     c96, _n_snv, uv_dbs = extract_sbs96_spectrum_from_vcf("somatic.vcf.gz", "ref.fa")
                     sigs_pre = decompose_mutational_signatures(c96, uv_dbs1_count=uv_dbs)
         except Exception as exc:  # noqa: BLE001
-            side_audit["variant_qc_note"] = f"{type(exc).__name__}: {exc}"
+            dna_audit["variant_qc_note"] = f"{type(exc).__name__}: {exc}"
 
-        # Phase 2 (requires rna.bam): RNA fingerprinting, Sleuth QC, and allele-specific HLA DNA+RNA.
+        return dna_audit, cn_res, clone_res, vqc_pre, sigs_pre
+
+    def _run_rna_sleuth_and_hla(dna_prof_future: Any) -> dict:
+        """Phase 2 (requires rna.bam): RNA fingerprinting, Sleuth QC, and allele-specific HLA DNA+RNA."""
+        side_audit: dict = {}
+        prof_dir = out / "tumor_profile"
+        cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
         _await_rna_fetch()
+        _dna_audit, cn_res, _clone_res, _vqc_pre, _sigs_pre = dna_prof_future.result()
         germline_vcfs: dict[str, Path | str] | None = None
         normal_coding_vcf = Path("coding-normal.vcf.gz")
         if normal_coding_vcf.is_file() and Path("rna.bam").is_file() and Path("ref.fa").is_file():
@@ -6035,7 +6107,7 @@ def rank_unified(
                 if "tumor_profile_note" in side_audit
                 else f"{type(exc).__name__}: {exc}"
             )
-        return side_audit, cn_res, vqc_pre, sigs_pre
+        return side_audit
 
     vaxrank_rna_bam: str | Path = "rna.bam"
     rna_subset_summary: dict | None = None
@@ -6051,7 +6123,7 @@ def rank_unified(
     isovar_workers = compute_rank_isovar_workers(cpus, sv_blocks_vaxrank=sv_blocks_vaxrank)
 
     sv_resolved: tuple[int, dict | None] | None = None
-    with ThreadPoolExecutor(max_workers=3) as side_pool:
+    with ThreadPoolExecutor(max_workers=4) as side_pool:
         def _timed_sv_gather():
             with tlog.step("gather_sv_and_translocations") as st:
                 sev_t = max(4, cpus - 4) if sv_blocks_vaxrank else max(2, min(48, cpus // 2))
@@ -6078,13 +6150,18 @@ def rank_unified(
                     st["output_bytes"] = (out / "germline.vcf.gz").stat().st_size
                 return g_counts
 
-        def _timed_sleuth_and_profiler():
+        def _timed_dna_profile():
+            with tlog.step("parakeet_dna_profile"):
+                return _run_dna_tumor_profile()
+
+        def _timed_sleuth_and_hla():
             with tlog.step("sleuth_and_profiler"):
-                return _run_sleuth_and_profiler()
+                return _run_rna_sleuth_and_hla(dna_profile_future)
 
         sv_future = side_pool.submit(_timed_sv_gather) if has_ultra_shards else None
         germline_future = side_pool.submit(_timed_germline_gather) if defer_germline_gather else None
-        side_future = side_pool.submit(_timed_sleuth_and_profiler)
+        dna_profile_future = side_pool.submit(_timed_dna_profile)
+        side_future = side_pool.submit(_timed_sleuth_and_hla)
 
         # Deterministic barrier (#130, #129): wait for SV gather BEFORE building RNA subset or SV candidates!
         if (want_rna_subset or include_sv_fusion) and sv_future is not None:
@@ -6270,6 +6347,25 @@ def rank_unified(
         ) = sv_fus_prep
 
         _await_rna_fetch(record_tail=True)
+        # Parakeet DNA CN/LOH & clonality (~2-3s) finishes long before SV/fusion prep; wire validated files into Vaxrank (#314).
+        dna_audit, cn_result, clone_result, vqc_pre, sigs_pre = dna_profile_future.result()
+        vx_cn_segments: Path | None = None
+        vx_purity_evidence: Path | None = None
+        vx_clonality_input: Path | None = None
+        if cn_result is not None:
+            cn_tsv = getattr(cn_result, "cn_segments_tsv", None)
+            if cn_tsv and Path(cn_tsv).is_file():
+                vx_cn_segments = Path(cn_tsv)
+            pe_json = getattr(cn_result, "purity_evidence_json", None)
+            if pctx["tumor_purity"] is None and pe_json and Path(pe_json).is_file():
+                vx_purity_evidence = Path(pe_json)
+        if clone_result is not None:
+            c_health = (getattr(clone_result, "provenance", {}) or {}).get("fit_health") or {}
+            c_export = getattr(clone_result, "vaxrank_export", None)
+            c_tsv = getattr(c_export, "results_tsv", None) if c_export is not None else None
+            if c_health.get("healthy") and c_tsv and Path(c_tsv).is_file():
+                vx_clonality_input = Path(c_tsv)
+
         vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
         vaxrank_dir = out / "vaxrank"
         vaxrank_dir.mkdir()
@@ -6288,6 +6384,9 @@ def rank_unified(
                 hla_alleles=pctx["hla_alleles"],
                 genome_build=pctx["genome_build"],
                 tumor_purity=pctx["tumor_purity"],
+                purity_evidence=vx_purity_evidence,
+                cn_segments=vx_cn_segments,
+                clonality_input=vx_clonality_input,
                 rna_bam=vaxrank_rna_bam,
                 extra_vcfs=extra_vcfs,
                 input_manifest=fusion_input_manifest,
@@ -6324,7 +6423,10 @@ def rank_unified(
             g_counts = germline_future.result()
             assert callset_counts is not None
             callset_counts.update(g_counts)
-        side_audit, cn_result, vqc_pre, sigs_pre = side_future.result()
+        rna_side_audit = side_future.result()
+        side_audit = {**dna_audit, **rna_side_audit}
+        if "tumor_profile_note" in dna_audit and "tumor_profile_note" in rna_side_audit:
+            side_audit["tumor_profile_note"] = f"{dna_audit['tumor_profile_note']}; {rna_side_audit['tumor_profile_note']}"
 
     audit: dict[str, Any] = {}
     if callset_counts is not None:
@@ -6350,6 +6452,9 @@ def rank_unified(
         deduplicated_dna_sv_count=deduplicated_dna_sv_count,
         fusions_ranked=fusion_input_manifest is not None,
         cn_measured=cn_result is not None,
+        cn_segments_passed_to_vaxrank=vx_cn_segments is not None,
+        clonality_passed_to_vaxrank=vx_clonality_input is not None,
+        purity_evidence_passed_to_vaxrank=vx_purity_evidence is not None,
         hla_alleles=pctx["hla_alleles"],
         hla_typing_source=pctx["hla_typing_source"],
         tumor_purity=pctx["tumor_purity"],

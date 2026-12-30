@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import importlib
+import itertools
 import json
 import random
 from pathlib import Path
@@ -25,6 +26,8 @@ from magnetar import (
     TUMOR_PROFILER_SCHEMA,
     DepthBin,
     TumorProfilerConfig,
+    infer_normal_sex_karyotype,
+    load_cn_segments_tsv,
     profile_copy_number_and_loh,
     profile_hla_and_apm,
     run_unified_tumor_profile,
@@ -250,3 +253,130 @@ def test_hla_rna_silencing_detected_when_dna_intact():
     assert by_a["HLA-A*02:01"].loh_lost is False
     assert by_a["HLA-A*02:01"].status in ("low_expression", "silenced_rna")
     assert by_a["HLA-A*01:01"].status == "intact"
+
+
+def test_male_sex_chromosomes_zero_normal_depth_masking_and_gap_splitting(tmp_path: Path):
+    """#314: Male XY chrX uses normal_cn=1 (not doubled to CN=4), zero-depth bins are excluded, and gaps split segments."""
+    bins = _synthetic_tumor_bins(true_purity=1.0, true_ploidy=3.0, chr6p_loh=False)
+    # Build triploid autosomal baseline (normal=60, tumor=90 -> mean ploidy 3.0) + male XY chrX (CN=2) & chrY (CN=0 + N-gaps).
+    auto_bins: list[DepthBin] = []
+    # chr1p (CN=3, 2+1) + 15 Mb unmapped centromere gap (normal_depth=0) + chr1q (CN=4, 4+0 CN-LOH)
+    for i in range(10):
+        auto_bins.append(DepthBin("chr1", i * 1_000_000, (i + 1) * 1_000_000, 90.0, 60.0, 0.42, 0.3333, 40))
+    for i in range(10, 25):
+        auto_bins.append(DepthBin("chr1", i * 1_000_000, (i + 1) * 1_000_000, 0.0, 0.0, 0.42, None, 0))
+    for i in range(25, 35):
+        auto_bins.append(DepthBin("chr1", i * 1_000_000, (i + 1) * 1_000_000, 120.0, 60.0, 0.42, 0.0, 40))
+    # chr2 (CN=3, 2+1 -> tumor=90) and chr5 (CN=2, 2+0 -> tumor=60) so autosomal mean & median ploidy == 3.0
+    for i in range(10):
+        auto_bins.append(DepthBin("chr2", i * 1_000_000, (i + 1) * 1_000_000, 90.0, 60.0, 0.42, 0.3333, 40))
+    for i in range(10):
+        auto_bins.append(DepthBin("chr5", i * 1_000_000, (i + 1) * 1_000_000, 60.0, 60.0, 0.42, 0.0, 40))
+    # Male chrX: normal has 1 copy (depth=30), tumor has 2 copies (depth=60) -> true CN=2, NOT CN=4, and NOT LOH!
+    for i in range(5, 15):
+        auto_bins.append(DepthBin("chrX", i * 1_000_000, (i + 1) * 1_000_000, 60.0, 30.0, 0.42, 0.0, 5))
+    # Male chrY: normal has 1 copy (depth=30) on 3-10Mb, tumor lost chrY (depth=0), plus unmapped heterochromatin 27-56Mb (normal=0)
+    for i in range(3, 10):
+        auto_bins.append(DepthBin("chrY", i * 1_000_000, (i + 1) * 1_000_000, 0.0, 30.0, 0.42, None, 0))
+    for i in range(27, 56):
+        auto_bins.append(DepthBin("chrY", i * 1_000_000, (i + 1) * 1_000_000, 0.0, 0.0, 0.42, None, 0))
+
+    assert bins  # keep helper exercised
+    assert infer_normal_sex_karyotype(auto_bins) == "XY"
+    cn = profile_copy_number_and_loh(auto_bins, patient_id="PT_MALE", output_dir=tmp_path)
+    assert cn.inferred_sex == "XY"
+    assert cn.excluded_zero_depth_bins == 44  # 15 chr1 centromere + 29 chrY heterochromatin
+    assert abs(cn.purity - 1.0) <= 0.05
+    assert abs(cn.ploidy - 3.0) <= 0.15
+
+    # chr1 centromere gap splits into two non-bridging segments
+    chr1_segs = [s for s in cn.segments if s.chrom == "chr1"]
+    assert len(chr1_segs) == 2
+    assert chr1_segs[0].end == 10_000_000 and chr1_segs[1].start == 25_000_000
+
+    # Male chrX is CN=2 (2+0), is_loh=False (hemizygous normal)
+    chrx_segs = [s for s in cn.segments if s.chrom == "chrX"]
+    assert len(chrx_segs) == 1
+    assert (chrx_segs[0].total_cn, chrx_segs[0].major_cn, chrx_segs[0].minor_cn, chrx_segs[0].is_loh) == (2, 2, 0, False)
+
+    # Male chrY has ONLY callable 3-10Mb at CN=0 (0+0); zero bogus CN=3 segments from 27-56Mb!
+    chry_segs = [s for s in cn.segments if s.chrom == "chrY"]
+    assert len(chry_segs) == 1
+    assert (chry_segs[0].start, chry_segs[0].end, chry_segs[0].total_cn, chry_segs[0].is_loh) == (3_000_000, 10_000_000, 0, False)
+
+    # Emitted cn_segments.tsv uses 1-based inclusive coordinates and Vaxrank-compatible cn_major/cn_minor/cn_total headers
+    assert cn.cn_segments_tsv is not None
+    header = cn.cn_segments_tsv.read_text(encoding="utf-8").splitlines()[0].split("\t")
+    assert {"cn_major", "cn_minor", "cn_total"} <= set(header)
+    loaded = load_cn_segments_tsv(cn.cn_segments_tsv)
+    assert len(loaded) == len(cn.segments)
+    assert all(seg.start >= 1 for seg in loaded)
+
+
+def test_female_xx_sex_chromosomes_preserve_diploid_chrx_and_skip_chry():
+    """#314: Female XX normals keep diploid normal_cn=2 on chrX (allowing CN-LOH) and skip chrY."""
+    bins: list[DepthBin] = []
+    for i in range(10):
+        bins.append(DepthBin("chr1", i * 1_000_000, (i + 1) * 1_000_000, 60.0, 60.0, 0.42, 0.48, 40))
+    for i in range(10):
+        bins.append(DepthBin("chr2", i * 1_000_000, (i + 1) * 1_000_000, 90.0, 60.0, 0.42, 0.33, 40))
+    # Female chrX diploid normal (depth=60) with tumor copy-neutral LOH (2+0, depth=60, minor_baf=0.0)
+    for i in range(5, 15):
+        bins.append(DepthBin("chrX", i * 1_000_000, (i + 1) * 1_000_000, 60.0, 60.0, 0.42, 0.0, 40))
+    # Stray noise reads on chrY (depth=0.5) should be skipped for XX female
+    for i in range(3, 8):
+        bins.append(DepthBin("chrY", i * 1_000_000, (i + 1) * 1_000_000, 0.1, 0.5, 0.42, None, 0))
+
+    assert infer_normal_sex_karyotype(bins) == "XX"
+    cn = profile_copy_number_and_loh(bins, patient_id="PT_FEMALE")
+    assert cn.inferred_sex == "XX"
+    assert not any(s.chrom == "chrY" for s in cn.segments)
+    chrx_segs = [s for s in cn.segments if s.chrom == "chrX"]
+    assert len(chrx_segs) == 1
+    assert (chrx_segs[0].total_cn, chrx_segs[0].major_cn, chrx_segs[0].minor_cn, chrx_segs[0].is_loh) == (2, 2, 0, True)
+
+
+def test_real_colo829_shard0_cn_concordance_and_vaxrank_schema(tmp_path: Path):
+    """#314: Real COLO829 PacBio HiFi shard-0 bins recover published karyotype, XY chrY loss, and Vaxrank CN schema."""
+    fixture_path = Path(__file__).resolve().parent / "fixtures" / "colo829_shard0_cn_bins.json"
+    raw = json.loads(fixture_path.read_text(encoding="utf-8"))
+    bins = [DepthBin(**row) for row in raw["bins"]]
+
+    cn = profile_copy_number_and_loh(bins, patient_id="COLO829", output_dir=tmp_path)
+    assert cn.inferred_sex == "XY"
+    assert cn.excluded_zero_depth_bins == 32
+    assert cn.purity >= 0.95
+    assert 2.8 <= cn.ploidy <= 3.4
+    assert cn.wgd_detected is True
+
+    # Canonical COLO829 autosomal karyotype landmarks (Craig 2016 / Valle-Inclan 2022 / Hartwig PURPLE)
+    chr6_mhc = [s for s in cn.segments if s.chrom == "chr6" and s.start <= 30_000_000 < s.end]
+    assert len(chr6_mhc) == 1 and (chr6_mhc[0].major_cn, chr6_mhc[0].minor_cn, chr6_mhc[0].is_loh) == (2, 2, False)
+
+    chr7_braf = [s for s in cn.segments if s.chrom == "chr7" and s.start <= 140_753_336 < s.end]
+    assert len(chr7_braf) == 1 and (chr7_braf[0].total_cn, chr7_braf[0].major_cn, chr7_braf[0].minor_cn) == (6, 4, 2)
+
+    chr7_qter = [s for s in cn.segments if s.chrom == "chr7" and s.start >= 150_000_000]
+    assert len(chr7_qter) == 1 and (chr7_qter[0].major_cn, chr7_qter[0].minor_cn, chr7_qter[0].is_loh) == (2, 0, True)
+
+    chr12_segs = [s for s in cn.segments if s.chrom == "chr12"]
+    assert len(chr12_segs) == 1 and (chr12_segs[0].major_cn, chr12_segs[0].minor_cn) == (2, 1)
+
+    # Complete somatic chrY loss: zero bogus CN>0 or LOH segments on chrY
+    chry_segs = [s for s in cn.segments if s.chrom == "chrY"]
+    assert len(chry_segs) > 0
+    assert all(s.total_cn == 0 and s.is_loh is False for s in chry_segs)
+
+    # Both Magnetar and Vaxrank (when installed) parse 100% of emitted 1-based non-overlapping segments
+    assert cn.cn_segments_tsv is not None
+    mg_segs = load_cn_segments_tsv(cn.cn_segments_tsv)
+    assert len(mg_segs) == len(cn.segments)
+    for prev_s, cur_s in itertools.pairwise(mg_segs):
+        if prev_s.contig == cur_s.contig:
+            assert prev_s.end < cur_s.start
+    try:
+        vx_clonality = importlib.import_module("vaxrank.clonality")
+    except ImportError:
+        return
+    vx_segs, _, _ = vx_clonality.load_sequenza_segments(cn.cn_segments_tsv)
+    assert len(vx_segs) == len(cn.segments)

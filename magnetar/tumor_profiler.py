@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import gzip
 import hashlib
+import itertools
 import logging
 
 logger = logging.getLogger(__name__)
@@ -206,6 +207,8 @@ class CopyNumberLohResult:
     loh_fraction: float
     wgd_detected: bool
     wall_seconds: float
+    inferred_sex: str = "unknown"
+    excluded_zero_depth_bins: int = 0
     cn_segments_tsv: Path | None = None
     loh_bed: Path | None = None
     purity_evidence_json: Path | None = None
@@ -226,6 +229,8 @@ class CopyNumberLohResult:
             "num_segments": len(self.segments),
             "loh_fraction": self.loh_fraction,
             "wgd_detected": self.wgd_detected,
+            "inferred_sex": self.inferred_sex,
+            "excluded_zero_depth_bins": self.excluded_zero_depth_bins,
             "wall_seconds": self.wall_seconds,
             "cn_segments_tsv": str(self.cn_segments_tsv) if self.cn_segments_tsv else None,
             "loh_bed": str(self.loh_bed) if self.loh_bed else None,
@@ -509,19 +514,87 @@ def _get_compiled_kernel(sub_backend: str, fn: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
+def _contig_sex_class(chrom: str) -> str:
+    norm = canonical_chrom(chrom).removeprefix("chr").upper()
+    if norm == "X":
+        return "X"
+    if norm == "Y":
+        return "Y"
+    if norm.isdigit():
+        return "autosome"
+    return "other"
+
+
+def infer_normal_sex_karyotype(bins: Sequence[DepthBin]) -> str:
+    """Infer matched-normal sex karyotype (``'XY'``, ``'XX'``, or ``'unknown'``) from depth bins (#314).
+
+    Parameters
+    ----------
+    bins : Sequence[DepthBin]
+        Genome-wide or multi-chromosome depth bins carrying matched-normal depth.
+
+    Returns
+    -------
+    str
+        ``"XY"`` for male normals (hemizygous X and/or present Y), ``"XX"`` for
+        female normals (diploid X and absent Y), or ``"unknown"`` when autosomal
+        or sex-chromosome coverage is insufficient.
+    """
+    auto_n = [b.normal_depth for b in bins if b.normal_depth > 0 and _contig_sex_class(b.chrom) == "autosome"]
+    if not auto_n:
+        return "unknown"
+    med_auto = statistics.median(auto_n)
+    if med_auto <= 0:
+        return "unknown"
+
+    # Prefer non-PAR interior bins on chrX/chrY when available; fall back to all callable sex-chr bins.
+    x_all = [b for b in bins if b.normal_depth > 0 and _contig_sex_class(b.chrom) == "X"]
+    x_nonpar = [b.normal_depth for b in x_all if b.start >= 2_800_000 and b.end <= 155_700_000]
+    x_depths = x_nonpar or [b.normal_depth for b in x_all]
+
+    y_all = [b for b in bins if b.normal_depth > 0 and _contig_sex_class(b.chrom) == "Y"]
+    y_nonpar = [b.normal_depth for b in y_all if b.start >= 2_800_000 and b.end <= 56_800_000]
+    y_depths = y_nonpar or [b.normal_depth for b in y_all]
+
+    x_ratio = (statistics.median(x_depths) / med_auto) if x_depths else None
+    y_ratio = (statistics.median(y_depths) / med_auto) if y_depths else None
+
+    if x_ratio is not None:
+        if x_ratio < 0.75:
+            return "XY"
+        if y_ratio is not None and y_ratio >= 0.15 and x_ratio < 0.85:
+            return "XY"
+        if y_ratio is None or y_ratio < 0.15:
+            return "XX"
+    if y_ratio is not None:
+        if y_ratio >= 0.15:
+            return "XY"
+        if y_ratio < 0.05:
+            return "XX"
+    return "unknown"
+
+
 def _gc_normalize_log2_ratios(bins: Sequence[DepthBin]) -> list[float]:
-    """Compute global-depth- and GC-normalized log2 tumor/normal depth ratios."""
-    valid_t = [b.tumor_depth for b in bins if b.normal_depth > 0 and b.tumor_depth > 0]
-    valid_n = [b.normal_depth for b in bins if b.normal_depth > 0 and b.tumor_depth > 0]
-    if not valid_t or not valid_n:
+    """Compute global-depth- and GC-normalized log2 tumor/normal depth ratios.
+
+    Depth scaling, GC-bucket bias, and global median centering are anchored on
+    autosomal callable bins whenever present so hemizygous sex chromosomes do
+    not bias diploid baseline calibration (#314).
+    """
+    auto_valid = [
+        b for b in bins if b.normal_depth > 0 and b.tumor_depth > 0 and _contig_sex_class(b.chrom) == "autosome"
+    ]
+    ref_valid = auto_valid or [b for b in bins if b.normal_depth > 0 and b.tumor_depth > 0]
+    if not ref_valid:
         return [0.0 for _ in bins]
-    med_t = statistics.median(valid_t)
-    med_n = statistics.median(valid_n)
+    med_t = statistics.median([b.tumor_depth for b in ref_valid])
+    med_n = statistics.median([b.normal_depth for b in ref_valid])
     scale = (med_n / med_t) if med_t > 0 else 1.0
 
     raw: list[float] = []
     gc_buckets: dict[int, list[float]] = {}
-    for b in bins:
+    auto_indices: list[int] = []
+    for idx, b in enumerate(bins):
         if b.normal_depth <= 0:
             lr = 0.0
         elif b.tumor_depth <= 0:
@@ -529,19 +602,24 @@ def _gc_normalize_log2_ratios(bins: Sequence[DepthBin]) -> list[float]:
         else:
             lr = math.log2(max(1e-4, (b.tumor_depth * scale) / b.normal_depth))
         raw.append(lr)
-        bucket = round(max(0.20, min(0.75, b.gc_fraction)) * 20)
-        gc_buckets.setdefault(bucket, []).append(lr)
+        is_auto = _contig_sex_class(b.chrom) == "autosome"
+        if is_auto and b.normal_depth > 0:
+            auto_indices.append(idx)
+        if b.normal_depth > 0 and (is_auto or not auto_valid):
+            bucket = round(max(0.20, min(0.75, b.gc_fraction)) * 20)
+            gc_buckets.setdefault(bucket, []).append(lr)
 
     # Only subtract GC bucket median when a bucket has enough bins to estimate GC bias stably.
     bucket_bias = {k: statistics.median(vals) for k, vals in gc_buckets.items() if len(vals) >= 10}
+    center_indices = auto_indices or [i for i, b in enumerate(bins) if b.normal_depth > 0] or list(range(len(bins)))
     if not bucket_bias:
-        global_med = statistics.median(raw)
+        global_med = statistics.median([raw[i] for i in center_indices])
         return [r - global_med for r in raw]
     corrected = [
         r - bucket_bias.get(round(max(0.20, min(0.75, b.gc_fraction)) * 20), 0.0)
         for r, b in zip(raw, bins, strict=True)
     ]
-    global_med = statistics.median(corrected)
+    global_med = statistics.median([corrected[i] for i in center_indices])
     return [r - global_med for r in corrected]
 
 
@@ -725,21 +803,33 @@ def profile_copy_number_and_loh(
     patient_id: str,
     specimen_id: str | None = None,
     genome_build: str = "GRCh38",
+    normal_sex: str | None = None,
     config: TumorProfilerConfig | None = None,
     output_dir: str | Path | None = None,
 ) -> CopyNumberLohResult:
     """Infer genome-wide copy number, purity, ploidy, and LOH from depth + het-SNP BAF bins."""
     if not bins:
         raise ValueError("profile_copy_number_and_loh requires at least one DepthBin")
+    callable_bins = [b for b in bins if b.normal_depth > 0]
+    excluded_zero = len(bins) - len(callable_bins)
+    if not callable_bins:
+        raise ValueError("profile_copy_number_and_loh requires at least one bin with normal_depth > 0")
     cfg = config or TumorProfilerConfig()
     spec_id = specimen_id or patient_id
     backend_used = resolve_parakeet_clonality_backend(cfg.backend)
     t0 = time.perf_counter()
 
-    norm_log2r = _gc_normalize_log2_ratios(bins)
+    if normal_sex and str(normal_sex).strip().lower() in {"xy", "male", "m"}:
+        resolved_sex = "XY"
+    elif normal_sex and str(normal_sex).strip().lower() in {"xx", "female", "f"}:
+        resolved_sex = "XX"
+    else:
+        resolved_sex = infer_normal_sex_karyotype(callable_bins)
+
+    norm_log2r = _gc_normalize_log2_ratios(callable_bins)
     by_chrom: dict[str, list[tuple[DepthBin, float]]] = {}
     chrom_order: list[str] = []
-    for b, lr in zip(bins, norm_log2r, strict=True):
+    for b, lr in zip(callable_bins, norm_log2r, strict=True):
         if b.chrom not in by_chrom:
             chrom_order.append(b.chrom)
             by_chrom[b.chrom] = []
@@ -747,34 +837,67 @@ def profile_copy_number_and_loh(
 
     raw_segments: list[tuple[str, int, int, float, float | None, int, int]] = []
     for chrom in chrom_order:
+        if resolved_sex == "XX" and _contig_sex_class(chrom) == "Y":
+            continue
         items = sorted(by_chrom[chrom], key=lambda item: item[0].start)
-        lrs = [lr for _, lr in items]
-        bafs = [b.minor_baf for b, _ in items]
-        spans = _segment_chromosome_bins(lrs, bafs, penalty=cfg.segmentation_penalty, min_bins=cfg.min_segment_bins)
-        for lo, hi in spans:
-            sub = items[lo:hi]
-            seg_lr = statistics.median([lr for _, lr in sub])
-            seg_bafs = [b.minor_baf for b, _ in sub if b.minor_baf is not None]
-            seg_baf = statistics.median(seg_bafs) if seg_bafs else None
-            n_hets = sum(max(1, b.n_het_snps) if b.minor_baf is not None else 0 for b, _ in sub)
-            raw_segments.append((chrom, sub[0][0].start, sub[-1][0].end, seg_lr, seg_baf, len(sub), n_hets))
+        # Split across large unmapped gaps (e.g., centromeres / chrY heterochromatin) so gaps never bridge segments (#314).
+        runs: list[list[tuple[DepthBin, float]]] = [[items[0]]]
+        for prev_item, cur_item in itertools.pairwise(items):
+            bin_span = max(1, prev_item[0].end - prev_item[0].start)
+            gap_bp = cur_item[0].start - prev_item[0].end
+            if gap_bp > max(5_000_000, 2 * bin_span):
+                runs.append([cur_item])
+            else:
+                runs[-1].append(cur_item)
 
-    seg_lrs = [s[3] for s in raw_segments]
-    seg_bafs = [s[4] for s in raw_segments]
-    seg_weights = [float(max(1, s[2] - s[1])) for s in raw_segments]
+        for run_items in runs:
+            lrs = [lr for _, lr in run_items]
+            bafs = [b.minor_baf for b, _ in run_items]
+            spans = _segment_chromosome_bins(
+                lrs, bafs, penalty=cfg.segmentation_penalty, min_bins=cfg.min_segment_bins
+            )
+            for lo, hi in spans:
+                sub = run_items[lo:hi]
+                seg_lr = statistics.median([lr for _, lr in sub])
+                seg_bafs = [b.minor_baf for b, _ in sub if b.minor_baf is not None]
+                seg_baf = statistics.median(seg_bafs) if seg_bafs else None
+                n_hets = sum(max(1, b.n_het_snps) if b.minor_baf is not None else 0 for b, _ in sub)
+                raw_segments.append((chrom, sub[0][0].start, sub[-1][0].end, seg_lr, seg_baf, len(sub), n_hets))
+
+    # Fit global diploid-anchored (purity, ploidy) on autosomal segments whenever present (#314).
+    auto_raw = [s for s in raw_segments if _contig_sex_class(s[0]) == "autosome"]
+    fit_raw = auto_raw or raw_segments
+    seg_lrs = [s[3] for s in fit_raw]
+    seg_bafs = [s[4] for s in fit_raw]
+    seg_weights = [float(max(1, s[2] - s[1])) for s in fit_raw]
     purity, p_lo, p_hi, ploidy, q_lo, q_hi, fit_score = _solve_purity_ploidy_grid(
         seg_lrs, seg_bafs, seg_weights, cfg, backend_used
     )
 
     denom_mean = 2.0 * (1.0 - purity) + purity * ploidy
     segments: list[CopyNumberSegment] = []
-    total_bp = 0
-    loh_bp = 0
-    major_ge2_bp = 0
+    auto_total_bp = 0
+    auto_loh_bp = 0
+    auto_major_ge2_bp = 0
+    all_total_bp = 0
+    all_loh_bp = 0
+    all_major_ge2_bp = 0
     for chrom, start, end, lr, baf, n_bins, n_hets in raw_segments:
-        cn_cont = max(0.0, ((2.0**lr) * denom_mean - 2.0 * (1.0 - purity)) / purity)
+        try:
+            c_n = normal_cn_for_contig(chrom, sex=None if resolved_sex == "unknown" else resolved_sex)
+        except ValueError:
+            c_n = 2
+        if c_n <= 0:
+            continue
+        cn_scale = c_n / 2.0
+        cn_cont = max(0.0, cn_scale * (((2.0**lr) * denom_mean - 2.0 * (1.0 - purity)) / purity))
         cn_int = round(cn_cont)
-        if baf is not None:
+        if c_n == 1:
+            # Hemizygous normal chromosome (male chrX/chrY): single parental copy; LOH is undefined.
+            minor_int = 0
+            major_int = max(0, cn_int)
+            is_loh = False
+        elif baf is not None:
             seg_denom = 2.0 * (1.0 - purity) + purity * cn_cont
             minor_cont = max(0.0, (baf * seg_denom - (1.0 - purity)) / purity)
             minor_int = min(cn_int // 2, round(minor_cont))
@@ -802,18 +925,27 @@ def profile_copy_number_and_loh(
             minor_cn=minor_int,
             is_loh=is_loh,
             is_homozygous_deletion=(cn_int == 0),
-            is_amplification=(cn_cont >= max(4.0, 2.0 * ploidy)),
+            is_amplification=(cn_cont >= max(4.0, 2.0 * ploidy * cn_scale)),
         )
         segments.append(seg)
         span = end - start
-        total_bp += span
+        all_total_bp += span
         if is_loh:
-            loh_bp += span
+            all_loh_bp += span
         if major_int >= 2:
-            major_ge2_bp += span
+            all_major_ge2_bp += span
+        if _contig_sex_class(chrom) == "autosome":
+            auto_total_bp += span
+            if is_loh:
+                auto_loh_bp += span
+            if major_int >= 2:
+                auto_major_ge2_bp += span
 
-    loh_fraction = round(loh_bp / max(1, total_bp), 4)
-    wgd_detected = (major_ge2_bp / max(1, total_bp)) >= 0.50 and ploidy >= 2.7
+    stat_total_bp = auto_total_bp or all_total_bp
+    stat_loh_bp = auto_loh_bp if auto_total_bp else all_loh_bp
+    stat_major_ge2_bp = auto_major_ge2_bp if auto_total_bp else all_major_ge2_bp
+    loh_fraction = round(stat_loh_bp / max(1, stat_total_bp), 4)
+    wgd_detected = (stat_major_ge2_bp / max(1, stat_total_bp)) >= 0.50 and ploidy >= 2.7
     wall_s = round(max(time.perf_counter() - t0, 1e-9), 6)
 
     cn_tsv_path: Path | None = None
@@ -823,11 +955,13 @@ def profile_copy_number_and_loh(
         out_root = Path(output_dir)
         out_root.mkdir(parents=True, exist_ok=True)
         cn_tsv_path = out_root / f"{patient_id}.cn_segments.tsv"
-        lines = ["chromosome\tstart\tend\tmajor_cn\tminor_cn\ttotal_cn\tminor_baf\tlog2_ratio\tloh"]
+        # Use Vaxrank-native cn_major/cn_minor/cn_total headers and 1-based inclusive start (#314).
+        lines = ["chromosome\tstart\tend\tcn_major\tcn_minor\tcn_total\tminor_baf\tlog2_ratio\tloh"]
         for s in segments:
             baf_s = f"{s.minor_baf:.4f}" if s.minor_baf is not None else "NA"
+            tsv_start = s.start + 1
             lines.append(
-                f"{s.chrom}\t{s.start}\t{s.end}\t{s.major_cn}\t{s.minor_cn}\t{s.total_cn}\t"
+                f"{s.chrom}\t{tsv_start}\t{s.end}\t{s.major_cn}\t{s.minor_cn}\t{s.total_cn}\t"
                 f"{baf_s}\t{s.log2_ratio:.4f}\t{'true' if s.is_loh else 'false'}"
             )
         cn_tsv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -889,6 +1023,8 @@ def profile_copy_number_and_loh(
         loh_fraction=loh_fraction,
         wgd_detected=wgd_detected,
         wall_seconds=wall_s,
+        inferred_sex=resolved_sex,
+        excluded_zero_depth_bins=excluded_zero,
         cn_segments_tsv=cn_tsv_path,
         loh_bed=loh_bed_path,
         purity_evidence_json=purity_json_path,
@@ -2214,6 +2350,7 @@ def build_clonality_matrix_from_somatic_vcf(
                 seg = _lookup_segment_at(copy_number.segments, chrom, pos - 1, pos)
                 maj_cn = max(1, seg.major_cn) if seg else 1
                 min_cn = max(0, seg.minor_cn) if seg else 1
+                sex_arg = None if copy_number.inferred_sex == "unknown" else copy_number.inferred_sex
                 row = PyCloneVIMatrixRow(
                     mutation_id=mid,
                     sample_id=sample_id,
@@ -2221,7 +2358,7 @@ def build_clonality_matrix_from_somatic_vcf(
                     alt_counts=alt_c,
                     major_cn=maj_cn,
                     minor_cn=min_cn,
-                    normal_cn=normal_cn_for_contig(chrom),
+                    normal_cn=normal_cn_for_contig(chrom, sex=sex_arg),
                     tumour_content=copy_number.purity,
                 )
                 canon_key = f"{c_norm}:{pos}:{ref.upper()}:{alt_allele.upper()}"
