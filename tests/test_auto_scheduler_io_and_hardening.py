@@ -95,14 +95,56 @@ def test_budget_zero_limit_disables_cap_and_max_limit_guard_still_applies():
     assert custom_cap["limit_usd"] == 300
 
     # #323: 6-shard ultra expected cost tracks real ~$25-35 GCP spend instead of timeout x worst-fallback ($136.88),
-    # so --limit-usd 100 (and 50) succeed cleanly while genuinely too-low caps still fail loudly.
+    # and scales dynamically with dataset size, subset contigs, shard parallelism, machine specs, format, and empirical rates.
     cap100 = cloud_runner.budget(roles, "auto", 0, 100, allow_remote=True, pipeline_profile="ultra")
-    assert 20.0 <= cap100["expected_usd"] <= 38.0
+    assert 20.0 <= cap100["expected_usd"] <= 35.0
     assert cap100["expected_usd"] < cap100["planned_expected_usd"] < cap100["planned_upper_usd"]
-    assert cap100["planned_expected_usd"] <= 50.0
-    assert cap100["storage_and_network_usd"] == 1.5
+    assert cap100["planned_expected_usd"] <= 45.0
     with pytest.raises(ValueError, match="exceeds limit"):
-        cloud_runner.budget(roles, "auto", 0, 20, allow_remote=True, pipeline_profile="ultra")
+        cloud_runner.budget(roles, "auto", 0, 15, allow_remote=True, pipeline_profile="ultra")
+
+    # 1. Dataset size scaling: 2x deeper WGS/RNA raises expected runtime and cost monotonically.
+    small_cap = cloud_runner.budget(
+        roles, "auto", 0, 200, allow_remote=True, pipeline_profile="ultra",
+        input_sizes_bytes={"normal": 20 << 30, "tumor": 20 << 30, "rna": 10 << 30},
+    )
+    deep_cap = cloud_runner.budget(
+        roles, "auto", 0, 200, allow_remote=True, pipeline_profile="ultra",
+        input_sizes_bytes={"normal": 110 << 30, "tumor": 110 << 30, "rna": 46 << 30},
+    )
+    assert small_cap["expected_usd"] < cap100["expected_usd"] < deep_cap["expected_usd"]
+    assert deep_cap["expected_stage_minutes"]["normal"] > cap100["expected_stage_minutes"]["normal"] > small_cap["expected_stage_minutes"]["normal"]
+
+    # 2. Subset contigs (chr20 = ~2.1% of GRCh38) scales both compute and egress sharply downward.
+    chr20_cap = cloud_runner.budget(
+        cloud_runner.ultra_roles(1), "auto", 0, 100, allow_remote=True, pipeline_profile="ultra",
+        subset_contigs=("chr20",),
+    )
+    assert 0.015 <= chr20_cap["cost_model"]["genome_fraction"] <= 0.03
+    assert chr20_cap["expected_usd"] < 8.0
+
+    # 3. Shard parallelism (12 shards vs 6 shards) reduces per-shard expected duration.
+    cap12 = cloud_runner.budget(cloud_runner.ultra_roles(12), "auto", 0, 100, allow_remote=True, pipeline_profile="ultra")
+    assert cap12["expected_stage_minutes"]["call_phase_shard_00"] < cap100["expected_stage_minutes"]["call_phase_shard_00"]
+
+    # 4. Machine capability scaling: 2x G4 Blackwell is faster per shard than 4x T4.
+    t4_cap = cloud_runner.budget(roles, "T4", 0, 200, allow_remote=True, pipeline_profile="ultra")
+    assert t4_cap["expected_stage_minutes"]["call_phase_shard_00"] > cap100["expected_stage_minutes"]["call_phase_shard_00"]
+
+    # 5. CRAM v3.1 vs BAM scales cross-region handoff egress (~3.6x).
+    bam_cap = cloud_runner.budget(roles, "auto", 0, 100, allow_remote=True, pipeline_profile="ultra", wgs_format="bam")
+    assert bam_cap["cost_model"]["cross_region_egress_gib"] > 3.0 * cap100["cost_model"]["cross_region_egress_gib"]
+    assert bam_cap["storage_and_network_usd"] > cap100["storage_and_network_usd"]
+
+    # 6. Empirical progress/timing overrides take precedence over analytical throughput estimates.
+    emp_cap = cloud_runner.budget(
+        roles, "auto", 0, 100, allow_remote=True, pipeline_profile="ultra",
+        empirical_durations={"normal": 900.0, "call_phase_shard": 300.0},
+    )
+    assert emp_cap["expected_stage_minutes"]["normal"] == 15.0
+    assert emp_cap["cost_model"]["stages"]["normal"]["source"] == "empirical"
+    assert emp_cap["expected_stage_minutes"]["call_phase_shard_00"] == 5.0
+    assert emp_cap["cost_model"]["stages"]["call_phase_shard_00"]["source"] == "empirical"
 
 
 def test_dynamic_region_resolution_provisioning_and_cram_locality(tmp_path: Path):
