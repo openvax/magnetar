@@ -397,6 +397,135 @@ def _digamma_scalar(x: float) -> float:
     return result
 
 
+def check_clonality_fit_health(result: ParakeetClonalityRunResult) -> dict[str, Any]:
+    """Audit a fitted clonal deconvolution result for convergence and posterior collapse (#314).
+
+    Parameters
+    ----------
+    result : ParakeetClonalityRunResult
+        Completed fit returned by :func:`run_parakeet_clonality_fit`.
+
+    Returns
+    -------
+    dict[str, Any]
+        Structured health summary with ``healthy``, ``converged``,
+        ``symmetry_collapse``, ``valid_ccf_range``, ``median_assignment_prob``,
+        ``min_assignment_prob``, and ``issues``.
+    """
+    rows = result.results.rows
+    issues: list[str] = []
+    if not rows:
+        return {
+            "healthy": False,
+            "converged": bool(result.converged),
+            "symmetry_collapse": False,
+            "valid_ccf_range": False,
+            "median_assignment_prob": 0.0,
+            "min_assignment_prob": 0.0,
+            "num_clusters_configured": int((result.provenance.get("config") or {}).get("num_clusters", 1)),
+            "issues": ["empty_clonality_results"],
+        }
+
+    # Deduplicate per-mutation assignment probabilities across multi-sample rows.
+    prob_by_mut: dict[str, float] = {}
+    ccfs_valid = True
+    for row in rows:
+        if not math.isfinite(row.cellular_prevalence) or not (0.0 <= row.cellular_prevalence <= 1.0):
+            ccfs_valid = False
+        if row.mutation_id not in prob_by_mut:
+            prob_by_mut[row.mutation_id] = float(row.cluster_assignment_prob)
+
+    probs = sorted(prob_by_mut.values())
+    mid = len(probs) // 2
+    median_prob = probs[mid] if len(probs) % 2 == 1 else 0.5 * (probs[mid - 1] + probs[mid])
+    min_prob = probs[0]
+    cfg_k = max(1, int((result.provenance.get("config") or {}).get("num_clusters", 1)))
+    eff_k = min(cfg_k, len(probs))
+    collapse_thresh = 1.5 / float(eff_k) if eff_k > 1 else 0.0
+    symmetry_collapse = eff_k > 1 and median_prob <= collapse_thresh
+
+    if not result.converged:
+        issues.append("cavi_did_not_converge")
+    if symmetry_collapse:
+        issues.append(
+            f"posterior_symmetry_collapse(median_prob={median_prob:.4f} <= {collapse_thresh:.4f} for K={eff_k})"
+        )
+    if not ccfs_valid:
+        issues.append("invalid_ccf_range")
+
+    return {
+        "healthy": len(issues) == 0,
+        "converged": bool(result.converged),
+        "symmetry_collapse": symmetry_collapse,
+        "valid_ccf_range": ccfs_valid,
+        "median_assignment_prob": round(median_prob, 6),
+        "min_assignment_prob": round(min_prob, 6),
+        "num_clusters_configured": eff_k,
+        "issues": issues,
+    }
+
+
+def _select_initial_ccf_centers(
+    phi_hat: list[list[float]],
+    n_clust: int,
+    restart_idx: int,
+    py_rng: random.Random,
+) -> list[list[float]]:
+    """Build symmetry-breaking initial cluster CCF centers ``[K][S]`` in ``[0.01, 0.99]`` (#314)."""
+    n_mut = len(phi_hat)
+    n_samp = len(phi_hat[0])
+    if restart_idx == 0:
+        if n_samp == 1:
+            if n_clust == 1:
+                return [[0.5]]
+            return [[0.08 + (0.88 * k) / (n_clust - 1)] for k in range(n_clust)]
+        # Deterministic farthest-point seeding across multi-sample empirical MAP CCFs.
+        chosen_idx = [0]
+        for _ in range(1, n_clust):
+            best_i = 0
+            best_d = -1.0
+            for i in range(n_mut):
+                d_min = min(
+                    sum((phi_hat[i][s] - phi_hat[c][s]) ** 2 for s in range(n_samp))
+                    for c in chosen_idx
+                )
+                if d_min > best_d:
+                    best_d = d_min
+                    best_i = i
+            chosen_idx.append(best_i)
+        return [[min(0.99, max(0.01, phi_hat[idx][s])) for s in range(n_samp)] for idx in chosen_idx]
+
+    # Randomized k-means++ seeding over empirical MAP CCFs with mild jitter.
+    chosen_idx = [py_rng.randrange(n_mut)]
+    for _ in range(1, n_clust):
+        d2 = [
+            min(
+                sum((phi_hat[i][s] - phi_hat[c][s]) ** 2 for s in range(n_samp))
+                for c in chosen_idx
+            )
+            for i in range(n_mut)
+        ]
+        tot = sum(d2)
+        if tot > 1e-12:
+            target = py_rng.random() * tot
+            acc = 0.0
+            pick = n_mut - 1
+            for i, w in enumerate(d2):
+                acc += w
+                if acc >= target:
+                    pick = i
+                    break
+            chosen_idx.append(pick)
+        else:
+            chosen_idx.append(py_rng.randrange(n_mut))
+    centers: list[list[float]] = []
+    for idx in chosen_idx:
+        centers.append(
+            [min(0.99, max(0.01, phi_hat[idx][s] + py_rng.gauss(0.0, 0.03))) for s in range(n_samp)]
+        )
+    return centers
+
+
 def _prepare_matrix_tensors(
     matrix: PyCloneVIMatrix,
     *,
@@ -525,8 +654,17 @@ def _fit_array_backend(
             log_comb_const += math.lgamma(a_i + r_i + 1) - math.lgamma(a_i + 1) - math.lgamma(r_i + 1)
 
     alpha0 = float(cfg.dirichlet_alpha)
+    alpha_k = alpha0 / float(n_clust)
     log_prior_g = -math.log(float(n_grid))
-    rng = np.random.default_rng(cfg.seed)
+    merge_tol = max(0.025, 1.5 / float(n_grid))
+    py_rng = random.Random(cfg.seed)
+
+    # Empirical MAP CCF per (mutation, sample) for symmetry-breaking k-means++ initialization (#314).
+    map_idx = np.argmax(log_lik, axis=2)  # [N, S]
+    phi_hat_list = [
+        [float(grid_1d[int(map_idx[n_i, s_i])]) for s_i in range(n_samp)]
+        for n_i in range(n_mut)
+    ]
 
     best_elbo = -math.inf
     best_restart = 0
@@ -536,27 +674,83 @@ def _fit_array_backend(
     best_theta: Any = None
 
     for restart_idx in range(cfg.num_restarts):
-        # Random Dirichlet initialization for responsibilities gamma [N, K]
-        init_raw = rng.gamma(shape=1.0, scale=1.0, size=(n_mut, n_clust)).astype(dtype)
-        gamma = np.ascontiguousarray(init_raw / np.sum(init_raw, axis=1, keepdims=True), dtype=dtype)
+        centers = np.array(
+            _select_initial_ccf_centers(phi_hat_list, n_clust, restart_idx, py_rng),
+            dtype=dtype,
+        )  # [K, S]
+        diff = grid_1d.reshape((1, 1, n_grid)) - centers.reshape((n_clust, n_samp, 1))
+        sigma = dtype(0.05) if use_f32 else 0.05
+        init_logits_2d = np.ascontiguousarray(
+            (-dtype(0.5) * (diff / sigma) * (diff / sigma)).reshape((n_clust * n_samp, n_grid)),
+            dtype=dtype,
+        )
+        log_theta_2d = np.asarray(lsm_fn(init_logits_2d), dtype=dtype)
+        theta_2d = np.exp(log_theta_2d)
+        theta_3d = theta_2d.reshape((n_clust, n_samp, n_grid))
+        theta_flat = np.ascontiguousarray(theta_3d.reshape((n_clust, n_samp * n_grid)), dtype=dtype)
+        log_pi = np.full((1, n_clust), -math.log(float(n_clust)), dtype=dtype)
+        active_mask = np.ones(n_clust, dtype=bool)
+        gamma: Any = None
         prev_elbo = -math.inf
         converged = False
         iters_done = 0
-        theta_3d: Any = None
 
         for it in range(1, cfg.max_iters + 1):
             iters_done = it
-            # 1. Update variational grid posteriors theta [K, S, G]
+            # 1. E-step first: update mutation cluster responsibilities gamma [N, K] over active clusters.
+            gamma_logits = np.asarray(gamma_fn(log_lik_flat, theta_flat, log_pi), dtype=dtype)
+            gamma_logits = np.where(active_mask.reshape((1, n_clust)), gamma_logits, dtype(-1e30))
+            log_gamma = np.asarray(lsm_fn(gamma_logits), dtype=dtype)
+            gamma = np.ascontiguousarray(np.exp(log_gamma), dtype=dtype)
+
+            # 2. M-step: update variational grid posteriors theta [K, S, G].
             theta_logits_flat = np.asarray(theta_fn(gamma, log_lik_flat), dtype=dtype)
             theta_logits_2d = np.ascontiguousarray(theta_logits_flat.reshape((n_clust * n_samp, n_grid)), dtype=dtype)
             log_theta_2d = np.asarray(lsm_fn(theta_logits_2d), dtype=dtype)
             theta_2d = np.exp(log_theta_2d)
             theta_3d = theta_2d.reshape((n_clust, n_samp, n_grid))
+            nk = np.sum(gamma, axis=0)
+
+            # 3. ELBO-monotone pruning/merging of empty or duplicate grid-mode clusters (#314).
+            means_ks = np.tensordot(theta_3d, grid_1d, axes=([2], [0]))  # [K, S]
+            merged = False
+            order = sorted((k for k in range(n_clust) if bool(active_mask[k])), key=lambda k: -float(nk[k]))
+            kept: list[int] = []
+            for k in order:
+                if float(nk[k]) < 1e-6 and len(kept) >= 1:
+                    gamma[:, k] = dtype(0.0)
+                    active_mask[k] = False
+                    merged = True
+                    continue
+                dup = next(
+                    (
+                        j
+                        for j in kept
+                        if float(np.max(np.abs(means_ks[k] - means_ks[j]))) <= merge_tol
+                    ),
+                    None,
+                )
+                if dup is not None:
+                    gamma[:, dup] = gamma[:, dup] + gamma[:, k]
+                    gamma[:, k] = dtype(0.0)
+                    active_mask[k] = False
+                    merged = True
+                else:
+                    kept.append(k)
+            if merged:
+                gamma = np.ascontiguousarray(gamma, dtype=dtype)
+                theta_logits_flat = np.asarray(theta_fn(gamma, log_lik_flat), dtype=dtype)
+                theta_logits_2d = np.ascontiguousarray(
+                    theta_logits_flat.reshape((n_clust * n_samp, n_grid)), dtype=dtype
+                )
+                log_theta_2d = np.asarray(lsm_fn(theta_logits_2d), dtype=dtype)
+                theta_2d = np.exp(log_theta_2d)
+                theta_3d = theta_2d.reshape((n_clust, n_samp, n_grid))
+                nk = np.sum(gamma, axis=0)
             theta_flat = np.ascontiguousarray(theta_3d.reshape((n_clust, n_samp * n_grid)), dtype=dtype)
 
-            # 2. Update variational Dirichlet weights log_pi [1, K]
-            nk = np.sum(gamma, axis=0)
-            alpha_post = alpha0 + nk
+            # 4. Update variational sparse Dirichlet weights log_pi [1, K].
+            alpha_post = alpha_k + nk
             alpha_sum = float(np.sum(alpha_post))
             psi_sum = _digamma_scalar(alpha_sum)
             log_pi = np.array(
@@ -564,29 +758,26 @@ def _fit_array_backend(
                 dtype=dtype,
             )
 
-            # 3. Update mutation cluster responsibilities gamma [N, K]
-            gamma_logits = np.asarray(gamma_fn(log_lik_flat, theta_flat, log_pi), dtype=dtype)
-            log_gamma = np.asarray(lsm_fn(gamma_logits), dtype=dtype)
-            gamma = np.ascontiguousarray(np.exp(log_gamma), dtype=dtype)
-
-            # 4. Exact ELBO (data-log-lik + E[log p(z)] - E[log q(z)] - KL(theta) - KL(pi))
-            expected_ll = float(np.sum(gamma * gamma_logits)) + log_comb_const
-            entropy_z = -float(np.sum(gamma * log_gamma))
+            # 5. Exact ELBO (masking inactive 0-weight clusters to prevent 0 * -1e30).
+            safe_gl = np.where(gamma > dtype(0.0), gamma_logits, dtype(0.0))
+            safe_lg = np.where(gamma > dtype(0.0), log_gamma, dtype(0.0))
+            expected_ll = float(np.sum(gamma * safe_gl)) + log_comb_const
+            entropy_z = -float(np.sum(gamma * safe_lg))
             kl_theta = float(np.sum(theta_2d * (log_theta_2d - log_prior_g)))
             kl_pi = (
                 math.lgamma(alpha_sum)
-                - math.lgamma(n_clust * alpha0)
-                - sum(math.lgamma(float(a)) - math.lgamma(alpha0) for a in alpha_post)
-                + sum((float(a) - alpha0) * (_digamma_scalar(float(a)) - psi_sum) for a in alpha_post)
+                - math.lgamma(n_clust * alpha_k)
+                - sum(math.lgamma(float(a)) - math.lgamma(alpha_k) for a in alpha_post)
+                + sum((float(a) - alpha_k) * (_digamma_scalar(float(a)) - psi_sum) for a in alpha_post)
             )
             elbo = expected_ll + entropy_z - kl_theta - kl_pi
-            if it > 1 and abs(elbo - prev_elbo) <= cfg.convergence_tol * max(1.0, abs(prev_elbo)):
+            if not merged and it > 1 and abs(elbo - prev_elbo) <= cfg.convergence_tol * max(1.0, abs(prev_elbo)):
                 converged = True
                 prev_elbo = elbo
                 break
             prev_elbo = elbo
 
-        if prev_elbo > best_elbo:
+        if prev_elbo > best_elbo and gamma is not None:
             best_elbo = prev_elbo
             best_restart = restart_idx
             best_iters = iters_done
@@ -677,8 +868,15 @@ def _fit_python_fallback(
         log_lik.append(row_ll)
 
     alpha0 = cfg.dirichlet_alpha
+    alpha_k = alpha0 / float(n_clust)
     log_prior_g = -math.log(float(n_grid))
+    merge_tol = max(0.025, 1.5 / float(n_grid))
     py_rng = random.Random(cfg.seed)
+
+    phi_hat_list = [
+        [grid[max(range(n_grid), key=lambda g: log_lik[n_i][s_i][g])] for s_i in range(n_samp)]
+        for n_i in range(n_mut)
+    ]
 
     best_elbo = -math.inf
     best_restart = 0
@@ -687,50 +885,59 @@ def _fit_python_fallback(
     best_gamma: list[list[float]] = []
     best_theta: list[list[list[float]]] = []
 
+    def _compute_theta_py(cur_gamma: list[list[float]]) -> tuple[list[list[list[float]]], float]:
+        out_theta: list[list[list[float]]] = []
+        kl_t = 0.0
+        for k in range(n_clust):
+            k_samples: list[list[float]] = []
+            for s in range(n_samp):
+                logits = [0.0] * n_grid
+                for n in range(n_mut):
+                    g_nk = cur_gamma[n][k]
+                    if g_nk == 0.0:
+                        continue
+                    ll_ns = log_lik[n][s]
+                    for g in range(n_grid):
+                        logits[g] += g_nk * ll_ns[g]
+                m_l = max(logits)
+                lse = m_l + math.log(sum(math.exp(v - m_l) for v in logits))
+                log_t = [v - lse for v in logits]
+                t_vec = [math.exp(v) for v in log_t]
+                kl_t += sum(tv * (lt - log_prior_g) for tv, lt in zip(t_vec, log_t, strict=True))
+                k_samples.append(t_vec)
+            out_theta.append(k_samples)
+        return out_theta, kl_t
+
     for restart_idx in range(cfg.num_restarts):
-        gamma = []
-        for _ in range(n_mut):
-            raw = [py_rng.gammavariate(1.0, 1.0) for _ in range(n_clust)]
-            tot = sum(raw)
-            gamma.append([x / tot for x in raw])
+        centers = _select_initial_ccf_centers(phi_hat_list, n_clust, restart_idx, py_rng)
+        theta: list[list[list[float]]] = []
+        for k in range(n_clust):
+            k_s: list[list[float]] = []
+            for s in range(n_samp):
+                c_ks = centers[k][s]
+                raw_l = [-0.5 * ((phi - c_ks) / 0.05) ** 2 for phi in grid]
+                m_l = max(raw_l)
+                lse = m_l + math.log(sum(math.exp(v - m_l) for v in raw_l))
+                k_s.append([math.exp(v - lse) for v in raw_l])
+            theta.append(k_s)
+        log_pi = [-math.log(float(n_clust))] * n_clust
+        active_mask = [True] * n_clust
+        gamma: list[list[float]] = []
         prev_elbo = -math.inf
         converged = False
         iters_done = 0
-        theta: list[list[list[float]]] = []
 
         for it in range(1, cfg.max_iters + 1):
             iters_done = it
-            theta = []
-            kl_theta = 0.0
-            for k in range(n_clust):
-                k_samples: list[list[float]] = []
-                for s in range(n_samp):
-                    logits = [0.0] * n_grid
-                    for n in range(n_mut):
-                        g_nk = gamma[n][k]
-                        ll_ns = log_lik[n][s]
-                        for g in range(n_grid):
-                            logits[g] += g_nk * ll_ns[g]
-                    m_l = max(logits)
-                    lse = m_l + math.log(sum(math.exp(v - m_l) for v in logits))
-                    log_t = [v - lse for v in logits]
-                    t_vec = [math.exp(v) for v in log_t]
-                    kl_theta += sum(tv * (lt - log_prior_g) for tv, lt in zip(t_vec, log_t, strict=True))
-                    k_samples.append(t_vec)
-                theta.append(k_samples)
-
-            nk = [sum(gamma[n][k] for n in range(n_mut)) for k in range(n_clust)]
-            alpha_post = [alpha0 + v for v in nk]
-            alpha_sum = sum(alpha_post)
-            psi_sum = _digamma_scalar(alpha_sum)
-            log_pi = [_digamma_scalar(a) - psi_sum for a in alpha_post]
-
             expected_ll = log_comb_const
             entropy_z = 0.0
             new_gamma: list[list[float]] = []
             for n in range(n_mut):
                 g_logits = []
                 for k in range(n_clust):
+                    if not active_mask[k]:
+                        g_logits.append(-1e30)
+                        continue
                     acc = log_pi[k]
                     for s in range(n_samp):
                         acc += sum(theta[k][s][g] * log_lik[n][s][g] for g in range(n_grid))
@@ -738,20 +945,63 @@ def _fit_python_fallback(
                 m_g = max(g_logits)
                 lse_g = m_g + math.log(sum(math.exp(v - m_g) for v in g_logits))
                 log_g = [v - lse_g for v in g_logits]
-                probs = [math.exp(v) for v in log_g]
-                expected_ll += sum(p * gl for p, gl in zip(probs, g_logits, strict=True))
-                entropy_z -= sum(p * lg for p, lg in zip(probs, log_g, strict=True))
+                probs = [math.exp(v) if active_mask[k] else 0.0 for k, v in enumerate(log_g)]
+                for p_k, gl_k, lg_k in zip(probs, g_logits, log_g, strict=True):
+                    if p_k > 0.0:
+                        expected_ll += p_k * gl_k
+                        entropy_z -= p_k * lg_k
                 new_gamma.append(probs)
             gamma = new_gamma
 
+            theta, kl_theta = _compute_theta_py(gamma)
+            nk = [sum(gamma[n][k] for n in range(n_mut)) for k in range(n_clust)]
+            means_ks = [
+                [sum(theta[k][s][g] * grid[g] for g in range(n_grid)) for s in range(n_samp)]
+                for k in range(n_clust)
+            ]
+            merged = False
+            order = sorted((k for k in range(n_clust) if active_mask[k]), key=lambda k: -nk[k])
+            kept: list[int] = []
+            for k in order:
+                if nk[k] < 1e-6 and len(kept) >= 1:
+                    for n in range(n_mut):
+                        gamma[n][k] = 0.0
+                    active_mask[k] = False
+                    merged = True
+                    continue
+                dup = next(
+                    (
+                        j
+                        for j in kept
+                        if max(abs(means_ks[k][s] - means_ks[j][s]) for s in range(n_samp)) <= merge_tol
+                    ),
+                    None,
+                )
+                if dup is not None:
+                    for n in range(n_mut):
+                        gamma[n][dup] += gamma[n][k]
+                        gamma[n][k] = 0.0
+                    active_mask[k] = False
+                    merged = True
+                else:
+                    kept.append(k)
+            if merged:
+                theta, kl_theta = _compute_theta_py(gamma)
+                nk = [sum(gamma[n][k] for n in range(n_mut)) for k in range(n_clust)]
+
+            alpha_post = [alpha_k + v for v in nk]
+            alpha_sum = sum(alpha_post)
+            psi_sum = _digamma_scalar(alpha_sum)
+            log_pi = [_digamma_scalar(a) - psi_sum for a in alpha_post]
+
             kl_pi = (
                 math.lgamma(alpha_sum)
-                - math.lgamma(n_clust * alpha0)
-                - sum(math.lgamma(a) - math.lgamma(alpha0) for a in alpha_post)
-                + sum((a - alpha0) * (_digamma_scalar(a) - psi_sum) for a in alpha_post)
+                - math.lgamma(n_clust * alpha_k)
+                - sum(math.lgamma(a) - math.lgamma(alpha_k) for a in alpha_post)
+                + sum((a - alpha_k) * (_digamma_scalar(a) - psi_sum) for a in alpha_post)
             )
             elbo = expected_ll + entropy_z - kl_theta - kl_pi
-            if it > 1 and abs(elbo - prev_elbo) <= cfg.convergence_tol * max(1.0, abs(prev_elbo)):
+            if not merged and it > 1 and abs(elbo - prev_elbo) <= cfg.convergence_tol * max(1.0, abs(prev_elbo)):
                 converged = True
                 prev_elbo = elbo
                 break
@@ -869,6 +1119,19 @@ def run_parakeet_clonality_fit(
         input_provenance=dict(matrix.input_provenance),
         ancestry_inferred=False,
     )
+    provisional_run = ParakeetClonalityRunResult(
+        patient_id=matrix.patient_id,
+        results=results,
+        backend_used=backend_used,
+        elbo=round(elbo, 6),
+        best_restart=best_restart,
+        iterations=iters,
+        converged=converged,
+        wall_seconds=wall_s,
+        active_clusters=active_clusters,
+        provenance=provenance,
+    )
+    provenance["fit_health"] = check_clonality_fit_health(provisional_run)
 
     results_tsv_path: Path | None = None
     provenance_json_path: Path | None = None

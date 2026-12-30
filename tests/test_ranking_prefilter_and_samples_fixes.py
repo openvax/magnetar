@@ -635,3 +635,82 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     rep_yaml = read_yaml(out / "sample_report.yaml")
     assert rep_yaml["vaccine_candidates"][0]["peptide"] == "XAELLLLHGGAQLX"
     assert rep_yaml["vaccine_candidates"][0]["presenting_hla"] == "HLA-A*01:01"
+
+
+def test_evaluate_ranking_audit_gates_parakeet_clonality_collapse_and_rna_args_wiring():
+    """#314: Correctness gates reject 1/K clonality collapse, and rna_args wires CN/purity/clonality without conflicts."""
+    worker = _load_colo829_module("worker")
+
+    base_audit = {
+        "vaxrank/ranked.csv": {"rows": 10},
+        "vaxrank/isovar.csv": {"rows": 20},
+        "vaxrank/epitopes.parquet": {"rows": 500},
+        "final": "PASS",
+        "sleuth_checks": {
+            "rna_expression": {"status": "passed", "inferred_cancer_type": "SKCM"},
+            "sample_swap": {"status": "passed"},
+            "somatic_drivers": {"status": "passed"},
+        },
+        "copy_number_loh": {"purity": 0.95, "ploidy": 3.0, "num_segments": 70, "inferred_sex": "XY"},
+        "parakeet_clonality": {
+            "active_clusters": 1,
+            "fit_health": {
+                "healthy": False,
+                "symmetry_collapse": True,
+                "median_assignment_prob": 0.127,
+                "issues": ["posterior_symmetry_collapse(median_prob=0.1270 <= 0.1875 for K=8)"],
+            },
+        },
+    }
+    res_bad = worker.evaluate_ranking_audit(base_audit, expected_cancer_type="SKCM")
+    assert res_bad["passed"] is False
+    assert "parakeet_clonality_health" in res_bad["failed_gates"]
+    assert res_bad["checks"]["copy_number_sanity"]["passed"] is True
+
+    healthy_audit = {
+        **base_audit,
+        "parakeet_clonality": {
+            "active_clusters": 3,
+            "fit_health": {
+                "healthy": True,
+                "symmetry_collapse": False,
+                "median_assignment_prob": 0.99,
+                "issues": [],
+            },
+        },
+    }
+    res_ok = worker.evaluate_ranking_audit(healthy_audit, expected_cancer_type="SKCM")
+    assert res_ok["passed"] is True
+    assert res_ok["checks"]["parakeet_clonality_health"]["passed"] is True
+
+    # rna_args enforces mutual exclusivity between --tumor-purity and --purity-evidence while forwarding CN & clonality
+    args_override = [
+        str(x)
+        for x in worker.rna_args(
+            "coding.vcf.gz",
+            "context.vcf",
+            hla_alleles=("HLA-A*01:01",),
+            tumor_purity=1.0,
+            purity_evidence="p.json",
+            cn_segments="cn.tsv",
+            clonality_input="clone.tsv",
+        )
+    ]
+    assert "--tumor-purity" in args_override and "--purity-evidence" not in args_override
+    assert "--cn-segments" in args_override and "cn.tsv" in args_override
+    assert "--clonality-input" in args_override and "clone.tsv" in args_override
+
+    args_measured = [
+        str(x)
+        for x in worker.rna_args(
+            "coding.vcf.gz",
+            "context.vcf",
+            hla_alleles=("HLA-A*01:01",),
+            tumor_purity=None,
+            purity_evidence="p.json",
+            cn_segments="cn.tsv",
+            clonality_input="clone.tsv",
+        )
+    ]
+    assert "--purity-evidence" in args_measured and "--tumor-purity" not in args_measured
+    assert "--cn-segments" in args_measured and "--clonality-input" in args_measured

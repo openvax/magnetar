@@ -938,9 +938,21 @@ def load_cn_segments_tsv(path: str | Path, *, source_tool: str = "") -> tuple[Co
             end = _safe_int(row.get("end.pos") or row.get("end") or row.get("End"))
             if not chrom or start is None or end is None:
                 continue
-            raw_major = row.get("major_cn") or row.get("A") or row.get("majorAlleleCopyNumber")
-            raw_minor = row.get("minor_cn") or row.get("B") or row.get("minorAlleleCopyNumber") or row.get("lcn.em")
-            raw_total = row.get("total_cn") or row.get("CNt") or row.get("copyNumber") or row.get("tcn.em")
+            raw_major = row.get("cn_major") or row.get("major_cn") or row.get("A") or row.get("majorAlleleCopyNumber")
+            raw_minor = (
+                row.get("cn_minor")
+                or row.get("minor_cn")
+                or row.get("B")
+                or row.get("minorAlleleCopyNumber")
+                or row.get("lcn.em")
+            )
+            raw_total = (
+                row.get("cn_total")
+                or row.get("total_cn")
+                or row.get("CNt")
+                or row.get("copyNumber")
+                or row.get("tcn.em")
+            )
             f_maj = _safe_float(raw_major)
             f_min = _safe_float(raw_minor)
             f_tot = _safe_float(raw_total)
