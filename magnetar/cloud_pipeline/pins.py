@@ -22,17 +22,17 @@ PINS = {
     "pyensembl": "2.47.0", "mhcflurry": "2.5.45", "mhctools": "4.31.0", "orfdata": "0.70.0",
 }
 LATEST_PINS = {
-    "vaxrank": "4.0.5", "isovar": "2.39.20", "topiary": "6.66.0", "varcode": "15.21.14",
-    "pyensembl": "2.48.9", "mhcflurry": "2.5.46", "mhctools": "4.54.1", "orfdata": "0.89.0",
+    "vaxrank": "4.1.0", "isovar": "2.40.0", "topiary": "6.68.0", "varcode": "15.21.14",
+    "pyensembl": "2.48.10", "mhcflurry": "2.5.46", "mhctools": "4.55.0", "orfdata": "0.89.0",
 }
 WORKER_BASE_PINS = {
-    "runplz": "5.29.0",
+    "runplz": "5.30.0",
     "google-crc32c": "1.9.1",
     "parakeet": "2.2.0",
-    "serializable": "2.1.2",
-    "datacache": "2.1.2",
+    "serializable": "2.1.3",
+    "datacache": "2.1.3",
     "mhcgnomes": "3.108.0",
-    "gtfparse": "3.4.10",
+    "gtfparse": "3.4.11",
     "oncoref": "1.67.38",
     "hitlist": "2.226.0",
     "pirlygenes": "6.5.3",

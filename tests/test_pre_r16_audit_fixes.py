@@ -255,14 +255,14 @@ def test_prewarm_scope_registry_closes_completed_stage_immediately_and_waits_for
         )
         assert isinstance(ctrl, PrewarmController)
 
-        # RNA + first 3 of 6 shards must NOT warm rank_unified yet (threshold is 4 of 6).
+        # RNA + first 5 of 6 shards must NOT warm rank_unified yet while the 6th shard lags.
         assert ctrl.on_publication("rna") == []
-        for i in range(3):
+        for i in range(5):
             assert ctrl.on_publication(f"call_phase_shard_{i:02d}") == []
         assert "rank:rank_unified" not in warmed
 
-        # 4th of 6 shards crosses lead_parent_min_seen == 4 and warms rank_unified!
-        started = ctrl.on_publication("call_phase_shard_03")
+        # When the 6th shard enters its final severus_and_cn tail step, rank_unified prewarms!
+        started = ctrl.on_task_event("call_phase_shard_05", kind="admit", task="severus_and_cn")
         assert [s for s, _ in started] == ["rank_unified"]
         assert "rank:rank_unified" in warmed
 

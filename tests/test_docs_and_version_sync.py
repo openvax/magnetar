@@ -86,7 +86,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     """#168: pyproject.toml, CI, COLO829 workers, and docs agree with zero stale 5.7/5.10/3.131 floors."""
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = pyproj["project"]["optional-dependencies"]
-    assert "runplz>=5.29.0" in extras["runplz"]
+    assert "runplz>=5.30.0" in extras["runplz"]
     assert "vaxrank>=4.0.0" in extras["vaxrank"]
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "checks.yml").read_text(encoding="utf-8")
@@ -122,7 +122,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     assert pb_img in prebake_sh
 
     compat = (REPO_ROOT / "docs" / "compatibility.md").read_text(encoding="utf-8")
-    assert "5.29.0" in compat
+    assert "5.30.0" in compat
     assert "4.0.0" in compat
     assert worker_runplz in compat
     assert pb_img in compat
@@ -135,7 +135,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
         assert "5.7.0" not in text, rel
         assert "5.10.0" not in text, rel
         assert "runplz 5.7" not in text, rel
-        assert "5.29.0" in text, rel
+        assert "5.30.0" in text, rel
 
     recipe = (REPO_ROOT / "docs" / "colo829-recipe.md").read_text(encoding="utf-8")
     assert "runplz 5.10.0" not in recipe
@@ -182,6 +182,16 @@ def test_living_benchmark_report_version_stamp_and_sanitized_timings_json():
     assert r23["elapsed_submit_to_verified_seconds"] == 4040.2
     assert r23["verified_counts"]["required_controls_recovered"] == 5
     assert r23["verified_counts"]["parakeet_clonality_healthy"] is True
+    r25b = runs_by_id["colo829_ultra_r25b_6shard_cram_v0311"]
+    assert r25b["status"] == "failed"
+    assert r25b["verified_endpoint"] is None
+    r26 = runs_by_id["colo829_ultra_r26_6shard_cram_v0315"]
+    assert r26["status"] == "completed"
+    assert r26["correctness_gates_passed"] is True
+    assert r26["elapsed_submit_to_verified_seconds"] == 4843.8
+    assert r26["elapsed_first_download_to_vaxrank_report_seconds"] == 4586.2
+    assert r26["verified_counts"]["required_controls_recovered"] == 5
+    assert r26["verified_counts"]["hla_alleles_intact"] == 5
 
     sv = data["sv_ablations_svtype_strict"]
     assert sv["require_matching_svtype"] is True

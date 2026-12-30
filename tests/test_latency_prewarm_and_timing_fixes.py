@@ -1492,8 +1492,8 @@ def test_ultra_rank_unified_honors_preferred_gpu_g4():
 
 
 
-def test_ultra_rank_unified_prewarms_on_rna_plus_first_shard_and_respects_failures():
-    """Lead-parent prewarm starts rank_unified once RNA + first call_phase_shard enter publication."""
+def test_ultra_rank_unified_prewarms_on_rna_plus_all_shards_tail_and_respects_failures():
+    """Tail-aware prewarm starts rank_unified once RNA + all call_phase_shards enter severus_and_cn or publish."""
     warmed: list[str] = []
 
     class _Pool:
@@ -1523,14 +1523,15 @@ def test_ultra_rank_unified_prewarms_on_rna_plus_first_shard_and_respects_failur
 
     ctrl = benchmark.build_cloud_prewarm_controller(None, stages, fns)
     assert ctrl is not None
-    # RNA alone must wait for at least one DNA shard.
+    # RNA + only 1 of 2 DNA shards must wait for the lagging sibling to enter severus_and_cn.
     assert ctrl.on_publication("rna", fields={"uploaded_bytes": 50 << 20}) == []
+    assert ctrl.on_publication("call_phase_shard_00", fields={"uploaded_bytes": 50 << 20}) == []
     assert warmed == []
-    # First DNA shard publication triggers rank_unified prewarm without waiting for shard_01.
-    started = ctrl.on_publication("call_phase_shard_00", fields={"uploaded_bytes": 50 << 20})
+    # Lagging shard entering severus_and_cn triggers rank_unified prewarm immediately.
+    started = ctrl.on_task_event("call_phase_shard_01", kind="admit", task="severus_and_cn")
     assert [s for s, _ in started] == ["rank_unified"]
     assert warmed == ["rank_unified"]
-    # Second shard publication is a clean no-op (already warmed).
+    # Subsequent shard publication is a clean no-op (already warmed).
     assert ctrl.on_publication("call_phase_shard_01", fields={"uploaded_bytes": 50 << 20}) == []
     assert warmed == ["rank_unified"]
 
@@ -1541,6 +1542,7 @@ def test_ultra_rank_unified_prewarms_on_rna_plus_first_shard_and_respects_failur
     ctrl_fail.on_failure("call_phase_shard_01")
     assert ctrl_fail.on_publication("rna", fields={"uploaded_bytes": 50 << 20}) == []
     assert ctrl_fail.on_publication("call_phase_shard_00", fields={"uploaded_bytes": 50 << 20}) == []
+    assert ctrl_fail.on_task_event("call_phase_shard_01", kind="admit", task="severus_and_cn") == []
     assert warmed == []
 
 

@@ -458,6 +458,8 @@ class PlacementPool:
         self._last_candidate = None
         self._active_candidate = None
         self._active_fn = None
+        self._active_plan = None
+        self._dead_boot_retries: dict[int, int] = {}
         self._reservation_token = None
         self._egress_token = None
         self._quotes: dict[int, Any] = {}
@@ -967,6 +969,7 @@ class PlacementPool:
         self._reservation_token = None
         self._active_candidate = None
         self._active_fn = None
+        self._active_plan = None
         if token is not None and self.reservations is not None:
             with suppress(OSError, RuntimeError, ValueError):
                 self.reservations.release(token)
@@ -1257,6 +1260,7 @@ class PlacementPool:
                 self._last_candidate = candidate
                 self._active_candidate = candidate
                 self._active_fn = fn
+                self._active_plan = plan
                 self._quota_blocked = list(quota_blocked)
                 self._quota_unknown = list(quota_unknown)
                 self._submitted = True
@@ -1380,6 +1384,7 @@ class PlacementPool:
                 self._last_candidate = chosen_cand
                 self._active_candidate = chosen_cand
                 self._active_fn = fn
+                self._active_plan = plan
                 self._quota_blocked = list(quota_blocked)
                 self._quota_unknown = list(quota_unknown)
                 self._submitted = True
@@ -1429,9 +1434,48 @@ class PlacementPool:
             self.release_reservation()
             return False
         if is_dead_boot:
-            # Confirmed-deleted dead-boot host: fail over cleanly without blacklisting the
-            # whole GPU family in StockoutLedger (pirl-unc/runplz#465).
-            self.record("dead_boot", reason=getattr(exc, "reason", "boot_failed"), detail=str(exc)[:240])
+            # Confirmed-deleted dead-boot host: demote only the failed zone without blacklisting
+            # the GPU family (pirl-unc/runplz#465), and allow one zone-avoiding retry on the same
+            # multi-GPU shape (gpu_count >= 2) before downgrading to a slower fallback shape.
+            failed_fn = self._active_fn
+            failed_plan = self._active_plan
+            failed_cand = self._last_candidate
+            failed_zone = str(
+                getattr(exc, "zone", None)
+                or (failed_cand.get("zone") if isinstance(failed_cand, dict) else "")
+                or ""
+            ).strip()
+            self.record(
+                "dead_boot",
+                reason=getattr(exc, "reason", "boot_failed"),
+                zone=failed_zone or None,
+                detail=str(exc)[:240],
+            )
+            if failed_fn is not None:
+                with self._warm_lock:
+                    self._warm_futures.pop(id(failed_fn), None)
+            if self.stockout_ledger is not None and isinstance(failed_cand, dict) and failed_zone:
+                self.stockout_ledger.mark_zone_stockout({**failed_cand, "zone": failed_zone})
+            gpu_count = StockoutLedger._gpu_count(failed_cand) if isinstance(failed_cand, dict) else 0
+            if (
+                failed_fn is not None
+                and failed_plan is not None
+                and isinstance(failed_cand, dict)
+                and gpu_count >= 2
+                and self._dead_boot_retries.get(id(failed_fn), 0) < 1
+            ):
+                attempt = self._dead_boot_retries.get(id(failed_fn), 0) + 1
+                self._dead_boot_retries[id(failed_fn)] = attempt
+                self.remaining.insert(0, (failed_fn, failed_plan))
+                self.record(
+                    "dead_boot_retry_same_shape",
+                    machine=failed_cand.get("machine"),
+                    region=failed_cand.get("region"),
+                    zone=failed_zone or None,
+                    gpu=failed_cand.get("gpu"),
+                    gpus=gpu_count,
+                    attempt=attempt,
+                )
             self.release_egress_reservation()
             self.release_reservation()
             self._submitted = False

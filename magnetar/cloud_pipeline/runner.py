@@ -1764,7 +1764,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship the magnetar package (including magnetar/cloud_pipeline worker modules & assets).
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    deps = ["runplz==5.29.0"]
+    deps = ["runplz==5.30.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -3373,16 +3373,20 @@ def build_cloud_prewarm_controller(
     }
     lead_groups: dict[str, tuple[Collection[str], ...]] = {}
     lead_min_seen: dict[str, int] = {}
+    lead_tasks: dict[str, tuple[str, ...]] = {
+        role: (f"merge_{role}",) for role in ("normal", "tumor") if role in stages
+    }
     for sid, parents in req_parents.items():
         cp_parents = tuple(p for p in parents if is_call_phase_shard(p))
         if len(cp_parents) >= 2:
-            # Wait for RNA plus most Wave 2 shards (4 of 6 for 6 shards; 1 of 2 for 2 shards)
-            # so completed shard VMs have freed GCE GPU quota and rank_unified boots behind
-            # the final ~1-3m trailing shards without risking 300s idle expiry (#267).
+            # Gate Wave 3 prewarming on ALL Wave 2 shards reaching their final severus_and_cn
+            # tail step (~3-4.5m remaining) or publishing, plus RNA, so one lagging shard never
+            # causes the prewarmed Wave 3 VM to expire its idle timer before Wave 2 finishes.
             lead_groups[sid] = (frozenset(cp_parents),)
-            lead_min_seen[sid] = max(1, len(cp_parents) - 2)
+            lead_min_seen[sid] = len(cp_parents)
+            for cp_parent in cp_parents:
+                lead_tasks[cp_parent] = ("severus_and_cn",)
     min_pub = {role: 1 << 20 for role in ("normal", "tumor", "rna") if role in stages}
-    lead_tasks = {role: (f"merge_{role}",) for role in ("normal", "tumor") if role in stages}
     placement_pools = {sid: fn for sid, fn in functions.items() if isinstance(fn, PlacementPool)}
     return PrewarmController(
         pool,
@@ -3652,7 +3656,7 @@ def main(argv: Sequence[str] | None = None):
         prewarm_targets = {s.stage_id for s in spec.stages if s.depends_on}
         prewarm_stack, prewarm_statuses = open_prewarm_scopes(
             functions,
-            idle_seconds=300,
+            idle_seconds=450,
             target_stages=prewarm_targets,
         )
         unsupported_map = {
