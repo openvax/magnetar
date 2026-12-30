@@ -421,8 +421,8 @@ def test_run_report_includes_quota_events_and_bandwidth_stall_attribution(tmp_pa
     assert summarize_bandwidth_and_stalls(rep["stages"], [])["aggregate_gcs_read_mib_s"] is None
 
 
-def test_default_flex_start_wait_is_180_seconds_and_prewarm_helper_validates_pool():
-    assert DEFAULT_FLEX_START_WAIT_SECONDS == 180
+def test_default_flex_start_wait_is_90_seconds_and_prewarm_helper_validates_pool():
+    assert DEFAULT_FLEX_START_WAIT_SECONDS == 90
     assert benchmark.build_cloud_prewarm_controller(None, {}, {}) is None
 
 

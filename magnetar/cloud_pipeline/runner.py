@@ -2844,6 +2844,7 @@ def build_cloud_prewarm_controller(
             lead_groups[sid] = (frozenset(cp_parents),)
             lead_min_seen[sid] = max(1, len(cp_parents) - 2)
     min_pub = {role: 1 << 20 for role in ("normal", "tumor", "rna") if role in stages}
+    lead_tasks = {role: (f"merge_{role}",) for role in ("normal", "tumor") if role in stages}
     placement_pools = {sid: fn for sid, fn in functions.items() if isinstance(fn, PlacementPool)}
     return PrewarmController(
         pool,
@@ -2852,6 +2853,7 @@ def build_cloud_prewarm_controller(
         required_parents=req_parents,
         lead_parent_groups=lead_groups,
         lead_parent_min_seen=lead_min_seen,
+        lead_task_triggers=lead_tasks,
         unsupported=unsupported,
         min_publication_bytes=min_pub,
         stockout_ledger=stockout_ledger,
@@ -3079,6 +3081,7 @@ def main(argv: Sequence[str] | None = None):
     on_failure = None
     on_allocation = None
     on_stage_done = None
+    on_task_event = None
     prewarm = None
     prewarm_stack = None
     if not local and args.pipeline_profile in ("fast", "ultra"):
@@ -3106,6 +3109,7 @@ def main(argv: Sequence[str] | None = None):
         if prewarm is not None:
             on_publication = prewarm.on_publication
             on_allocation = prewarm.on_allocation
+            on_task_event = prewarm.on_task_event
 
             def _on_spawn(stage_key, _shard=None):
                 fn_or_pool = functions.get(stage_key)
@@ -3140,6 +3144,7 @@ def main(argv: Sequence[str] | None = None):
             on_failure=on_failure,
             on_allocation=on_allocation,
             on_stage_done=on_stage_done,
+            on_task_event=on_task_event,
         )
         progress.update(state="completed", metrics=delivery.metrics)
         first_read = min(v["fetch_started"] for v in delivery.metrics.values())

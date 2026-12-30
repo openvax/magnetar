@@ -324,7 +324,7 @@ def test_samtools_view_never_uses_library_filter_l_flag_and_collated_cat_preserv
 
     from magnetar.cloud import GcpSite
 
-    assert GcpSite(project="p", region="us-east1", zones=("us-east1-b",), subnet="s").flex_start_wait_seconds == 180
+    assert GcpSite(project="p", region="us-east1", zones=("us-east1-b",), subnet="s").flex_start_wait_seconds == 90
 
     samtools = shutil.which("samtools")
     cc = shutil.which("gcc") or shutil.which("cc")
