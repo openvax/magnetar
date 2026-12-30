@@ -730,7 +730,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
         mode="plan",
         project="example",
         subnet="home-subnet",
-        h100_subnet="central-subnet",
+        remote_subnet="central-subnet",
         storage="gs://example/results",
         zone="us-east1-b",
         accelerator="auto",

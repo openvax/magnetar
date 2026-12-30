@@ -327,7 +327,7 @@ def test_ultra_profile_build_budget_rna_224_and_1to1_shard_handoffs(tmp_path: Pa
         zone="us-east1-b",
         subnet="priv-sub",
         storage="gs://demo-bucket/prefix",
-        h100_subnet="central-sub",
+        remote_subnet="central-sub",
         g4_provisioning="flex_start",
         h100_provisioning="flex_start",
         colocate_dna_region=False,
@@ -629,7 +629,7 @@ def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
         cands, _ = resolve_gcp_candidates(prof, [home, rem])
         assert cands and all(c.offering.gpu != "T4" for c in cands)
     args = SimpleNamespace(
-        project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
+        project="p", zone="us-east1-b", subnet="s", remote_subnet="r",
         pipeline_profile="ultra", accelerator="auto", internal_ssh=True,
     )
     assert len(benchmark.gcp_sites_for_stage("rank_unified", args)) == 2
@@ -659,7 +659,7 @@ def test_ultra_sub_hour_shard_balance_no_t4_and_block_fastq_demux():
     cfg_plain = cands_rank[0].gcp_config_kwargs(timeout_seconds=2700)
     assert "ssh_ready_wait_seconds" not in cfg_plain
     fast_args = SimpleNamespace(
-        project="p", zone="us-east1-b", subnet="s", h100_subnet="r",
+        project="p", zone="us-east1-b", subnet="s", remote_subnet="r",
         pipeline_profile="fast", accelerator="auto", internal_ssh=True,
     )
     assert len(benchmark.gcp_sites_for_stage("rank_unified", fast_args)) == 1
@@ -693,7 +693,7 @@ def test_ultra_cram_and_remote_rank_unified_bind_stage_end_to_end(tmp_path: Path
         zone="us-east1-b",
         subnet="priv-sub",
         storage="gs://demo-bucket/prefix",
-        h100_subnet="central-sub",
+        remote_subnet="central-sub",
         g4_provisioning="flex_start",
         h100_provisioning="flex_start",
         colocate_dna_region=False,

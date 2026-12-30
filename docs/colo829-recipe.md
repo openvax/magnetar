@@ -5,7 +5,7 @@ invokes the general-purpose `magnetar.cloud_pipeline` engine on
 [`benchmarks/colo829-gdc-v49.yaml`](../benchmarks/colo829-gdc-v49.yaml) and
 evaluates COLO829 DIA-MS controls externally) for the v7 comparison. The generic
 PacBio manifest example also explores other callers. The goal and baseline are in
-the [speed plan](colo829-speed-plan.md). This is a research integration benchmark.
+the [speed plan](archive/colo829-speed-plan.md). This is a research integration benchmark.
 
 ## Verify the environment
 
@@ -78,7 +78,7 @@ requiring manual flags:
 
 The reference and GTF remain local files. Downstream random-access
 consumers still require published alignments and their indexes. The
-[December 19 run](colo829-rerun.md#second-run) exercised streaming
+[December 19 run](archive/colo829-rerun.md#second-run) exercised streaming
 on the full input, alongside other execution changes.
 
 ## What schedules each step?
@@ -134,7 +134,7 @@ when it uses the checkpoint. The phase output includes the runplz
 `scratch/phase/runs/<run-id>/attempts/<attempt-id>/`. Apply scratch cleanup
 only after the last reader finishes.
 
-The [December 19 timing](colo829-rerun.md#second-run) left more than
+The [December 19 timing](archive/colo829-rerun.md#second-run) left more than
 34 minutes between phase completion and somatic delivery. Overlap would
 have saved no time in that run. It helps when somatic and RNA results
 are ready while Severus is still running.
@@ -236,7 +236,7 @@ machine shape, tool and driver compatibility, a memory budget and pricing.
 
 ## Restrict a remote GPU to DeepSomatic
 
-Use `--accelerator H100 --h100-subnet NAME` to pin two H100s.
+Use `--accelerator H100 --remote-subnet NAME` to pin two H100s.
 With `--accelerator auto`, adding the same subnet option authorizes a
 final two-H100 fallback after local choices run out of quota or return
 confirmed stockouts. The subnet must already provide private
@@ -315,7 +315,7 @@ The driver retains receipts and metrics. The benchmark audit checks
 the Topiary peptide column for exact targets, and scans only protein
 sequences in Isovar and amino acid windows in Vaxrank. Predicted effects
 are counted separately. A sequence match cannot establish presentation.
-See the [paired T4 measurements](colo829-rerun.md) and the [two-H100 comparison](colo829-h100.md), including a ranking retry after the evidence moved between machines.
+See the [paired T4 measurements](archive/colo829-rerun.md) and the [two-H100 comparison](archive/colo829-h100.md), including a ranking retry after the evidence moved between machines.
 
 Inspect the individual destination
 manifests for object names, versions, bytes and SHA-256. The three
@@ -359,7 +359,7 @@ and four on n1-highmem-96 for germline calling. To use n1-highmem-64
 for germline too, include `--deepvariant-t4-cpus 64` in both `plan` and
 `full`. This lowers the estimated germline worker allowance from $13.67
 to $10.14 for the same 110-minute deadline. See the
-[matched timings](colo829-rerun.md#matched-deepvariant-comparison).
+[matched timings](archive/colo829-rerun.md#matched-deepvariant-comparison).
 The somatic
 worker has a four-hour limit including setup and delivery. The guard
 charges separately attached GPUs at [$0.35 per card-hour](https://cloud.google.com/compute/gpus-pricing?hl=en).

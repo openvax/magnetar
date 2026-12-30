@@ -15,9 +15,9 @@ audit also corrects the earlier peptide recovery claim.
 
 ## What ran
 
-The [paired benchmark](colo829-recipe.md) started on December 18, 2026.
+The [paired benchmark](../colo829-recipe.md) started on December 18, 2026.
 It used the same COLO829 tumor, COLO829BL normal and bulk Kinnex FLNC
-libraries as [v7](benchmarks.md). The three generation-pinned source
+libraries as [v7](../benchmarks.md). The three generation-pinned source
 objects totaled 133,317,801,883 bytes (124.16 GiB). After reset,
 the worker counted 8,123,376 tumor reads, 9,151,893 normal reads and
 17,175,291 RNA reads. All 34,450,560 reads had one primary output
@@ -26,7 +26,7 @@ alignment record, including unmapped reads. The mapped fractions were
 
 A100 and L4 requests failed for lack of capacity in the attempted
 placements. The run used T4s and full downloads. The [streaming
-option](colo829-recipe.md#overlap-transfer-and-mapping) was tested on
+option](../colo829-recipe.md#overlap-transfer-and-mapping) was tested on
 a small fixture. Its effect on full runtime remains unknown.
 
 The driver used runplz 5.7.0 sources and workers used 5.6.0. The
@@ -112,7 +112,7 @@ sample column, with positive tumor depth and reference and alternate
 allele depths for every PASS record. There were no matched-normal
 sample counts in this VCF. Both rankings used fixed purity 1.0.
 This bulk comparison cannot test [single-cell expression or clone
-prevalence](clonality.md).
+prevalence](../clonality.md).
 
 The archived v7 pbfusion BED contained only a header. The original
 rerun also produced a BED despite worker panics. For the [corrected
@@ -179,7 +179,7 @@ somatic callers ($21.01), corrected fusion run ($0.58), phasing and
 Severus ($9.34), and ranking ($3.03). Line items are rounded. Nine
 other attempted placements never allocated machines. This estimate
 excludes object storage, network fees, credits, taxes and discounts.
-The [v7 estimate](benchmarks.md#estimated-gcp-cost) has a different
+The [v7 estimate](../benchmarks.md#estimated-gcp-cost) has a different
 billing window and includes other cohort work.
 
 Sources for the rates include [machine prices](https://cloud.google.com/products/compute/pricing/general-purpose),
@@ -226,12 +226,12 @@ three DeepVariant processes received SIGKILL under a 310 GiB cap. No
 kernel OOM record was available. The retry used the same alignment, image,
 arguments and machine type with a 560 GiB cap. It recorded no OOM kills.
 Sampled anonymous memory alone reached 316.94 GiB. See the
-[caller memory settings](colo829-recipe.md#inspect-caller-memory).
+[caller memory settings](../colo829-recipe.md#inspect-caller-memory).
 
 ### Timing across different machines
 
 The largest observed difference was in Kinnex RNA. The
-[v7 measurements](benchmarks.md)
+[v7 measurements](../benchmarks.md)
 used a 176-vCPU C3 with local SSDs for all alignments. The December 19
 run used separate workers with persistent SSDs. Times below end with
 the indexed coordinate BAM, before QC and expression analysis.
@@ -295,4 +295,4 @@ reproducibility against the prior callset.
 Estimated compute and disk charges totaled $30.00, including $7.77
 for fresh alignment. GCE rejected 11 A100 and 24 L4 requests because
 of capacity. Neither GPU family has a timing here. See the
-[worker settings and memory limits](colo829-recipe.md#inspect-caller-memory).
+[worker settings and memory limits](../colo829-recipe.md#inspect-caller-memory).

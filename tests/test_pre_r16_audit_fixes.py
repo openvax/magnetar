@@ -313,7 +313,7 @@ def test_ultra_rank_unified_prefers_single_g4_and_controller_trap_and_prebake_co
         project="proj",
         network="net",
         subnet="sub",
-        h100_subnet="",
+        remote_subnet="",
         service_account="sa@proj.iam.gserviceaccount.com",
         spot=True,
         allow_remote=True,

@@ -821,11 +821,11 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
         provisioning_by_gpu=prov_map,
         is_home=True,
     )
-    h100_subnet = getattr(args, "h100_subnet", None)
-    if not h100_subnet:
+    remote_subnet = getattr(args, "remote_subnet", None)
+    if not remote_subnet:
         return [home_site]
     pkey = _profile_key(role)
-    remote_region = region_from_subnet(h100_subnet, default="us-central1")
+    remote_region = region_from_subnet(remote_subnet, default="us-central1")
     remote_zones = rotate_zones_for_shard(
         role,
         default_zones_for_region(remote_region) or ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
@@ -834,7 +834,7 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
         project=args.project or "example",
         region=remote_region,
         zones=remote_zones,
-        subnet=normalize_gcp_subnet(h100_subnet) or h100_subnet,
+        subnet=normalize_gcp_subnet(remote_subnet) or remote_subnet,
         iap_tunnel=use_iap,
         provisioning_by_gpu=prov_map,
         is_home=False,
@@ -1683,7 +1683,7 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
                 gpu_align=bool(getattr(args, "gpu_align", False)), pipeline_profile=profile,
             )
             if resources.gpu == "H100" and (
-                pkey not in ("somatic", "somatic_shard", "call_phase_shard", "probe") or not getattr(args, "h100_subnet", None)
+                pkey not in ("somatic", "somatic_shard", "call_phase_shard", "probe") or not getattr(args, "remote_subnet", None)
             ):
                 raise ValueError("A remote H100 needs an approved private subnet")
             sites = gcp_sites_for_stage(role, args)
@@ -1701,7 +1701,7 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
             shape, minutes = sizes[pkey]
             cpu, memory, model, n, _ = SHAPES[shape]
             if model == "H100" and not local and (
-                pkey not in ("somatic", "somatic_shard", "call_phase_shard", "probe") or not getattr(args, "h100_subnet", None)
+                pkey not in ("somatic", "somatic_shard", "call_phase_shard", "probe") or not getattr(args, "remote_subnet", None)
             ):
                 raise ValueError("A remote H100 needs an approved private subnet")
             resources = ResourceProfile(
@@ -1716,7 +1716,7 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
             if model == "H100" and not local:
                 params["compute_region"] = "us-central1"
             if args.accelerator == "auto" and not local and pkey in PROFILES:
-                options = profiles(role, bool(getattr(args, "h100_subnet", None)))
+                options = profiles(role, bool(getattr(args, "remote_subnet", None)))
                 params["placement_shapes"] = ",".join(allocations(g, pipeline_profile=profile)[pkey][0] for g in options)
         if role in shard_map:
             params["shard_id"] = shard_map[role].shard_id
@@ -2724,7 +2724,7 @@ def bind_stage(
         return bind(folder, spec, stage, args, data, links)
     choices = []
     request = stages[role]["resources"]
-    options = profiles(role, bool(getattr(args, "h100_subnet", None)))
+    options = profiles(role, bool(getattr(args, "remote_subnet", None)))
     base_params = {k: v for k, v in stage.params.items() if k != "compute_region"}
     for gpu in options:
         shape, minutes = allocations(gpu, pipeline_profile=profile)[pkey]
@@ -2872,7 +2872,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
             )
         if remote:
             allowed_remote = pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe") and gpu == "H100"
-            if local or remote != "us-central1" or not allowed_remote or not getattr(args, "h100_subnet", None):
+            if local or remote != "us-central1" or not allowed_remote or not getattr(args, "remote_subnet", None):
                 raise ValueError("Unapproved regional worker")
             if gpu == "H100":
                 provision = getattr(args, "h100_provisioning", "flex_start")
@@ -2880,21 +2880,21 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
                     raise ValueError("Unsupported H100 provisioning")
                 gcp.update(
                     zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
-                    subnet=args.h100_subnet, spot=provision == "spot", capacity_wait_seconds=0,
+                    subnet=args.remote_subnet, spot=provision == "spot", capacity_wait_seconds=0,
                     flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
                 )
             elif is_g4:
                 provision = g4_provision
                 gcp.update(
                     zone="us-central1-b", fallback_zones=("us-central1-c", "us-central1-f"),
-                    subnet=args.h100_subnet, spot=g4_provision == "spot", capacity_wait_seconds=0,
+                    subnet=args.remote_subnet, spot=g4_provision == "spot", capacity_wait_seconds=0,
                     flex_start=FlexStart(660, stage.resources.timeout_seconds) if g4_provision == "flex_start" else None,
                 )
             else:
                 provision = "on_demand"
                 gcp.update(
                     zone="us-central1-b", fallback_zones=("us-central1-a", "us-central1-c"),
-                    subnet=args.h100_subnet, spot=False, capacity_wait_seconds=0,
+                    subnet=args.remote_subnet, spot=False, capacity_wait_seconds=0,
                 )
     results = result_prefix(spec, args, role)
     primary = links[role]["prefix"] if role in links else results
@@ -3472,10 +3472,10 @@ def main(argv: Sequence[str] | None = None):
         parser.error(str(exc))
     args.pipeline_profile = resolved_profile
     if (
-        (args.accelerator == "H100" and not args.h100_subnet)
-        or (args.h100_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
+        (args.accelerator == "H100" and not args.remote_subnet)
+        or (args.remote_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
     ):
-        parser.error("Remote regional placement requires --h100-subnet and a compatible cloud profile")
+        parser.error("Remote regional placement requires --remote-subnet and a compatible cloud profile")
     if local:
         roles = (*ALIGN, "verify")
     elif args.mode == "probe":
@@ -3558,7 +3558,7 @@ def main(argv: Sequence[str] | None = None):
             args.accelerator,
             args.prior_usd,
             args.limit_usd,
-            allow_remote=bool(args.h100_subnet),
+            allow_remote=bool(args.remote_subnet),
             pipeline_profile=args.pipeline_profile,
             input_sizes_bytes=verified_sizes or None,
             subset_contigs=subset_contigs,
@@ -3587,12 +3587,12 @@ def main(argv: Sequence[str] | None = None):
                 "excluded": excl,
             }
         (root / "equivalence-plan.json").write_text(json.dumps(equiv_report, indent=2))
-    if not local and args.pipeline_profile in ("fast", "ultra") and args.h100_subnet and args.mode in ("plan", "full"):
+    if not local and args.pipeline_profile in ("fast", "ultra") and args.remote_subnet and args.mode in ("plan", "full"):
         locality_plan = plan_cloud_locality(
             spec,
             data,
             home_region=region_from_zone(args.zone, default="us-east1"),
-            remote_region=region_from_subnet(args.h100_subnet, default="us-central1"),
+            remote_region=region_from_subnet(args.remote_subnet, default="us-central1"),
             wgs_format=args.wgs_format,
         )
         (root / "locality-plan.json").write_text(json.dumps(locality_plan, indent=2))

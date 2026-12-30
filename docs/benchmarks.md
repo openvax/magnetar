@@ -222,13 +222,13 @@ Scored with the `v0.2.18+` **SVTYPE-strict** `benchmark_sv_vcf_against_truth` ev
 
 ## 2. Historical Completed Benchmarks Summary
 
-Compare the [paired T4 reruns (`docs/colo829-rerun.md`)](colo829-rerun.md) and the [two-H100 DeepSomatic rerun (`docs/colo829-h100.md`)](colo829-h100.md) alongside the original `v7` baseline below:
+Compare the [paired T4 reruns (`docs/archive/colo829-rerun.md`)](archive/colo829-rerun.md) and the [two-H100 DeepSomatic rerun (`docs/archive/colo829-h100.md`)](archive/colo829-h100.md) alongside the original `v7` baseline below:
 
 | Benchmark | Date (UTC) | Status | Verified Elapsed (First Download -> Verified Output) | Hardware / GPUs | Parabricks / Vaxrank | Estimated On-Demand Cost |
 |---|---|---|---|---|---|---:|
 | **`colo829_3node_fast_v7`** | 2026-12-18 | Completed | `6h 19m 29s` (audit); `6h 21m 25s` (GCS) | 176-vCPU C3 + 2x 4-T4 N1 (`8x T4`) | `4.6.0-1` / `3.134.0` | `$97.61` window (`$123.40` session) |
-| **Dec 19 T4 rerun (streaming)** | 2026-12-19 | Completed | `4h 37m 58s` | Managed `runplz` T4 workers | `4.6.0-1` / `3.134.0` | See [`colo829-rerun.md`](colo829-rerun.md) |
-| **Dec 20 two-H100 rerun** | 2026-12-20 | Completed | `4h 07m 57s` (incl. 1 rank retry) | `a3-highgpu-2g` (`2x H100`) for DeepSomatic + T4 workers | `4.6.0-1` / `3.134.0` | See [`colo829-h100.md`](colo829-h100.md) |
+| **Dec 19 T4 rerun (streaming)** | 2026-12-19 | Completed | `4h 37m 58s` | Managed `runplz` T4 workers | `4.6.0-1` / `3.134.0` | See [`archive/colo829-rerun.md`](archive/colo829-rerun.md) |
+| **Dec 20 two-H100 rerun** | 2026-12-20 | Completed | `4h 07m 57s` (incl. 1 rank retry) | `a3-highgpu-2g` (`2x H100`) for DeepSomatic + T4 workers | `4.6.0-1` / `3.134.0` | See [`archive/colo829-h100.md`](archive/colo829-h100.md) |
 | **Dec 23 `r13` 4-shard `ultra`** | 2026-12-23 | **Failed** | Failed at `136m 04s` (no verified endpoint) | 4-shard `ultra` + `rank_unified` | `4.8.0-1` / `3.140.1` | Incomplete |
 | **Dec 25 `r14` 6-shard `ultra`** | 2026-12-25 | **Failed** | Failed at `55m 35s` (`shard_01` `#259`) | 3x `n2d-standard-224` + 5/6 `g4-standard-96` | `4.8.0-1` / `3.156.0` | Incomplete |
 | **Dec 28 `r16` 6-shard `auto`/`ultra`** | 2026-12-28 | **Completed** | **`1h 54m`** reads → report (`2h 07m` submit) | 3x `n2d-standard-224` + 6x `a3-highgpu-2g` + 1x `a3-highgpu-1g` | `4.8.0-1` / `3.161.13` | `$49.56` (SNVs/indels + SVs + fusions + HLA + constructs; `3/5` DIA-MS) |
@@ -365,7 +365,7 @@ They exclude setup and the 29.3-second preflight.
 
 ### Biognosys DIA-MS Immunopeptidomics Recovery & Stock-Specific HLA LOH (`v7`)
 
-The historical whole-file search included metadata and predicted proteins. A [column-level recheck](colo829-rerun.md) of the archived v7 PacBio tables found three of the five benchmark peptides in the Isovar protein sequences and as exact Topiary peptides. All five appeared in predicted effects. The other cohort tables require separate checks before making a recovery claim.
+The historical whole-file search included metadata and predicted proteins. A [column-level recheck](archive/colo829-rerun.md) of the archived v7 PacBio tables found three of the five benchmark peptides in the Isovar protein sequences and as exact Topiary peptides. All five appeared in predicted effects. The other cohort tables require separate checks before making a recovery claim.
 
 In `vaxrank 3.134.0`'s ranked vaccine windows (`ranked_candidates.csv`):
 
@@ -382,7 +382,7 @@ In `vaxrank 3.134.0`'s ranked vaccine windows (`ranked_candidates.csv`):
 
 ## 5. Engineering Plan & Production Pitfalls Resolved
 
-See the [under-one-hour plan](colo829-speed-plan.md) for the stage-level budget and hardware comparisons. Key production pitfalls caught live and resolved in `magnetar` (`v0.2.17`–`v0.2.25`):
+See the [under-one-hour plan](archive/colo829-speed-plan.md) for the stage-level budget and hardware comparisons. Key production pitfalls caught live and resolved in `magnetar` (`v0.2.17`–`v0.2.25`):
 
 1. **Parabricks `--run-partition` OOM & CLI flags**: Single-process `pbrun deepsomatic --mode pacbio` avoids `--run-partition` host RAM duplication and supports `-L` intervals cleanly (`#146`).
 2. **WGS germline VCF scaling & multiallelic overlap handling ([`openvax/varcode#889`](https://github.com/openvax/varcode/issues/889))**: `prefilter_germline_near_somatic` splits multiallelic germline sites per-ALT so independent germline alleles are preserved when one ALT overlaps a somatic allele (`#131`).

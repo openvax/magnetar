@@ -204,7 +204,7 @@ samples:
         subnet="sub",
         storage="gs://bucket/out",
         scratch_storage=None,
-        h100_subnet=None,
+        remote_subnet=None,
         g4_provisioning="flex_start",
         h100_provisioning="flex_start",
         wgs_format="bam",

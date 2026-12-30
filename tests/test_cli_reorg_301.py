@@ -489,3 +489,31 @@ def test_openvax_router_previewed_commands_parse_cleanly(tmp_path: Path):
             assert cmd[0] == "magnetar"
             ns = parser.parse_args(list(cmd[1:]))
             assert ns.command in ("run", "workflow")
+
+
+def test_simplified_cli_first_time_help_remote_subnet_and_no_postprocess_alias():
+    """First-time help is clear, postprocess alias is removed, and --remote-subnet replaces --h100-subnet."""
+    root = build_parser()
+    top_help = root.format_help()
+    assert "First time here?" in top_help
+    assert "docs/cli.md" in top_help
+
+    cloud_help = _subparser(root, "cloud").format_help()
+    assert "magnetar cloud launch" in cloud_help
+    assert "magnetar cloud run" in cloud_help
+
+    # Duplicate `postprocess` subcommand alias is gone (canonical command is `finalize`).
+    with pytest.raises(SystemExit) as exc_pp:
+        root.parse_args(["postprocess", "."])
+    assert exc_pp.value.code == 2
+
+    # `--remote-subnet` replaces misleading `--h100-subnet` on both cloud parsers.
+    for cloud_p, base in (
+        (cloud_runner.build_parser(), ["plan", "--directory", "."]),
+        (cloud_remote.build_parser(), ["--manifest", "m.yaml", "--project", "p", "--subnet", "s", "--storage", "gs://b/p"]),
+    ):
+        ns = cloud_p.parse_args([*base, "--remote-subnet", "regions/us-central1/subnetworks/rem"])
+        assert ns.remote_subnet == "regions/us-central1/subnetworks/rem"
+        with pytest.raises(SystemExit) as exc_old:
+            cloud_p.parse_args([*base, "--h100-subnet", "rem"])
+        assert exc_old.value.code == 2

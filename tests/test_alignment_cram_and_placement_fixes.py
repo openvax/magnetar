@@ -58,7 +58,7 @@ def _make_cloud_args(**overrides) -> SimpleNamespace:
         "coding_first_shard": False,
         "coding_bed": None,
         "coding_intervals": None,
-        "h100_subnet": None,
+        "remote_subnet": None,
         "h100_provisioning": "flex_start",
         "g4_provisioning": "flex_start",
         "colocate_dna_region": False,
@@ -482,7 +482,7 @@ def test_placement_contracts_remote_rank_colocated_dna_and_pinned_h100(tmp_path:
     h100_args = _make_cloud_args(
         pipeline_profile="ultra",
         accelerator="H100",
-        h100_subnet="private-central",
+        remote_subnet="private-central",
         somatic_shards=2,
     )
     h100_spec = benchmark.build(
@@ -502,7 +502,7 @@ def test_placement_contracts_remote_rank_colocated_dna_and_pinned_h100(tmp_path:
     ultra_args = _make_cloud_args(
         pipeline_profile="ultra",
         accelerator="auto",
-        h100_subnet="private-central",
+        remote_subnet="private-central",
         somatic_shards=2,
     )
     ultra_spec = benchmark.build(ultra_root, benchmark.ultra_roles(2), ultra_args, {"run_id": "ultra-rem"})

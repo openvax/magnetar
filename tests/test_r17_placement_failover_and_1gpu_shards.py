@@ -15,7 +15,7 @@ def test_rotate_zones_for_shard_spreads_six_shards_evenly_across_zones():
     args = SimpleNamespace(
         project="proj",
         subnet="home-sub",
-        h100_subnet="central-sub",
+        remote_subnet="central-sub",
         zone="us-east1-b",
         accelerator="auto",
         preferred_gpu="G4",
@@ -49,7 +49,7 @@ def test_call_phase_shard_unlocks_1gpu_g4_and_h100_fallbacks_with_safe_caller_pl
     args = SimpleNamespace(
         project="proj",
         subnet="home-sub",
-        h100_subnet="central-sub",
+        remote_subnet="central-sub",
         zone="us-east1-b",
         accelerator="auto",
         preferred_gpu="G4",

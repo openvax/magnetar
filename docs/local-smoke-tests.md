@@ -16,7 +16,7 @@ the start of submission. They exclude fixture preparation and the initial
 image build. The ranking run used two HLA alleles, left ambiguous DNA
 sample selection unset on the multi-sample VCF and skipped automatic PDF
 generation when WeasyPrint could not load native libraries. It tests
-integration only. See the [PacBio benchmark plan](colo829-speed-plan.md)
+integration only. See the [PacBio benchmark plan](archive/colo829-speed-plan.md)
 for the full workload and acceptance criteria.
 
 ## Reproduce

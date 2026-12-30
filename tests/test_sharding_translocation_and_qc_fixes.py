@@ -296,7 +296,7 @@ def test_production_ultra_gather_and_plan_time_translocation_resolution(tmp_path
         zone="us-east1-b",
         subnet="priv-sub",
         storage="gs://demo-bucket/prefix",
-        h100_subnet="central-sub",
+        remote_subnet="central-sub",
         g4_provisioning="flex_start",
         h100_provisioning="flex_start",
         colocate_dna_region=False,

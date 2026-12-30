@@ -15,7 +15,7 @@ def colo829_reference_scenario(
 ) -> ReplayScenario:
     """Build a Dec 19 COLO829 reference replay scenario grounded in observed benchmark timings.
 
-    See ``docs/colo829-rerun.md`` ("Second run", 4 h 37 min 58 s = 16,678 s):
+    See ``docs/archive/colo829-rerun.md`` ("Second run", 4 h 37 min 58 s = 16,678 s):
     - Normal WGS alignment + QC: 51m 09s elapsed (34m 25s work) on c3-standard-176
     - Tumor WGS alignment + QC: 48m 40s elapsed (32m 04s work) on c3-standard-176
     - Kinnex RNA + expression + fusions: 1h 29m 53s elapsed on n2-standard-64

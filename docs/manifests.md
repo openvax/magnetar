@@ -95,3 +95,13 @@ Before submitting cloud or Slurm compute, `magnetar preflight` catches expensive
    - Unaligned uBAM (`0 @SQ contigs`) accidentally placed in `bam:` instead of `ubam:`
    - Genome build mismatches (`GRCh37` vs `GRCh38` vs `T2T-CHM13`) and `chr1` vs `1` contig prefix mismatches
 3. Explicit realignment safety gate: realigning an existing BAM/CRAM (`realign: true`) warns and requires `--allow-realign` so you never silently burn hours re-aligning a 60× WGS BAM by mistake.
+
+## Specimen Selection, Priors, and Assay-Specific Inputs
+
+- **Multi-site / longitudinal selection:** Use `--specimen-id`, `--site`, or `--timepoint` with `magnetar run` or `magnetar finalize` to select one tumor biopsy from a multi-sample manifest (for example, `magnetar run --manifest examples/multisite_multimodal.yaml --timepoint baseline --dry-run -o ./baseline`). DNA and RNA tools are chosen independently per assay, so long-read DNA can accompany Illumina bulk RNA.
+- **QC priors vs. measured purity:** Pass `--suspected-purity 0.4` or `--suspected-cancer-type melanoma` for `sleuth` QC comparisons; pass `--tumor-purity` to supply a measured tumor fraction. Human bulk RNA planning enables `trufflepig` deconvolution automatically (`--skip-tools trufflepig` disables it); using RNA purity as a DNA CCF proxy always requires explicit `--allow-rna-purity-proxy` opt-in.
+- **Pre-call DNA identity fingerprint:** Supply a small common-SNP panel with `--fingerprint-panel-vcf` to write `alignment_qc.json` and fail early before somatic calling if fewer than five comparable sites are observed or tumor/normal concordance drops below 75%.
+- **Paired 10x GEX + V(D)J (TCRsift):** Give paired GEX and V(D)J assays the same `aliquot_id` and mount `simpleaf_index` (with a two-column transcript-to-gene map) and `vdj_reference` on workers; see [`examples/multisite_multimodal.yaml`](../examples/multisite_multimodal.yaml).
+- **Single-cell Kinnex arrays:** Raw PacBio Kinnex scRNA requires `--kinnex-adapters`, `--isoseq-primers`, and `--barcode-whitelist`; missing kit resources are reported during planning and single-cell matrices stay separate from bulk expression.
+- **Paired GRCh38 HiFi HLA typing:** Both `run` and `workflow build` run T1K and pb-StarPhase on normal DNA (install `magnetar[hla]` for local typing; pb-StarPhase requires Linux x86-64). Review `hla_concordance.json` when callers disagree; tumor allele dropout alone does not establish DNA LOH without matched normal/CN context.
+

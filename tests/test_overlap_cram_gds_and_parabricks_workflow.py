@@ -87,7 +87,7 @@ def test_colo829_ultra_cram_edges_and_launch_remote_flag_forwarding(tmp_path: Pa
         pipeline_profile="ultra",
         somatic_shards=6,
         coding_first_shard=False,
-        h100_subnet=None,
+        remote_subnet=None,
         h100_provisioning="flex_start",
         g4_provisioning="flex_start",
         colocate_dna_region=False,

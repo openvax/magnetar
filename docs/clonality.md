@@ -27,7 +27,7 @@ uses AMBER allele balance and COBALT depth ratios, with optional somatic
 variant inputs. Check the caller's actual fields. [PacBio's HiFi guidance](https://github.com/PacificBiosciences/HiFi-somatic-WDL/blob/main/docs/output.md)
 describes missing matched-normal depth in its DeepSomatic configuration
 and special long-read segmentation settings. On the [paired COLO829
-rerun](colo829-rerun.md) Parabricks 4.6.0-1 returned 42,413 PASS records
+rerun](archive/colo829-rerun.md) Parabricks 4.6.0-1 returned 42,413 PASS records
 with tumor DP and AD but no normal sample column. A paired input alone
 does not guarantee paired counts in the output. Recount the matched BAM
 where needed, and keep missing data distinct from an observed zero. [Wakhan](https://github.com/KolmogorovLab/Wakhan)

@@ -367,7 +367,7 @@ def test_ultra_perf_sort_mem_oarfish_threads_no_redundant_shard_checkpoint_and_s
         coding_first_shard=False,
         coding_bed=None,
         coding_intervals=None,
-        h100_subnet=None,
+        remote_subnet=None,
         h100_provisioning="flex_start",
         g4_provisioning="flex_start",
         colocate_dna_region=False,
