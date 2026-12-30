@@ -1763,7 +1763,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship the magnetar package (including magnetar/cloud_pipeline worker modules & assets).
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    deps = ["runplz==5.28.2"]
+    deps = ["runplz==5.29.0"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(

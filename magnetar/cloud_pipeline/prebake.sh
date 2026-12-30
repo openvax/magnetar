@@ -39,9 +39,9 @@ IMGTHLA_NUC_SHA256="6fc5723d51a650c75ffd631245f1a49e2eead70752cc3bb06f738b027366
 PREBAKE_TOTAL_STEPS=6
 
 VENV_PACKAGES=(
-  "runplz==5.28.2"
+  "runplz==5.29.0"
   "google-crc32c==1.9.1"
-  "parakeet==2.1.0"
+  "parakeet==2.2.0"
   "serializable==2.1.2"
   "datacache==2.1.2"
   "mhcgnomes==3.108.0"
@@ -50,12 +50,12 @@ VENV_PACKAGES=(
   "hitlist==2.226.0"
   "pyyaml>=6.0"
   "$VAXRANK_PIP_SPEC"
-  "isovar==2.39.16"
-  "topiary==6.64.0"
+  "isovar==2.39.20"
+  "topiary==6.66.0"
   "varcode==15.21.14"
   "pyensembl==2.48.9"
   "mhcflurry==2.5.46"
-  "mhctools==4.53.1"
+  "mhctools==4.54.1"
   "orfdata==0.89.0"
   "pirlygenes==6.5.3"
 )
