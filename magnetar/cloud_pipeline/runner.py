@@ -35,6 +35,7 @@ from magnetar.cloud import (
     default_zones_for_region,
     gpu_vram_gb,
     load_baked_environment,
+    normalize_gcp_subnet,
     preflight_gcp_placements,
     region_from_subnet,
     region_from_zone,
@@ -813,7 +814,7 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
         project=args.project or "example",
         region=home_region,
         zones=home_zones,
-        subnet=args.subnet or "private",
+        subnet=normalize_gcp_subnet(args.subnet) or "private",
         iap_tunnel=use_iap,
         provisioning_by_gpu=prov_map,
         is_home=True,
@@ -831,7 +832,7 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
         project=args.project or "example",
         region=remote_region,
         zones=remote_zones,
-        subnet=h100_subnet,
+        subnet=normalize_gcp_subnet(h100_subnet) or h100_subnet,
         iap_tunnel=use_iap,
         provisioning_by_gpu=prov_map,
         is_home=False,
@@ -1505,7 +1506,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship the magnetar package (including magnetar/cloud_pipeline worker modules & assets).
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    deps = ["runplz==5.28.1"]
+    deps = ["runplz==5.28.2"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -2057,6 +2058,10 @@ ann_meta_p.write_text(
 )
 print(f"Pre-baked coding.bed ({intervals}), junctions.bed ({len(junctions)}), transcript_to_gene.tsv ({len(genes)}), genes_spans.bed ({len(gene_spans)}).")
 PY
+if [[ -f "$PREBAKED_DIR/transcripts.fa" && -x "$TOOLS_DIR/tools/bin/spearfish" ]]; then
+  echo "Building prebaked spearfish transcriptome index ($PREBAKED_DIR/transcripts.sfi)..."
+  sudo "$TOOLS_DIR/tools/bin/spearfish" index "$PREBAKED_DIR/transcripts.fa" -o "$PREBAKED_DIR/transcripts.sfi" -t "$(nproc)"
+fi
 
 echo "[5/5] Writing verified bundle-identity.json and fixing permissions..."
 "$VENV_DIR/bin/python" - "$PREBAKED_DIR" "$TOOLS_DIR" "$PARABRICKS_REF" "${REF_GCS_URI:-}" "${GTF_GCS_URI:-}" "${TRANSCRIPTS_GCS_URI:-}" "${PREBAKE_IMAGE_NAME:-}" /tmp/bundle-identity.json <<'PY'
@@ -2172,11 +2177,28 @@ if gtf_p.is_file():
 
 tx_p = prebaked / "transcripts.fa"
 if tx_p.is_file():
-    identity["transcriptome"] = {
+    tx_sha = sha256_file(tx_p)
+    tx_entry: dict = {
         "uri": tx_uri or None,
+        "file": "transcripts.fa",
         "size": tx_p.stat().st_size,
-        "sha256": sha256_file(tx_p),
+        "sha256": tx_sha,
     }
+    if "gtf" in identity:
+        tx_entry["gtf_sha256"] = identity["gtf"]["sha256"]
+    identity["transcriptome"] = tx_entry
+    sfi_p = prebaked / "transcripts.sfi"
+    if sfi_p.is_file():
+        sf_ver = tool_version([str(env_bin / "spearfish"), "--version"]) or tool_version(["spearfish", "--version"])
+        sfi_entry: dict = {
+            "file": "transcripts.sfi",
+            "size": sfi_p.stat().st_size,
+            "transcriptome_sha256": tx_sha,
+            "spearfish_version": sf_ver,
+        }
+        if "gtf" in identity:
+            sfi_entry["gtf_sha256"] = identity["gtf"]["sha256"]
+        identity["spearfish_index"] = sfi_entry
 
 hla_fa = prebaked / "hla_nuc.fasta"
 if hla_fa.is_file():

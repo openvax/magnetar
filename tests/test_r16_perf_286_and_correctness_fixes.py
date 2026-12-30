@@ -573,4 +573,5 @@ def test_worker_rank_isovar_workers_and_balanced_hiphase_split():
     assert worker.compute_shard_overlap_thread_budget(96, 2) == (48, 48)
     assert worker.compute_rank_isovar_workers(26, sv_blocks_vaxrank=True) == 24
     assert worker.compute_rank_isovar_workers(32, sv_blocks_vaxrank=True) == 24
+    assert worker.compute_rank_isovar_workers(48, sv_blocks_vaxrank=True) == 36
     assert worker.compute_rank_isovar_workers(26, sv_blocks_vaxrank=False) == 14

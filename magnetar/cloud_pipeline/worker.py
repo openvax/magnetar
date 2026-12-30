@@ -359,6 +359,99 @@ def verify_prebaked_pbfusion_cache(
     return cache_path
 
 
+def resolve_active_gtf_sha256(active_gtf_sha256: str | None = None) -> str | None:
+    """Resolve the active ``genes.gtf`` SHA-256 from an explicit digest, ``.gtf-identity.json``, or ``genes.gtf``."""
+    if active_gtf_sha256:
+        return active_gtf_sha256
+    gtf_id_file = Path(".gtf-identity.json")
+    if gtf_id_file.is_file():
+        return json.loads(gtf_id_file.read_text(encoding="utf-8")).get("sha256")
+    if Path("genes.gtf").is_file():
+        return _file_sha256(Path("genes.gtf"))
+    return None
+
+
+def verify_prebaked_spearfish_index(
+    prebaked_dir: Path | str | None,
+    *,
+    active_gtf_sha256: str | None = None,
+) -> Path | None:
+    """Return pre-baked ``transcripts.sfi`` iff bound to the active ``genes.gtf`` SHA-256."""
+    bundle = load_prebaked_bundle_identity(prebaked_dir)
+    if bundle is None or not prebaked_dir:
+        return None
+    idx_meta = bundle.get("spearfish_index")
+    if not isinstance(idx_meta, dict):
+        return None
+    fname = idx_meta.get("file") or "transcripts.sfi"
+    idx_path = Path(prebaked_dir) / str(fname)
+    if not idx_path.is_file():
+        return None
+    if idx_meta.get("size") is not None and idx_path.stat().st_size != idx_meta["size"]:
+        return None
+    gtf_sha = resolve_active_gtf_sha256(active_gtf_sha256)
+    expected_gtf_sha = idx_meta.get("gtf_sha256") or (bundle.get("gtf") or {}).get("sha256")
+    if not gtf_sha or expected_gtf_sha != gtf_sha:
+        return None
+    return idx_path
+
+
+def verify_prebaked_transcriptome(
+    prebaked_dir: Path | str | None,
+    *,
+    active_gtf_sha256: str | None = None,
+) -> Path | None:
+    """Return pre-baked ``transcripts.fa`` iff bound to the active ``genes.gtf`` SHA-256."""
+    bundle = load_prebaked_bundle_identity(prebaked_dir)
+    if bundle is None or not prebaked_dir:
+        return None
+    tx_meta = bundle.get("transcriptome")
+    if not isinstance(tx_meta, dict):
+        return None
+    tx_path = Path(prebaked_dir) / str(tx_meta.get("file") or "transcripts.fa")
+    if not tx_path.is_file():
+        return None
+    if tx_meta.get("size") is not None and tx_path.stat().st_size != tx_meta["size"]:
+        return None
+    gtf_sha = resolve_active_gtf_sha256(active_gtf_sha256)
+    expected_gtf_sha = tx_meta.get("gtf_sha256") or (bundle.get("gtf") or {}).get("sha256")
+    if not gtf_sha or expected_gtf_sha != gtf_sha:
+        return None
+    return tx_path
+
+
+def resolve_rna_quant_strategy(
+    *,
+    quant_mode: str | None = None,
+    prebaked_dir: Path | str | None = None,
+    active_gtf_sha256: str | None = None,
+) -> tuple[str, Path | None, Path | None]:
+    """Select RNA quantification mode and verified transcriptome index/FASTA for ``oarfish 0.14``."""
+    raw_mode = (quant_mode or os.environ.get("MAGNETAR_RNA_QUANT", "auto")).strip().lower()
+    if raw_mode not in ("auto", "oarfish", "oarfish-reads"):
+        raise ValueError(f"Unsupported RNA quant mode {raw_mode!r}; expected 'auto', 'oarfish', or 'oarfish-reads'")
+    eff_prebaked = prebaked_dir if prebaked_dir is not None else os.environ.get("MAGNETAR_PREBAKED_DIR")
+    if raw_mode == "oarfish":
+        return "oarfish", None, None
+    sf_idx = verify_prebaked_spearfish_index(eff_prebaked, active_gtf_sha256=active_gtf_sha256)
+    tx_fa = verify_prebaked_transcriptome(eff_prebaked, active_gtf_sha256=active_gtf_sha256)
+    if sf_idx is None and tx_fa is None:
+        local_sfi = Path("transcripts.sfi")
+        local_tx = Path("transcripts.fa")
+        if local_sfi.is_file():
+            sf_idx = local_sfi
+        if local_tx.is_file():
+            tx_fa = local_tx
+    if sf_idx is not None or tx_fa is not None:
+        return "oarfish-reads", sf_idx, tx_fa
+    if raw_mode == "oarfish-reads":
+        raise FileNotFoundError(
+            "MAGNETAR_RNA_QUANT=oarfish-reads requires a verified prebaked transcripts.sfi/transcripts.fa "
+            "matching genes.gtf (or local transcripts.sfi/transcripts.fa)."
+        )
+    return "oarfish", None, None
+
+
 def verify_installed_ranking_pins(
     expected_pins: dict[str, str],
     *,
@@ -2060,9 +2153,10 @@ def align(
         options += " --junc-bed junctions.bed"
     sa_fix_bin = ensure_sa_stream_fix() if (rna and not tiny) else None
     sa_fix_mode = sa_stream_fix_mode(sa_fix_bin) if sa_fix_bin is not None else "none"
-    skip_collated_bam = (
-        rna
-        and os.environ.get("MAGNETAR_SKIP_COLLATED_BAM", "").strip().lower() in ("1", "true", "yes")
+    rna_quant_mode = resolve_rna_quant_strategy(prebaked_dir=prebaked)[0] if (rna and not tiny) else "oarfish"
+    skip_collated_bam = rna and (
+        rna_quant_mode == "oarfish-reads"
+        or os.environ.get("MAGNETAR_SKIP_COLLATED_BAM", "").strip().lower() in ("1", "true", "yes")
     )
     children: list[subprocess.Popen] = []
     stderr_paths: list[Path] = []
@@ -2508,11 +2602,13 @@ def build_rna_quant_command(
     quant_mode: str = "oarfish",
     collated_bam: Path = Path("collated.bam"),
     reads_fq: Path | None = None,
+    spearfish_index: Path | None = None,
+    transcripts_fa: Path | None = None,
     gtf: Path = Path("genes.gtf"),
     ref_fa: Path = Path("ref.fa"),
     threads: int | None = None,
 ) -> list[str]:
-    """Build RNA expression quantification argv (``oarfish`` aligned or ``oarfish-reads`` direct)."""
+    """Build RNA expression quantification argv (``oarfish`` aligned or ``oarfish-reads`` spearfish)."""
     if threads is None:
         env_threads = os.environ.get("MAGNETAR_OARFISH_THREADS", "").strip()
         if env_threads:
@@ -2520,8 +2616,11 @@ def build_rna_quant_command(
             if parsed < 1:
                 raise ValueError(f"MAGNETAR_OARFISH_THREADS must be >= 1 (got {env_threads!r})")
             eff_threads = min(parsed, max(1, cpus))
+        elif quant_mode == "oarfish-reads":
+            # Spearfish read-mapping scales cleanly across cores while leaving headroom for concurrent pbfusion.
+            eff_threads = min(64, max(8, cpus // 2)) if cpus >= 16 else max(1, cpus)
         else:
-            # Cap default oarfish threads at 24 on dual-socket high-core hosts (e.g. n2d-standard-224)
+            # Cap default genome-alignment oarfish threads at 24 on dual-socket high-core hosts
             # to avoid cross-socket NUMA and BGZF lock contention (#204 item 4).
             eff_threads = min(24, max(4, cpus // 2)) if cpus >= 16 else max(1, cpus)
     else:
@@ -2532,16 +2631,22 @@ def build_rna_quant_command(
     if quant_mode == "oarfish-reads":
         if reads_fq is None:
             raise ValueError("oarfish-reads mode requires reads_fq")
+        if spearfish_index is not None:
+            ref_args = ["--index", str(spearfish_index)]
+        elif transcripts_fa is not None:
+            ref_args = ["--annotated", str(transcripts_fa)]
+        else:
+            raise ValueError("oarfish-reads mode requires spearfish_index or transcripts_fa")
         return [
             "oarfish",
             "--reads",
             str(reads_fq),
             "--seq-tech",
             "pac-bio-hifi",
-            "--annotation",
-            str(gtf),
-            "--genome-fasta",
-            str(ref_fa),
+            "--mapper",
+            "spearfish",
+            *ref_args,
+            "--gencode",
             "--output",
             str(out / "oarfish"),
             "--model-coverage",
@@ -2696,7 +2801,7 @@ def run_worker_probe_canary(
 
 
 def quantify(out, genes, cpus, *, quant_mode: str | None = None):
-    mode = (quant_mode or os.environ.get("MAGNETAR_RNA_QUANT", "oarfish")).strip().lower()
+    mode, sf_index, tx_fa = resolve_rna_quant_strategy(quant_mode=quant_mode)
     # If GPU alignment produced only coordinate-sorted rna.bam (neither collated.bam nor fusion.bam yet),
     # run a single-pass C99 sa_stream_fix over samtools collate to emit BOTH collated.bam and fusion.bam
     # (+ .bai + metrics + inline QC) in one pass — eliminating slow Python fusion_input.py on GPU RNA too!
@@ -2761,16 +2866,28 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
             if not Path("fusion.bam.bai").is_file():
                 run("samtools", "index", "-@", t_sort, "fusion.bam")
 
-    substep_timings: dict[str, float] = {}
+    substep_timings: dict[str, Any] = {"quant_mode": mode}
+    if sf_index is not None:
+        substep_timings["spearfish_index"] = str(sf_index)
     t_quant0 = time.monotonic()
 
     def expression():
         t_exp0 = time.monotonic()
         if mode == "oarfish-reads":
             reads_fq = Path("rna_quant_reads.fq")
+            t_rst0 = time.monotonic()
             reset_bin = ensure_bam_reset_fastq()
             if reset_bin is not None:
-                run(reset_bin, "--input", out / "rna.bam", "--output", reads_fq, "--threads", min(16, max(2, cpus // 4)))
+                run(
+                    reset_bin,
+                    "--input",
+                    out / "rna.bam",
+                    "--output",
+                    reads_fq,
+                    "--no-aux",
+                    "--threads",
+                    min(24, max(4, cpus // 4)),
+                )
             else:
                 script(
                     f'samtools reset -@ {min(16, max(2, cpus // 4))} -O bam,level=0 --no-PG "$1" '
@@ -2778,8 +2895,18 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
                     out / "rna.bam",
                     reads_fq,
                 )
+            substep_timings["bam_reset_s"] = round(time.monotonic() - t_rst0, 3)
             try:
-                run(*build_rna_quant_command(out, cpus, quant_mode=mode, reads_fq=reads_fq))
+                run(
+                    *build_rna_quant_command(
+                        out,
+                        cpus,
+                        quant_mode=mode,
+                        reads_fq=reads_fq,
+                        spearfish_index=sf_index,
+                        transcripts_fa=tx_fa,
+                    )
+                )
             finally:
                 reads_fq.unlink(missing_ok=True)
         else:
@@ -3028,9 +3155,10 @@ def compute_rank_isovar_workers(cpus: int, *, sv_blocks_vaxrank: bool) -> int:
     """Choose Isovar worker concurrency for ``rank_unified`` based on remaining CPU work."""
     total = max(4, int(cpus))
     if sv_blocks_vaxrank:
-        # SV/translocation gather (plus short Sleuth/germline side tasks) completes before
-        # Vaxrank starts, so reserve only 2 vCPUs for parent/GPU driver overhead.
-        return min(24, max(4, total - 2))
+        # SV/translocation gather completes before Vaxrank starts. Scale up to 36 workers on
+        # 48-vCPU hosts (e.g. g4-standard-48) while keeping 24 cap on <=32-vCPU shapes.
+        cap = 36 if total >= 40 else 24
+        return min(cap, max(4, total - 12 if total >= 40 else total - 2))
     return min(24, max(4, total - 12 if total >= 24 else total // 2))
 
 
@@ -7220,7 +7348,7 @@ def execute(config, bindings):
                     st["input_bytes"] = sum(int(item.get("size", 0)) for item in bindings.values())
             record["ready"] = time.time()
             if role in ("normal", "tumor", "rna"):
-                substep_timings: dict[str, float] = {}
+                substep_timings: dict[str, Any] = {}
                 if role == "rna" and not tiny:
                     with tlog.step("annotation"):
                         t_ann = time.monotonic()

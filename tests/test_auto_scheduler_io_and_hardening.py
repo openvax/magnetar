@@ -120,7 +120,9 @@ def test_dynamic_region_resolution_provisioning_and_cram_locality(tmp_path: Path
     sites = cloud_runner.gcp_sites_for_stage("call_phase_shard_00", args)
     assert len(sites) == 2
     assert sites[0].region == "us-west1"
+    assert sites[0].subnet == "priv"
     assert sites[1].region == "us-central1"
+    assert sites[1].subnet == "gpu"
     assert sites[1].provisioning_for("H100") == "spot"
 
     # CRAM v3.1 locality transfer estimate is dramatically smaller than BAM.
