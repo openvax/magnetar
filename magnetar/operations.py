@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .cloud import _GCP_HOURLY_USD
+from .cloud import GCP_BOOT_DISK_HOURLY_USD, GCP_HOURLY_USD
 from .dashboard import (
     DashboardServer,
     _derive_stage_phase,
@@ -603,8 +603,8 @@ def _compute_budget_status(spec: WorkflowSpec, root: Path, data: Mapping[str, An
             str(stage_spec.params.get("shape")) if stage_spec and stage_spec.params.get("shape") else None
         )
         cost: float | None = None
-        if machine and machine in _GCP_HOURLY_USD:
-            cost = (_GCP_HOURLY_USD[machine] + 0.24) * (float(elapsed_s) / 3600.0)
+        if machine and machine in GCP_HOURLY_USD:
+            cost = (GCP_HOURLY_USD[machine] + GCP_BOOT_DISK_HOURLY_USD) * (float(elapsed_s) / 3600.0)
         elif name in workers_usd and isinstance(workers_usd[name], (int, float)):
             timeout_s = row.get("timeout_s") or (stage_spec.resources.timeout_seconds if stage_spec else None) or 3600
             cost = float(workers_usd[name]) * min(1.0, float(elapsed_s) / max(float(timeout_s), 1.0))

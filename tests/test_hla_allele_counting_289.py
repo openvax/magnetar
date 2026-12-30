@@ -340,8 +340,14 @@ def test_count_hla_allele_reads_from_bam_real_samtools_and_worker_shard_roundtri
 
 def test_prebake_and_refresh_pin_verified_imgthla_3650_fasta():
     prebake_text = (Path(benchmark.__file__).resolve().parent / "prebake.sh").read_text(encoding="utf-8")
+    assert IMGTHLA_RELEASE in prebake_text
+    assert IMGTHLA_NUC_FASTA_SHA256 in prebake_text
+    assert "hla_nuc.fasta" in prebake_text
+
     refresh_src = inspect.getsource(benchmark.refresh_native_worker_image_stack)
-    for text in (prebake_text, refresh_src):
-        assert IMGTHLA_RELEASE in text
-        assert IMGTHLA_NUC_FASTA_SHA256 in text
-        assert "hla_nuc.fasta" in text
+    assert "IMGTHLA_RELEASE" in refresh_src
+    assert "IMGTHLA_NUC_FASTA_URL" in refresh_src
+    assert "IMGTHLA_NUC_FASTA_SHA256" in refresh_src
+    assert "hla_nuc.fasta" in refresh_src
+    assert benchmark.IMGTHLA_RELEASE == IMGTHLA_RELEASE
+    assert benchmark.IMGTHLA_NUC_FASTA_SHA256 == IMGTHLA_NUC_FASTA_SHA256

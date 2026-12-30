@@ -25,7 +25,7 @@ from typing import Any
 
 LOGGER = logging.getLogger(__name__)
 
-_DEFAULT_REGION_ZONES: dict[str, tuple[str, ...]] = {
+GCP_REGION_ZONES: dict[str, tuple[str, ...]] = {
     "us-east1": ("us-east1-b", "us-east1-c", "us-east1-d"),
     "us-central1": ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
     "us-east5": ("us-east5-a", "us-east5-b", "us-east5-c"),
@@ -70,7 +70,7 @@ def region_from_subnet(subnet: str | None, *, default: str = "us-central1") -> s
     match = _SUBNET_REGION_RE.search(raw)
     if match:
         return match.group(1)
-    for known_region in _DEFAULT_REGION_ZONES:
+    for known_region in GCP_REGION_ZONES:
         if known_region in raw:
             return known_region
     return default
@@ -78,7 +78,7 @@ def region_from_subnet(subnet: str | None, *, default: str = "us-central1") -> s
 
 def default_zones_for_region(region: str, *, primary_zone: str | None = None) -> tuple[str, ...]:
     """Return ordered GCE zones for ``region`` with ``primary_zone`` placed first when matching."""
-    known = _DEFAULT_REGION_ZONES.get(region, ())
+    known = GCP_REGION_ZONES.get(region, ())
     ordered: list[str] = []
     if primary_zone and region_from_zone(primary_zone, default="") == region:
         ordered.append(primary_zone)
@@ -98,7 +98,7 @@ from .matching import (
 from .workflow import ResourceProfile
 
 # Known GCE regional zone maps for families that are not present in every zone.
-_GCP_FAMILY_ZONES: dict[str, dict[str, tuple[str, ...]]] = {
+GCP_FAMILY_ZONES: dict[str, dict[str, tuple[str, ...]]] = {
     "g4-standard": {
         "us-east1": ("us-east1-b", "us-east1-d"),
         "us-central1": ("us-central1-b", "us-central1-c", "us-central1-f"),
@@ -122,7 +122,7 @@ _GCP_FAMILY_ZONES: dict[str, dict[str, tuple[str, ...]]] = {
 
 # Approximate reference on-demand/Flex-start hourly USD rates (compute + GPU, before boot disk)
 # used for budget ceilings when runplz pricing tables do not cover a provisioning/region pair.
-_GCP_HOURLY_USD: dict[str, float] = {
+GCP_HOURLY_USD: dict[str, float] = {
     "n2-standard-8": 0.39,
     "n2-standard-16": 0.78,
     "n2-standard-32": 1.56,
@@ -168,6 +168,9 @@ _GCP_HOURLY_USD: dict[str, float] = {
     "g4-standard-192": 18.00,
     "g4-standard-384": 36.00,
 }
+
+# Approximate hourly USD allowance for a 1 TB pd-ssd / Hyperdisk Balanced worker boot disk.
+GCP_BOOT_DISK_HOURLY_USD: float = 0.24
 
 
 def _default_attachable_nvme_gb(machine_name: str) -> int:
@@ -222,7 +225,7 @@ class MachineOfferingSpec:
 
     def supported_zones(self, region: str, requested_zones: Sequence[str]) -> tuple[str, ...]:
         family_prefix = "-".join(self.name.split("-")[:2])
-        family_regions = _GCP_FAMILY_ZONES.get(family_prefix)
+        family_regions = GCP_FAMILY_ZONES.get(family_prefix)
         if not family_regions:
             return tuple(requested_zones)
         if region not in family_regions:
@@ -280,14 +283,20 @@ class ResolvedGcpCandidate:
         self,
         duration_seconds: float,
         *,
-        disk_hourly_usd: float = 0.24,
+        disk_hourly_usd: float = GCP_BOOT_DISK_HOURLY_USD,
         buffer_minutes: int = 2,
     ) -> float:
-        hourly = self.offering.hourly_usd or _GCP_HOURLY_USD.get(self.offering.name, 10.0)
+        hourly = self.offering.hourly_usd or GCP_HOURLY_USD.get(self.offering.name, 10.0)
         minutes = max(0.0, float(duration_seconds)) / 60.0
         return math.ceil((hourly + disk_hourly_usd) * (minutes + buffer_minutes) / 60.0 * 100) / 100
 
-    def upper_usd(self, timeout_seconds: int, *, disk_hourly_usd: float = 0.24, buffer_minutes: int = 2) -> float:
+    def upper_usd(
+        self,
+        timeout_seconds: int,
+        *,
+        disk_hourly_usd: float = GCP_BOOT_DISK_HOURLY_USD,
+        buffer_minutes: int = 2,
+    ) -> float:
         return self.estimate_usd(timeout_seconds, disk_hourly_usd=disk_hourly_usd, buffer_minutes=buffer_minutes)
 
     def gcp_config_kwargs(
@@ -378,20 +387,20 @@ def _builtin_gcp_offerings() -> list[MachineOfferingSpec]:
     """Static fallback offerings (used when runplz is absent or to supplement C3-LSSD & N1-highmem)."""
     offerings: list[MachineOfferingSpec] = [
         # Bundled Local NVMe C3 shapes (12 TB on 176, 6 TB on 88, 3 TB on 44) + standard C3.
-        MachineOfferingSpec("c3-standard-44", 44, 176, hourly_usd=2.22, family="c3"),
-        MachineOfferingSpec("c3-standard-88", 88, 352, hourly_usd=4.44, family="c3"),
-        MachineOfferingSpec("c3-standard-176", 176, 704, hourly_usd=8.88, family="c3"),
-        MachineOfferingSpec("c3-standard-44-lssd", 44, 176, bundled_nvme_gb=3000, hourly_usd=2.55, family="c3"),
-        MachineOfferingSpec("c3-standard-88-lssd", 88, 352, bundled_nvme_gb=6000, hourly_usd=5.10, family="c3"),
-        MachineOfferingSpec("c3-standard-176-lssd", 176, 704, bundled_nvme_gb=12000, hourly_usd=10.20, family="c3"),
+        MachineOfferingSpec("c3-standard-44", 44, 176, hourly_usd=GCP_HOURLY_USD["c3-standard-44"], family="c3"),
+        MachineOfferingSpec("c3-standard-88", 88, 352, hourly_usd=GCP_HOURLY_USD["c3-standard-88"], family="c3"),
+        MachineOfferingSpec("c3-standard-176", 176, 704, hourly_usd=GCP_HOURLY_USD["c3-standard-176"], family="c3"),
+        MachineOfferingSpec("c3-standard-44-lssd", 44, 176, bundled_nvme_gb=3000, hourly_usd=GCP_HOURLY_USD["c3-standard-44-lssd"], family="c3"),
+        MachineOfferingSpec("c3-standard-88-lssd", 88, 352, bundled_nvme_gb=6000, hourly_usd=GCP_HOURLY_USD["c3-standard-88-lssd"], family="c3"),
+        MachineOfferingSpec("c3-standard-176-lssd", 176, 704, bundled_nvme_gb=12000, hourly_usd=GCP_HOURLY_USD["c3-standard-176-lssd"], family="c3"),
         # High-core non-C3 CPU shapes (N2D 5000 vCPU & C2D 2500 vCPU regional pools) to avoid C3_CPUS congestion.
-        MachineOfferingSpec("c2d-standard-112", 112, 448, hourly_usd=5.07, family="c2d"),
-        MachineOfferingSpec("n2d-standard-128", 128, 512, hourly_usd=5.41, family="n2d"),
-        MachineOfferingSpec("n2d-standard-224", 224, 896, hourly_usd=9.46, family="n2d"),
+        MachineOfferingSpec("c2d-standard-112", 112, 448, hourly_usd=GCP_HOURLY_USD["c2d-standard-112"], family="c2d"),
+        MachineOfferingSpec("n2d-standard-128", 128, 512, hourly_usd=GCP_HOURLY_USD["n2d-standard-128"], family="n2d"),
+        MachineOfferingSpec("n2d-standard-224", 224, 896, hourly_usd=GCP_HOURLY_USD["n2d-standard-224"], family="n2d"),
         # High-memory N1 + attached T4 shapes required by memory-heavy genomics callers.
-        MachineOfferingSpec("n1-highmem-32", 32, 208, gpu="T4", gpu_count=2, gpu_memory_gb=16, hourly_usd=2.60, family="n1-highmem"),
-        MachineOfferingSpec("n1-highmem-64", 64, 416, gpu="T4", gpu_count=4, gpu_memory_gb=16, hourly_usd=5.19, family="n1-highmem"),
-        MachineOfferingSpec("n1-highmem-96", 96, 624, gpu="T4", gpu_count=4, gpu_memory_gb=16, hourly_usd=7.08, family="n1-highmem"),
+        MachineOfferingSpec("n1-highmem-32", 32, 208, gpu="T4", gpu_count=2, gpu_memory_gb=16, hourly_usd=GCP_HOURLY_USD["n1-highmem-32"], family="n1-highmem"),
+        MachineOfferingSpec("n1-highmem-64", 64, 416, gpu="T4", gpu_count=4, gpu_memory_gb=16, hourly_usd=GCP_HOURLY_USD["n1-highmem-64"], family="n1-highmem"),
+        MachineOfferingSpec("n1-highmem-96", 96, 624, gpu="T4", gpu_count=4, gpu_memory_gb=16, hourly_usd=GCP_HOURLY_USD["n1-highmem-96"], family="n1-highmem"),
     ]
     return offerings
 
@@ -415,7 +424,7 @@ def gcp_machine_catalog(*, extra_offerings: Sequence[MachineOfferingSpec] = ()) 
                     vcpus=int(shape.vcpus),
                     memory_gb=int(shape.memory_gb),
                     bundled_nvme_gb=int(shape.bundled_nvme_gb),
-                    hourly_usd=_GCP_HOURLY_USD.get(shape.name),
+                    hourly_usd=GCP_HOURLY_USD.get(shape.name),
                     boot_disk_type=_default_boot_disk_type(shape.name),
                     family=shape.name.split("-")[0],
                 )
@@ -433,7 +442,7 @@ def gcp_machine_catalog(*, extra_offerings: Sequence[MachineOfferingSpec] = ()) 
                         gpu_count=int(shape.gpus),
                         gpu_memory_gb=int(entry.vram_gb),
                         bundled_nvme_gb=int(shape.bundled_nvme_gb),
-                        hourly_usd=_GCP_HOURLY_USD.get(shape.name),
+                        hourly_usd=GCP_HOURLY_USD.get(shape.name),
                         boot_disk_type=_default_boot_disk_type(shape.name),
                         family=entry.family,
                     )
@@ -441,21 +450,21 @@ def gcp_machine_catalog(*, extra_offerings: Sequence[MachineOfferingSpec] = ()) 
     except ImportError:
         # Pure-stdlib fallback catalog when runplz is not installed.
         fallback_specs = [
-            MachineOfferingSpec("n2-standard-16", 16, 64, hourly_usd=0.78, family="n2"),
-            MachineOfferingSpec("n2-standard-64", 64, 256, hourly_usd=3.11, family="n2"),
-            MachineOfferingSpec("n2-standard-128", 128, 512, hourly_usd=6.22, family="n2"),
-            MachineOfferingSpec("g2-standard-24", 24, 96, gpu="L4", gpu_count=2, gpu_memory_gb=24, hourly_usd=2.01, family="g2-standard"),
-            MachineOfferingSpec("g2-standard-32", 32, 128, gpu="L4", gpu_count=1, gpu_memory_gb=24, hourly_usd=2.25, family="g2-standard"),
-            MachineOfferingSpec("g2-standard-48", 48, 192, gpu="L4", gpu_count=4, gpu_memory_gb=24, hourly_usd=4.01, family="g2-standard"),
-            MachineOfferingSpec("g2-standard-96", 96, 384, gpu="L4", gpu_count=8, gpu_memory_gb=24, hourly_usd=8.01, family="g2-standard"),
-            MachineOfferingSpec("a2-highgpu-4g", 48, 340, gpu="A100", gpu_count=4, gpu_memory_gb=40, hourly_usd=14.70, family="a2-highgpu"),
-            MachineOfferingSpec("a2-highgpu-8g", 96, 680, gpu="A100", gpu_count=8, gpu_memory_gb=40, hourly_usd=29.39, family="a2-highgpu"),
-            MachineOfferingSpec("a3-highgpu-1g", 26, 234, gpu="H100", gpu_count=1, gpu_memory_gb=80, hourly_usd=7.00, family="a3-highgpu"),
-            MachineOfferingSpec("a3-highgpu-2g", 52, 468, gpu="H100", gpu_count=2, gpu_memory_gb=80, hourly_usd=14.00, family="a3-highgpu"),
-            MachineOfferingSpec("a3-highgpu-8g", 208, 1872, gpu="H100", gpu_count=8, gpu_memory_gb=80, hourly_usd=56.00, family="a3-highgpu"),
-            MachineOfferingSpec("g4-standard-48", 48, 180, gpu="G4", gpu_count=1, gpu_memory_gb=96, hourly_usd=4.50, boot_disk_type="hyperdisk-balanced", family="g4-standard"),
-            MachineOfferingSpec("g4-standard-96", 96, 360, gpu="G4", gpu_count=2, gpu_memory_gb=96, hourly_usd=9.00, boot_disk_type="hyperdisk-balanced", family="g4-standard"),
-            MachineOfferingSpec("g4-standard-192", 192, 720, gpu="G4", gpu_count=4, gpu_memory_gb=96, hourly_usd=18.00, boot_disk_type="hyperdisk-balanced", family="g4-standard"),
+            MachineOfferingSpec("n2-standard-16", 16, 64, hourly_usd=GCP_HOURLY_USD["n2-standard-16"], family="n2"),
+            MachineOfferingSpec("n2-standard-64", 64, 256, hourly_usd=GCP_HOURLY_USD["n2-standard-64"], family="n2"),
+            MachineOfferingSpec("n2-standard-128", 128, 512, hourly_usd=GCP_HOURLY_USD["n2-standard-128"], family="n2"),
+            MachineOfferingSpec("g2-standard-24", 24, 96, gpu="L4", gpu_count=2, gpu_memory_gb=24, hourly_usd=GCP_HOURLY_USD["g2-standard-24"], family="g2-standard"),
+            MachineOfferingSpec("g2-standard-32", 32, 128, gpu="L4", gpu_count=1, gpu_memory_gb=24, hourly_usd=GCP_HOURLY_USD["g2-standard-32"], family="g2-standard"),
+            MachineOfferingSpec("g2-standard-48", 48, 192, gpu="L4", gpu_count=4, gpu_memory_gb=24, hourly_usd=GCP_HOURLY_USD["g2-standard-48"], family="g2-standard"),
+            MachineOfferingSpec("g2-standard-96", 96, 384, gpu="L4", gpu_count=8, gpu_memory_gb=24, hourly_usd=GCP_HOURLY_USD["g2-standard-96"], family="g2-standard"),
+            MachineOfferingSpec("a2-highgpu-4g", 48, 340, gpu="A100", gpu_count=4, gpu_memory_gb=40, hourly_usd=GCP_HOURLY_USD["a2-highgpu-4g"], family="a2-highgpu"),
+            MachineOfferingSpec("a2-highgpu-8g", 96, 680, gpu="A100", gpu_count=8, gpu_memory_gb=40, hourly_usd=GCP_HOURLY_USD["a2-highgpu-8g"], family="a2-highgpu"),
+            MachineOfferingSpec("a3-highgpu-1g", 26, 234, gpu="H100", gpu_count=1, gpu_memory_gb=80, hourly_usd=GCP_HOURLY_USD["a3-highgpu-1g"], family="a3-highgpu"),
+            MachineOfferingSpec("a3-highgpu-2g", 52, 468, gpu="H100", gpu_count=2, gpu_memory_gb=80, hourly_usd=GCP_HOURLY_USD["a3-highgpu-2g"], family="a3-highgpu"),
+            MachineOfferingSpec("a3-highgpu-8g", 208, 1872, gpu="H100", gpu_count=8, gpu_memory_gb=80, hourly_usd=GCP_HOURLY_USD["a3-highgpu-8g"], family="a3-highgpu"),
+            MachineOfferingSpec("g4-standard-48", 48, 180, gpu="G4", gpu_count=1, gpu_memory_gb=96, hourly_usd=GCP_HOURLY_USD["g4-standard-48"], boot_disk_type="hyperdisk-balanced", family="g4-standard"),
+            MachineOfferingSpec("g4-standard-96", 96, 360, gpu="G4", gpu_count=2, gpu_memory_gb=96, hourly_usd=GCP_HOURLY_USD["g4-standard-96"], boot_disk_type="hyperdisk-balanced", family="g4-standard"),
+            MachineOfferingSpec("g4-standard-192", 192, 720, gpu="G4", gpu_count=4, gpu_memory_gb=96, hourly_usd=GCP_HOURLY_USD["g4-standard-192"], boot_disk_type="hyperdisk-balanced", family="g4-standard"),
         ]
         for item in fallback_specs:
             register(item)

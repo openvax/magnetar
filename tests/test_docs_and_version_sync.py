@@ -116,7 +116,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
             assert f'VAXRANK_PIP_SPEC:-{pin}' in prebake_sh, f"Missing {pin} in magnetar/cloud_pipeline/prebake.sh"
 
     # Verify Parabricks image tag in worker.py matches prebake.sh and compatibility.md
-    m_img = re.search(r'IMAGE\s*=\s*"([^"]+)"', worker_py)
+    m_img = re.search(r'PARABRICKS_IMAGE\s*=\s*"([^"]+)"', worker_py)
     assert m_img is not None
     pb_img = m_img.group(1)
     assert pb_img in prebake_sh

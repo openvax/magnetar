@@ -127,9 +127,8 @@ DNA_CCF_SEPARATION_NOTE = (
     "a public matched dataset before any ranking change."
 )
 
-_BGZF_EOF_BLOCK = bytes.fromhex(
-    "1f8b08040000000000ff0600424302001b0003000000000000000000"
-)
+from .sharding import BGZF_EOF_BLOCK
+
 _SAM_TAG_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]$")
 _CIGAR_TOKEN_RE = re.compile(r"(\d+)([MIDNSHP=X])")
 _DNA_BASES = frozenset({"A", "C", "G", "T"})
@@ -963,13 +962,13 @@ def _check_bam_bgzf_eof(path: Path) -> None:
             raise TruncatedStreamError(f"BAM file missing gzip/BGZF magic bytes: {path}")
         is_bgzf = len(head) >= 14 and bool(head[3] & 0x04) and head[12:14] == b"BC"
         if is_bgzf:
-            if size < len(_BGZF_EOF_BLOCK):
+            if size < len(BGZF_EOF_BLOCK):
                 raise TruncatedStreamError(
                     f"Truncated BGZF BAM file (smaller than 28-byte EOF block): {path}"
                 )
-            fh.seek(-len(_BGZF_EOF_BLOCK), io.SEEK_END)
-            tail = fh.read(len(_BGZF_EOF_BLOCK))
-            if tail != _BGZF_EOF_BLOCK:
+            fh.seek(-len(BGZF_EOF_BLOCK), io.SEEK_END)
+            tail = fh.read(len(BGZF_EOF_BLOCK))
+            if tail != BGZF_EOF_BLOCK:
                 raise TruncatedStreamError(
                     f"Truncated BAM file missing standard 28-byte BGZF EOF marker: {path}"
                 )

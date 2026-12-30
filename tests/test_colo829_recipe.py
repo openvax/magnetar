@@ -89,11 +89,8 @@ def test_realization_without_submission(tmp_path):
                 assert caller["container_gib"] + caller["outside_container_gib"] == caller["host_gib"]
                 assert caller["outside_container_gib"] >= 64
                 assert caller["budget_gib"] <= caller["container_gib"]
-                assert caller["image"] == worker.IMAGE
-                if s.resources.gpu == "T4":
-                    assert caller["prior_peak_gib"] == (300.93 if s.stage_id == "germline" else 236.13)
-                else:
-                    assert caller["prior_peak_gib"] is None
+                assert caller["image"] == worker.PARABRICKS_IMAGE
+                assert "prior_peak_gib" not in caller
                 if gpu == "A100" and s.stage_id == "somatic":
                     assert caller["container_gib"] == 276
                     assert caller["partitions"] == 1
@@ -330,10 +327,10 @@ def test_caller_memory_boundaries_and_concurrency():
 
 
 @pytest.mark.parametrize(
-    "cpus,maximum,partitions,peak",
-    [(96, 2, 2, 300.93), (96, 4, 4, 318.93), (64, 2, 2, 273.84), (64, 4, 2, 273.84)],
+    "cpus,maximum,partitions",
+    [(96, 2, 2), (96, 4, 4), (64, 2, 2), (64, 4, 2)],
 )
-def test_t4_caller_profiles(tmp_path, cpus, maximum, partitions, peak):
+def test_t4_caller_profiles(tmp_path, cpus, maximum, partitions):
     pytest.importorskip("runplz", minversion="5.10.0")
     from magnetar.cloud_pipeline import runner as b
 
@@ -349,7 +346,8 @@ def test_t4_caller_profiles(tmp_path, cpus, maximum, partitions, peak):
     b.bind(tmp_path / "code", spec, spec.stage_map()["germline"], args, data, plans)
     caller = json.loads((tmp_path / "germline.plan.json").read_text())["caller"]
     assert (caller["partitions"], caller["gpus_per_partition"]) == (partitions, 4 // partitions)
-    assert caller["prior_peak_gib"] == peak < caller["budget_gib"] <= caller["container_gib"]
+    assert caller["budget_gib"] <= caller["container_gib"]
+    assert caller["outside_container_gib"] == worker.host_memory_reserve_gib(caller["host_gib"], sharded=False)
     cmd = worker.pbrun("deepvariant", 4, host_gib=caller["host_gib"], max_partitions=maximum)
     assert int(cmd[cmd.index("--num-cpu-threads-per-stream") + 1]) == caller["cpu_threads_per_stream"] == 8
     assert int(cmd[cmd.index("--gpu-num-per-partition") + 1]) == caller["gpus_per_partition"]
