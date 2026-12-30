@@ -4035,20 +4035,24 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
         timings["early_checkpoint_publish_s"] = round(time.monotonic() - t_cp, 3)
         return rec
 
-    if recover_translocations and shard_checkpoint:
-        sv_count, cn_bin_count, transloc_info, checkpoint_receipt = parallel(
-            _run_shard_severus, _extract_shard_cn_bins, _extract_transloc_sidecars, _publish_early_small_variants,
-        )
-    elif recover_translocations:
-        sv_count, cn_bin_count, transloc_info = parallel(
-            _run_shard_severus, _extract_shard_cn_bins, _extract_transloc_sidecars,
-        )
-    elif shard_checkpoint:
-        sv_count, cn_bin_count, checkpoint_receipt = parallel(
-            _run_shard_severus, _extract_shard_cn_bins, _publish_early_small_variants,
-        )
-    else:
-        sv_count, cn_bin_count = parallel(_run_shard_severus, _extract_shard_cn_bins)
+    emit_telemetry("admit", "severus_and_cn", requested={"cpu": cpus})
+    try:
+        if recover_translocations and shard_checkpoint:
+            sv_count, cn_bin_count, transloc_info, checkpoint_receipt = parallel(
+                _run_shard_severus, _extract_shard_cn_bins, _extract_transloc_sidecars, _publish_early_small_variants,
+            )
+        elif recover_translocations:
+            sv_count, cn_bin_count, transloc_info = parallel(
+                _run_shard_severus, _extract_shard_cn_bins, _extract_transloc_sidecars,
+            )
+        elif shard_checkpoint:
+            sv_count, cn_bin_count, checkpoint_receipt = parallel(
+                _run_shard_severus, _extract_shard_cn_bins, _publish_early_small_variants,
+            )
+        else:
+            sv_count, cn_bin_count = parallel(_run_shard_severus, _extract_shard_cn_bins)
+    finally:
+        emit_telemetry("release", "severus_and_cn")
     timings["severus_and_cn_s"] = round(time.monotonic() - t3, 3)
 
     summary = {

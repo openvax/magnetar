@@ -1,0 +1,195 @@
+"""Tests for v0.3.17 Wave 2 dead-boot same-shape retry and severus_and_cn tail-aware Wave 3 prewarming."""
+
+from __future__ import annotations
+
+from concurrent.futures import Future
+from pathlib import Path
+from types import SimpleNamespace
+
+from magnetar.cloud_pipeline import runner, worker
+from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger
+
+
+def _make_gpu_plan(
+    *,
+    machine: str,
+    gpu: str = "H100",
+    gpu_count: int = 2,
+    region: str = "us-central1",
+    zones: tuple[str, ...] = ("us-central1-a", "us-central1-b", "us-central1-c"),
+    provisioning: str = "flex_start",
+) -> dict:
+    return {
+        "ok": True,
+        "worker": {
+            "detached": False,
+            "reuse": False,
+            "on_finish": "delete",
+            "lifetime": {"survives_launcher_loss": True, "termination_action": "DELETE"},
+        },
+        "candidates": [
+            {
+                "provider": "gcp",
+                "project": "demo",
+                "region": region,
+                "zone": z,
+                "machine": machine,
+                "gpu": gpu,
+                "gpu_count": gpu_count,
+                "vcpus": 26 * gpu_count,
+                "memory_gb": 234 * gpu_count,
+                "boot_type": "pd-ssd",
+                "boot_gb": 1000,
+                "provisioning": provisioning,
+                "worker_lifetime_seconds": 3600,
+            }
+            for z in zones
+        ],
+    }
+
+
+def test_dead_boot_retries_multi_gpu_same_shape_once_avoiding_failed_zone_before_downgrade(tmp_path: Path):
+    """A confirmed-deleted dead boot on 2x H100 demotes only the dead zone and retries 2x H100 once before 1x H100."""
+    from runplz import WorkerBootError
+
+    ledger = StockoutLedger(ttl_seconds=1800.0)
+    plan_2x = _make_gpu_plan(machine="a3-highgpu-2g", gpu="H100", gpu_count=2)
+    plan_1x = _make_gpu_plan(machine="a3-highgpu-1g", gpu="H100", gpu_count=1)
+    fn_2x = SimpleNamespace(name="h100_2x", app=None)
+    fn_1x = SimpleNamespace(name="h100_1x", app=None)
+
+    pool = PlacementPool(
+        [(fn_2x, plan_2x), (fn_1x, plan_1x)],
+        tmp_path / "dead_boot_retry.jsonl",
+        stockout_ledger=ledger,
+    )
+    # Simulate a popped primary 2x H100 that also had a stale warm future tracked.
+    popped_fn, popped_plan = pool.remaining.pop(0)
+    assert popped_fn is fn_2x
+    stale_warm: Future = Future()
+    stale_warm.set_result("dead-worker-1")
+    pool.register_warm_future(fn_2x, stale_warm)
+    pool.selected = "a3-highgpu-2g"
+    pool._last_candidate = popped_plan["candidates"][0]
+    pool._active_candidate = popped_plan["candidates"][0]
+    pool._active_fn = fn_2x
+    pool._active_plan = popped_plan
+    pool._submitted = True
+
+    # 1st dead boot in us-central1-a: retries 2x H100 once, demotes only us-central1-a, clears stale warm future.
+    err1 = WorkerBootError("silent serial console", worker_released=True, reason="dead_boot_silent_serial")
+    assert pool.retry_placement(err1) is True
+    assert pool.has_warm_future(fn_2x) is False
+    assert ledger.is_stocked_out(plan_2x["candidates"][0]) is False
+    assert ledger.zone_preference_rank(plan_2x["candidates"][0]) == 2  # us-central1-a demoted
+    assert ledger.zone_preference_rank(plan_2x["candidates"][1]) == 1  # us-central1-b preferred ahead of a
+    assert pool.remaining[0][0] is fn_2x
+
+    # 2nd dead boot on the same 2x H100 must NOT loop: immediately falls back to 1x H100.
+    retry_fn, retry_plan = pool.remaining.pop(0)
+    assert retry_fn is fn_2x
+    pool.selected = "a3-highgpu-2g"
+    pool._last_candidate = retry_plan["candidates"][1]
+    pool._active_candidate = retry_plan["candidates"][1]
+    pool._active_fn = fn_2x
+    pool._active_plan = retry_plan
+    pool._submitted = True
+
+    err2 = WorkerBootError("second dead boot", worker_released=True, reason="dead_boot_silent_serial")
+    assert pool.retry_placement(err2) is True
+    assert ledger.zone_preference_rank(plan_2x["candidates"][1]) == 2  # us-central1-b also demoted
+    assert [fn for fn, _ in pool.remaining] == [fn_1x]
+
+
+def test_dead_boot_on_single_gpu_shape_advances_directly_to_fallback(tmp_path: Path):
+    """Single-GPU dead boots do not trigger same-shape multi-GPU retry; they advance straight to the next candidate."""
+    from runplz import WorkerBootError
+
+    ledger = StockoutLedger(ttl_seconds=1800.0)
+    plan_1x = _make_gpu_plan(machine="g4-standard-48", gpu="G4", gpu_count=1)
+    plan_fb = _make_gpu_plan(machine="a3-highgpu-1g", gpu="H100", gpu_count=1)
+    fn_1x = SimpleNamespace(name="g4_1x", app=None)
+    fn_fb = SimpleNamespace(name="h100_1x", app=None)
+
+    pool = PlacementPool(
+        [(fn_1x, plan_1x), (fn_fb, plan_fb)],
+        tmp_path / "dead_boot_1gpu.jsonl",
+        stockout_ledger=ledger,
+    )
+    popped_fn, popped_plan = pool.remaining.pop(0)
+    pool.selected = "g4-standard-48"
+    pool._last_candidate = popped_plan["candidates"][0]
+    pool._active_candidate = popped_plan["candidates"][0]
+    pool._active_fn = popped_fn
+    pool._active_plan = popped_plan
+    pool._submitted = True
+
+    err = WorkerBootError("boot failed", worker_released=True, reason="dead_boot_silent_serial")
+    assert pool.retry_placement(err) is True
+    assert [fn for fn, _ in pool.remaining] == [fn_fb]
+    assert ledger.zone_preference_rank(plan_1x["candidates"][0]) == 2
+    assert ledger.is_stocked_out(plan_1x["candidates"][0]) is False
+
+
+def test_wave3_prewarm_waits_for_all_six_shards_to_reach_severus_and_cn():
+    """Wave 3 prewarming stays gated until the slowest 6th shard enters severus_and_cn (~3-4.5m left)."""
+    warmed: list[object] = []
+
+    class _FakePool:
+        def warm(self, fn):
+            warmed.append(fn)
+            fut: Future = Future()
+            fut.set_result("warm-rank-vm")
+            return fut
+
+    pool = _FakePool()
+    stages = {
+        "normal": {"depends_on": []},
+        "tumor": {"depends_on": []},
+        "rna": {"depends_on": []},
+    }
+    functions: dict[str, object] = {}
+    for i in range(6):
+        sid = f"call_phase_shard_{i:02d}"
+        stages[sid] = {"depends_on": ["normal", "tumor"]}
+        functions[sid] = SimpleNamespace(name=sid, app=SimpleNamespace(worker_pool=pool))
+    stages["rank_unified"] = {"depends_on": [*[f"call_phase_shard_{i:02d}" for i in range(6)], "rna"]}
+    rank_fn = SimpleNamespace(name="rank_unified", app=SimpleNamespace(worker_pool=pool))
+    functions["rank_unified"] = rank_fn
+
+    ctrl = runner.build_cloud_prewarm_controller(None, stages, functions)
+    assert isinstance(ctrl, PrewarmController)
+    assert ctrl.lead_parent_min_seen["rank_unified"] == 6
+    for i in range(6):
+        assert "severus_and_cn" in ctrl.lead_task_triggers[f"call_phase_shard_{i:02d}"]
+
+    # RNA + 5 fast shards publishing must NOT prematurely warm rank_unified while shard_00 lags in DeepSomatic.
+    assert ctrl.on_publication("rna") == []
+    for i in range(1, 6):
+        assert ctrl.on_publication(f"call_phase_shard_{i:02d}") == []
+    assert warmed == []
+
+    # Earlier shard_00 tasks (e.g., deepsomatic) must NOT trigger rank_unified prewarm yet.
+    assert ctrl.on_task_event("call_phase_shard_00", kind="admit", task="deepsomatic_shard_00") == []
+    assert warmed == []
+
+    # The instant lagging shard_00 enters severus_and_cn, rank_unified prewarms once.
+    started = ctrl.on_task_event("call_phase_shard_00", kind="admit", task="severus_and_cn")
+    assert [s for s, _ in started] == ["rank_unified"]
+    assert warmed == [rank_fn]
+
+    # Subsequent shard_00 publication does not double-warm.
+    assert ctrl.on_publication("call_phase_shard_00") == []
+    assert warmed == [rank_fn]
+
+
+def test_worker_call_phase_shard_emits_severus_and_cn_telemetry_and_runner_uses_450s_idle():
+    """Verify worker.py emits severus_and_cn admit/release telemetry and runner.py configures 450s prewarm idle grace."""
+    import inspect
+
+    worker_src = inspect.getsource(worker.call_phase_shard)
+    assert 'emit_telemetry("admit", "severus_and_cn"' in worker_src
+    assert 'emit_telemetry("release", "severus_and_cn")' in worker_src
+
+    runner_src = inspect.getsource(runner.main)
+    assert "idle_seconds=450" in runner_src

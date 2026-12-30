@@ -1,6 +1,6 @@
 # Magnetar CLI Guide
 
-`magnetar` turns raw or partially processed DNA and RNA sequencing data into quality-checked inputs and vaccine rankings for [`vaxrank`](https://github.com/openvax/vaxrank), [`isovar`](https://github.com/openvax/isovar), and [`topiary`](https://github.com/openvax/topiary). Every remote backend runs through [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.29.0`).
+`magnetar` turns raw or partially processed DNA and RNA sequencing data into quality-checked inputs and vaccine rankings for [`vaxrank`](https://github.com/openvax/vaxrank), [`isovar`](https://github.com/openvax/isovar), and [`topiary`](https://github.com/openvax/topiary). Every remote backend runs through [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.30.0`).
 
 ## Which Command Should I Use?
 

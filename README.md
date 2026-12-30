@@ -5,7 +5,7 @@
 [![Zero core dependencies](https://img.shields.io/badge/core%20deps-stdlib%20only-brightgreen)](https://github.com/openvax/magnetar/blob/main/pyproject.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/openvax/magnetar/blob/main/LICENSE)
 
-Multi-modality cancer NGS pipeline from [OpenVax](https://github.com/openvax) for turning raw DNA and RNA sequencing data in local storage or cloud buckets into quality-checked inputs and vaccine rankings for [`vaxrank`](https://github.com/openvax/vaxrank) (vaccine peptide ranking), [`isovar`](https://github.com/openvax/isovar) (RNA-supported mutant protein assembly), and [`topiary`](https://github.com/openvax/topiary) (MHC epitope prediction). All remote execution compiles to a single backend, [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.29.0`), supporting Slurm HPC (Apptainer/Singularity), GCP, Modal, NVIDIA Brev, AWS, SSH, and local execution.
+Multi-modality cancer NGS pipeline from [OpenVax](https://github.com/openvax) for turning raw DNA and RNA sequencing data in local storage or cloud buckets into quality-checked inputs and vaccine rankings for [`vaxrank`](https://github.com/openvax/vaxrank) (vaccine peptide ranking), [`isovar`](https://github.com/openvax/isovar) (RNA-supported mutant protein assembly), and [`topiary`](https://github.com/openvax/topiary) (MHC epitope prediction). All remote execution compiles to a single backend, [`runplz`](https://github.com/pirl-unc/runplz) (`>=5.30.0`), supporting Slurm HPC (Apptainer/Singularity), GCP, Modal, NVIDIA Brev, AWS, SSH, and local execution.
 
 > **Speed target:** Process paired tumor/normal WGS plus tumor RNA from cloud object storage (`gs://`, `s3://`, `r2://`) through alignment, somatic SNV/indel/SV calling, RNA quantification, copy-number/clonality/HLA profiling, holistic QC, and `vaxrank` ranking in **under 60 minutes on GPU**. See the **[Living Technical Report & Benchmarks (`docs/benchmarks.md`)](docs/benchmarks.md)** for dated, version-stamped COLO829 measurements across CRAM v3.1, Parakeet CN/clonality, and Vaxrank 4.0 Parquet v2 runs.
 
@@ -17,7 +17,7 @@ Core `magnetar` uses only the Python 3.11+ standard library. Optional extras dec
 
 ```bash
 pip install magnetar                  # Python >= 3.11, stdlib-only core
-pip install "magnetar[runplz]"        # adds runplz>=5.29.0 for cloud/HPC execution
+pip install "magnetar[runplz]"        # adds runplz>=5.30.0 for cloud/HPC execution
 pip install "magnetar[vaxrank]"       # adds vaxrank>=4.0.0 for downstream ranking
 pip install "magnetar[sleuth]"        # adds pirlygenes biological gene panels
 ```
@@ -83,10 +83,10 @@ Both `magnetar cloud run` and `magnetar cloud launch` default to `--pipeline-pro
 
 | Guide | What it covers |
 |---|---|
-| **[Documentation Hub (`docs/index.md`)](docs/index.md)** | Architecture overview, ecosystem split (`openvax`, `magnetar`, `runplz >= 5.29.0`), and guide index |
+| **[Documentation Hub (`docs/index.md`)](docs/index.md)** | Architecture overview, ecosystem split (`openvax`, `magnetar`, `runplz >= 5.30.0`), and guide index |
 | **[CLI Guide (`docs/cli.md`)](docs/cli.md)** | Which command to use, all subcommands by stage, quickstart recipes, and `CloudExecutionPolicy` env vars |
 | **[Patient Manifests & Preflight (`docs/manifests.md`)](docs/manifests.md)** | YAML schema, specimen selection, mirrors, fingerprint panels, 10x/Kinnex kit inputs, and preflight checks |
-| **[Workflow DSL & Backends (`docs/dsl.md`)](docs/dsl.md)** | `@task`/`@workflow`, `RuntimeProfile` YAML, external object binding, and `runplz >= 5.29.0` execution |
+| **[Workflow DSL & Backends (`docs/dsl.md`)](docs/dsl.md)** | `@task`/`@workflow`, `RuntimeProfile` YAML, external object binding, and `runplz >= 5.30.0` execution |
 | **[Scheduling & Storage (`docs/execution-and-storage.md`)](docs/execution-and-storage.md)** | Sortable run IDs (`--run-name`), live progress console, worker handoffs, and storage retention |
 | **[Curated Tools (`docs/tools.md`)](docs/tools.md)** & **[Stages (`docs/stages.md`)](docs/stages.md)** | Upstream tool catalog, container images, GPU support, and typed `Stage` reference |
 | **[CRAM & uBAM Guide (`docs/cram-and-ubam.md`)](docs/cram-and-ubam.md)** | CRAM-native WGS edges and methylation-preserving (`MM`/`ML`) uBAM streaming |
