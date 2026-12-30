@@ -94,6 +94,16 @@ def test_budget_zero_limit_disables_cap_and_max_limit_guard_still_applies():
     custom_cap = cloud_runner.budget(roles, "auto", 0, 300, pipeline_profile="ultra", max_limit_usd=500.0)
     assert custom_cap["limit_usd"] == 300
 
+    # #323: 6-shard ultra expected cost tracks real ~$25-35 GCP spend instead of timeout x worst-fallback ($136.88),
+    # so --limit-usd 100 (and 50) succeed cleanly while genuinely too-low caps still fail loudly.
+    cap100 = cloud_runner.budget(roles, "auto", 0, 100, allow_remote=True, pipeline_profile="ultra")
+    assert 20.0 <= cap100["expected_usd"] <= 38.0
+    assert cap100["expected_usd"] < cap100["planned_expected_usd"] < cap100["planned_upper_usd"]
+    assert cap100["planned_expected_usd"] <= 50.0
+    assert cap100["storage_and_network_usd"] == 1.5
+    with pytest.raises(ValueError, match="exceeds limit"):
+        cloud_runner.budget(roles, "auto", 0, 20, allow_remote=True, pipeline_profile="ultra")
+
 
 def test_dynamic_region_resolution_provisioning_and_cram_locality(tmp_path: Path):
     assert region_from_zone("us-west1-b") == "us-west1"
