@@ -1600,10 +1600,10 @@ def refresh_native_worker_image_stack(
 
     Boots from ``cfg.native_environment`` (preserving Driver 595, Parabricks 4.8.0-1,
     micromamba tools, Ensembl 115, MHCflurry, and minimap2 .mmi indexes), upgrades
-    ``/opt/magnetar-venv`` to ``runplz==5.28.1`` + ``vaxrank==4.0.0`` + ``LATEST_PINS``,
-    installs SHA256-verified ``longphase v2.1.2`` and IPD-IMGT/HLA ``3650`` ``hla_nuc.fasta``,
-    recompiles C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
-    persists ``vaxrank 4.0.0`` mmap reference proteome caches, generates validated ``coding.bed``
+    ``/opt/magnetar-venv`` to ``pins.worker_pip_specs()``, installs SHA256-verified
+    ``longphase v2.1.2`` and IPD-IMGT/HLA ``3650`` ``hla_nuc.fasta``, recompiles
+    C99+htslib binaries (``sa_stream_fix``, ``bam_reset_fastq``, ``align_profile_scan``),
+    persists ``vaxrank`` mmap reference proteome caches, generates validated ``coding.bed``
     + ``coding-bed-identity.json`` (#163), and writes verified ``bundle-identity.json`` (#142).
     """
     image_name = image or default_worker_image_name()
@@ -1696,7 +1696,7 @@ compile_hts "$HERE/sa_stream_fix.c" "$BIN_DIR/sa_stream_fix" "-DUSE_HTSLIB"
 compile_hts "$HERE/bam_reset_fastq.c" "$BIN_DIR/bam_reset_fastq" ""
 compile_hts "$HERE/align_profile_scan.c" "$BIN_DIR/align_profile_scan" ""
 
-echo "[3/5] Pre-warming vaxrank 4.0.0 persisted mmap reference proteome caches..."
+echo "[3/5] Pre-warming vaxrank persisted mmap reference proteome caches..."
 sudo rm -rf "$VAXRANK_REF_PEPTIDES_DIR"
 sudo mkdir -p "$VAXRANK_REF_PEPTIDES_DIR"
 sudo chmod 1777 "$VAXRANK_REF_PEPTIDES_DIR"

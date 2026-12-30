@@ -686,31 +686,17 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
     assert "PREBAKE_PROGRESS_FILE" in text
     assert "PREBAKE_PROGRESS_GCS_URI" in text
     assert "PYENSEMBL_CACHE_GCS_URI" in text
-    for pin in (
-        "runplz==5.28.1",
-        "google-crc32c==1.9.1",
-        "parakeet==2.1.0",
-        "serializable==2.1.1",
-        "datacache==2.1.1",
-        "mhcgnomes==3.108.0",
-        "gtfparse==3.4.9",
-        "oncoref==1.67.38",
-        "hitlist==2.226.0",
-        "vaxrank==4.0.0",
-        "isovar==2.39.6",
-        "topiary==6.54.0",
-        "varcode==15.21.13",
-        "pyensembl==2.48.8",
-        "mhcflurry==2.5.45",
-        "mhctools==4.52.32",
-        "orfdata==0.88.0",
-        "pirlygenes==6.5.3",
+    from magnetar.cloud_pipeline import pins
+
+    for spec in pins.worker_pip_specs():
+        assert spec in text, f"prebake.sh missing pin {spec} from magnetar.cloud_pipeline.pins"
+    for marker in (
         "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c",
-        "SPEARFISH_VERSION=\"0.5.1\"",
-        "ISOBATH_VERSION=\"0.1.1\"",
+        'SPEARFISH_VERSION="0.5.1"',
+        'ISOBATH_VERSION="0.1.1"',
         "sa_stream_fix.c",
     ):
-        assert pin in text
+        assert marker in text
     # 3. Parallelized steps + uv with pip fallback + split-thread minimap2 indexing + COMBINE-lab Rust tools.
     assert "uv pip install" in text and 'bin/pip" install' in text
     assert "PID_MAMBA=" in text and "PID_VENV=" in text and "PID_PARABRICKS=" in text and "PID_COMBINE_LAB=" in text
