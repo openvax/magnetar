@@ -18,7 +18,7 @@ TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
 VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
 PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
 PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
-VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==4.0.4}"
+VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==4.0.5}"
 PREBAKE_PROGRESS_FILE="${PREBAKE_PROGRESS_FILE:-/tmp/prebake-progress.json}"
 PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
 PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
@@ -39,7 +39,7 @@ IMGTHLA_NUC_SHA256="6fc5723d51a650c75ffd631245f1a49e2eead70752cc3bb06f738b027366
 PREBAKE_TOTAL_STEPS=6
 
 VENV_PACKAGES=(
-  "runplz==5.28.1"
+  "runplz==5.28.2"
   "google-crc32c==1.9.1"
   "parakeet==2.1.0"
   "serializable==2.1.2"
@@ -50,12 +50,12 @@ VENV_PACKAGES=(
   "hitlist==2.226.0"
   "pyyaml>=6.0"
   "$VAXRANK_PIP_SPEC"
-  "isovar==2.39.14"
-  "topiary==6.59.0"
+  "isovar==2.39.16"
+  "topiary==6.64.0"
   "varcode==15.21.14"
   "pyensembl==2.48.9"
   "mhcflurry==2.5.46"
-  "mhctools==4.52.35"
+  "mhctools==4.53.1"
   "orfdata==0.89.0"
   "pirlygenes==6.5.3"
 )
@@ -745,6 +745,10 @@ assert gtf_tx == fa_tx, f"Transcriptome/GTF mismatch: gtf_only={len(gtf_tx - fa_
 print(f"Verified 1:1 GTF/transcriptome parity: {len(fa_tx)} transcripts.")
 PY
     fi
+    if command -v spearfish >/dev/null 2>&1; then
+      emit_prebake_progress 5 "annotation_caches" "GENCODE v49 GTF + pbfusion cache + transcriptome parity" "running" 92 "Building prebaked spearfish transcriptome index (transcripts.sfi)"
+      spearfish index "$PREBAKED_DIR/transcripts.fa" -o "$PREBAKED_DIR/transcripts.sfi" -t "$(nproc)"
+    fi
   fi
   emit_prebake_progress 5 "annotation_caches" "GENCODE v49 GTF + pbfusion cache + transcriptome parity" "done" 100 "GTF, pbfusion genes.bin, and transcripts.fa verified"
 fi
@@ -883,11 +887,28 @@ if gtf_p.is_file():
 
 tx_p = prebaked / "transcripts.fa"
 if tx_p.is_file():
-    identity["transcriptome"] = {
+    tx_sha = sha256_file(tx_p)
+    tx_entry: dict = {
         "uri": tx_uri or None,
+        "file": "transcripts.fa",
         "size": tx_p.stat().st_size,
-        "sha256": sha256_file(tx_p),
+        "sha256": tx_sha,
     }
+    if "gtf" in identity:
+        tx_entry["gtf_sha256"] = identity["gtf"]["sha256"]
+    identity["transcriptome"] = tx_entry
+    sfi_p = prebaked / "transcripts.sfi"
+    if sfi_p.is_file():
+        sf_ver = tool_version([str(env_bin / "spearfish"), "--version"]) or tool_version(["spearfish", "--version"])
+        sfi_entry: dict = {
+            "file": "transcripts.sfi",
+            "size": sfi_p.stat().st_size,
+            "transcriptome_sha256": tx_sha,
+            "spearfish_version": sf_ver,
+        }
+        if "gtf" in identity:
+            sfi_entry["gtf_sha256"] = identity["gtf"]["sha256"]
+        identity["spearfish_index"] = sfi_entry
 
 hla_fa = prebaked / "hla_nuc.fasta"
 if hla_fa.is_file():

@@ -86,7 +86,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     """#168: pyproject.toml, CI, COLO829 workers, and docs agree with zero stale 5.7/5.10/3.131 floors."""
     pyproj = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = pyproj["project"]["optional-dependencies"]
-    assert "runplz>=5.28.1" in extras["runplz"]
+    assert "runplz>=5.28.2" in extras["runplz"]
     assert "vaxrank>=4.0.0" in extras["vaxrank"]
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "checks.yml").read_text(encoding="utf-8")
@@ -122,7 +122,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     assert pb_img in prebake_sh
 
     compat = (REPO_ROOT / "docs" / "compatibility.md").read_text(encoding="utf-8")
-    assert "5.28.1" in compat
+    assert "5.28.2" in compat
     assert "4.0.0" in compat
     assert worker_runplz in compat
     assert pb_img in compat
@@ -135,7 +135,7 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
         assert "5.7.0" not in text, rel
         assert "5.10.0" not in text, rel
         assert "runplz 5.7" not in text, rel
-        assert "5.28.1" in text, rel
+        assert "5.28.2" in text, rel
 
     recipe = (REPO_ROOT / "docs" / "colo829-recipe.md").read_text(encoding="utf-8")
     assert "runplz 5.10.0" not in recipe

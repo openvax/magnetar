@@ -316,6 +316,7 @@ int main(int argc, char **argv) {
     const char *qc_path = NULL;
     char default_qual = 'B'; /* Match samtools fastq missing-QUAL policy (Phred 33 -> 'B'). */
     int threads = 4;
+    int emit_aux = 1;
 
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "--input") == 0 || strcmp(argv[i], "-i") == 0) && i + 1 < argc) {
@@ -327,6 +328,8 @@ int main(int argc, char **argv) {
         } else if ((strcmp(argv[i], "--threads") == 0 || strcmp(argv[i], "-@") == 0) && i + 1 < argc) {
             threads = atoi(argv[++i]);
             if (threads < 1) threads = 1;
+        } else if (strcmp(argv[i], "--no-aux") == 0) {
+            emit_aux = 0;
         } else if (strcmp(argv[i], "--default-qual") == 0 && i + 1 < argc) {
             const char *dq = argv[++i];
             if (strlen(dq) != 1 || (unsigned char)dq[0] < 33 || (unsigned char)dq[0] > 126) {
@@ -340,7 +343,7 @@ int main(int argc, char **argv) {
         } else {
             fprintf(
                 stderr,
-                "Usage: %s [--input PATH|-] [--output PATH|-] [--qc-out PATH] [--threads N] [--default-qual CHAR]\n",
+                "Usage: %s [--input PATH|-] [--output PATH|-] [--qc-out PATH] [--threads N] [--no-aux] [--default-qual CHAR]\n",
                 argv[0]
             );
             return 2;
@@ -472,10 +475,12 @@ int main(int argc, char **argv) {
         /* Emit @QNAME + preserved base-modification tags (matching samtools fastq -T MM,ML,Mm,Ml) */
         fputc('@', out);
         fputs(bam_get_qname(b), out);
-        write_aux_tag(out, b, "MM", &aux_buf, &aux_cap);
-        write_aux_tag(out, b, "ML", &aux_buf, &aux_cap);
-        write_aux_tag(out, b, "Mm", &aux_buf, &aux_cap);
-        write_aux_tag(out, b, "Ml", &aux_buf, &aux_cap);
+        if (emit_aux) {
+            write_aux_tag(out, b, "MM", &aux_buf, &aux_cap);
+            write_aux_tag(out, b, "ML", &aux_buf, &aux_cap);
+            write_aux_tag(out, b, "Mm", &aux_buf, &aux_cap);
+            write_aux_tag(out, b, "Ml", &aux_buf, &aux_cap);
+        }
         fputc('\n', out);
         fwrite(seq_buf, 1, (size_t)l_qseq, out);
         fwrite("\n+\n", 1, 3, out);

@@ -43,6 +43,25 @@ def region_from_zone(zone: str | None, *, default: str = "us-east1") -> str:
     return default
 
 
+def normalize_gcp_subnet(subnet: str | None) -> str | None:
+    """Normalize a GCE subnet name or regional path to the bare subnetwork name (#320).
+
+    ``runplz`` prepends ``regions/<region>/subnetworks/`` when invoking
+    ``gcloud compute instances create --network-interface=...,subnet=...``. Passing an
+    already-prefixed ``regions/<r>/subnetworks/<name>`` string doubles the path and
+    causes GCE ``400 INVALID_FIELD_VALUE``. Full ``projects/.../subnetworks/<name>``
+    URIs and bare names are normalized cleanly to ``<name>``.
+    """
+    raw = str(subnet or "").strip()
+    if not raw:
+        return None
+    if "/subnetworks/" in raw:
+        tail = raw.rsplit("/subnetworks/", 1)[1].strip("/")
+        if tail:
+            return tail
+    return raw
+
+
 def region_from_subnet(subnet: str | None, *, default: str = "us-central1") -> str:
     """Derive GCP region from a full subnet URI or regional hint, falling back to ``default``."""
     raw = str(subnet or "").strip()
@@ -1117,7 +1136,7 @@ class RemoteControllerSpec:
     gcs_input_files: Mapping[str, str] = field(default_factory=dict)
     repo_url: str = "https://github.com/openvax/magnetar.git"
     repo_ref: str = "main"
-    install_runplz_spec: str = "runplz==5.28.1"
+    install_runplz_spec: str = "runplz==5.28.2"
     extra_pip_packages: tuple[str, ...] = ("google-crc32c==1.9.1",)
     service_account: str | None = None
     scopes: str = "cloud-platform"

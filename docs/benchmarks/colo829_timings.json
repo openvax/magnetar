@@ -1,6 +1,6 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.3.9",
+  "report_version": "0.3.11",
   "updated_date": "2026-12-30",
   "engineering_target_seconds": 3600,
   "runs": [
@@ -413,6 +413,68 @@
         "parakeet_clonality_healthy": true
       },
       "notes": "Cold 6-shard CRAM v3.1 + 6x g4-standard-96 Blackwell + runplz 5.28.1 prestage (10/12 CRAMs prestaged, 8.6-9.0s setup) + Parakeet #314 CN/clonality fix verified live. Wave 1+2 DNA completed in 45m 33s (Wave 2 wall 12m 24s; fastest shard 5m 15s compute); Wave 3 18m 30s (vaxrank 4.0.2 14m 03s). Wave 1 rna (47m 57s incl. 9m 47s single-threaded oarfish genome projection + 5m 20s cold 1 TB image hydration) finished 3m after Wave 2 DNA."
+    },
+    {
+      "run_id": "colo829_ultra_r24_6shard_cram_v0310",
+      "date_utc": "2026-12-30",
+      "status": "completed",
+      "profile": "auto_ultra_cram",
+      "shard_count": 6,
+      "manifest": "benchmarks/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.3.10",
+      "baked_image": "magnetar-worker-grch38-gencode49-pb48-lp212-vx404-20261230",
+      "runplz_version": "5.28.1",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "phasing_tool": "longphase_2.1.2",
+      "wgs_handoff_format": "cram_v3.1",
+      "vaxrank_version": "4.0.4",
+      "isovar_version": "2.39.14",
+      "varcode_version": "15.21.14",
+      "topiary_version": "6.59.0",
+      "mhctools_version": "4.52.35",
+      "parakeet_version": "2.1.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "snv_indel_sv_fusion_hla_constructs",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "elapsed_submit_to_verified_seconds": 3879.5,
+      "elapsed_first_download_to_vaxrank_report_seconds": 3687.9,
+      "elapsed_first_download_to_delivery_seconds": 3784.1,
+      "estimated_cost_usd": 33.53,
+      "scratch_reaped_bytes": 49523028822,
+      "stage_worker_seconds": {
+        "tumor": 1361.6,
+        "normal": 1412.5,
+        "rna": 2400.0,
+        "call_phase_shard_01": 334.3,
+        "call_phase_shard_02": 485.5,
+        "call_phase_shard_03": 423.9,
+        "call_phase_shard_04": 542.3,
+        "call_phase_shard_05": 421.2,
+        "call_phase_shard_00": 532.7,
+        "rank_unified": 649.9
+      },
+      "rank_unified_step_seconds": {
+        "setup_and_transfer": 41.3,
+        "gather_small_variants": 9.8,
+        "filter_for_evidence": 4.1,
+        "gather_germline_archive": 10.5,
+        "parakeet_dna_profile": 13.9,
+        "gather_sv_and_translocations": 86.5,
+        "fusion_reconcile_and_translate": 7.9,
+        "sleuth_and_profiler": 177.3,
+        "vaxrank": 488.2
+      },
+      "verified_counts": {
+        "somatic_small_variants": 42426,
+        "phased_germline": 8084646,
+        "merged_somatic_sv": 163,
+        "ranked_windows": 170,
+        "required_controls_recovered": 5,
+        "hla_alleles_intact": 5
+      },
+      "notes": "Cold 6-shard run with vaxrank 4.0.4 (488.2s; batched MHC+SelfProteome+WT 16.9s vs 310.0s in r23) and automatic #316 scratch reaping (49.52 GB deleted). Includes +8.4m shard_00 GCE prewarm ownership timeout (pirl-unc/runplz#477) and $5.50 leaked VM in $33.53 total."
     }
   ],
   "sv_ablations_svtype_strict": {

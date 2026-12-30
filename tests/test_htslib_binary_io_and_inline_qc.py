@@ -367,7 +367,7 @@ def test_merge_inline_qc_reports_and_karyotype_and_viral_filtering():
     assert summarize_viral_decoy_hits({"EBV": 20, "hs38d1_decoy": 500, "CMV": 3}, min_reads=5) == {"EBV": 20}
 
 
-def test_pbrun_minimap2_use_gds_and_rna_quant_modes(tmp_path: Path):
+def test_pbrun_minimap2_use_gds_and_rna_quant_modes(tmp_path: Path, monkeypatch):
     cmd_default = worker.pbrun_minimap2("tumor", 2, 48, in_fq=Path("input.fq"), use_gds=False)
     assert "--use-gds" not in cmd_default
     cmd_gds = worker.pbrun_minimap2("tumor", 2, 48, in_fq=Path("input.fq"), use_gds=True)
@@ -378,7 +378,67 @@ def test_pbrun_minimap2_use_gds_and_rna_quant_modes(tmp_path: Path):
     assert "collated.bam" in q_aligned
 
     fq = tmp_path / "rna.fq"
-    q_direct = worker.build_rna_quant_command(tmp_path, 64, quant_mode="oarfish-reads", reads_fq=fq)
-    assert "--reads" in q_direct
-    assert str(fq) in q_direct
-    assert "--genome-alignments" not in q_direct
+    sfi = tmp_path / "transcripts.sfi"
+    tx_fa = tmp_path / "transcripts.fa"
+    q_sfi = worker.build_rna_quant_command(tmp_path, 224, quant_mode="oarfish-reads", reads_fq=fq, spearfish_index=sfi)
+    assert "--reads" in q_sfi and str(fq) in q_sfi
+    assert "--mapper" in q_sfi and q_sfi[q_sfi.index("--mapper") + 1] == "spearfish"
+    assert "--index" in q_sfi and q_sfi[q_sfi.index("--index") + 1] == str(sfi)
+    assert "--gencode" in q_sfi
+    assert "--genome-alignments" not in q_sfi
+    assert q_sfi[q_sfi.index("--threads") + 1] == "64"
+
+    q_tx = worker.build_rna_quant_command(tmp_path, 64, quant_mode="oarfish-reads", reads_fq=fq, transcripts_fa=tx_fa)
+    assert "--annotated" in q_tx and q_tx[q_tx.index("--annotated") + 1] == str(tx_fa)
+    assert "--gencode" in q_tx
+    assert q_tx[q_tx.index("--threads") + 1] == "32"
+
+    with pytest.raises(ValueError, match="spearfish_index or transcripts_fa"):
+        worker.build_rna_quant_command(tmp_path, 64, quant_mode="oarfish-reads", reads_fq=fq)
+
+    # Verify bundle-identity bound spearfish index resolution and GTF-mismatch rejection.
+    prebaked = tmp_path / "prebaked"
+    prebaked.mkdir()
+    gtf = prebaked / "genes.gtf"
+    gtf.write_text('chr1\t.\tgene\t1\t10\t.\t+\t.\tgene_id "ENSG1";\n', encoding="utf-8")
+    gtf_sha = worker._file_sha256(gtf)
+    baked_tx = prebaked / "transcripts.fa"
+    baked_tx.write_text(">ENST1|ENSG1\nACGT\n", encoding="utf-8")
+    baked_sfi = prebaked / "transcripts.sfi"
+    baked_sfi.write_bytes(b"sfi-index")
+    (prebaked / "bundle-identity.json").write_text(
+        json.dumps(
+            {
+                "schema": "magnetar.prebaked_bundle.v1",
+                "gtf": {"sha256": gtf_sha, "size": gtf.stat().st_size},
+                "transcriptome": {
+                    "file": "transcripts.fa",
+                    "size": baked_tx.stat().st_size,
+                    "gtf_sha256": gtf_sha,
+                },
+                "spearfish_index": {
+                    "file": "transcripts.sfi",
+                    "size": baked_sfi.stat().st_size,
+                    "gtf_sha256": gtf_sha,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("MAGNETAR_RNA_QUANT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    mode, resolved_sfi, resolved_tx = worker.resolve_rna_quant_strategy(
+        prebaked_dir=prebaked,
+        active_gtf_sha256=gtf_sha,
+    )
+    assert mode == "oarfish-reads"
+    assert resolved_sfi == baked_sfi
+    assert resolved_tx == baked_tx
+
+    # Wrong GTF SHA-256 must reject the prebaked index and fall back cleanly to genome-aligned oarfish.
+    mode_bad, bad_sfi, bad_tx = worker.resolve_rna_quant_strategy(
+        prebaked_dir=prebaked,
+        active_gtf_sha256="sha256:0000",
+    )
+    assert mode_bad == "oarfish"
+    assert bad_sfi is None and bad_tx is None
