@@ -363,14 +363,14 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "4.0.3"
-    assert evidence.LATEST_PINS["isovar"] == "2.39.13"
-    assert evidence.LATEST_PINS["topiary"] == "6.58.0"
+    assert evidence.LATEST_PINS["vaxrank"] == "4.0.4"
+    assert evidence.LATEST_PINS["isovar"] == "2.39.14"
+    assert evidence.LATEST_PINS["topiary"] == "6.59.0"
     assert evidence.LATEST_PINS["mhctools"] == "4.52.35"
     assert evidence.LATEST_PINS["mhcflurry"] == "2.5.46"
     assert evidence.LATEST_PINS["varcode"] == "15.21.14"
     assert evidence.LATEST_PINS["orfdata"] == "0.89.0"
-    assert evidence.LATEST_PINS["pyensembl"] == "2.48.8"
+    assert evidence.LATEST_PINS["pyensembl"] == "2.48.9"
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
