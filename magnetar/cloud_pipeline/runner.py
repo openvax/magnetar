@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import os
 import random
@@ -14,7 +15,7 @@ import shutil
 import subprocess
 import time
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -41,6 +42,7 @@ from magnetar.cloud import (
 )
 from magnetar.cloud_pipeline import pins, sharding, worker
 from magnetar.dispatch import dispatch_ready, observe_run
+from magnetar.expiry import expire as expire_handoffs
 from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
 from magnetar.locality import Flow, Locality, Route, Site
@@ -52,6 +54,8 @@ from magnetar.preflight import run_preflight_checks
 from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
 
 HERE = Path(__file__).resolve().parent
+LOGGER = logging.getLogger(__name__)
+SCRATCH_STORAGE_ENV_VAR = "MAGNETAR_SCRATCH_STORAGE"
 # CPU, host memory, GPU model, GPU count, hourly USD before disk.
 SHAPES = {
     "c3-standard-176": (176, 704, None, 0, 8.88),
@@ -216,6 +220,208 @@ def should_use_gcs_composite_parts(
     if not composite_parts or local:
         return False
     return is_temp_role(role) or not bool(scratch_storage)
+
+
+def resolve_scratch_storage_uri(
+    storage_uri: str,
+    scratch_storage: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Resolve the ephemeral GCS scratch URI and its provenance (``cli``, ``env``, or ``storage_fallback``).
+
+    Parameters
+    ----------
+    storage_uri : str
+        Destination curated results ``gs://`` URI (``--storage``).
+    scratch_storage : str | None, optional
+        Explicit ``--scratch-storage`` URI if provided on the CLI.
+    env : Mapping[str, str] | None, optional
+        Environment mapping consulted for ``MAGNETAR_SCRATCH_STORAGE`` (defaults to ``os.environ``).
+
+    Returns
+    -------
+    tuple[str, str]
+        ``(resolved_uri, source)`` where ``source`` is ``"cli"``, ``"env"``, or ``"storage_fallback"``.
+    """
+    explicit = str(scratch_storage or "").strip()
+    if explicit:
+        if not explicit.startswith("gs://"):
+            raise ValueError(f"--scratch-storage must be a gs:// URI (got {explicit!r})")
+        return explicit, "cli"
+    env_map = os.environ if env is None else env
+    from_env = str(env_map.get(SCRATCH_STORAGE_ENV_VAR, "") or "").strip()
+    if from_env:
+        if not from_env.startswith("gs://"):
+            raise ValueError(f"{SCRATCH_STORAGE_ENV_VAR} must be a gs:// URI (got {from_env!r})")
+        return from_env, "env"
+    return str(storage_uri or "").strip(), "storage_fallback"
+
+
+def format_scratch_soft_delete_warning(
+    storage_uri: str,
+    scratch_uri: str,
+    retention_seconds: int | None,
+    *,
+    source: str,
+) -> str | None:
+    """Return an actionable warning when ephemeral cloud scratch targets a soft-delete GCS bucket (#316).
+
+    Parameters
+    ----------
+    storage_uri : str
+        Destination results ``gs://`` URI.
+    scratch_uri : str
+        Resolved scratch ``gs://`` URI.
+    retention_seconds : int | None
+        Bucket soft-delete retention in seconds (``0`` disables soft-delete; ``None`` means unreadable).
+    source : str
+        Resolution source returned by :func:`resolve_scratch_storage_uri`.
+
+    Returns
+    -------
+    str | None
+        Human-readable warning text when ``retention_seconds > 0``, else ``None``.
+    """
+    if retention_seconds is None or int(retention_seconds) <= 0:
+        return None
+    sec = int(retention_seconds)
+    bucket_parts = str(scratch_uri or storage_uri).split("/")
+    bucket_label = f"gs://{bucket_parts[2]}" if len(bucket_parts) > 2 and bucket_parts[2] else str(scratch_uri)
+    dur_label = f"{sec // 86400}-day ({sec}s)" if sec >= 86400 and sec % 86400 == 0 else f"{sec}s"
+    if source == "storage_fallback":
+        return (
+            f"--scratch-storage was omitted, so ephemeral Wave 1/2 scratch will write into --storage "
+            f"({bucket_label}) which has {dur_label} soft-delete retention; parallel GCS composite uploads "
+            f"are disabled and deleted scratch stays billable for {dur_label}. Pass --scratch-storage "
+            f"gs://<zero-soft-delete-bucket>/<prefix> (or set {SCRATCH_STORAGE_ENV_VAR}) pointing to a "
+            f"0-day soft-delete bucket."
+        )
+    return (
+        f"Scratch bucket {bucket_label} (via {source}) has {dur_label} soft-delete retention; "
+        f"parallel GCS composite uploads are disabled and deleted ephemeral handoffs stay billable for "
+        f"{dur_label}. Configure --soft-delete-duration=0d on {bucket_label} for optimal scratch I/O."
+    )
+
+
+def reap_completed_run_scratch(
+    root: Path,
+    run_id: str,
+    *,
+    handoff_grace_seconds: int | None,
+    local: bool = False,
+    expire_fn: Callable[..., list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Automatically delete verified ephemeral scratch handoffs after a completed cloud run (#316).
+
+    Uses :func:`magnetar.expiry.expire` (backed by ``runplz.storage.RetentionProfile``) so only
+    cryptographically verified ephemeral publications from this exact invocation are removed.
+    Never raises on transient storage/permission errors so a completed clinical delivery is never
+    retroactively failed; records a machine-readable ``scratch-cleanup.json`` summary under ``root``.
+
+    Parameters
+    ----------
+    root : Path
+        Run directory containing ``workflow_spec.json``, ``submission.json``, ``events.jsonl``, and ``handoffs.json``.
+    run_id : str
+        Workflow ``run_id`` used as explicit confirmation for :func:`magnetar.expiry.expire`.
+    handoff_grace_seconds : int | None
+        Configured handoff grace period; automatic post-delivery reaping only runs when ``0``.
+    local : bool, default False
+        Skip reaping for local fixture/smoke runs.
+    expire_fn : Callable[..., list[dict[str, Any]]] | None, optional
+        Override cleanup callable (defaults to :func:`magnetar.expiry.expire`).
+
+    Returns
+    -------
+    dict[str, Any]
+        Cleanup summary containing ``status``, ``deleted_bytes``, ``eligible_bytes``, and per-stage ``stages``.
+    """
+    summary_path = root / "scratch-cleanup.json"
+
+    def _finish(payload: dict[str, Any]) -> dict[str, Any]:
+        with suppress(OSError):
+            summary_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        return payload
+
+    if local:
+        return {"status": "skipped", "reason": "local_mode", "deleted_bytes": 0, "eligible_bytes": 0, "stages": []}
+    if handoff_grace_seconds is None or int(handoff_grace_seconds) != 0:
+        return _finish(
+            {
+                "status": "skipped",
+                "reason": "nonzero_grace_period",
+                "deleted_bytes": 0,
+                "eligible_bytes": 0,
+                "stages": [],
+            }
+        )
+    handoffs_path = root / "handoffs.json"
+    if not handoffs_path.is_file():
+        return _finish(
+            {
+                "status": "skipped",
+                "reason": "no_ephemeral_handoffs",
+                "deleted_bytes": 0,
+                "eligible_bytes": 0,
+                "stages": [],
+            }
+        )
+    submission_path = root / "submission.json"
+    try:
+        submission = json.loads(submission_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return _finish(
+            {
+                "status": "skipped",
+                "reason": f"unreadable_submission: {exc}",
+                "deleted_bytes": 0,
+                "eligible_bytes": 0,
+                "stages": [],
+            }
+        )
+    if submission.get("state") != "completed":
+        return _finish(
+            {
+                "status": "skipped",
+                "reason": "run_not_completed",
+                "deleted_bytes": 0,
+                "eligible_bytes": 0,
+                "stages": [],
+            }
+        )
+    runner_expire = expire_handoffs if expire_fn is None else expire_fn
+    try:
+        rows = list(runner_expire(root, confirm=run_id))
+    except Exception as exc:  # noqa: BLE001
+        LOGGER.warning("Automatic ephemeral scratch cleanup failed for %s: %s", run_id, exc)
+        return _finish(
+            {
+                "status": "error",
+                "reason": f"{type(exc).__name__}: {exc}",
+                "deleted_bytes": 0,
+                "eligible_bytes": 0,
+                "stages": [],
+            }
+        )
+    deleted_bytes = sum(int(r.get("deleted_bytes") or 0) for r in rows)
+    eligible_bytes = sum(int(r.get("eligible_bytes") or 0) for r in rows)
+    if not rows:
+        status = "skipped"
+    elif all(r.get("status") in ("deleted", "absent") for r in rows):
+        status = "cleaned"
+    elif all(r.get("reason") == "held" for r in rows):
+        status = "held"
+    else:
+        status = "partial"
+    return _finish(
+        {
+            "status": status,
+            "deleted_bytes": deleted_bytes,
+            "eligible_bytes": eligible_bytes,
+            "stages": rows,
+        }
+    )
 
 
 def _profile_key(role: str) -> str:
@@ -2972,15 +3178,18 @@ def main(argv: Sequence[str] | None = None):
     else:
         if not (args.project and args.subnet and args.storage and args.storage.startswith("gs://") and args.manifest):
             parser.error("GCP requires --project, --subnet, --storage and --manifest")
-        if args.scratch_storage and not args.scratch_storage.startswith("gs://"):
-            parser.error("--scratch-storage must be a gs:// URI")
+        try:
+            scratch_uri, scratch_source = resolve_scratch_storage_uri(args.storage, args.scratch_storage)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if scratch_source == "env":
+            args.scratch_storage = scratch_uri
         if args.accelerator == "A100" and args.zone != "us-east1-b":
             parser.error("A100 requires us-east1-b")
         args.wgs_format = choose_wgs_handoff_format(
             local=False, pipeline_profile=args.pipeline_profile, override=getattr(args, "wgs_format", None)
         )
         if args.mode != "plan":
-            scratch_uri = args.scratch_storage or args.storage
             retention_s = check_gcs_soft_delete(scratch_uri)
             args.gcs_composite_parts = choose_gcs_composite_parts(
                 local=False, scratch_soft_delete_seconds=retention_s
@@ -2988,9 +3197,15 @@ def main(argv: Sequence[str] | None = None):
             retention_desc = f"{retention_s}s" if retention_s is not None else "unknown (composite disabled)"
             print(
                 f"Scheduler I/O policy: wgs_format={args.wgs_format} gcs_composite_parts={args.gcs_composite_parts} "
-                f"(scratch soft-delete={retention_desc})",
+                f"(scratch={scratch_uri} source={scratch_source} soft-delete={retention_desc})",
                 flush=True,
             )
+            soft_delete_warn = format_scratch_soft_delete_warning(
+                args.storage, scratch_uri, retention_s, source=scratch_source
+            )
+            if soft_delete_warn:
+                LOGGER.warning("%s", soft_delete_warn)
+                print(f"WARNING: {soft_delete_warn}", flush=True)
         else:
             args.gcs_composite_parts = 0
         cap = budget(
@@ -3163,6 +3378,29 @@ def main(argv: Sequence[str] | None = None):
             progress["prewarm"] = prewarm_summary
         progress.update(ended_at=datetime.now(UTC).isoformat(), elapsed_seconds=round(time.monotonic() - start, 3))
         record.write_text(json.dumps(progress, indent=2))
+        if not local and progress.get("state") == "completed":
+            cleanup_summary = reap_completed_run_scratch(
+                root,
+                meta["run_id"],
+                handoff_grace_seconds=spec.runtime.handoff_grace_seconds,
+                local=local,
+            )
+            progress["scratch_cleanup"] = cleanup_summary
+            record.write_text(json.dumps(progress, indent=2))
+            deleted_gib = cleanup_summary.get("deleted_bytes", 0) / (1 << 30)
+            c_status = cleanup_summary.get("status")
+            if c_status == "cleaned":
+                print(
+                    f"Reaped ephemeral GCS scratch: {deleted_gib:.2f} GiB deleted across "
+                    f"{len(cleanup_summary.get('stages', ()))} stage(s).",
+                    flush=True,
+                )
+            elif c_status in ("partial", "error"):
+                print(
+                    f"WARNING: Ephemeral GCS scratch cleanup finished with status={c_status!r} "
+                    f"({deleted_gib:.2f} GiB deleted; detail={cleanup_summary.get('reason') or 'see scratch-cleanup.json'}).",
+                    flush=True,
+                )
         print(progress, flush=True)
 
 

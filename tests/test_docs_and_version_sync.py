@@ -176,6 +176,12 @@ def test_living_benchmark_report_version_stamp_and_sanitized_timings_json():
     assert r21["wave1_and_wave2_complete_seconds"] == 3162.1
     assert r21["verified_counts"]["required_controls_recovered"] == 5
     assert r21["verified_counts"]["unassessed_hla_alleles"] == 0
+    r23 = runs_by_id["colo829_ultra_r23_6shard_cram_v038"]
+    assert r23["status"] == "completed"
+    assert r23["correctness_gates_passed"] is True
+    assert r23["elapsed_submit_to_verified_seconds"] == 4040.2
+    assert r23["verified_counts"]["required_controls_recovered"] == 5
+    assert r23["verified_counts"]["parakeet_clonality_healthy"] is True
 
     sv = data["sv_ablations_svtype_strict"]
     assert sv["require_matching_svtype"] is True
