@@ -278,7 +278,7 @@ def test_max_cross_region_gib_cli_option_and_remote_forwarding():
     default_args = Namespace(
         mode="full", manifest="m.yaml", project="p", subnet="s", storage="gs://b/p",
         zone="us-east1-b", pipeline_profile="auto", accelerator="auto", limit_usd=200.0,
-        prior_usd=0.0, provisioning="auto", somatic_shards=None, h100_subnet=None,
+        prior_usd=0.0, provisioning="auto", somatic_shards=None, remote_subnet=None,
         scratch_storage=None, baked_env=None, native_image=None, native_image_id=None,
         fixture_receipt=None, rna_antigen_subset=False, retain_rna_subset=False,
         subset_contigs=None, worker_ssh="internal", max_cross_region_gib=None,

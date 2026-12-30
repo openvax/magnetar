@@ -2,7 +2,7 @@
 
 **Target 57 minutes, with 3 minutes in reserve.** This is a budget for
 engineering work. No run has demonstrated these times. The [v7
-baseline](benchmarks.md#elapsed-time) took 6 h 19 min 29 s through the
+baseline](../benchmarks.md#elapsed-time) took 6 h 19 min 29 s through the
 audit, including retries. Its first successful DeepSomatic invocation
 alone took 146.4 minutes. Scheduling alone cannot close the gap.
 
@@ -171,7 +171,7 @@ the handoff, or reuse it for a compatible ready job when supported.
   with the largest observed inputs as well as the median.
 
 The scheduler can prioritize fitting GPU jobs and fill remaining slots
-with CPU jobs under declared budgets (see [execution](execution-and-storage.md)).
+with CPU jobs under declared budgets (see [execution](../execution-and-storage.md)).
 Those limits are aggregate requests. They cannot observe pressure inside
 a running process, share a specific host or provide per-device isolation.
 The streaming queues, live feedback and scoring changes above are experiments
@@ -267,4 +267,4 @@ transfer and storage bounds and subtract all earlier spend. Configure
 and auto-deleting disks. Skip the launch if the total cannot be bounded
 or the smoke test fails. Check for leftover instances and disks afterwards.
 
-See the [paired run recipe](colo829-recipe.md) for the benchmark driver and cloud prerequisites.
+See the [paired run recipe](../colo829-recipe.md) for the benchmark driver and cloud prerequisites.

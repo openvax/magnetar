@@ -38,7 +38,7 @@ averages log2(TPM + 1) for the highest six markers in each panel, or the
 whole panel when smaller. Missing markers contribute zero until the
 denominator is reached. Scores of 2.5 or above on either the immune or
 stromal panel trigger a warning. Check the score definition and marker
-set before comparing historical reports. The [COLO829 rerun](colo829-rerun.md)
+set before comparing historical reports. The [COLO829 rerun](archive/colo829-rerun.md)
 illustrates the effect of changing aggregation.
 
 ## Gene Lists via `pirlygenes`

@@ -210,8 +210,8 @@ def build_cloud_workflow_command(
         argv.extend(["--provisioning", str(provisioning)])
     if args.pipeline_profile in ("auto", "fast", "ultra") and args.somatic_shards is not None:
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
-    if args.h100_subnet:
-        argv.extend(["--h100-subnet", args.h100_subnet])
+    if args.remote_subnet:
+        argv.extend(["--remote-subnet", args.remote_subnet])
     max_egress_gib = getattr(args, "max_cross_region_gib", None)
     if max_egress_gib is not None:
         argv.extend(["--max-cross-region-gib", str(max_egress_gib)])
@@ -274,10 +274,10 @@ def build_controller_spec(
         raise ValueError("Use --baked-env instead of --native-image / --native-image-id")
     if bool(native_image) != bool(native_image_id):
         raise ValueError("Specify both --native-image and --native-image-id for NativeEnvironment")
-    if args.accelerator == "H100" and not getattr(args, "h100_subnet", None):
-        raise ValueError("--accelerator H100 requires --h100-subnet")
-    if getattr(args, "h100_subnet", None) and args.accelerator not in ("H100", "auto"):
-        raise ValueError("--h100-subnet requires --accelerator auto or H100")
+    if args.accelerator == "H100" and not getattr(args, "remote_subnet", None):
+        raise ValueError("--accelerator H100 requires --remote-subnet")
+    if getattr(args, "remote_subnet", None) and args.accelerator not in ("H100", "auto"):
+        raise ValueError("--remote-subnet requires --accelerator auto or H100")
     max_duration_s = round(float(args.controller_max_hours) * 3600)
     storage_base = args.storage.rstrip("/")
     console_slug = args.controller_name or "latest"

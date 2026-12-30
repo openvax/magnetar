@@ -21,7 +21,7 @@ def recipe(tmp_path, *, remote=None):
     roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     args = Namespace(
         mode="plan", project="project", subnet="private", storage="gs://example/test",
-        zone="us-east1-c", accelerator="auto", h100_subnet=remote,
+        zone="us-east1-c", accelerator="auto", remote_subnet=remote,
     )
     spec = b.build(tmp_path, roles, args, {"run_id": "demo"})
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
@@ -162,7 +162,7 @@ def test_remote_caller_only_and_offline_transfer_plan(tmp_path, model):
     roles = (*b.ALIGN, "germline", "somatic", "phase", "evidence", "rank")
     with pytest.raises(ValueError, match="approved"):
         b.build(tmp_path, roles, args, {"run_id": "sample"})
-    args.h100_subnet = "remote"
+    args.remote_subnet = "remote"
     args.h100_provisioning = model
     spec = b.build(tmp_path, roles, args, {"run_id": "sample"})
     stages = {s.stage_id: s.to_dict() for s in spec.stages}

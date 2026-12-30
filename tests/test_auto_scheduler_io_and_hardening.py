@@ -163,7 +163,7 @@ def test_dynamic_region_resolution_provisioning_and_cram_locality(tmp_path: Path
         project="demo-proj",
         zone="us-west1-b",
         subnet="projects/demo-proj/regions/us-west1/subnetworks/priv",
-        h100_subnet="projects/demo-proj/regions/us-central1/subnetworks/gpu",
+        remote_subnet="projects/demo-proj/regions/us-central1/subnetworks/gpu",
         pipeline_profile="ultra",
         accelerator="auto",
         provisioning="spot",
@@ -189,7 +189,7 @@ def test_dynamic_region_resolution_provisioning_and_cram_locality(tmp_path: Path
             zone="us-east1-b",
             accelerator="auto",
             pipeline_profile="ultra",
-            h100_subnet="priv-central",
+            remote_subnet="priv-central",
         ),
         {"run_id": "locality-cram-test"},
     )
@@ -217,8 +217,8 @@ def test_remote_launcher_upfront_validation_and_relative_local_manifest_staging(
         ([*base, "--scratch-storage", "/local/scratch"], "--scratch-storage must be a gs://"),
         ([*base, "--native-image", "img-only"], "Specify both --native-image and --native-image-id"),
         ([*base, "--baked-env", "gs://b/e.yaml", "--native-image", "img", "--native-image-id", "123"], "Use --baked-env"),
-        ([*base, "--accelerator", "H100"], "--accelerator H100 requires --h100-subnet"),
-        ([*base, "--accelerator", "L4", "--h100-subnet", "priv-c"], "--h100-subnet requires"),
+        ([*base, "--accelerator", "H100"], "--accelerator H100 requires --remote-subnet"),
+        ([*base, "--accelerator", "L4", "--remote-subnet", "priv-c"], "--remote-subnet requires"),
     ):
         with pytest.raises(ValueError, match=err_pat):
             cloud_remote.build_controller_spec(parser.parse_args(bad_args))

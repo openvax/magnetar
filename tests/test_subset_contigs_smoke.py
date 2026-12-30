@@ -55,7 +55,7 @@ def test_subset_contigs_caps_ultra_shards_and_wires_plan_and_launch_remote(tmp_p
         storage="gs://bucket/run",
         scratch_storage=None,
         image="ubuntu:24.04",
-        h100_subnet=None,
+        remote_subnet=None,
         colocate_dna_region=False,
         gpu_align=False,
         wgs_format="bam",

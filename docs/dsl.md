@@ -77,3 +77,10 @@ GPU stages declare a minimum memory requirement with `vram_gb` (`min_gpu_memory_
 | **Local NVMe scratch** | Heavy staging stages (Parabricks 400 GB, STAR / `hifiasm` 250 GB, `isoseq` 200 GB) request `local_nvme_gb`; generated wrappers point `TMPDIR`, `MAGNETAR_SCRATCH_DIR`, and `{scratch}` at `$RUNPLZ_SCRATCH` |
 | **Durable cloud publication** | `r2://`, `s3://`, and `gs://` output URIs emit `runplz.storage.output(..., endpoint_url=...)` |
 | **Caching & receipts** | Deterministic SHA-256 stage fingerprints, atomic `os.replace` commits, and peak child RSS + walltime JSON receipts |
+
+## External Cloud Objects & Worker Images
+
+- Compiled workflows resolve external object metadata during submission. In Python, call `bind_external_inputs(worker_workflow(spec))` before rendering a driver that reads remote URIs.
+- Keep index sidecars adjacent to their data objects (`.fa.fai`, `.bam.bai`, `.cram.crai`); directory inputs such as a STAR genome index require a worker-visible filesystem.
+- Supply a complete `--worker-image` (or `--baked-env` for `magnetar cloud`) containing external callers such as DeepSomatic, LongPhase/HiPhase, and `pbfusion`. Each worker validates required binaries before transferring sequencing inputs and records the published destination in `publication_receipt.json`.
+

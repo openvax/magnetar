@@ -187,3 +187,43 @@ def test_living_benchmark_report_version_stamp_and_sanitized_timings_json():
     assert sv["require_matching_svtype"] is True
     assert sv["methods"]["sharded_plus_sidecar_6shard"]["valle_inclan_2022"]["tp"] == 46
     assert sv["methods"]["minisv_tier2_chm13_hprc"]["status"] == "failed_build"
+
+
+def test_docs_links_cli_guide_and_no_stale_readme_floors():
+    """All relative Markdown links resolve, docs/cli.md is synced, and README reflects vaxrank>=4.0.0."""
+    readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "vaxrank>=4.0.0" in readme
+    assert "3.156.0" not in readme
+    assert "docs/cli.md" in readme
+
+    cli_doc = (REPO_ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
+    for required in (
+        "magnetar run",
+        "magnetar workflow build",
+        "magnetar cloud launch",
+        "magnetar finalize",
+        "--remote-subnet",
+        "MAGNETAR_MAX_CROSS_REGION_RUN_GIB",
+    ):
+        assert required in cli_doc
+    assert "--h100-subnet" not in cli_doc
+
+    # Superseded Dec 18-20 narratives live under docs/archive/, not top-level docs/.
+    for archived in ("colo829-rerun.md", "colo829-h100.md", "colo829-speed-plan.md"):
+        assert not (REPO_ROOT / "docs" / archived).exists()
+        assert (REPO_ROOT / "docs" / "archive" / archived).is_file()
+
+    link_re = re.compile(r"\[[^\]]*\]\(([^)]+)\)", re.DOTALL)
+    broken: list[tuple[str, str]] = []
+    for md in [REPO_ROOT / "README.md", *sorted((REPO_ROOT / "docs").rglob("*.md"))]:
+        txt = md.read_text(encoding="utf-8")
+        for m in link_re.finditer(txt):
+            raw = m.group(1).strip()
+            if raw.startswith(("http://", "https://", "#", "mailto:")):
+                continue
+            target = raw.split("#", 1)[0]
+            if not target:
+                continue
+            if not (md.parent / target).resolve().exists():
+                broken.append((str(md.relative_to(REPO_ROOT)), raw))
+    assert broken == []

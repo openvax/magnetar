@@ -45,7 +45,7 @@ the total separately. Submission runs strict preflight, rejects unbound
 outputs and raw object-store paths, and requires a named `handoff_root`
 for cross-worker files. Stage external data on a filesystem accessible
 inside the selected containers first. Some generated plans, including
-the [COLO829 example](colo829-speed-plan.md), still lack fully bound commands.
+the [COLO829 example](archive/colo829-speed-plan.md), still lack fully bound commands.
 
 Submission omits the two convergence placeholders from the worker DAG.
 Use `--run-vaxrank` to finalize the collected `jobs/` directory on the

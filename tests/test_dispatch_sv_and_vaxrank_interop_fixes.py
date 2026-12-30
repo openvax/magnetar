@@ -331,7 +331,7 @@ def test_fast_profile_sv_binding_and_ranking_contract_zero_record_truth(tmp_path
         coding_first_shard=False,
         coding_bed=None,
         coding_intervals=None,
-        h100_subnet=None,
+        remote_subnet=None,
         h100_provisioning="flex_start",
         g4_provisioning="flex_start",
         colocate_dna_region=False,

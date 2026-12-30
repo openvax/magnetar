@@ -26,9 +26,11 @@ from typing import Any
 
 from .assemble import assemble_vaxrank_inputs, build_vaxrank_command, discover_existing_inputs, run_vaxrank
 from .cli_args import (
-    RUN_NAME_HELP,
     add_json_output_arg,
+    add_manifest_and_mirror_args,
+    add_output_args,
     add_purity_and_cancer_args,
+    add_realign_arg,
     add_specimen_selection_args,
     add_stage_acceleration_args,
     add_vaxrank_handoff_args,
@@ -92,20 +94,25 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Multi-modality cancer NGS pipeline feeding Vaxrank, Topiary, and Isovar via runplz.\n"
             "\n"
-            "Execution entrypoints:\n"
-            "  magnetar run              Plan or execute a single-manifest / direct-file preset run\n"
-            "                            (local host or single runplz worker; supports --dry-run & --intake).\n"
-            "  magnetar workflow build   Compile a multi-modality PatientManifest into workflow_spec.json\n"
-            "                            and a multi-container runplz script (add --submit to launch).\n"
-            "  magnetar cloud run|launch Execute or launch the sharded multi-wave GCP cloud pipeline\n"
-            "                            ('launch' provisions a self-terminating GCE controller VM).\n"
+            "First time here? Start with zero compute spend:\n"
+            "  magnetar doctor                                      Check local tools and backend setup\n"
+            "  magnetar preflight --manifest patient.yaml           Validate URIs, headers, and genome build\n"
+            "  magnetar run --manifest patient.yaml --dry-run -o .  Preview stages and commands\n"
+            "\n"
+            "Choose an execution command:\n"
+            "  magnetar run              Single-command local or single-worker run (or --dry-run plan)\n"
+            "  magnetar workflow build   Compile a PatientManifest into a Slurm / GCP / Modal / local DAG\n"
+            "  magnetar cloud run|launch High-throughput sharded multi-wave GCP pipeline\n"
         ),
         epilog=(
-            "Other command groups:\n"
-            "  Planning & intake : intake, preflight, schedule, tools, presets, doctor\n"
-            "  Post-processing   : assemble, finalize, consensus, sleuth, purity, benchmark, compare,\n"
-            "                      sample-report, route-check, rna-subset\n"
-            "  Operations        : status, estimate, report, inventory, cleanup, smoke-test\n"
+            "Command groups:\n"
+            "  Start & validate : doctor, preflight, intake, presets, tools, schedule\n"
+            "  Run a patient    : run, workflow build, cloud run, cloud launch\n"
+            "  Inspect & finish : status, finalize, sleuth, sample-report, consensus, assemble\n"
+            "  Utilities        : purity, benchmark, compare, report, estimate, inventory,\n"
+            "                     cleanup, route-check, rna-subset, smoke-test\n"
+            "\n"
+            "Run `magnetar <command> --help` for details, or read docs/cli.md.\n"
         ),
     )
     parser.add_argument("--version", action="version", version=f"magnetar {__version__}")
@@ -124,10 +131,15 @@ def build_parser() -> argparse.ArgumentParser:
             "Plan, render, and optionally execute a preset Magnetar pipeline locally or on a single\n"
             "runplz worker.\n"
             "\n"
+            "Recommended for most users:\n"
+            "  magnetar run --manifest patient.yaml --gpu --dry-run -o ./out\n"
+            "\n"
             "Supported input forms (precedence: --manifest < --intake < --existing-dir < explicit flags):\n"
             "  1. Multi-modality manifest : --manifest patient.yaml [--specimen-id / --site / --timepoint]\n"
             "  2. Vendor/directory intake : --intake delivery.pdf [dir_or_uri ...]\n"
-            "  3. Direct raw/existing     : --tumor-dna-fastq-1 / --tumor-dna-bam / --rna-bam / --existing-dir\n"
+            "  3. Pre-computed outputs    : --existing-dir ./prior_run\n"
+            "  4. Direct single-file flags: --tumor-dna-fastq-1 / --tumor-dna-bam / --rna-bam / --existing-*\n"
+            "     (convenience overrides also used by `openvax` front-door routing)\n"
             "\n"
             "Planning vs. execution:\n"
             "  Pass --dry-run to write magnetar_plan.json and a runnable magnetar_pipeline.py script\n"
@@ -136,13 +148,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     g_run_spec = p_run.add_argument_group("Specimen & manifest")
-    g_run_spec.add_argument("--manifest", default=None, help="Multi-modality PatientManifest YAML/JSON file.")
+    add_manifest_and_mirror_args(g_run_spec, required=False)
     add_specimen_selection_args(g_run_spec)
-    g_run_spec.add_argument(
-        "--mirror",
-        default=None,
-        help="Named storage mirror defined in --manifest (e.g. 'r2' or 'gcp') to rewrite input URIs.",
-    )
     g_run_spec.add_argument(
         "--dna-modality",
         default=None,
@@ -281,17 +288,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     g_run_exec.add_argument("--force", action="store_true", help="Re-run stages instead of resuming completed outputs.")
     g_run_exec.add_argument("--fail-fast", action="store_true", help="Stop immediately on the first stage failure.")
-    g_run_exec.add_argument(
-        "--allow-realign",
-        action="store_true",
-        help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true` in --manifest.",
-    )
+    add_realign_arg(g_run_exec)
     g_run_exec.add_argument("--dry-run", action="store_true", help="Write magnetar_plan.json and magnetar_pipeline.py without executing.")
 
     g_run_out = p_run.add_argument_group("Outputs & Vaxrank handoff")
-    g_run_out.add_argument("--output", "-o", required=True, help="Output destination: local directory, s3://bucket/prefix, or gs://bucket/prefix.")
-    g_run_out.add_argument("--run-name", metavar="DESCRIPTION", help=RUN_NAME_HELP)
-    g_run_out.add_argument("--staging-dir", default=None, help="Local staging directory when --output is s3:// or gs://.")
+    add_output_args(
+        g_run_out,
+        output_help="Output destination: local directory, s3://bucket/prefix, or gs://bucket/prefix.",
+        include_staging=True,
+    )
     add_vaxrank_handoff_args(
         g_run_out,
         run_vaxrank_help="Execute Vaxrank automatically on assembled outputs after pipeline stages finish (ignored under --dry-run).",
@@ -323,14 +328,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     g_wf_io = p_wf_build.add_argument_group("Manifest & output")
     g_wf_io.add_argument("--manifest", required=True, help="Path to a PatientManifest YAML/JSON file.")
-    g_wf_io.add_argument("--output", "-o", required=True, help="Local directory to write rendered workflow artifacts.")
-    g_wf_io.add_argument("--run-name", metavar="DESCRIPTION", help=RUN_NAME_HELP)
+    add_output_args(g_wf_io, output_help="Local directory to write rendered workflow artifacts.")
     g_wf_io.add_argument("--preflight", action="store_true", help="Run preflight file/header/reference sanity checks before compiling workflow.")
-    g_wf_io.add_argument(
-        "--allow-realign",
-        action="store_true",
-        help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true` in --manifest.",
-    )
+    add_realign_arg(g_wf_io)
 
     g_wf_site = p_wf_build.add_argument_group("Site profile & storage")
     g_wf_site.add_argument("--profile", default=None, help="Path to a reusable cluster/cloud RuntimeProfile YAML/JSON file (e.g. hpc-slurm.yaml).")
@@ -379,7 +379,23 @@ def build_parser() -> argparse.ArgumentParser:
     # cloud
     p_cloud = sub.add_parser(
         "cloud",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         help="Run or launch the multi-wave PacBio/WGS/RNA cloud pipeline via runplz (`cloud run` | `cloud launch`).",
+        description=(
+            "High-throughput multi-wave PacBio/WGS/RNA cloud pipeline on GCP via runplz.\n"
+            "\n"
+            "Subcommands:\n"
+            "  magnetar cloud launch   Provision an autonomous, self-terminating GCE controller VM\n"
+            "                          with a live progress console (recommended for full runs).\n"
+            "  magnetar cloud run      Run local fixture smoke tests, offline plans, or execute\n"
+            "                          directly from the current host / controller.\n"
+            "\n"
+            "Examples:\n"
+            "  magnetar cloud run plan --directory ./plan --manifest patient.yaml \\\n"
+            "      --project MY_PROJ --subnet MY_SUBNET --storage gs://bucket/out\n"
+            "  magnetar cloud launch --manifest patient.yaml --project MY_PROJ \\\n"
+            "      --subnet MY_SUBNET --storage gs://bucket/out --baked-env gs://images/latest.yaml\n"
+        ),
     )
     p_cloud.add_argument(
         "cloud_command",
@@ -498,10 +514,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     add_json_output_arg(g_asm_vx)
 
-    # finalize / postprocess
+    # finalize
     p_fin = sub.add_parser(
         "finalize",
-        aliases=["postprocess"],
         help="Single unified post-NGS command: reconcile VCFs, run sleuth QC + truth benchmark, assemble, and run Vaxrank preserving standalone Isovar/Topiary outputs.",
     )
     g_fin_in = p_fin.add_argument_group("Inputs & specimen selection")
@@ -1577,7 +1592,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(report.render_markdown())
         return 0 if report.ok else 1
 
-    if args.command in ("finalize", "postprocess"):
+    if args.command == "finalize":
         alleles_t = tuple(tok.strip() for tok in (args.mhc_alleles or "").split(",") if tok.strip())
         try:
             if (args.specimen_id or args.site or args.timepoint) and not args.manifest:

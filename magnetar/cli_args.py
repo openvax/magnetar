@@ -30,6 +30,48 @@ CLOUD_ACCELERATORS = ("auto", "G4", "L4", "A100", "T4", "H100")
 CLOUD_PROVISIONING_MODES = ("auto", "flex_start", "spot", "on_demand")
 
 
+def add_manifest_and_mirror_args(
+    group: argparse._ActionsContainer,
+    *,
+    required: bool = False,
+    manifest_help: str | None = None,
+) -> None:
+    """Register shared ``--manifest`` and ``--mirror`` options."""
+    group.add_argument(
+        "--manifest",
+        required=required,
+        default=None,
+        help=manifest_help or "Multi-modality PatientManifest YAML/JSON file.",
+    )
+    group.add_argument(
+        "--mirror",
+        default=None,
+        help="Named storage mirror defined in --manifest (e.g. 'r2' or 'gcp') to rewrite input URIs.",
+    )
+
+
+def add_realign_arg(group: argparse._ActionsContainer) -> None:
+    """Register the shared ``--allow-realign`` safety opt-in."""
+    group.add_argument(
+        "--allow-realign",
+        action="store_true",
+        help="Explicitly authorize realigning existing aligned BAM/CRAM samples marked `realign: true` in --manifest.",
+    )
+
+
+def add_output_args(
+    group: argparse._ActionsContainer,
+    *,
+    output_help: str,
+    include_staging: bool = False,
+) -> None:
+    """Register shared ``--output/-o``, ``--run-name``, and optional ``--staging-dir`` options."""
+    group.add_argument("--output", "-o", required=True, help=output_help)
+    group.add_argument("--run-name", metavar="DESCRIPTION", help=RUN_NAME_HELP)
+    if include_staging:
+        group.add_argument("--staging-dir", default=None, help="Local staging directory when --output is s3:// or gs://.")
+
+
 def add_json_output_arg(target: argparse._ActionsContainer, *, help_text: str = JSON_OUTPUT_HELP) -> None:
     """Register the standard ``--json`` flag with consistent help text.
 
@@ -282,9 +324,12 @@ def add_cloud_pipeline_option_groups(
         help="Override scheduler-selected chromosome shard count (default: auto-selected by scheduler, 6 for full WGS).",
     )
     g_topo.add_argument(
-        "--h100-subnet",
+        "--remote-subnet",
         default=None,
-        help="Authorize secondary-region GPU spillover placement (e.g. us-central1) under the run-wide cross-region egress budget.",
+        help=(
+            "Secondary-region VPC subnet authorizing cross-region GPU spillover "
+            "(e.g. us-central1 for G4/H100/A100/L4) under the run-wide egress budget."
+        ),
     )
     g_topo.add_argument(
         "--provisioning",
