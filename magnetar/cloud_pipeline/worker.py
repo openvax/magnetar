@@ -40,8 +40,8 @@ from magnetar.io_architecture import (
     parse_inline_qc_json,
 )
 
-IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
-IMAGE_DIGEST = "sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
+PARABRICKS_IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
+PARABRICKS_IMAGE_DIGEST = "sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
 BASE = Path(__file__).resolve().parent
 
 
@@ -1790,7 +1790,7 @@ def align_gpu(
     ]
     if prebaked and Path(prebaked).is_dir():
         docker.extend(["-v", f"{prebaked}:{prebaked}:ro"])
-    docker.extend(["-w", "/work", IMAGE + "@" + IMAGE_DIGEST])
+    docker.extend(["-w", "/work", PARABRICKS_IMAGE + "@" + PARABRICKS_IMAGE_DIGEST])
 
     chunks = max(
         1,
@@ -2981,16 +2981,23 @@ def fusions(out, cpus):
         raise RuntimeError("Missing pbfusion groups")
 
 
-HOST_RESERVE_GIB = 64
 # Measured two-process PacBio DeepVariant peak reached 300.93 GiB. Reducing the
 # number of independent processes does not halve memory across four GPUs.
 DEEPVARIANT_BUDGET_GIB = {2: 320, 4: 512}
 DEFAULT_DV_PARTITIONS = 2
 
 
+def host_memory_reserve_gib(host_gib: int, *, sharded: bool = False) -> int:
+    """Derive host OS and sidecar RAM reserve (GiB) kept outside the Parabricks container."""
+    if host_gib <= 0:
+        raise ValueError(f"host_gib must be positive, got {host_gib!r}")
+    cap = 44 if (sharded and host_gib < 256) else 64
+    return min(cap, max(16, host_gib // 4))
+
+
 def caller_memory_gib(tool, host_gib, *, sharded=False):
     """Reserve host RAM outside the shared Parabricks container."""
-    reserve = 44 if (sharded and host_gib < 256) else HOST_RESERVE_GIB
+    reserve = host_memory_reserve_gib(host_gib, sharded=sharded)
     available = host_gib - reserve
     if tool == "deepvariant":
         # Measured peak on r13 largest shard (1,139 Mb) was 82.99 GiB; 192 GiB g2-standard-48 gives 148 GiB container + 44 GiB host reserve.
@@ -3060,13 +3067,13 @@ def caller_plan(
             if not cpus or cpus < 96 or host_gib < 800:
                 raise ValueError("Sharded 4xH100 requires at least 96 CPUs and 800 GiB RAM")
             streams, threads = 2, 10
-            limit = min(512, host_gib - HOST_RESERVE_GIB)
+            limit = min(512, host_gib - host_memory_reserve_gib(host_gib, sharded=sharded))
         elif gpu in ("G4", "RTX PRO 6000"):
             if not cpus or cpus < 48 * n or host_gib < 180 * n:
                 raise ValueError("G4 profile requires at least 48 Turin vCPUs and 180 GiB RAM per GPU")
             streams = 2
             threads = min(16, max(8, (cpus - 8) // (n * streams)))
-            reserve = 44 if (sharded and host_gib < 256) else HOST_RESERVE_GIB
+            reserve = host_memory_reserve_gib(host_gib, sharded=sharded)
             limit = min(560, host_gib - reserve)
         elif gpu == "L4":
             if cpus and cpus >= 48:
@@ -3293,7 +3300,7 @@ def prepare_gpu(out, n, image, model):
         raise RuntimeError("Unexpected GPU allocation")
     (out / "devices.txt").write_text("\n".join(devices))
     if image:
-        image_ref = image + "@" + IMAGE_DIGEST
+        image_ref = image + "@" + PARABRICKS_IMAGE_DIGEST
         cached = (
             shutil.which("docker") is not None
             and shutil.which("nvidia-ctk") is not None
@@ -3421,7 +3428,7 @@ def call(
     prebaked_dir = os.environ.get("MAGNETAR_PREBAKED_DIR")
     if prebaked_dir and Path(prebaked_dir).is_dir():
         docker.extend(["-v", f"{prebaked_dir}:{prebaked_dir}:ro"])
-    docker.extend(["-w", "/work", IMAGE + "@" + IMAGE_DIGEST])
+    docker.extend(["-w", "/work", PARABRICKS_IMAGE + "@" + PARABRICKS_IMAGE_DIGEST])
     prefix = metrics_prefix or "caller"
     (out / (tool + ".argv.json")).write_text(json.dumps(cmd))
     (out / f"{prefix}-limits.json").write_text(json.dumps(plan))
@@ -7123,7 +7130,7 @@ def execute(config, bindings):
     record: dict[str, Any] = {
         "role": role,
         "started": time.time(),
-        "tool_image": IMAGE if (role in ("germline", "somatic", "somatic_shard", "call_phase_shard") or (n and role in ("normal", "tumor", "rna"))) else None,
+        "tool_image": PARABRICKS_IMAGE if (role in ("germline", "somatic", "somatic_shard", "call_phase_shard") or (n and role in ("normal", "tumor", "rna"))) else None,
     }
     with suppress(Exception):
         from runplz import hardware as rp_hardware
@@ -7314,7 +7321,7 @@ def execute(config, bindings):
                 )
             if n:
                 tasks["gpu-setup"] = Task(
-                    lambda _: prepare_gpu(out, n, role not in ("rank", "rank_unified") and IMAGE, config["gpu"]),
+                    lambda _: prepare_gpu(out, n, role not in ("rank", "rank_unified") and PARABRICKS_IMAGE, config["gpu"]),
                     4, 8, 60, 1, priority=2,
                 )
             if role in ("rank", "evidence", "rank_unified"):

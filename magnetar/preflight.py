@@ -42,13 +42,10 @@ from urllib.parse import urlparse
 
 from .io import DataURI, resolve_s3_endpoint_url
 from .manifest import AssayInput, PatientManifest
+from .sharding import BGZF_EOF_BLOCK
 
 PREFLIGHT_REPORT_SCHEMA = "magnetar.preflight_report.v1"
 
-# Standard 28-byte empty BGZF EOF block present at the end of every complete BAM / bgzipped VCF
-_BGZF_EOF_BLOCK = bytes.fromhex(
-    "1f8b08040000000000ff0600424302001b0003000000000000000000"
-)
 _GZIP_MAGIC = b"\x1f\x8b"
 _CRAM_MAGIC = b"CRAM"
 
@@ -475,10 +472,10 @@ def check_local_file_integrity(path: Path) -> tuple[str | None, str | None]:
         if low.endswith((".bam", ".ubam")):
             if head[:2] != _GZIP_MAGIC:
                 return "CORRUPT_BAM", f"BAM file is not BGZF/gzip compressed: {path}"
-            if size >= len(_BGZF_EOF_BLOCK):
-                fh.seek(-len(_BGZF_EOF_BLOCK), io.SEEK_END)
-                tail = fh.read(len(_BGZF_EOF_BLOCK))
-                if tail != _BGZF_EOF_BLOCK:
+            if size >= len(BGZF_EOF_BLOCK):
+                fh.seek(-len(BGZF_EOF_BLOCK), io.SEEK_END)
+                tail = fh.read(len(BGZF_EOF_BLOCK))
+                if tail != BGZF_EOF_BLOCK:
                     return (
                         "TRUNCATED_BGZF",
                         f"BAM file is missing the standard 28-byte BGZF EOF marker (likely truncated transfer): {path}",

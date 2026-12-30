@@ -28,6 +28,8 @@ from runplz.storage import publication
 import magnetar
 from magnetar.cloud import (
     DEFAULT_FLEX_START_WAIT_SECONDS,
+    GCP_BOOT_DISK_HOURLY_USD,
+    GCP_HOURLY_USD,
     GcpSite,
     MachineOfferingSpec,
     bake_native_image,
@@ -47,45 +49,44 @@ from magnetar.dispatch import dispatch_ready, observe_run
 from magnetar.expiry import expire as expire_handoffs
 from magnetar.handoff import ReceiptHandoff, checkpoint_prefix, plan_handoff
 from magnetar.io import named_run_metadata
-from magnetar.locality import Flow, Locality, Route, Site
+from magnetar.locality import (
+    DEFAULT_CROSS_REGION_RATE_USD_PER_GIB,
+    MAX_CROSS_REGION_STAGE_BYTES,
+    CloudExecutionPolicy,
+    CrossRegionEgressBudget,
+    Flow,
+    Locality,
+    Route,
+    Site,
+)
 from magnetar.manifest import load_patient_manifest
 from magnetar.matching import capability_rank_key, gpu_capabilities, plan_dag_locality
 from magnetar.operations import worker_decision
 from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger, build_prewarm_triggers
 from magnetar.preflight import run_preflight_checks
+from magnetar.tumor_profiler import IMGTHLA_NUC_FASTA_SHA256, IMGTHLA_NUC_FASTA_URL, IMGTHLA_RELEASE
 from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
 
 HERE = Path(__file__).resolve().parent
 LOGGER = logging.getLogger(__name__)
 SCRATCH_STORAGE_ENV_VAR = "MAGNETAR_SCRATCH_STORAGE"
-# CPU, host memory, GPU model, GPU count, hourly USD before disk.
+# CPU, host memory, GPU model, GPU count, hourly USD before disk (single source of truth in GCP_HOURLY_USD).
 SHAPES = {
-    "c3-standard-176": (176, 704, None, 0, 8.88),
-    "c3-standard-176-lssd": (176, 704, None, 0, 10.20),
-    "c3-standard-88-lssd": (88, 352, None, 0, 5.10),
-    # Include the four attached T4s ($0.35 per GPU-hour).
-    "n1-highmem-32": (32, 208, "T4", 2, 2.60),
-    "n1-highmem-64": (64, 416, "T4", 4, 5.19),
-    "n1-highmem-96": (96, 624, "T4", 4, 7.08),
-    "n2-standard-16": (16, 64, None, 0, 0.78),
-    "n2-standard-64": (64, 256, None, 0, 3.11),
-    "n2d-standard-224": (224, 896, None, 0, 9.46),
-    "a3-highgpu-2g": (52, 468, "H100", 2, 14.00),
-    "a2-highgpu-4g": (48, 340, "A100", 4, 14.70),
-    "g2-standard-96": (96, 384, "L4", 8, 8.01),
-    "g2-standard-24": (24, 96, "L4", 2, 2.01),
-    # RTX PRO 6000 Blackwell (48 Turin vCPUs/GPU, Parabricks 4.6 SM120 supported; list prices per runplz prices.py).
-    "g4-standard-96": (96, 360, "G4", 2, 9.00),
-    "g4-standard-192": (192, 720, "G4", 4, 18.00),
-}
-# Highest observed PacBio WGS cgroup memory.peak (GiB) for this release,
-# stage, machine, process count and CPU threads per GPU stream.
-MEASURED_IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
-MEASURED_PEAK_GIB = {
-    ("germline", "n1-highmem-96", 2, 8): 300.93,
-    ("germline", "n1-highmem-64", 2, 8): 273.84,
-    ("germline", "n1-highmem-96", 4, 8): 318.93,
-    ("somatic", "n1-highmem-64", 1, 8): 236.13,
+    "c3-standard-176": (176, 704, None, 0, GCP_HOURLY_USD["c3-standard-176"]),
+    "c3-standard-176-lssd": (176, 704, None, 0, GCP_HOURLY_USD["c3-standard-176-lssd"]),
+    "c3-standard-88-lssd": (88, 352, None, 0, GCP_HOURLY_USD["c3-standard-88-lssd"]),
+    "n1-highmem-32": (32, 208, "T4", 2, GCP_HOURLY_USD["n1-highmem-32"]),
+    "n1-highmem-64": (64, 416, "T4", 4, GCP_HOURLY_USD["n1-highmem-64"]),
+    "n1-highmem-96": (96, 624, "T4", 4, GCP_HOURLY_USD["n1-highmem-96"]),
+    "n2-standard-16": (16, 64, None, 0, GCP_HOURLY_USD["n2-standard-16"]),
+    "n2-standard-64": (64, 256, None, 0, GCP_HOURLY_USD["n2-standard-64"]),
+    "n2d-standard-224": (224, 896, None, 0, GCP_HOURLY_USD["n2d-standard-224"]),
+    "a3-highgpu-2g": (52, 468, "H100", 2, GCP_HOURLY_USD["a3-highgpu-2g"]),
+    "a2-highgpu-4g": (48, 340, "A100", 4, GCP_HOURLY_USD["a2-highgpu-4g"]),
+    "g2-standard-96": (96, 384, "L4", 8, GCP_HOURLY_USD["g2-standard-96"]),
+    "g2-standard-24": (24, 96, "L4", 2, GCP_HOURLY_USD["g2-standard-24"]),
+    "g4-standard-96": (96, 360, "G4", 2, GCP_HOURLY_USD["g4-standard-96"]),
+    "g4-standard-192": (192, 720, "G4", 4, GCP_HOURLY_USD["g4-standard-192"]),
 }
 ALIGN = ("normal", "tumor", "rna")
 TEMP = (*ALIGN, "evidence")
@@ -1187,7 +1188,7 @@ def budget(
     sizes = allocations(accelerator, deepvariant_t4_cpus=deepvariant_t4_cpus, pipeline_profile=pipeline_profile)
 
     def upper(shape, minutes):
-        return math.ceil((SHAPES[shape][4] + 0.24) * (minutes + 2) / 60 * 100) / 100
+        return math.ceil((SHAPES[shape][4] + GCP_BOOT_DISK_HOURLY_USD) * (minutes + 2) / 60 * 100) / 100
 
     # A fallback is allowed only when no worker was created.
     costs = {
@@ -1815,11 +1816,14 @@ def plan_cloud_locality(
     *,
     home_region="us-east1",
     remote_region="us-central1",
-    rate_usd_per_gib=0.02,
-    max_usd=5.32,
+    rate_usd_per_gib=DEFAULT_CROSS_REGION_RATE_USD_PER_GIB,
+    max_usd: float | None = None,
+    execution_policy: CloudExecutionPolicy | None = None,
     wgs_format: str | None = None,
 ):
     """Compare local alignment + remote handoff transfer vs. streaming raw DNA to a GPU-rich region."""
+    eff_policy = execution_policy or CloudExecutionPolicy(cross_region_rate_usd_per_gib=rate_usd_per_gib)
+    eff_max_usd = eff_policy.effective_max_stage_usd if max_usd is None else float(max_usd)
     home = f"gcp/{home_region}"
     remote = f"gcp/{remote_region}"
     routes = (
@@ -1904,7 +1908,7 @@ def plan_cloud_locality(
         edge_bytes=edge_bytes,
         final_writes=final_writes,
         routes=routes,
-        max_usd=max_usd,
+        max_usd=eff_max_usd,
     )
 
 
@@ -2084,6 +2088,7 @@ def refresh_native_worker_image_stack(
         "TRANSCRIPTS_GCS_URI": transcripts_gcs_uri or "",
     }
     pip_pkgs_block = "\n".join(f'  "{spec}"' for spec in pins.worker_pip_specs())
+    parabricks_ref = f"{worker.PARABRICKS_IMAGE}@{worker.PARABRICKS_IMAGE_DIGEST}"
     setup_script = (
         r"""#!/usr/bin/env bash
 set -euo pipefail
@@ -2091,8 +2096,9 @@ TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
 VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
 PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
 HERE="${MAGNETAR_BAKE_ASSET_DIR}"
-PARABRICKS_REF="nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
-export PYENSEMBL_CACHE_DIR="$PREBAKED_DIR/cache/pyensembl"
+"""
+        + f'PARABRICKS_REF="{parabricks_ref}"\n'
+        + r"""export PYENSEMBL_CACHE_DIR="$PREBAKED_DIR/cache/pyensembl"
 export MHCFLURRY_DATA_DIR="$PREBAKED_DIR/cache/mhcflurry"
 export VAXRANK_REF_PEPTIDES_DIR="$PREBAKED_DIR/cache/vaxrank"
 export PATH="$VENV_DIR/bin:$TOOLS_DIR/tools/bin:$HOME/.local/bin:/usr/local/bin:$PATH"
@@ -2128,10 +2134,11 @@ echo "$lp_phase_help" | grep -q -- "--indels"
 lp_ht_help="$("$BIN_DIR/longphase" haplotag --help 2>&1 || true)"
 echo "$lp_ht_help" | grep -q -- "--tagSupplementary"
 echo "Verified longphase v${LONGPHASE_VERSION} (--indels & --tagSupplementary present)"
-IMGTHLA_RELEASE="3650"
-IMGTHLA_NUC_URL="https://raw.githubusercontent.com/ANHIG/IMGTHLA/${IMGTHLA_RELEASE}/fasta/hla_nuc.fasta"
-IMGTHLA_NUC_SHA256="6fc5723d51a650c75ffd631245f1a49e2eead70752cc3bb06f738b027366752a"
-curl -fsSL --retry 3 "$IMGTHLA_NUC_URL" -o /tmp/hla_nuc.fasta
+"""
+        + f'IMGTHLA_RELEASE="{IMGTHLA_RELEASE}"\n'
+        + f'IMGTHLA_NUC_URL="{IMGTHLA_NUC_FASTA_URL}"\n'
+        + f'IMGTHLA_NUC_SHA256="{IMGTHLA_NUC_FASTA_SHA256}"\n'
+        + r"""curl -fsSL --retry 3 "$IMGTHLA_NUC_URL" -o /tmp/hla_nuc.fasta
 echo "${IMGTHLA_NUC_SHA256}  /tmp/hla_nuc.fasta" | sha256sum -c -
 sudo install -m 0644 /tmp/hla_nuc.fasta "$PREBAKED_DIR/hla_nuc.fasta"
 rm -f /tmp/hla_nuc.fasta
@@ -2553,12 +2560,30 @@ def handoffs(stages, spec, args):
     return plans
 
 
-def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledger=None, reservations=None):
+def bind_stage(
+    folder,
+    spec,
+    stage,
+    args,
+    data,
+    links,
+    stages,
+    *,
+    stockout_ledger=None,
+    reservations=None,
+    egress_budget: CrossRegionEgressBudget | None = None,
+    execution_policy: CloudExecutionPolicy | None = None,
+):
     """Compile independent jobs across property-equivalent shapes, then admit one placement at a time."""
     role = stage.stage_id
     pkey = _profile_key(role)
     profile = getattr(args, "pipeline_profile", "legacy")
     fast_profile = profile in ("fast", "ultra") and spec.runtime.backend != "local"
+    exec_policy = (
+        execution_policy
+        or (egress_budget.policy if egress_budget is not None else None)
+        or CloudExecutionPolicy.from_env(max_cross_region_run_gib=getattr(args, "max_cross_region_gib", None))
+    )
     if fast_profile:
         sites = gcp_sites_for_stage(role, args)
         resolved, _ = resolve_gcp_candidates(stage.resources, sites, max_per_family=stage_max_per_family(role, profile))
@@ -2642,15 +2667,18 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
             )
         home = Site("gcp", home_region)
         remote_sites = tuple(Site("gcp", r) for r in sorted(remote_regions))
+        rate = exec_policy.cross_region_rate_usd_per_gib
         routes = tuple(
             route
             for rem in remote_sites
-            for route in (Route(home, rem, 0.02), Route(rem, home, 0.02))
+            for route in (Route(home, rem, rate), Route(rem, home, rate))
         )
-        output_limit = 10 << 30
+        output_limit = exec_policy.cross_region_output_allowance_bytes
         policy = Locality(
-            (home, *remote_sites), routes,
-            REMOTE_LIMIT + output_limit, 5.32,
+            (home, *remote_sites),
+            routes,
+            exec_policy.effective_max_stage_total_bytes,
+            exec_policy.effective_max_stage_usd,
         )
         remote_externals = stage_external_inputs(role, data, local=False, remote=True)
         extra_externals = {k: v for k, v in remote_externals.items() if k != "ref"}
@@ -2674,14 +2702,23 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
                         extra_externals=extra_externals or None,
                         source_region=home_region,
                         destination_region=dest_region,
+                        max_bytes=exec_policy.max_cross_region_stage_bytes,
+                        rate_usd_per_gib=rate,
                     )
                 elif bindings or not data["ref"].get("version"):
                     raise ValueError("Unexpected probe inputs")
 
+        primary_hourly = primary_cand.offering.hourly_usd or GCP_HOURLY_USD.get(primary_cand.offering.name, 4.5)
+        spillover_benefit = (
+            max(2.0, round(primary_hourly * 0.25, 2))
+            if pkey in ("somatic", "somatic_shard", "call_phase_shard")
+            else max(0.5, round(primary_hourly * 0.15, 2))
+        )
         return PlacementPool(
             choices, path, locality=policy, flows=inventory, before_submit=authorize,
             discover=discover, rank_key=rank_key, allow_flex_start=True, allow_spot=allow_spot,
             stockout_ledger=stockout_ledger, reservations=reservations, demote_slow_flex_start=True,
+            egress_budget=egress_budget, stage_name=role, estimated_spillover_benefit_usd=spillover_benefit,
         )
     if "placement_shapes" not in stage.params:
         return bind(folder, spec, stage, args, data, links)
@@ -2714,10 +2751,13 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
     home, remote = Site("gcp", "us-east1"), Site("gcp", "us-central1")
     # Bound return traffic using the worker's publication ceiling. Reserve
     # the same conservative per-GiB allowance in both directions.
-    output_limit = 10 << 30
+    rate = exec_policy.cross_region_rate_usd_per_gib
+    output_limit = exec_policy.cross_region_output_allowance_bytes
     policy = Locality(
-        (home, remote), (Route(home, remote, 0.02), Route(remote, home, 0.02)),
-        REMOTE_LIMIT + output_limit, 5.32,
+        (home, remote),
+        (Route(home, remote, rate), Route(remote, home, rate)),
+        exec_policy.effective_max_stage_total_bytes,
+        exec_policy.effective_max_stage_usd,
     )
     remote_externals = stage_external_inputs(role, data, local=False, remote=True)
     extra_externals = {k: v for k, v in remote_externals.items() if k != "ref"}
@@ -2738,12 +2778,15 @@ def bind_stage(folder, spec, stage, args, data, links, stages, *, stockout_ledge
                     folder.parent, bindings, data["ref"],
                     stage_name=role, expected_files=set(stage.inputs),
                     extra_externals=extra_externals or None,
+                    max_bytes=exec_policy.max_cross_region_stage_bytes,
+                    rate_usd_per_gib=rate,
                 )
             elif bindings or not data["ref"].get("version"):
                 raise ValueError("Unexpected probe inputs")
 
     return PlacementPool(
         choices, path, locality=policy, flows=inventory, before_submit=authorize, discover=discover,
+        egress_budget=egress_budget, stage_name=role,
     )
 
 
@@ -3027,7 +3070,7 @@ def execute(bindings):
                 "source": home_region, "destination": remote, "files": [*expected, *sorted(inputs)],
                 "reference_bytes": inputs["ref"]["size"],
                 "external_bytes": sum(item["size"] for item in inputs.values()),
-                "max_bytes": REMOTE_LIMIT,
+                "max_bytes": MAX_CROSS_REGION_STAGE_BYTES,
             }
         expected_region = remote or region_from_zone(getattr(args, "zone", "us-east1-b"), default="us-east1")
         if (
@@ -3058,9 +3101,7 @@ def execute(bindings):
             consumer = config["phase_checkpoint"].get("consumer", "evidence")
             plan["checkpoint"] = {"consumer": consumer, "files": list(worker.PHASE_INPUTS)}
         if caller:
-            key = (pkey, stage.params["shape"], caller["partitions"], caller["cpu_threads_per_stream"])
-            peak = MEASURED_PEAK_GIB.get(key) if worker.IMAGE == MEASURED_IMAGE else None
-            plan["caller"] = {**caller, "image": worker.IMAGE, "prior_peak_gib": peak}
+            plan["caller"] = {**caller, "image": worker.PARABRICKS_IMAGE}
         (folder.parent / (role + suffix + ".plan.json")).write_text(json.dumps(plan, indent=2))
     return fn
 
@@ -3086,10 +3127,14 @@ def read_phase_manifest(marker):
         return None
 
 
-REMOTE_LIMIT = 256 << 30
-
-
-def remote_bytes(selected, reference, *, expected_files=None, extra_externals=None):
+def remote_bytes(
+    selected,
+    reference,
+    *,
+    expected_files=None,
+    extra_externals=None,
+    max_bytes: int = MAX_CROSS_REGION_STAGE_BYTES,
+):
     """Require the exact verified, immutable file set before crossing regions."""
     expected = set(expected_files) if expected_files is not None else set(READS["normal"] + READS["tumor"])
     if set(selected) != expected:
@@ -3105,7 +3150,7 @@ def remote_bytes(selected, reference, *, expected_files=None, extra_externals=No
         ):
             raise ValueError("Unpinned remote input")
     size = sum(item["size"] for item in items)
-    if size > REMOTE_LIMIT:
+    if size > max_bytes:
         raise ValueError("Regional transfer exceeds byte limit")
     return size
 
@@ -3120,14 +3165,22 @@ def record_transfer(
     extra_externals=None,
     source_region: str = "us-east1",
     destination_region: str = "us-central1",
+    max_bytes: int = MAX_CROSS_REGION_STAGE_BYTES,
+    rate_usd_per_gib: float = DEFAULT_CROSS_REGION_RATE_USD_PER_GIB,
 ):
-    size = remote_bytes(selected, reference, expected_files=expected_files, extra_externals=extra_externals)
+    size = remote_bytes(
+        selected,
+        reference,
+        expected_files=expected_files,
+        extra_externals=extra_externals,
+        max_bytes=max_bytes,
+    )
     extra_names = sorted(extra_externals) if extra_externals else []
     filename = "regional-transfer.json" if stage_name == "somatic" else f"regional-transfer-{stage_name}.json"
     (root / filename).write_text(json.dumps({
         "stage": stage_name, "source": source_region, "destination": destination_region,
-        "input_bytes": size, "max_bytes": REMOTE_LIMIT, "files": [*sorted(selected), "ref", *extra_names],
-        "estimated_read_transfer_usd": round(size / (1 << 30) * 0.02, 4),
+        "input_bytes": size, "max_bytes": max_bytes, "files": [*sorted(selected), "ref", *extra_names],
+        "estimated_read_transfer_usd": round(size / (1 << 30) * rate_usd_per_gib, 4),
     }, indent=2))
 
 
@@ -3546,6 +3599,10 @@ def main(argv: Sequence[str] | None = None):
     stages = {s.stage_id: s.to_dict() for s in spec.stages}
     links = handoffs(stages, spec, args)
     stockout_ledger = StockoutLedger()
+    execution_policy = CloudExecutionPolicy.from_env(
+        max_cross_region_run_gib=getattr(args, "max_cross_region_gib", None)
+    )
+    egress_budget = CrossRegionEgressBudget(execution_policy)
     reservations = None
     if not local and args.pipeline_profile in ("fast", "ultra"):
         from runplz import quota as rp_quota
@@ -3554,7 +3611,10 @@ def main(argv: Sequence[str] | None = None):
     functions = {
         s.stage_id: bind_stage(
             folder, spec, s, args, data, links, stages,
-            stockout_ledger=stockout_ledger, reservations=reservations,
+            stockout_ledger=stockout_ledger,
+            reservations=reservations,
+            egress_budget=egress_budget,
+            execution_policy=execution_policy,
         )
         for s in spec.stages
     }
@@ -3663,6 +3723,9 @@ def main(argv: Sequence[str] | None = None):
             prewarm_summary = prewarm.summary()
             (root / "prewarm-summary.json").write_text(json.dumps(prewarm_summary, indent=2) + "\n")
             progress["prewarm"] = prewarm_summary
+        egress_summary = egress_budget.summary()
+        (root / "egress-budget.json").write_text(json.dumps(egress_summary, indent=2) + "\n")
+        progress["egress_budget"] = egress_summary
         progress.update(ended_at=datetime.now(UTC).isoformat(), elapsed_seconds=round(time.monotonic() - start, 3))
         record.write_text(json.dumps(progress, indent=2))
         if not local and progress.get("state") == "completed":

@@ -197,7 +197,7 @@ def test_remote_transfer_requires_complete_pinned_inputs_within_budget(tmp_path)
     item = {"uri": "gs://bucket/data", "size": 7, "version": "13", "verified": True, "sha256": "sha256:" + "f" * 64}
     files = dict.fromkeys(b.READS["normal"] + b.READS["tumor"], item)
     assert b.remote_bytes(files, item) == 35
-    for bad in ({"verified": False}, {"sha256": ""}, {"size": 0}, {"version": None}, {"size": b.REMOTE_LIMIT}):
+    for bad in ({"verified": False}, {"sha256": ""}, {"size": 0}, {"version": None}, {"size": b.MAX_CROSS_REGION_STAGE_BYTES}):
         with pytest.raises(ValueError):
             b.remote_bytes({**files, "tumor.bam": {**item, **bad}}, item)
     with pytest.raises(ValueError):

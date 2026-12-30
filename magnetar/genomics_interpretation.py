@@ -61,7 +61,6 @@ SBS96_CHANNELS: tuple[str, ...] = tuple(
     for five in DNA_BASES
     for three in DNA_BASES
 )
-_SBS96_INDEX: dict[str, int] = {ch: i for i, ch in enumerate(SBS96_CHANNELS)}
 
 COSMIC_SIGNATURE_ETIOLOGIES: dict[str, str] = {
     "SBS1": "Clock-like spontaneous 5mC deamination at CpG",

@@ -425,6 +425,9 @@ class PlacementPool:
         stockout_ledger=None,
         reservations=None,
         demote_slow_flex_start=False,
+        egress_budget=None,
+        stage_name=None,
+        estimated_spillover_benefit_usd=None,
     ):
         self.locality = locality
         self.flows = flows
@@ -440,6 +443,9 @@ class PlacementPool:
         self.stockout_ledger = stockout_ledger
         self.reservations = reservations
         self.demote_slow_flex_start = demote_slow_flex_start
+        self.egress_budget = egress_budget
+        self.stage_name = stage_name
+        self.estimated_spillover_benefit_usd = estimated_spillover_benefit_usd
         if (locality is None) != (flows is None):
             raise ValueError("A locality policy requires a transfer inventory")
         self.log = log
@@ -453,6 +459,8 @@ class PlacementPool:
         self._active_candidate = None
         self._active_fn = None
         self._reservation_token = None
+        self._egress_token = None
+        self._quotes: dict[int, Any] = {}
         self._warm_futures: dict[int, Any] = {}
         self._warm_lock = threading.Lock()
         self._arrange_lock = threading.Lock()
@@ -569,20 +577,55 @@ class PlacementPool:
             raise ValueError("Missing locality policy")
         flows = tuple(self.flows(bindings))
         any_proven = self._any_proven_available([plan for _, plan in self.remaining])
+        evaluated = [
+            (index, fn, plan, self.locality.group(plan["candidates"], flows))
+            for index, (fn, plan) in enumerate(self.remaining)
+        ]
+        has_home_fallback = any(
+            quote.allowed and (quote.read_bytes + quote.write_bytes == 0) and not quote.usd
+            for _, _, _, quote in evaluated
+        )
         ordered = []
         self.priorities = {}
-        for index, (fn, plan) in enumerate(self.remaining):
+        self._quotes = {}
+        egress_denied_reason: str | None = None
+        for index, fn, plan, quote in evaluated:
             group = plan["candidates"]
-            quote = self.locality.group(group, flows)
+            transfer_bytes = quote.read_bytes + quote.write_bytes
+            egress_allowed = True
+            egress_decision = None
+            if quote.allowed and self.egress_budget is not None and (transfer_bytes > 0 or (quote.usd or 0.0) > 0):
+                egress_decision = self.egress_budget.evaluate(
+                    self.stage_name or "stage",
+                    transfer_bytes,
+                    quote.usd or 0.0,
+                    has_home_fallback=has_home_fallback,
+                    estimated_compute_benefit_usd=self.estimated_spillover_benefit_usd,
+                )
+                egress_allowed = egress_decision.allowed
+                if not egress_allowed:
+                    egress_denied_reason = egress_decision.reason
             for candidate in group:
                 self.selected = candidate["machine"]
+                extra_fields: dict[str, Any] = {}
+                reason = quote.reason
+                if egress_decision is not None:
+                    extra_fields.update(
+                        egress_tier=egress_decision.tier,
+                        egress_pressure_ratio=egress_decision.pressure_ratio,
+                        egress_remaining_bytes=egress_decision.remaining_bytes,
+                    )
+                    if not egress_allowed:
+                        reason = egress_decision.reason
                 self.record(
-                    quote.reason, zone=candidate["zone"], provisioning=candidate["provisioning"],
+                    reason, zone=candidate["zone"], provisioning=candidate["provisioning"],
                     input_bytes=quote.read_bytes, output_bytes=quote.write_bytes, transfer_usd=quote.usd,
-                    eligible=quote.allowed,
+                    eligible=bool(quote.allowed and egress_allowed),
+                    **extra_fields,
                 )
-            if quote.allowed:
+            if quote.allowed and egress_allowed:
                 self.priorities[id(plan)] = quote.priority
+                self._quotes[id(plan)] = quote
                 warm_rank = 0 if self.has_active_warm(fn) else 1
                 is_gpu = bool(group and group[0].get("gpu"))
                 affinity_tier = self._proven_affinity_tier(plan, any_proven=any_proven) if is_gpu else 0
@@ -597,6 +640,8 @@ class PlacementPool:
         ordered.sort(key=lambda row: row[0])
         self.remaining = [(fn, plan) for _, fn, plan in ordered]
         if not self.remaining:
+            if egress_denied_reason:
+                raise RuntimeError(f"No placement within the cross-region egress budget: {egress_denied_reason}")
             raise RuntimeError("No placement within the data movement policy")
 
     def _resolve_aws_scope(self, fn):
@@ -926,6 +971,69 @@ class PlacementPool:
             with suppress(OSError, RuntimeError, ValueError):
                 self.reservations.release(token)
 
+    def release_egress_reservation(self):
+        """Release a cross-region egress reservation ONLY when a stage aborts before running."""
+        egress_token = self._egress_token
+        self._egress_token = None
+        if egress_token is not None and self.egress_budget is not None:
+            with suppress(OSError, RuntimeError, ValueError):
+                self.egress_budget.release(egress_token)
+
+    def _has_home_candidate(self, items) -> bool:
+        for _, cand_plan in items:
+            q = self._quotes.get(id(cand_plan))
+            if q is not None and (q.read_bytes + q.write_bytes == 0) and not q.usd:
+                return True
+        return False
+
+    def _reserve_egress_for_plan(self, plan: dict, chosen_cand: dict, *, fallback_items) -> bool:
+        """Atomically claim run-wide cross-region egress headroom right before spawn."""
+        if self.egress_budget is None:
+            return True
+        quote = self._quotes.get(id(plan))
+        if quote is None:
+            return True
+        transfer_bytes = quote.read_bytes + quote.write_bytes
+        transfer_usd = float(quote.usd or 0.0)
+        if transfer_bytes <= 0 and transfer_usd <= 0.0:
+            return True
+        decision, token = self.egress_budget.reserve(
+            self.stage_name or "stage",
+            transfer_bytes,
+            transfer_usd,
+            has_home_fallback=self._has_home_candidate(fallback_items),
+            estimated_compute_benefit_usd=self.estimated_spillover_benefit_usd,
+            region=chosen_cand.get("region"),
+        )
+        if not decision.allowed:
+            self.record(
+                decision.reason,
+                region=chosen_cand.get("region"),
+                provisioning=chosen_cand.get("provisioning"),
+                input_bytes=quote.read_bytes,
+                output_bytes=quote.write_bytes,
+                transfer_usd=quote.usd,
+                egress_tier=decision.tier,
+                egress_pressure_ratio=decision.pressure_ratio,
+                egress_remaining_bytes=decision.remaining_bytes,
+                eligible=False,
+            )
+            return False
+        self._egress_token = token
+        self.record(
+            "egress reserved",
+            region=chosen_cand.get("region"),
+            provisioning=chosen_cand.get("provisioning"),
+            input_bytes=quote.read_bytes,
+            output_bytes=quote.write_bytes,
+            transfer_usd=decision.transfer_usd,
+            egress_tier=decision.tier,
+            egress_pressure_ratio=decision.pressure_ratio,
+            egress_remaining_bytes=decision.remaining_bytes,
+            eligible=True,
+        )
+        return True
+
     def _reserve_candidate(self, candidate, snapshot) -> str:
         """Reserve quota tokens for ``candidate``. Returns ``'reserved'``, ``'backpressure'``, or ``'blocked'``."""
         if self.reservations is None:
@@ -1134,8 +1242,18 @@ class PlacementPool:
                         provisioning=candidate.get("provisioning"),
                         eligible=True,
                     )
+                if not self._reserve_egress_for_plan(
+                    plan, candidate, fallback_items=(*self.remaining, *quota_blocked, *quota_unknown)
+                ):
+                    self.selected = None
+                    continue
                 if self.before_submit:
-                    self.before_submit(plan, *args)
+                    try:
+                        self.before_submit(plan, *args)
+                    except BaseException:
+                        self.release_egress_reservation()
+                        self.release_reservation()
+                        raise
                 self._last_candidate = candidate
                 self._active_candidate = candidate
                 self._active_fn = fn
@@ -1147,6 +1265,8 @@ class PlacementPool:
                 except BaseException:
                     self._submitted = False
                     self.selected = None
+                    self.release_egress_reservation()
+                    self.release_reservation()
                     raise
             if scope_key not in snapshots:
                 try:
@@ -1244,10 +1364,17 @@ class PlacementPool:
                         to_region=chosen_cand.get("region"),
                         eligible=True,
                     )
+                if not self._reserve_egress_for_plan(
+                    plan, chosen_cand, fallback_items=(*self.remaining, *quota_blocked, *quota_unknown)
+                ):
+                    self.release_reservation()
+                    self.selected = None
+                    continue
                 if self.before_submit:
                     try:
                         self.before_submit(plan, *args)
                     except BaseException:
+                        self.release_egress_reservation()
                         self.release_reservation()
                         raise
                 self._last_candidate = chosen_cand
@@ -1261,6 +1388,7 @@ class PlacementPool:
                 except BaseException:
                     self._submitted = False
                     self.selected = None
+                    self.release_egress_reservation()
                     self.release_reservation()
                     raise
             elif self._last_quota_status == "unknown":
@@ -1304,6 +1432,7 @@ class PlacementPool:
             # Confirmed-deleted dead-boot host: fail over cleanly without blacklisting the
             # whole GPU family in StockoutLedger (pirl-unc/runplz#465).
             self.record("dead_boot", reason=getattr(exc, "reason", "boot_failed"), detail=str(exc)[:240])
+            self.release_egress_reservation()
             self.release_reservation()
             self._submitted = False
             self.selected = None
@@ -1328,6 +1457,7 @@ class PlacementPool:
                 self._last_candidate,
                 ttl_seconds=60.0 if (is_quota_reject and not is_capacity) else None,
             )
+        self.release_egress_reservation()
         self.release_reservation()
         self._submitted = False
         self.selected = None

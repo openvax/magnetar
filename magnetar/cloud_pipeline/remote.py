@@ -212,6 +212,9 @@ def build_cloud_workflow_command(
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
     if args.h100_subnet:
         argv.extend(["--h100-subnet", args.h100_subnet])
+    max_egress_gib = getattr(args, "max_cross_region_gib", None)
+    if max_egress_gib is not None:
+        argv.extend(["--max-cross-region-gib", str(max_egress_gib)])
     scratch_arg = getattr(args, "scratch_storage", None) or os.environ.get("MAGNETAR_SCRATCH_STORAGE", "").strip()
     if scratch_arg:
         argv.extend(["--scratch-storage", str(scratch_arg)])

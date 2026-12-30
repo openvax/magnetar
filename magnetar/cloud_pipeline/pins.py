@@ -37,7 +37,7 @@ WORKER_BASE_PINS = {
     "hitlist": "2.226.0",
     "pirlygenes": "6.5.3",
 }
-MAX_BYTES = 8 << 30
+MAX_EVIDENCE_PAYLOAD_BYTES = 8 << 30
 
 
 def worker_pip_specs(ranking_pins: dict[str, str] | None = None) -> tuple[str, ...]:
@@ -99,7 +99,7 @@ def produce(path, key, results):
         stream.write((key + "\n").encode())
         with gzip.GzipFile(fileobj=stream, mode="wb", compresslevel=1) as compressed:
             pickle.dump(results, compressed, protocol=5)
-        if stream.tell() > MAX_BYTES:
+        if stream.tell() > MAX_EVIDENCE_PAYLOAD_BYTES:
             raise ValueError("Evidence exceeds workspace limit")
 
 
@@ -137,7 +137,7 @@ def consume(path, key, expected):
     # expected must arrive via the CPU job's authenticated result, independently
     # of the versioned object. Hash and load the same private file descriptor.
     with path.open("rb") as stream:
-        if not 0 < path.stat().st_size <= MAX_BYTES or not expected or digest(stream) != expected:
+        if not 0 < path.stat().st_size <= MAX_EVIDENCE_PAYLOAD_BYTES or not expected or digest(stream) != expected:
             raise ValueError("Untrusted evidence payload")
         stream.seek(0)
         if stream.readline(66) != (key + "\n").encode():

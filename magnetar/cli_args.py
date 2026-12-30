@@ -284,7 +284,7 @@ def add_cloud_pipeline_option_groups(
     g_topo.add_argument(
         "--h100-subnet",
         default=None,
-        help="Authorize secondary-region GPU/H100 spillover placement (e.g. us-central1; max 256 GiB of inputs).",
+        help="Authorize secondary-region GPU spillover placement (e.g. us-central1) under the run-wide cross-region egress budget.",
     )
     g_topo.add_argument(
         "--provisioning",
@@ -343,6 +343,15 @@ def add_cloud_pipeline_option_groups(
         type=float,
         default=default_limit_usd,
         help=f"Hard USD spend cap for this run (default: {default_limit_usd:g}; 0 disables cap).",
+    )
+    g_budget.add_argument(
+        "--max-cross-region-gib",
+        type=float,
+        default=None,
+        help=(
+            "Run-wide cross-region egress cap in GiB before gracefully degrading to home-region placement "
+            "(default: 512 GiB or MAGNETAR_MAX_CROSS_REGION_RUN_GIB)."
+        ),
     )
 
     return {

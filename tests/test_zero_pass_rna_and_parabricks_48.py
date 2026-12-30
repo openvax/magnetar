@@ -93,7 +93,7 @@ def test_deepsomatic_shard_bed_uses_absolute_container_work_path():
 
 
 def test_parabricks_48_gpu_minimap2_dna_and_rna_commands(tmp_path: Path, monkeypatch):
-    assert worker.IMAGE == "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
+    assert worker.PARABRICKS_IMAGE == "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
     monkeypatch.chdir(tmp_path)
     (tmp_path / "junctions.bed").write_text("chr1\t10\t20\tj0\t0\t+\n", encoding="utf-8")
 

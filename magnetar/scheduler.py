@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from .cloud import (
-    _GCP_HOURLY_USD,
+    GCP_HOURLY_USD,
     GcpSite,
     MachineOfferingSpec,
     resolve_gcp_candidates,
@@ -40,6 +40,7 @@ from .matching import (
     evaluate_property_equivalence,
     gpu_capabilities,
 )
+from .sharding import GRCH37_CONTIG_LENGTHS, GRCH38_CONTIG_LENGTHS
 from .workflow import (
     VALID_ACCELERATION_POLICIES,
     ResourceProfile,
@@ -55,24 +56,6 @@ SCHEDULE_PLAN_SCHEMA = "magnetar.schedule_plan.v1"
 
 VERIFIED_SHARDABLE_TOOLS: frozenset[str] = frozenset({"deepsomatic", "deepvariant"})
 
-_GRCH38_CHROM_LENGTHS: dict[str, int] = {
-    "chr1": 248956422, "chr2": 242193529, "chr3": 198295559, "chr4": 190214555,
-    "chr5": 181538259, "chr6": 170805979, "chr7": 159345973, "chr8": 145138636,
-    "chr9": 138394717, "chr10": 133797422, "chr11": 135086622, "chr12": 133275309,
-    "chr13": 114364328, "chr14": 107043718, "chr15": 101991189, "chr16": 90338345,
-    "chr17": 83257441, "chr18": 80373285, "chr19": 58617616, "chr20": 64444167,
-    "chr21": 46709983, "chr22": 50818468, "chrX": 156040895, "chrY": 57227415,
-}
-
-_GRCH37_CHROM_LENGTHS: dict[str, int] = {
-    "1": 249250621, "2": 243199373, "3": 198022430, "4": 191154276,
-    "5": 180915260, "6": 171115067, "7": 159138663, "8": 146364022,
-    "9": 141213431, "10": 135534747, "11": 135006516, "12": 133851895,
-    "13": 115169878, "14": 107349540, "15": 102531392, "16": 90354753,
-    "17": 81195210, "18": 78077248, "19": 59128983, "20": 63025520,
-    "21": 48129895, "22": 51304566, "X": 155270560, "Y": 59373566,
-}
-
 
 def balance_chromosomes_into_shards(
     num_shards: int,
@@ -84,7 +67,7 @@ def balance_chromosomes_into_shards(
     if type(num_shards) is not int or num_shards < 2:
         raise ValueError(f"num_shards must be an integer >= 2; got {num_shards!r}")
     lengths = dict(chrom_lengths) if chrom_lengths else (
-        dict(_GRCH37_CHROM_LENGTHS) if "37" in str(genome_build) else dict(_GRCH38_CHROM_LENGTHS)
+        dict(GRCH37_CONTIG_LENGTHS) if "37" in str(genome_build) else dict(GRCH38_CONTIG_LENGTHS)
     )
     if len(lengths) < num_shards:
         raise ValueError(f"Cannot build {num_shards} disjoint chromosome shards from {len(lengths)} contigs")
@@ -1192,7 +1175,7 @@ def plan_autonomous_schedule(
                     # Only the workflow knows how to bind partitions, own outputs and gather results.
                     shards = len(stage.scatter_items) if stage.is_scattered else 1
                     eff_wall_s = (single_s / shards) + eff_policy.boot_and_staging_overhead_s
-                    hourly = offering.hourly_usd if offering.hourly_usd is not None else _GCP_HOURLY_USD.get(offering.name, 4.0)
+                    hourly = offering.hourly_usd if offering.hourly_usd is not None else GCP_HOURLY_USD.get(offering.name, 4.0)
                     est_usd = shards * hourly * (eff_wall_s / 3600.0)
                     fits_wave_sla = eff_wall_s <= (wave_budget_s + eff_policy.boot_and_staging_overhead_s * 1.5)
                     fits_budget = (total_usd + est_usd) <= eff_policy.budget_limit_usd
@@ -1251,7 +1234,7 @@ def plan_autonomous_schedule(
             wave_cost_usd += cost_usd
             total_usd += cost_usd
 
-            hourly_eff = chosen_off.hourly_usd if chosen_off.hourly_usd is not None else _GCP_HOURLY_USD.get(chosen_off.name, 4.0)
+            hourly_eff = chosen_off.hourly_usd if chosen_off.hourly_usd is not None else GCP_HOURLY_USD.get(chosen_off.name, 4.0)
             machine_allocations.append(
                 MachineAllocation(
                     allocation_id=f"w{wave_idx}-{sid}",
