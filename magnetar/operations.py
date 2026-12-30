@@ -567,6 +567,9 @@ def _compute_budget_status(spec: WorkflowSpec, root: Path, data: Mapping[str, An
     workers_usd: dict[str, Any] = raw_workers if isinstance(raw_workers, dict) else {}
     prior_usd = float(budget_doc.get("prior_usd") or 0.0) if isinstance(budget_doc.get("prior_usd"), (int, float)) else 0.0
     limit_usd = float(budget_doc["limit_usd"]) if isinstance(budget_doc.get("limit_usd"), (int, float)) else None
+    planned_expected = (
+        float(budget_doc["expected_usd"]) if isinstance(budget_doc.get("expected_usd"), (int, float)) else None
+    )
     planned_upper = (
         float(budget_doc["planned_upper_usd"]) if isinstance(budget_doc.get("planned_upper_usd"), (int, float)) else None
     )
@@ -622,6 +625,7 @@ def _compute_budget_status(spec: WorkflowSpec, root: Path, data: Mapping[str, An
         "prior_usd": round(prior_usd, 2),
         "transfer_usd": round(transfer_usd, 2),
         "limit_usd": round(limit_usd, 2) if limit_usd is not None else None,
+        "expected_plan_usd": round(planned_expected, 2) if planned_expected is not None else None,
         "planned_upper_usd": round(planned_upper, 2) if planned_upper is not None else None,
         "budget_percent": budget_pct,
         "stage_costs_usd": stage_costs,

@@ -854,6 +854,34 @@ def stage_max_per_family(role: str, pipeline_profile: str) -> int:
     return 1
 
 
+def expected_stage_minutes(
+    role: str,
+    *,
+    pipeline_profile: str = "ultra",
+    gpu_align: bool = False,
+) -> float:
+    """Return calibrated expected runtime (minutes) for cost estimation, distinct from kill timeouts (#323)."""
+    pkey = _profile_key(role)
+    ultra = pipeline_profile == "ultra"
+    if gpu_align and pkey in ("normal", "tumor", "rna"):
+        return 20.0 if pkey == "rna" else 15.0
+    table = {
+        "normal": 25.0 if ultra else 30.0,
+        "tumor": 25.0 if ultra else 30.0,
+        "rna": 32.0 if ultra else 45.0,
+        "call_phase_shard": 10.0 if ultra else 25.0,
+        "rank_unified": 12.0 if ultra else 25.0,
+        "somatic_shard": 15.0,
+        "somatic_gather": 3.0,
+        "germline": 25.0,
+        "somatic": 90.0,
+        "phase": 15.0,
+        "probe": 6.0,
+        "verify": 4.0,
+    }
+    return table.get(pkey, 20.0)
+
+
 def budget(
     roles,
     accelerator,
@@ -888,6 +916,7 @@ def budget(
             is_home=False,
         )
         pinned = None if accelerator == "auto" else accelerator
+        expected_workers = {}
         costs = {}
         for role in roles:
             pkey = _profile_key(role)
@@ -910,6 +939,8 @@ def budget(
             cands, _ = resolve_gcp_candidates(prof, sites, max_per_family=stage_max_per_family(role, pipeline_profile))
             if not cands:
                 raise ValueError(f"No eligible GCP offering satisfies {role} resource requirements")
+            exp_min = expected_stage_minutes(role, pipeline_profile=pipeline_profile, gpu_align=gpu_align)
+            expected_workers[role] = cands[0].estimate_usd(min(exp_min * 60.0, float(prof.timeout_seconds)))
             max_cost = max(c.upper_usd(prof.timeout_seconds) for c in cands)
             if gpu_align and pinned is None and pkey in ("normal", "tumor", "rna"):
                 cpu_prof = fast_stage_profile(role, gpu_align=False, pipeline_profile=pipeline_profile)
@@ -917,14 +948,28 @@ def budget(
                 if cpu_cands:
                     max_cost = max(max_cost, max(c.upper_usd(cpu_prof.timeout_seconds) for c in cpu_cands))
             costs[role] = max_cost
-        total = round(sum(costs.values()) + prior + 25, 2)
-        if cap_enabled and total > limit:
-            raise ValueError(f"Plan including earlier spend and reserve exceeds limit ({total:.2f} USD)")
+        storage_net_usd = 1.50 if allow_remote else 0.50
+        expected_compute = sum(expected_workers.values())
+        contingency_usd = round(max(2.0, 0.25 * expected_compute), 2)
+        expected_total = round(expected_compute + prior + storage_net_usd, 2)
+        planned_expected = round(expected_total + contingency_usd, 2)
+        worst_case_ceiling = round(sum(costs.values()) + prior + storage_net_usd, 2)
+        if cap_enabled and planned_expected > limit:
+            raise ValueError(
+                f"Expected plan cost including earlier spend and contingency "
+                f"({planned_expected:.2f} USD; expected {expected_total:.2f} USD, "
+                f"worst-case timeout ceiling {worst_case_ceiling:.2f} USD) exceeds limit ({limit:.2f} USD)"
+            )
         return {
+            "expected_workers_usd": expected_workers,
             "workers_usd": costs,
             "prior_usd": prior,
-            "storage_network_and_contingency_usd": 25,
-            "planned_upper_usd": total,
+            "storage_and_network_usd": storage_net_usd,
+            "contingency_usd": contingency_usd,
+            "storage_network_and_contingency_usd": round(storage_net_usd + contingency_usd, 2),
+            "expected_usd": expected_total,
+            "planned_expected_usd": planned_expected,
+            "planned_upper_usd": worst_case_ceiling,
             "limit_usd": limit if cap_enabled else None,
         }
     sizes = allocations(accelerator, deepvariant_t4_cpus=deepvariant_t4_cpus, pipeline_profile=pipeline_profile)

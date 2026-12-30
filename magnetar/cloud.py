@@ -276,10 +276,19 @@ class ResolvedGcpCandidate:
     def label(self) -> str:
         return self.offering.gpu or self.offering.name
 
-    def upper_usd(self, timeout_seconds: int, *, disk_hourly_usd: float = 0.24, buffer_minutes: int = 2) -> float:
+    def estimate_usd(
+        self,
+        duration_seconds: float,
+        *,
+        disk_hourly_usd: float = 0.24,
+        buffer_minutes: int = 2,
+    ) -> float:
         hourly = self.offering.hourly_usd or _GCP_HOURLY_USD.get(self.offering.name, 10.0)
-        minutes = timeout_seconds / 60.0
+        minutes = max(0.0, float(duration_seconds)) / 60.0
         return math.ceil((hourly + disk_hourly_usd) * (minutes + buffer_minutes) / 60.0 * 100) / 100
+
+    def upper_usd(self, timeout_seconds: int, *, disk_hourly_usd: float = 0.24, buffer_minutes: int = 2) -> float:
+        return self.estimate_usd(timeout_seconds, disk_hourly_usd=disk_hourly_usd, buffer_minutes=buffer_minutes)
 
     def gcp_config_kwargs(
         self,

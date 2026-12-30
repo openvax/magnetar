@@ -482,6 +482,7 @@ def _budget_bar(budget: Mapping[str, Any] | None) -> str:
         return ""
     est = budget.get("estimated_usd")
     limit = budget.get("limit_usd")
+    expected_plan = budget.get("expected_plan_usd")
     planned = budget.get("planned_upper_usd")
     if est is None and limit is None and planned is None:
         return ""
@@ -493,11 +494,12 @@ def _budget_bar(budget: Mapping[str, Any] | None) -> str:
         pct = _clamp_pct(est_val / cap_val * 100.0)
         tone = "issue" if pct >= 90.0 else ("warn" if pct >= 75.0 else "")
         cap_label = f"${est_val:.2f} / ${cap_val:.2f} budget ({pct:.1f}%)"
-        planned_note = (
-            f" · planned upper ${float(planned):.2f}"
-            if isinstance(planned, (int, float)) and limit and abs(float(planned) - float(limit)) > 0.01
-            else ""
-        )
+        if isinstance(expected_plan, (int, float)) and expected_plan > 0:
+            planned_note = f" · expected ~${float(expected_plan):.2f}"
+        elif isinstance(planned, (int, float)) and limit and abs(float(planned) - float(limit)) > 0.01:
+            planned_note = f" · planned upper ${float(planned):.2f}"
+        else:
+            planned_note = ""
         bar = (
             f'<div class="pbar sm" role="progressbar" aria-label="Budget utilization" '
             f'aria-valuenow="{pct:.1f}" aria-valuemin="0" aria-valuemax="100">'
