@@ -1,6 +1,6 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.3.1",
+  "report_version": "0.3.6",
   "updated_date": "2026-12-29",
   "engineering_target_seconds": 3600,
   "runs": [
@@ -258,6 +258,70 @@
         "unassessed_hla_alleles": 0
       },
       "notes": "Cold 6-shard run (3x n2d-standard-224, 5x a3-highgpu-2g + 1x g4-standard-48, prewarmed 1x a3-highgpu-1g). Wave 1+2 completed in 52m 42s with LongPhase v2.1.2 100% hidden behind DeepSomatic on all 6 shards; 5/5 DIA-MS controls recovered (incl. CDKN2A p14ARF + p16INK4a) and 5/5 HLA alleles intact. Remaining <60m gap is 30m 29s inside vaxrank 3.165.0 CPU phases (openvax/vaxrank#1387, #1389-#1391; openvax/isovar#1068-#1069; pirl-unc/runplz#473)."
+    },
+    {
+      "run_id": "colo829_ultra_r22_6shard_cram_v034",
+      "date_utc": "2026-12-29",
+      "status": "completed",
+      "profile": "auto_ultra_cram",
+      "shard_count": 6,
+      "shard_size_mb_range": [508, 521],
+      "manifest": "benchmarks/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.3.4",
+      "baked_image": "magnetar-worker-grch38-gencode49-pb48-lp212-vx400-20261229",
+      "runplz_version": "5.28.1",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "phasing_tool": "longphase_2.1.2",
+      "wgs_handoff_format": "cram_v3.1",
+      "vaxrank_version": "4.0.0",
+      "isovar_version": "2.39.6",
+      "varcode_version": "15.21.13",
+      "topiary_version": "6.54.0",
+      "mhctools_version": "4.52.32",
+      "parakeet_version": "2.0.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "comprehensive_small_variant_sv_fusion",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "elapsed_submit_to_verified_seconds": 5603.0,
+      "elapsed_first_download_to_delivery_seconds": 5402.2,
+      "stage_wall_seconds": {
+        "normal": 1896.0,
+        "tumor": 1911.4,
+        "rna": 2737.9,
+        "call_phase_shard_01": 663.1,
+        "call_phase_shard_05": 998.4,
+        "call_phase_shard_02": 1063.3,
+        "call_phase_shard_04": 1088.6,
+        "call_phase_shard_00": 1692.0,
+        "call_phase_shard_03": 1789.1,
+        "rank_unified": 1461.9
+      },
+      "rank_unified_step_seconds": {
+        "setup_and_transfer": 41.3,
+        "gather_small_variants": 11.0,
+        "filter_for_evidence": 6.1,
+        "gather_germline_archive": 14.7,
+        "gather_sv_and_translocations": 118.7,
+        "sleuth_and_profiler": 209.8,
+        "fusion_reconcile_and_translate": 10.0,
+        "vaxrank_all_five": 1149.4,
+        "vaxrank_hla_loh_parquet_local": 41.8
+      },
+      "verified_counts": {
+        "somatic_small_variants": 42426,
+        "phased_germline": 8084646,
+        "merged_somatic_sv": 163,
+        "ranked_windows": 170,
+        "epitopes_parquet_rows": 363755,
+        "required_controls_recovered": 5,
+        "predicted_controls_recovered": 5,
+        "unassessed_hla_alleles": 0,
+        "normal_cram_gb": 15.55,
+        "tumor_cram_gb": 15.68
+      },
+      "notes": "Cold 6-shard CRAM v3.1 + vaxrank 4.0.0 Parquet v2 run (3x n2d-standard-224, 4x a3-highgpu-2g + 2x a3-highgpu-1g, prewarmed 1x a3-highgpu-1g). CRAM v3.1 cut WGS handoffs by 74.4% (15.55/15.68 GB vs 61.13/60.66 GB), Wave 2 transfer 3.5x (27.5-36.5s), fastest shard to 9m 20s compute / 11m 03s wall; Wave 3 dropped 16m (38m 36s -> 22m 37s) and Parquet LOH rescore dropped 10x (41.8s). Wave 2 Flex-Start contention (+26m) addressed in v0.3.6; remaining vaxrank 4.0.0 CPU bottlenecks filed in openvax/vaxrank#1397."
     }
   ],
   "sv_ablations_svtype_strict": {

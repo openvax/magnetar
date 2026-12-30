@@ -2349,6 +2349,7 @@ def align(
             f"One or more alignment partitions failed {codes}" + (f": {detail}" if detail else "")
         )
     if emit_chr_shards:
+        emit_telemetry("admit", f"merge_{role}")
         try:
             part_bams = [f"{dna_parts_dir}/part{i}.bam" if dna_parts_dir else f"part{i}.bam" for i in range(pieces)]
             missing_idx = [p for p in part_bams if not Path(p + ".bai").is_file()]
@@ -2397,6 +2398,7 @@ def align(
             (out / f"{role}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
             return count
         finally:
+            emit_telemetry("release", f"merge_{role}")
             cleanup_dna_parts_tmpfs(dna_parts_dir)
     bam = out / f"{role}.{ext}"
     bai = out / f"{role}.{ext}.{idx_ext}"

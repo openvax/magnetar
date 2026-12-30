@@ -175,10 +175,11 @@ class PlacementTrace:
     Keep provider time and omit arguments, IDs and raw errors.
     """
 
-    def __init__(self, decide, stages, *, on_publication=None, on_allocation=None):
+    def __init__(self, decide, stages, *, on_publication=None, on_allocation=None, on_task_event=None):
         self.decide = decide
         self.on_publication = on_publication
         self.on_allocation = on_allocation
+        self.on_task_event = on_task_event
         self.cursors = {}
         self.obs_cursors = {}
         self.ordinals = {
@@ -188,12 +189,18 @@ class PlacementTrace:
     def disable_publication(self):
         """Stop forwarding publication callbacks once the run enters failure teardown."""
         self.on_publication = None
+        self.on_task_event = None
 
     def poll(self, key, shard, handle, *, final=False):
         import time
         from contextlib import suppress
 
-        if not self.decide and not callable(self.on_publication) and not callable(self.on_allocation):
+        if (
+            not self.decide
+            and not callable(self.on_publication)
+            and not callable(self.on_allocation)
+            and not callable(self.on_task_event)
+        ):
             return
         now = time.monotonic()
         cursor = self.cursors.setdefault(id(handle), [0, 0.0])
@@ -273,6 +280,8 @@ class PlacementTrace:
             fields["vram"] = round(float(observed["vram_bytes"]) / (1 << 30), 2)
         if self.decide:
             self.decide(key, action, detail, **fields)
+        if callable(self.on_task_event):
+            self.on_task_event(key, shard, kind, task, fields)
 
     def transition(self, key, shard, row, prev):
         import re
@@ -310,8 +319,11 @@ class PlacementTrace:
                     fields["elapsed_s"] = round(row["timestamp"] - start, 3)
                 if self.decide:
                     self.decide(key, "request" if state == "requested" else state, reasons[state], **fields)
-                if callable(self.on_allocation) and state in ("allocated", "reused"):
-                    self.on_allocation(key, shard, state, fields)
+                if callable(self.on_allocation):
+                    if state in ("allocated", "reused"):
+                        self.on_allocation(key, shard, state, fields)
+                    elif state == "rejected" and reason in ("capacity", "expired"):
+                        self.on_allocation(key, shard, state, {**fields, "reason": reason})
         teardown = row.get("teardown")
         if (
             self.decide
@@ -336,6 +348,7 @@ def dispatch_ready(
     on_failure=None,
     on_allocation=None,
     on_stage_done=None,
+    on_task_event=None,
     quota_wait_seconds=300,
 ):
     """Submit ready shards through runplz. Stop new submissions and drain on error."""
@@ -385,7 +398,13 @@ def dispatch_ready(
     # No extra status transitions. Observers can attach a separate trace.
     decide = getattr(emit, "decision", None)
     blocked = {}
-    trace = PlacementTrace(decide, stages, on_publication=on_publication, on_allocation=on_allocation)
+    trace = PlacementTrace(
+        decide,
+        stages,
+        on_publication=on_publication,
+        on_allocation=on_allocation,
+        on_task_event=on_task_event,
+    )
 
     memory_limit = limits[2] if limits and len(limits) > 2 else None
 
@@ -458,10 +477,15 @@ def dispatch_ready(
             if not confirmed and quota is not None and token is not None:
                 explain(key, "quota_held", "uncertain provider teardown; reservation held for reconciliation")
             raise
+        try:
+            if handoff:
+                handoff.commit(key, shard, handle)
+        except Exception:
+            _notify_stage_done(ok=False)
+            _release_once(allow_quota_release=True)
+            raise
         _notify_stage_done(ok=True)
         _release_once(allow_quota_release=True)
-        if handoff:
-            handoff.commit(key, shard, handle)
         return result
 
     try:
@@ -685,6 +709,7 @@ def observe_run(
     on_failure=None,
     on_allocation=None,
     on_stage_done=None,
+    on_task_event=None,
 ):
     """Keep a driver-local, append-only history without arguments or worker logs."""
     import inspect
@@ -763,6 +788,7 @@ def observe_run(
             or on_failure is not None
             or on_allocation is not None
             or on_stage_done is not None
+            or on_task_event is not None
         ):
             sig = inspect.signature(dispatch)
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -776,6 +802,8 @@ def observe_run(
                 extra_kw["on_allocation"] = on_allocation
             if on_stage_done is not None and ("on_stage_done" in sig.parameters or has_var_kw):
                 extra_kw["on_stage_done"] = on_stage_done
+            if on_task_event is not None and ("on_task_event" in sig.parameters or has_var_kw):
+                extra_kw["on_task_event"] = on_task_event
         try:
             if quota_db is not None:
                 guard = GcpQuota(functions, stages, quota_db, quota_wait)

@@ -214,7 +214,7 @@ class MachineOfferingSpec:
         return tuple(z for z in requested_zones if z in allowed_set)
 
 
-DEFAULT_FLEX_START_WAIT_SECONDS: int = 180
+DEFAULT_FLEX_START_WAIT_SECONDS: int = 90
 
 
 @dataclass(frozen=True)

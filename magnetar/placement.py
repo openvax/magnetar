@@ -132,6 +132,8 @@ class StockoutLedger:
         self._entries: dict[tuple[str, str, str, str], tuple[float, float]] = {}
         self._family_stockouts: dict[tuple[str, str, str, str], dict[int, tuple[float, float]]] = {}
         self._available_families: dict[tuple[str, str, str, str], tuple[float, float, int]] = {}
+        self._preferred_zones: dict[tuple[str, str, str, str], tuple[str, float, float]] = {}
+        self._zone_stockouts: dict[tuple[str, str, str, str, str], tuple[float, float]] = {}
 
     @staticmethod
     def _key(candidate: dict) -> tuple[str, str, str, str]:
@@ -207,8 +209,13 @@ class StockoutLedger:
         entry_ttl = self.ttl_seconds if ttl_seconds is None else float(ttl_seconds)
         fkey = self._family_key(candidate)
         gcount = self._gpu_count(candidate)
+        key = self._key(candidate)
+        zone = str(candidate.get("zone") or "").strip()
         with self._lock:
-            self._entries.pop(self._key(candidate), None)
+            self._entries.pop(key, None)
+            if zone:
+                self._zone_stockouts.pop((*key, zone), None)
+                self._preferred_zones[key] = (zone, stamp, entry_ttl)
             if fkey is not None:
                 eff_gpus = max(1, gcount)
                 counts = self._family_stockouts.get(fkey)
@@ -220,6 +227,80 @@ class StockoutLedger:
                 prev = self._available_families.get(fkey)
                 prev_gpus = prev[2] if (prev is not None and stamp - prev[0] <= prev[1]) else 0
                 self._available_families[fkey] = (stamp, entry_ttl, max(prev_gpus, eff_gpus))
+
+    def mark_zone_stockout(
+        self,
+        candidate: dict | None,
+        *,
+        now: float | None = None,
+        ttl_seconds: float | None = None,
+    ) -> None:
+        """Record a single-zone capacity rejection/timeout without blacklisting the entire region."""
+        if not isinstance(candidate, dict):
+            return
+        zone = str(candidate.get("zone") or "").strip()
+        if not zone:
+            return
+        stamp = time.monotonic() if now is None else now
+        entry_ttl = min(self.ttl_seconds, 600.0) if ttl_seconds is None else float(ttl_seconds)
+        key = self._key(candidate)
+        with self._lock:
+            self._zone_stockouts[(*key, zone)] = (stamp, entry_ttl)
+            pref = self._preferred_zones.get(key)
+            if pref is not None and pref[0] == zone:
+                self._preferred_zones.pop(key, None)
+
+    def zone_preference_rank(self, candidate: dict | None, *, now: float | None = None) -> int:
+        """Return ``0`` for recently proven zone, ``1`` for neutral, ``2`` for recently stocked-out zone."""
+        if not isinstance(candidate, dict):
+            return 1
+        zone = str(candidate.get("zone") or "").strip()
+        if not zone:
+            return 1
+        stamp = time.monotonic() if now is None else now
+        key = self._key(candidate)
+        with self._lock:
+            zentry = self._zone_stockouts.get((*key, zone))
+            if zentry is not None:
+                seen, zttl = zentry
+                if stamp - seen > zttl:
+                    self._zone_stockouts.pop((*key, zone), None)
+                else:
+                    return 2
+            pref = self._preferred_zones.get(key)
+            if pref is not None:
+                pref_zone, seen, pttl = pref
+                if stamp - seen > pttl:
+                    self._preferred_zones.pop(key, None)
+                elif pref_zone == zone:
+                    return 0
+        return 1
+
+    def is_family_stocked_out_anywhere(self, candidate: dict | None, *, now: float | None = None) -> bool:
+        """Return True if ``candidate``'s GPU family recently stocked out at ``<= gcount`` GPUs in any region."""
+        if not isinstance(candidate, dict):
+            return False
+        gpu_family = candidate_gpu_family(candidate)
+        if not gpu_family:
+            return False
+        provider = str(candidate.get("provider") or "")
+        gcount = self._gpu_count(candidate)
+        if gcount <= 0:
+            return False
+        stamp = time.monotonic() if now is None else now
+        with self._lock:
+            for (prov, _region, fam, _prov_model), counts in list(self._family_stockouts.items()):
+                if prov != provider or fam != gpu_family:
+                    continue
+                expired = [k for k, (seen, ttl) in counts.items() if stamp - seen > ttl]
+                for k in expired:
+                    counts.pop(k, None)
+                if not counts:
+                    self._family_stockouts.pop((prov, _region, fam, _prov_model), None)
+                    continue
+                if any(k <= gcount for k in counts):
+                    return True
+        return False
 
     def is_proven_available(self, candidate: dict | None, *, now: float | None = None) -> bool:
         """Return True if ``candidate``'s regional GPU family recently allocated cleanly and is not stocked out."""
@@ -466,17 +547,21 @@ class PlacementPool:
             return 0
         cand = cands[0]
         if self.stockout_ledger.is_stocked_out(cand):
-            return 4
+            return 5
         is_proven = self.stockout_ledger.is_proven_available(cand)
         equiv = plan.get("equivalence") if isinstance(plan.get("equivalence"), dict) else None
         is_preferred = bool(equiv and equiv.get("preferred_match") and equiv.get("meets_desired", True))
         if is_preferred and is_proven:
             return 0
         if is_preferred:
+            if self.stockout_ledger.is_family_stocked_out_anywhere(cand):
+                # Preferred family already stocked out elsewhere; try proven-available capacity
+                # before burning Flex-Start waits on an unverified remote site of the same dry GPU.
+                return 3
             return 1
         if is_proven:
             return 2
-        return 3
+        return 4
 
     def prioritize(self, bindings):
         """Refresh after a stockout. Never filter just one zone from a bound job."""
@@ -626,6 +711,23 @@ class PlacementPool:
                                 eligible=False,
                             )
                     order = trimmed
+            # Prefer recently proven-available zones and demote recently rejected/timed-out
+            # zones within the same region so sibling shards route around dry zones immediately.
+            ledger = self.stockout_ledger
+            if ledger is not None and len(order) > 1:
+                reordered = sorted(
+                    order,
+                    key=lambda c: ledger.zone_preference_rank(c),
+                )
+                if reordered != order:
+                    self.record(
+                        "reordered zones via live zone availability ledger",
+                        machine=eff_machine,
+                        zone=reordered[0]["zone"],
+                        provisioning=first["provisioning"],
+                        eligible=True,
+                    )
+                    order = reordered
             if order != group:
                 config = fn.app.gcp_config
                 fn.app.gcp_config = replace(config, zone=order[0]["zone"], fallback_zones=tuple(c["zone"] for c in order[1:]))
@@ -1291,6 +1393,7 @@ class PrewarmController:
         required_parents: dict[str, tuple[str, ...]] | None = None,
         lead_parent_groups: dict[str, tuple[Collection[str], ...]] | None = None,
         lead_parent_min_seen: dict[str, int] | None = None,
+        lead_task_triggers: Mapping[str, Collection[str]] | None = None,
         resolve_pool=None,
         budget_guard=None,
         unsupported: dict[str, str] | None = None,
@@ -1316,6 +1419,11 @@ class PrewarmController:
         self.lead_parent_min_seen: dict[str, int] = {
             str(target): max(1, int(cnt))
             for target, cnt in (lead_parent_min_seen or {}).items()
+        }
+        self.lead_task_triggers: dict[str, frozenset[str]] = {
+            str(upstream): frozenset(str(t) for t in tasks if t)
+            for upstream, tasks in (lead_task_triggers or {}).items()
+            if tasks
         }
         self.resolve_pool = resolve_pool
         self.budget_guard = budget_guard
@@ -1587,7 +1695,12 @@ class PrewarmController:
         return missing
 
     def _warm_one_target(
-        self, upstream_stage: str, target_stage: str, fn: object
+        self,
+        upstream_stage: str,
+        target_stage: str,
+        fn: object,
+        *,
+        trigger_label: str = "publication",
     ) -> tuple[str, object] | None:
         try:
             max_tries = 1 + self.max_fallback_attempts
@@ -1677,7 +1790,7 @@ class PrewarmController:
                         attempt_entry["machine"] = machine
                     self.attempted.append(attempt_entry)
                     if self.record:
-                        self.record(target_stage, "prewarm", f"triggered by {upstream_stage} publication")
+                        self.record(target_stage, "prewarm", f"triggered by {upstream_stage} {trigger_label}")
                 self._attach_warm_callback(target_stage, target_fn, cand_dict, future)
                 return (target_stage, future)
             return None
@@ -1685,16 +1798,10 @@ class PrewarmController:
             with self._lock:
                 self._warming.discard(target_stage)
 
-    def on_publication(self, upstream_stage: str, shard=None, fields=None):
-        """Callback suitable for ``PlacementTrace(..., on_publication=ctrl.on_publication)``."""
+    def _trigger_prewarm(self, upstream_stage: str, *, trigger_label: str = "publication"):
         targets = self.triggers.get(upstream_stage)
         if not targets:
             return []
-        min_bytes = self.min_publication_bytes.get(upstream_stage)
-        if min_bytes and isinstance(fields, dict):
-            uploaded = fields.get("uploaded_bytes")
-            if isinstance(uploaded, (int, float)) and uploaded < min_bytes:
-                return []
         eligible: list[tuple[str, object]] = []
         with self._lock:
             for target_stage, fn in targets:
@@ -1739,13 +1846,21 @@ class PrewarmController:
             return []
         started: list[tuple[str, object]] = []
         if len(eligible) == 1:
-            res = self._warm_one_target(upstream_stage, eligible[0][0], eligible[0][1])
+            res = self._warm_one_target(
+                upstream_stage, eligible[0][0], eligible[0][1], trigger_label=trigger_label
+            )
             if res is not None:
                 started.append(res)
             return started
         with ThreadPoolExecutor(max_workers=len(eligible)) as executor:
             futures = [
-                executor.submit(self._warm_one_target, upstream_stage, target_stage, fn)
+                executor.submit(
+                    self._warm_one_target,
+                    upstream_stage,
+                    target_stage,
+                    fn,
+                    trigger_label=trigger_label,
+                )
                 for target_stage, fn in eligible
             ]
             for fut in futures:
@@ -1753,6 +1868,34 @@ class PrewarmController:
                 if res is not None:
                     started.append(res)
         return started
+
+    def on_task_event(
+        self,
+        upstream_stage: str,
+        shard=None,
+        kind: str | None = None,
+        task: str | None = None,
+        fields=None,
+    ):
+        """Trigger early downstream prewarming when an upstream stage enters a configured tail task."""
+        if kind != "admit" or not task:
+            return []
+        allowed = self.lead_task_triggers.get(str(upstream_stage))
+        if not allowed or str(task) not in allowed:
+            return []
+        return self._trigger_prewarm(str(upstream_stage), trigger_label=f"task {task}")
+
+    def on_publication(self, upstream_stage: str, shard=None, fields=None):
+        """Callback suitable for ``PlacementTrace(..., on_publication=ctrl.on_publication)``."""
+        targets = self.triggers.get(upstream_stage)
+        if not targets:
+            return []
+        min_bytes = self.min_publication_bytes.get(upstream_stage)
+        if min_bytes and isinstance(fields, dict):
+            uploaded = fields.get("uploaded_bytes")
+            if isinstance(uploaded, (int, float)) and uploaded < min_bytes:
+                return []
+        return self._trigger_prewarm(str(upstream_stage), trigger_label="publication")
 
     def _submit_prestage(
         self,
@@ -1900,7 +2043,21 @@ class PrewarmController:
         state: str = "",
         fields: dict[str, Any] | None = None,
     ) -> float | None:
-        """Record authoritative ``runplz`` allocation truth (``reused`` vs ``allocated``)."""
+        """Record authoritative ``runplz`` allocation truth (``reused`` vs ``allocated`` vs zone ``rejected``)."""
+        if state == "rejected" and self.stockout_ledger is not None and isinstance(fields, dict):
+            if fields.get("reason") in ("capacity", "expired") and fields.get("zone") and fields.get("region"):
+                self.stockout_ledger.mark_zone_stockout(
+                    {
+                        "provider": fields.get("provider") or fields.get("backend") or "gcp",
+                        "region": fields.get("region"),
+                        "zone": fields.get("zone"),
+                        "machine": fields.get("machine") or "",
+                        "gpu": fields.get("gpu"),
+                        "gpu_count": fields.get("gpus") or fields.get("gpu_count") or 0,
+                        "provisioning": fields.get("provisioning") or "",
+                    }
+                )
+            return None
         if state in ("allocated", "reused") and self.stockout_ledger is not None:
             pool_obj = self.placement_pools.get(target_stage)
             cand = getattr(pool_obj, "_active_candidate", None) if pool_obj is not None else None
@@ -1908,11 +2065,14 @@ class PrewarmController:
                 cand = {
                     "provider": fields.get("provider") or fields.get("backend") or "gcp",
                     "region": fields.get("region"),
+                    "zone": fields.get("zone") or "",
                     "machine": fields.get("machine") or "",
                     "gpu": fields.get("gpu"),
                     "gpu_count": fields.get("gpus") or fields.get("gpu_count") or 1,
                     "provisioning": fields.get("provisioning") or "",
                 }
+            elif isinstance(cand, dict) and isinstance(fields, dict) and fields.get("zone"):
+                cand = {**cand, "zone": fields["zone"]}
             if isinstance(cand, dict):
                 self.stockout_ledger.mark_available(cand)
         machine = fields.get("machine") if isinstance(fields, dict) else None
