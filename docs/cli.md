@@ -127,7 +127,7 @@ Key behaviors handled automatically by the scheduler (no manual flags required):
 | `magnetar intake` | Auto-classify URIs from vendor PDFs (BostonGene/Tempus), directories, or cloud buckets into a manifest |
 | `magnetar preflight` | Validate URIs, R1↔R2 pairing, BGZF EOF markers, BAM/CRAM headers, and genome build alignment |
 | `magnetar presets` | List named tool presets (`auto`, `openvax`, `openvax-v1`, `mhc-rna`, etc.) |
-| `magnetar tools` | Inspect curated tools, container images, execution policies, or a saved `workflow_spec.json` |
+| `magnetar tools` | Inspect curated tools, Python stack & worker-tool versions (`--versions [--check-updates]`), execution policies, or a saved `workflow_spec.json` |
 | `magnetar schedule` | Plan hardware, sharding, and CPU/GPU tool choices under target latency and budget caps |
 
 ### Post-Process & Biological QC
