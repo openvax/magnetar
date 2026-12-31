@@ -2325,8 +2325,39 @@ ann_meta_p.write_text(
 print(f"Pre-baked coding.bed ({intervals}), junctions.bed ({len(junctions)}), transcript_to_gene.tsv ({len(genes)}), genes_spans.bed ({len(gene_spans)}).")
 PY
 if [[ -f "$PREBAKED_DIR/transcripts.fa" && -x "$TOOLS_DIR/tools/bin/spearfish" ]]; then
-  echo "Building prebaked spearfish transcriptome index ($PREBAKED_DIR/transcripts.sfi)..."
-  sudo "$TOOLS_DIR/tools/bin/spearfish" index "$PREBAKED_DIR/transcripts.fa" -o "$PREBAKED_DIR/transcripts.sfi" -t "$(nproc)"
+  need_sfi=1
+  if [[ -s "$PREBAKED_DIR/transcripts.sfi" && -f "$PREBAKED_DIR/bundle-identity.json" ]]; then
+    if "$VENV_DIR/bin/python" - "$PREBAKED_DIR" "$TOOLS_DIR/tools/bin/spearfish" <<'PY'
+import hashlib, json, subprocess, sys
+from pathlib import Path
+prebaked, sf_bin = Path(sys.argv[1]), sys.argv[2]
+try:
+    ident = json.loads((prebaked / "bundle-identity.json").read_text(encoding="utf-8"))
+    sfi = ident.get("spearfish_index") or {}
+    h = hashlib.sha256()
+    with (prebaked / "transcripts.fa").open("rb") as fh:
+        for chunk in iter(lambda: fh.read(4 << 20), b""):
+            h.update(chunk)
+    tx_sha = "sha256:" + h.hexdigest()
+    sf_ver = subprocess.check_output([sf_bin, "--version"], text=True, stderr=subprocess.STDOUT).strip().splitlines()[0]
+    ok = (
+        sfi.get("transcriptome_sha256") == tx_sha
+        and sfi.get("spearfish_version") == sf_ver
+        and int(sfi.get("size") or 0) == (prebaked / "transcripts.sfi").stat().st_size
+    )
+    raise SystemExit(0 if ok else 1)
+except Exception:
+    raise SystemExit(1)
+PY
+    then
+      echo "Reusing verified prebaked spearfish transcriptome index ($PREBAKED_DIR/transcripts.sfi)."
+      need_sfi=0
+    fi
+  fi
+  if [[ "$need_sfi" == "1" ]]; then
+    echo "Building prebaked spearfish transcriptome index ($PREBAKED_DIR/transcripts.sfi)..."
+    sudo "$TOOLS_DIR/tools/bin/spearfish" index "$PREBAKED_DIR/transcripts.fa" -o "$PREBAKED_DIR/transcripts.sfi" -t "$(nproc)"
+  fi
 fi
 
 echo "[5/5] Writing verified bundle-identity.json and fixing permissions..."
