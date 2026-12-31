@@ -13,6 +13,7 @@ For the images configured in this checkout, see the generated [image defaults](s
 | **Topiary** | [openvax/topiary](https://github.com/openvax/topiary) | Epitope prediction & MHC/target scoring |
 | **Varcode** | [openvax/varcode](https://github.com/openvax/varcode) | Genomic variant effect prediction |
 | **pirlygenes** | [pirl-unc/pirlygenes](https://github.com/pirl-unc/pirlygenes) | Curated cancer lineage, TME, MHC-I/II APM, immune-escape, driver, and host-organ parenchyma panels |
+| **flyby** (`>=0.2.1`) | [pirl-unc/flyby](https://github.com/pirl-unc/flyby) | Unified Parakeet tumor CN/purity/ploidy, full-WGS clonality, LINX-style SV↔CN reconciliation, and HLA/immune disruption profiler |
 | **trufflepig** | [pirl-unc/trufflepig](https://github.com/pirl-unc/trufflepig) | Bulk RNA tumor context, TME deconvolution, cancer-type matching & `purity_evidence.v1` |
 | **tcrsift** | [pirl-unc/tcrsift](https://github.com/pirl-unc/tcrsift) | TIL 10x VDJ/GEX T-cell clonotype prioritization |
 | **nexus** | [pirl-unc/nexus](https://github.com/pirl-unc/nexus) | Proven pinned bioinformatics container recipes (`ajslee/*`) |

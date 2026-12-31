@@ -35,6 +35,7 @@ WORKER_BASE_PINS = {
     "gtfparse": "3.4.11",
     "oncoref": "1.67.38",
     "hitlist": "2.226.0",
+    "flyby": "0.2.1",
     "pirlygenes": "6.5.3",
 }
 MAX_EVIDENCE_PAYLOAD_BYTES = 8 << 30

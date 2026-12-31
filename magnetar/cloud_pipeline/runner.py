@@ -1915,6 +1915,7 @@ def plan_cloud_locality(
 PREBAKED_IMPORTS = (
     "runplz",
     "parakeet",
+    "flyby",
     "vaxrank",
     "isovar",
     "topiary",
@@ -2384,7 +2385,7 @@ identity: dict = {
     "ranking_packages": {},
 }
 for pkg in (
-    "runplz", "google-crc32c", "parakeet", "vaxrank", "isovar",
+    "runplz", "google-crc32c", "parakeet", "flyby", "vaxrank", "isovar",
     "topiary", "varcode", "pyensembl", "mhcflurry", "mhctools", "orfdata", "pirlygenes",
 ):
     try:

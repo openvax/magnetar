@@ -172,6 +172,7 @@ def worker_binaries(tools: Sequence[str], *, use_gpu: bool = False) -> dict[str,
 _OPTIONAL_PYTHON_PACKAGES: tuple[tuple[str, str], ...] = (
     ("runplz", "Remote execution on colab, brev, gcp, aws, modal, ssh"),
     ("parakeet", "GPU/multicore JIT compiler for fast clonal deconvolution (parakeet_clonality)"),
+    ("flyby", "Unified Parakeet tumor CN, clonality, SV<->CN, and HLA/immune profiler (pirl-unc/flyby)"),
     ("vaxrank", "End-to-end vaccine design & MHC status merging"),
     ("pirlygenes", "Curated cancer lineage, TME, MHC/APM & driver gene lists for magnetar sleuth"),
     ("trufflepig", "Bulk RNA tumor context, deconvolution & RNA purity evidence export"),

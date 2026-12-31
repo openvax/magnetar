@@ -49,7 +49,7 @@ magnetar finalize   (canonical vaxrank_inputs.json -> openvax / vaxrank)
 - **[`openvax/openvax`](https://github.com/openvax/openvax)**: Lightweight, zero-dependency CLI front door. Routes directly to `vaxrank` when VCFs + RNA BAM + HLA alleles already exist, and delegates heavy NGS work to `magnetar` when starting from FASTQs, BAM/CRAM/uBAMs, vendor PDFs, or multi-modality manifests.
 - **[`openvax/magnetar`](https://github.com/openvax/magnetar)** (this repo): Heavyweight NGS orchestration, multi-modality consensus, holistic QC sleuthing, and `runplz >= 5.30.0` code generation. Core stays pure Python stdlib (zero mandatory third-party deps).
 - **[`pirl-unc/runplz`](https://github.com/pirl-unc/runplz)**: Single execution backend across [Slurm HPC](https://slurm.schedmd.com/) ([Apptainer](https://apptainer.org/)/Singularity), [Google Cloud (GCP)](https://cloud.google.com/compute), [Modal](https://modal.com/), [NVIDIA Brev](https://brev.nvidia.com/), [AWS](https://aws.amazon.com/ec2/), SSH, and local execution.
-- **[`pirl-unc/pirlygenes`](https://github.com/pirl-unc/pirlygenes)** & **[`pirl-unc/trufflepig`](https://github.com/pirl-unc/trufflepig)**: Curated cancer/TME/immune-escape/parenchyma gene panels and bulk RNA deconvolution / cancer-type matching used by `magnetar sleuth`.
+- **[`pirl-unc/pirlygenes`](https://github.com/pirl-unc/pirlygenes)**, **[`pirl-unc/trufflepig`](https://github.com/pirl-unc/trufflepig)**, & **[`pirl-unc/flyby`](https://github.com/pirl-unc/flyby)**: Curated cancer/TME/immune-escape/parenchyma gene panels, bulk RNA deconvolution, and unified Parakeet tumor CN/clonality/SV↔CN/HLA profiling.
 
 ---
 

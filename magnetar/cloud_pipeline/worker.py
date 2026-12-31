@@ -6065,17 +6065,19 @@ def rank_unified(
     recover_transloc = bool(config.get("recover_translocations"))
     shard_chrom_map = config.get("shard_chrom_map")
 
-    def _run_dna_tumor_profile() -> tuple[dict, object | None, object | None, object | None, object | None]:
-        """Phase 1 (DNA-only, ~2-3s, zero rna.bam dependency): Parakeet CN/LOH, clonality, and TMB/SBS96 (#314)."""
+    def _run_dna_tumor_profile() -> tuple[dict, object | None, object | None, object | None, object | None, list[Any]]:
+        """Phase 1 (DNA-only, zero rna.bam dependency): CN/LOH, clonality (flyby or built-in Parakeet), and TMB/SBS96."""
         dna_audit: dict = {}
         cn_res = None
         clone_res = None
         vqc_pre = None
         sigs_pre = None
+        depth_bins: list[Any] = []
         prof_dir = out / "tumor_profile"
         cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
 
         try:
+            from magnetar.flyby_profile import flyby_available, run_flyby_dna_profile
             from magnetar.parakeet_clonality import ParakeetClonalityConfig, run_parakeet_clonality_fit
             from magnetar.tumor_profiler import (
                 TumorProfilerConfig,
@@ -6091,46 +6093,68 @@ def rank_unified(
                 genome_build=pctx["genome_build"],
                 require_chr6p_mhc=(not subset_contigs_cfg or "chr6" in subset_contigs_cfg),
             )
-            if cn_val["valid"]:
-                cn_res = profile_copy_number_and_loh(
+            if cn_val["valid"] and flyby_available():
+                fb_dna = run_flyby_dna_profile(
                     depth_bins,
                     patient_id=pctx["patient_id"],
                     specimen_id=pctx["specimen_id"],
+                    somatic_vcf="somatic.vcf.gz",
+                    coding_vcf=coding if coding.is_file() else None,
                     genome_build=pctx["genome_build"],
-                    config=TumorProfilerConfig(),
                     output_dir=prof_dir,
+                    cn_validation=cn_val,
                 )
-                dna_audit["copy_number_loh"] = {**cn_res.to_dict(), "validation": cn_val}
+                cn_res = fb_dna.cn_result
+                if fb_dna.copy_number_audit is not None:
+                    dna_audit["copy_number_loh"] = fb_dna.copy_number_audit
+                else:
+                    dna_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
+                if fb_dna.clonality_audit is not None:
+                    clone_res = fb_dna
+                    dna_audit["parakeet_clonality"] = fb_dna.clonality_audit
+                else:
+                    dna_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
             else:
-                cn_res = None
-                dna_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
-            if cn_res is not None:
-                clone_mat = build_clonality_matrix_from_somatic_vcf(
-                    "somatic.vcf.gz",
-                    patient_id=pctx["patient_id"],
-                    sample_id=pctx["specimen_id"],
-                    copy_number=cn_res,
-                    genome_build=pctx["genome_build"],
-                    max_snvs=2500,
-                )
-                if clone_mat is not None:
-                    clone_res = run_parakeet_clonality_fit(
-                        clone_mat,
-                        config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
+                if cn_val["valid"]:
+                    cn_res = profile_copy_number_and_loh(
+                        depth_bins,
+                        patient_id=pctx["patient_id"],
+                        specimen_id=pctx["specimen_id"],
+                        genome_build=pctx["genome_build"],
+                        config=TumorProfilerConfig(),
                         output_dir=prof_dir,
-                        export_vaxrank=True,
                     )
-                    dna_audit["parakeet_clonality"] = {
-                        "backend_used": clone_res.backend_used,
-                        "active_clusters": clone_res.active_clusters,
-                        "wall_seconds": clone_res.wall_seconds,
-                        "elbo": clone_res.elbo,
-                        "fit_health": clone_res.provenance.get("fit_health"),
-                        "callable_site_summary": clone_mat.callable_site_summary,
-                        "exclusion_counts_by_reason": clone_mat.exclusion_counts_by_reason,
-                    }
-            else:
-                dna_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
+                    dna_audit["copy_number_loh"] = {**cn_res.to_dict(), "validation": cn_val}
+                else:
+                    cn_res = None
+                    dna_audit["copy_number_loh"] = {"status": "unavailable", "validation": cn_val}
+                if cn_res is not None:
+                    clone_mat = build_clonality_matrix_from_somatic_vcf(
+                        "somatic.vcf.gz",
+                        patient_id=pctx["patient_id"],
+                        sample_id=pctx["specimen_id"],
+                        copy_number=cn_res,
+                        genome_build=pctx["genome_build"],
+                        max_snvs=2500,
+                    )
+                    if clone_mat is not None:
+                        clone_res = run_parakeet_clonality_fit(
+                            clone_mat,
+                            config=ParakeetClonalityConfig(num_clusters=8, num_restarts=5, num_grid_points=50),
+                            output_dir=prof_dir,
+                            export_vaxrank=True,
+                        )
+                        dna_audit["parakeet_clonality"] = {
+                            "backend_used": clone_res.backend_used,
+                            "active_clusters": clone_res.active_clusters,
+                            "wall_seconds": clone_res.wall_seconds,
+                            "elbo": clone_res.elbo,
+                            "fit_health": clone_res.provenance.get("fit_health"),
+                            "callable_site_summary": clone_mat.callable_site_summary,
+                            "exclusion_counts_by_reason": clone_mat.exclusion_counts_by_reason,
+                        }
+                else:
+                    dna_audit["parakeet_clonality"] = {"status": "skipped", "reason": "copy_number_unavailable"}
         except Exception as exc:  # noqa: BLE001
             dna_audit["tumor_profile_note"] = f"{type(exc).__name__}: {exc}"
 
@@ -6149,15 +6173,18 @@ def rank_unified(
         except Exception as exc:  # noqa: BLE001
             dna_audit["variant_qc_note"] = f"{type(exc).__name__}: {exc}"
 
-        return dna_audit, cn_res, clone_res, vqc_pre, sigs_pre
+        return dna_audit, cn_res, clone_res, vqc_pre, sigs_pre, depth_bins
 
-    def _run_rna_sleuth_and_hla(dna_prof_future: Any) -> dict:
-        """Phase 2 (requires rna.bam): RNA fingerprinting, Sleuth QC, and allele-specific HLA DNA+RNA."""
+    def _run_rna_sleuth_and_hla(dna_prof_future: Any, sv_prof_future: Any = None) -> dict:
+        """Phase 2 (requires rna.bam): RNA fingerprinting, Sleuth QC, and integrated HLA/SV/immune profiling."""
         side_audit: dict = {}
         prof_dir = out / "tumor_profile"
         cn_bin_files = sorted(Path.cwd().glob("cn_bins_shard_*.json"))
         _await_rna_fetch()
-        _dna_audit, cn_res, _clone_res, _vqc_pre, _sigs_pre = dna_prof_future.result()
+        _dna_audit, cn_res, _clone_res, _vqc_pre, _sigs_pre, depth_bins = dna_prof_future.result()
+        if sv_prof_future is not None:
+            with suppress(Exception):
+                sv_prof_future.result()
         germline_vcfs: dict[str, Path | str] | None = None
         normal_coding_vcf = Path("coding-normal.vcf.gz")
         if normal_coding_vcf.is_file() and Path("rna.bam").is_file() and Path("ref.fa").is_file():
@@ -6205,6 +6232,7 @@ def rank_unified(
             (check_statuses.get("sample_swap") or {}).get("status") == "passed"
         )
         try:
+            from magnetar.flyby_profile import flyby_available, run_flyby_integrated_profile
             from magnetar.tumor_profiler import profile_hla_and_apm
 
             typed_hla_alleles = pctx["hla_alleles"]
@@ -6214,32 +6242,66 @@ def rank_unified(
                 genome_build=pctx["genome_build"],
                 threads=min(8, max(2, cpus // 4)),
             )
-            hla_prof = profile_hla_and_apm(
-                patient_id=pctx["patient_id"],
-                copy_number=cn_res,
-                genome_build=pctx["genome_build"],
-                typed_alleles=typed_hla_alleles,
-                typing_source=pctx["hla_typing_source"],
-                hla_dna_allele_counts=hla_dna_counts,
-                normal_dna_allele_counts=normal_hla_dna_counts,
-                hla_rna_allele_counts=hla_rna_counts,
-                somatic_vcf="somatic.vcf.gz",
-                gene_expression_tsv="expression.tsv",
-                output_dir=prof_dir,
-            )
-            side_audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
-            side_audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
-            side_audit["hla_apm_summary"] = {
-                "cn_evidence_available": hla_prof.cn_evidence_available,
-                "chr6p_mhc_loh": hla_prof.chr6p_mhc_loh,
-                "b2m_loh": hla_prof.b2m_loh,
-                "loh_alleles": list(hla_prof.loh_alleles),
-                "retained_alleles": list(hla_prof.retained_alleles),
-                "unassessed_alleles": list(hla_prof.unassessed_alleles),
-                "allele_statuses": [a.to_dict() for a in hla_prof.allele_statuses],
-                "apm_gene_tpm": dict(hla_prof.apm_gene_tpm),
-                "somatic_variants": [v.to_dict() for v in hla_prof.somatic_variants],
-            }
+            if flyby_available():
+                sv_for_flyby = (
+                    out / "sv.vcf.gz"
+                    if (out / "sv.vcf.gz").is_file()
+                    else (Path("sv.vcf.gz") if Path("sv.vcf.gz").is_file() else None)
+                )
+                fb_full = run_flyby_integrated_profile(
+                    depth_bins or None,
+                    patient_id=pctx["patient_id"],
+                    specimen_id=pctx["specimen_id"],
+                    somatic_vcf="somatic.vcf.gz",
+                    coding_vcf=coding if coding.is_file() else None,
+                    sv_vcf=sv_for_flyby,
+                    expression_tpm="expression.tsv" if Path("expression.tsv").is_file() else None,
+                    cancer_type_hint=pctx["cancer_type"],
+                    typed_alleles=typed_hla_alleles,
+                    hla_dna_counts=hla_dna_counts,
+                    normal_hla_dna_counts=normal_hla_dna_counts,
+                    hla_rna_counts=hla_rna_counts,
+                    genome_build=pctx["genome_build"],
+                    output_dir=out / "flyby",
+                )
+                if fb_full.mhc_allele_status_json is not None and fb_full.mhc_allele_status_json.is_file():
+                    prof_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(
+                        fb_full.mhc_allele_status_json,
+                        prof_dir / f"{pctx['patient_id']}.mhc_allele_status.json",
+                    )
+                if fb_full.hla_apm_summary is not None:
+                    side_audit["hla_apm_somatic_variants"] = len(fb_full.hla_apm_summary.get("somatic_variants") or ())
+                    side_audit["hla_apm_genes_expressed"] = len(fb_full.hla_apm_summary.get("apm_gene_tpm") or ())
+                    side_audit["hla_apm_summary"] = fb_full.hla_apm_summary
+                side_audit["flyby"] = fb_full.flyby_audit
+            else:
+                hla_prof = profile_hla_and_apm(
+                    patient_id=pctx["patient_id"],
+                    copy_number=cn_res,
+                    genome_build=pctx["genome_build"],
+                    typed_alleles=typed_hla_alleles,
+                    typing_source=pctx["hla_typing_source"],
+                    hla_dna_allele_counts=hla_dna_counts,
+                    normal_dna_allele_counts=normal_hla_dna_counts,
+                    hla_rna_allele_counts=hla_rna_counts,
+                    somatic_vcf="somatic.vcf.gz",
+                    gene_expression_tsv="expression.tsv",
+                    output_dir=prof_dir,
+                )
+                side_audit["hla_apm_somatic_variants"] = len(hla_prof.somatic_variants)
+                side_audit["hla_apm_genes_expressed"] = len(hla_prof.apm_gene_tpm)
+                side_audit["hla_apm_summary"] = {
+                    "cn_evidence_available": hla_prof.cn_evidence_available,
+                    "chr6p_mhc_loh": hla_prof.chr6p_mhc_loh,
+                    "b2m_loh": hla_prof.b2m_loh,
+                    "loh_alleles": list(hla_prof.loh_alleles),
+                    "retained_alleles": list(hla_prof.retained_alleles),
+                    "unassessed_alleles": list(hla_prof.unassessed_alleles),
+                    "allele_statuses": [a.to_dict() for a in hla_prof.allele_statuses],
+                    "apm_gene_tpm": dict(hla_prof.apm_gene_tpm),
+                    "somatic_variants": [v.to_dict() for v in hla_prof.somatic_variants],
+                }
         except Exception as exc:  # noqa: BLE001
             side_audit["tumor_profile_note"] = (
                 f"{side_audit['tumor_profile_note']}; {type(exc).__name__}: {exc}"
@@ -6295,7 +6357,7 @@ def rank_unified(
 
         def _timed_sleuth_and_hla():
             with tlog.step("sleuth_and_profiler"):
-                return _run_rna_sleuth_and_hla(dna_profile_future)
+                return _run_rna_sleuth_and_hla(dna_profile_future, sv_future)
 
         sv_future = side_pool.submit(_timed_sv_gather) if has_ultra_shards else None
         germline_future = side_pool.submit(_timed_germline_gather) if defer_germline_gather else None
@@ -6486,8 +6548,8 @@ def rank_unified(
         ) = sv_fus_prep
 
         _await_rna_fetch(record_tail=True)
-        # Parakeet DNA CN/LOH & clonality (~2-3s) finishes long before SV/fusion prep; wire validated files into Vaxrank (#314).
-        dna_audit, cn_result, clone_result, vqc_pre, sigs_pre = dna_profile_future.result()
+        # Phase 1 DNA CN/LOH & clonality finishes long before SV/fusion prep; wire validated files into Vaxrank (#314).
+        dna_audit, cn_result, clone_result, vqc_pre, sigs_pre, _depth_bins_pre = dna_profile_future.result()
         vx_cn_segments: Path | None = None
         vx_purity_evidence: Path | None = None
         vx_clonality_input: Path | None = None
@@ -6499,11 +6561,17 @@ def rank_unified(
             if pctx["tumor_purity"] is None and pe_json and Path(pe_json).is_file():
                 vx_purity_evidence = Path(pe_json)
         if clone_result is not None:
-            c_health = (getattr(clone_result, "provenance", {}) or {}).get("fit_health") or {}
-            c_export = getattr(clone_result, "vaxrank_export", None)
-            c_tsv = getattr(c_export, "results_tsv", None) if c_export is not None else None
-            if c_health.get("healthy") and c_tsv and Path(c_tsv).is_file():
-                vx_clonality_input = Path(c_tsv)
+            fb_clonality_tsv = getattr(clone_result, "clonality_tsv", None)
+            fb_clonality_audit = getattr(clone_result, "clonality_audit", None)
+            if isinstance(fb_clonality_audit, dict) and fb_clonality_tsv and Path(fb_clonality_tsv).is_file():
+                if (fb_clonality_audit.get("fit_health") or {}).get("healthy"):
+                    vx_clonality_input = Path(fb_clonality_tsv)
+            else:
+                c_health = (getattr(clone_result, "provenance", {}) or {}).get("fit_health") or {}
+                c_export = getattr(clone_result, "vaxrank_export", None)
+                c_tsv = getattr(c_export, "results_tsv", None) if c_export is not None else None
+                if c_health.get("healthy") and c_tsv and Path(c_tsv).is_file():
+                    vx_clonality_input = Path(c_tsv)
 
         vaxrank_cmd = [sys.executable, "-c", "import sys; from vaxrank.cli.entry_point import main; main(sys.argv[1:])"]
         vaxrank_dir = out / "vaxrank"
