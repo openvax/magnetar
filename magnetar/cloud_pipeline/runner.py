@@ -66,7 +66,36 @@ from magnetar.operations import worker_decision
 from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger, build_prewarm_triggers
 from magnetar.preflight import run_preflight_checks
 from magnetar.tumor_profiler import IMGTHLA_NUC_FASTA_SHA256, IMGTHLA_NUC_FASTA_URL, IMGTHLA_RELEASE
+from magnetar.ultra_dag import (
+    FUSED_ALIGN_ROLES,
+    FUSED_LEGACY_DEPS,
+    FUSED_READS_OUTPUTS,
+    FUSED_STAGE_FILES,
+    FUSED_TEMP_ROLES,
+    fused_fast_roles,
+    fused_role_key,
+    fused_stage_dependencies_and_inputs,
+    fused_stage_outputs_map,
+    fused_stage_resource_profile,
+    fused_ultra_roles,
+    is_call_phase_shard_role,
+    is_somatic_shard_role,
+    is_temp_stage_role,
+)
 from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
+
+ALIGN = FUSED_ALIGN_ROLES
+TEMP = FUSED_TEMP_ROLES
+READS = FUSED_READS_OUTPUTS
+DEPS = FUSED_LEGACY_DEPS
+FILES = FUSED_STAGE_FILES
+is_somatic_shard = is_somatic_shard_role
+is_call_phase_shard = is_call_phase_shard_role
+is_temp_role = is_temp_stage_role
+_profile_key = fused_role_key
+fast_roles = fused_fast_roles
+ultra_roles = fused_ultra_roles
+fast_stage_profile = fused_stage_resource_profile
 
 HERE = Path(__file__).resolve().parent
 LOGGER = logging.getLogger(__name__)
@@ -89,76 +118,6 @@ SHAPES = {
     "g4-standard-96": (96, 360, "G4", 2, GCP_HOURLY_USD["g4-standard-96"]),
     "g4-standard-192": (192, 720, "G4", 4, GCP_HOURLY_USD["g4-standard-192"]),
 }
-ALIGN = ("normal", "tumor", "rna")
-TEMP = (*ALIGN, "evidence")
-READS = {role: [role + ".bam", role + ".bam.bai"] for role in ALIGN}
-DEPS = {
-    "normal": (),
-    "tumor": (),
-    "rna": (),
-    "germline": ("normal",),
-    "somatic": ("normal", "tumor"),
-    "phase": ("normal", "tumor", "germline"),
-    "evidence": ("somatic", "phase", "rna"),
-    "rank": ("evidence", "rna"),
-    "verify": ALIGN,
-    "probe": (),
-}
-FILES = {
-    **READS,
-    "rna": READS["rna"] + ["expression.tsv", "pbfusion.breakpoints.groups.bed"],
-    "germline": ["germline.vcf.gz", "germline.vcf.gz.tbi"],
-    "somatic": ["somatic.vcf.gz", "somatic.vcf.gz.tbi"],
-    "somatic_gather": ["somatic.vcf.gz", "somatic.vcf.gz.tbi"],
-    "phase": ["phased.vcf.gz", "phased.vcf.gz.tbi", "sv.vcf.gz", "sv.vcf.gz.tbi", "phase.tsv"],
-    "evidence": ["rna-evidence.bin", "coding.vcf.gz", "coding.vcf.gz.tbi", "germline-context.vcf"],
-    "rank": [
-        "vaxrank/ranked.csv",
-        "vaxrank/epitopes.tsv.gz",
-        "vaxrank/isovar.csv",
-        "vaxrank/dossier.json",
-        "vaxrank/antigens.json",
-        "vaxrank/neoepitopes.csv",
-        "vaxrank/passing.csv",
-        "vaxrank/report.txt",
-        "vaxrank/report.json",
-        "audit.yaml",
-    ],
-    "rank_unified": [
-        "vaxrank/ranked.csv",
-        pins.rank_unified_epitopes_relpath(),
-        "vaxrank/isovar.csv",
-        "vaxrank/tumor_board_report.yaml",
-        "vaxrank/antigens.json",
-        "vaxrank/neoepitopes.csv.gz",
-        "vaxrank/passing.csv",
-        "vaxrank/report.txt",
-        "vaxrank/report.json",
-        "vaxrank/peptide/manifest.json",
-        "vaxrank/peptide/vaccine.fasta",
-        "vaxrank/peptide/order_form.csv",
-        "vaxrank/mrna/manifest.json",
-        "vaxrank/mrna/full.fasta",
-        "vaxrank/mrna/cds.fasta",
-        "vaxrank/mrna/no_polyA.fasta",
-        "vaxrank/mrna/mrna-sequence-parts.csv",
-        "audit.yaml",
-    ],
-    "verify": ["verified.txt"],
-    "probe": ["devices.txt", "image.json"],
-}
-
-
-def is_somatic_shard(role: str) -> bool:
-    return role.startswith("somatic_shard_")
-
-
-def is_call_phase_shard(role: str) -> bool:
-    return role.startswith("call_phase_shard_")
-
-
-def is_temp_role(role: str) -> bool:
-    return role in TEMP or is_somatic_shard(role) or is_call_phase_shard(role)
 
 
 DEFAULT_GCS_COMPOSITE_PARTS = 16
@@ -428,24 +387,6 @@ def reap_completed_run_scratch(
     )
 
 
-def _profile_key(role: str) -> str:
-    if is_call_phase_shard(role):
-        return "call_phase_shard"
-    if is_somatic_shard(role):
-        return "somatic_shard"
-    return role
-
-
-def fast_roles(somatic_shards: int = 6) -> tuple[str, ...]:
-    """Full-WGS <1 hr DAG: NVMe align/RNA/phase + optional sharded DeepSomatic + unified rank."""
-    if somatic_shards < 1:
-        raise ValueError("somatic_shards must be >= 1")
-    if somatic_shards == 1:
-        return (*ALIGN, "germline", "somatic", "phase", "rank_unified")
-    shard_roles = tuple(f"somatic_shard_{i:02d}" for i in range(somatic_shards))
-    return (*ALIGN, "germline", *shard_roles, "somatic_gather", "phase", "rank_unified")
-
-
 def resolve_execution_profile(
     pipeline_profile: str | None = "auto",
     *,
@@ -479,14 +420,6 @@ def resolve_execution_profile(
     if parsed_subset and resolved == "ultra":
         shards = min(shards, len(parsed_subset))
     return resolved, shards
-
-
-def ultra_roles(num_shards: int = 6) -> tuple[str, ...]:
-    """Ultra-fused <45m DAG: chr-sharded align + 224-vCPU RNA -> fused call+phase shards -> unified rank."""
-    if num_shards < 1:
-        raise ValueError("num_shards must be >= 1")
-    shard_roles = tuple(f"call_phase_shard_{i:02d}" for i in range(num_shards))
-    return (*ALIGN, *shard_roles, "rank_unified")
 
 
 # Hardware preferences are per stage. A low-memory ranking worker is
@@ -559,206 +492,6 @@ def allocations(accelerator, *, deepvariant_t4_cpus=None, pipeline_profile="lega
         "probe": (gpu, 25),
         "verify": ("n2-standard-64", 15),
     }
-
-
-def fast_stage_profile(
-    role: str,
-    *,
-    preferred_gpu: str | None = "G4",
-    pinned_gpu: str | None = None,
-    gpu_align: bool = False,
-    pipeline_profile: str = "fast",
-) -> ResourceProfile:
-    """Declarative property-driven ResourceProfile for each stage of the fast cloud DAG.
-
-    Declares min/desired cores, host RAM, local NVMe, per-GPU & total VRAM, Tensor Cores,
-    TFLOPS, and vCPU/GPU feeding ratio — plus an optional soft ``preferred_gpu`` — letting
-    ``magnetar.cloud.resolve_gcp_candidates()`` reason over all property-equivalent machines.
-    """
-    pkey = _profile_key(role)
-    wl_key = f"magnetar.{pkey}.v2"
-    if gpu_align and pkey in ("normal", "tumor", "rna"):
-        return ResourceProfile(
-            min_cpu=24,
-            desired_cpu=48,
-            min_memory_gb=96,
-            desired_memory_gb=180,
-            min_gpus=1,
-            desired_gpus=1,
-            min_gpu_memory_gb=24,
-            desired_gpu_memory_gb=96,
-            local_nvme_gb=None,
-            max_hourly_usd=10.0,
-            min_disk_gb=1000,
-            timeout_seconds=45 * 60,
-            preferred_gpu=None if pinned_gpu else preferred_gpu,
-            gpu=pinned_gpu,
-            bottleneck="gpu_bound",
-            workload_key=wl_key,
-        )
-    if pkey in ("normal", "tumor", "phase"):
-        if pipeline_profile == "ultra" and pkey in ("normal", "tumor"):
-            # Ultra DNA aligners stream from GCS and shard into compact CRAMs using Linux page cache
-            # on 704-896 GiB RAM VMs; avoid locking exclusively to c3-standard-176-lssd (which can
-            # stock out across all us-east1 zones) so n2d-standard-224 (5,000 N2D_CPUS quota),
-            # c3-standard-176-lssd, c3-standard-176, and n2-standard-128 form a 4-family failover pool.
-            return ResourceProfile(
-                min_cpu=128,
-                desired_cpu=224,
-                min_memory_gb=512,
-                desired_memory_gb=896,
-                local_nvme_gb=None,
-                max_hourly_usd=11.0,
-                min_disk_gb=1000,
-                timeout_seconds=45 * 60,
-                bottleneck="cpu_bound",
-                workload_key=wl_key,
-            )
-        return ResourceProfile(
-            min_cpu=128,
-            desired_cpu=176,
-            min_memory_gb=512,
-            desired_memory_gb=704,
-            local_nvme_gb=3000,
-            min_disk_gb=1000,
-            timeout_seconds=45 * 60,
-            bottleneck="cpu_bound",
-            workload_key=wl_key,
-        )
-    if pkey == "rna":
-        if pipeline_profile == "ultra":
-            # 224-vCPU N2D (5,000 N2D_CPUS quota) uses zero C3_CPUS and aligns+quants 17M Kinnex reads in ~24m;
-            # 75m timeout protects 128-vCPU fallback from hitting GCE max-run-duration during upload.
-            return ResourceProfile(
-                min_cpu=112,
-                desired_cpu=224,
-                min_memory_gb=448,
-                desired_memory_gb=896,
-                local_nvme_gb=None,
-                max_hourly_usd=11.0,
-                min_disk_gb=1000,
-                timeout_seconds=75 * 60,
-                bottleneck="cpu_bound",
-                workload_key=wl_key,
-            )
-        # 88-vCPU C3-LSSD keeps Wave 1 C3_CPUS at 176 + 176 + 88 = 440 <= 500 regional quota.
-        return ResourceProfile(
-            min_cpu=64,
-            desired_cpu=88,
-            min_memory_gb=256,
-            desired_memory_gb=352,
-            local_nvme_gb=3000,
-            min_disk_gb=1000,
-            timeout_seconds=75 * 60,
-            bottleneck="cpu_bound",
-            workload_key=wl_key,
-        )
-    if pkey == "somatic_gather":
-        return ResourceProfile(
-            min_cpu=16,
-            desired_cpu=16,
-            min_memory_gb=64,
-            desired_memory_gb=64,
-            max_hourly_usd=1.5,
-            min_disk_gb=1000,
-            timeout_seconds=15 * 60,
-            bottleneck="balanced",
-            workload_key=wl_key,
-        )
-    if pkey == "germline":
-        # DeepVariant 2-partition PacBio caller needs >=384 GiB host RAM and >=2 Tensor Core GPUs.
-        # H100 pinning applies to remote H100-eligible somatic/probe stages; keep home germline eligible on home GPUs (#147).
-        germ_pin = None if pinned_gpu == "H100" else pinned_gpu
-        germ_pref = preferred_gpu if pinned_gpu == "H100" else (None if pinned_gpu else preferred_gpu)
-        return ResourceProfile(
-            min_cpu=48,
-            desired_cpu=192,
-            min_memory_gb=384,
-            desired_memory_gb=720,
-            min_gpus=2,
-            desired_gpus=4,
-            min_gpu_memory_gb=16,
-            desired_gpu_memory_gb=96,
-            min_total_vram_gb=64,
-            min_tensor_cores=640,
-            min_tensor_core_gen=2,
-            min_gpu_tflops=250.0,
-            min_vcpu_per_gpu=12.0,
-            max_hourly_usd=20.0,
-            gpu=germ_pin,
-            preferred_gpu=germ_pref,
-            bottleneck="cpu_bound",
-            min_disk_gb=1000,
-            timeout_seconds=60 * 60,
-            workload_key=wl_key,
-        )
-    if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe"):
-        # DeepSomatic + fused DeepVariant/HiPhase/Severus shards are CPU-feeding sensitive and need >=340 GiB host RAM.
-        is_shard = pkey in ("somatic_shard", "call_phase_shard")
-        is_ultra_shard = pkey == "call_phase_shard" and pipeline_profile == "ultra"
-        timeout_min = (
-            25
-            if pkey == "probe"
-            else (45 if is_ultra_shard else (60 if pkey == "call_phase_shard" else (45 if is_shard else 210)))
-        )
-        # Ultra sub-1hr profile requires Gen3+ Tensor Core GPUs (G4/H100/A100/L4) unless T4 is explicitly pinned,
-        # preventing slow 4xT4 Haswell fallbacks (~51m straggler in r13). For 1/6 balanced ultra shards (~508 Mb,
-        # LongPhase phasing ~2-3m, DeepSomatic peak ~100-112 GiB), allowing 1+ Gen3 GPU with >=64 GiB total VRAM,
-        # >=24 vCPUs, and >=180 GiB RAM keeps 2-GPU G4/H100 primaries on top while unlocking high-availability
-        # 1xG4 (g4-standard-48, 48 vCPU, 180 GiB) and 1xH100 (a3-highgpu-1g, 26 vCPU, 234 GiB) fallbacks.
-        min_tc_gen = 3 if (is_ultra_shard and pinned_gpu != "T4") else 2
-        return ResourceProfile(
-            min_cpu=24 if is_ultra_shard else 48,
-            desired_cpu=52 if is_ultra_shard else (96 if is_shard else 192),
-            min_memory_gb=180 if is_ultra_shard else 340,
-            desired_memory_gb=360 if is_ultra_shard else (360 if is_shard else 720),
-            min_gpus=1 if is_ultra_shard else 2,
-            desired_gpus=2 if is_shard else 4,
-            min_gpu_memory_gb=16,
-            desired_gpu_memory_gb=80,
-            min_total_vram_gb=64,
-            min_tensor_cores=320 if is_ultra_shard else 640,
-            min_tensor_core_gen=min_tc_gen,
-            min_gpu_tflops=200.0 if is_ultra_shard else 250.0,
-            min_vcpu_per_gpu=12.0,
-            max_hourly_usd=15.0 if is_ultra_shard else (18.0 if is_shard else 20.0),
-            gpu=pinned_gpu,
-            preferred_gpu=None if pinned_gpu else preferred_gpu,
-            # With LongPhase v2.1.2 finishing 2-3m ahead of DeepSomatic on both 2xH100 and 1xH100,
-            # ultra shards are GPU-bound; ranking by GPU compute promotes 1xH100 (a3-highgpu-1g)
-            # ahead of legacy L4 fallbacks while keeping 2-GPU G4/H100 primaries on top.
-            bottleneck="gpu_bound" if is_ultra_shard else "cpu_bound",
-            min_disk_gb=1000,
-            timeout_seconds=timeout_min * 60,
-            workload_key=wl_key,
-        )
-    if pkey == "rank_unified":
-        # MHCflurry batch scoring + 24-worker Isovar extraction + parallel translocation Severus
-        # requires modern CPUs + Gen3+ GPU (G4/L4/A100) in ultra mode to avoid 45m Haswell/T4 timeouts.
-        # Respect preferred_gpu (e.g. G4) in ultra mode so rank_unified uses available Blackwell capacity
-        # instead of burning minutes hunting stocked-out L4 zones first (#262).
-        is_ultra = pipeline_profile == "ultra"
-        rank_pin = ("T4" if pinned_gpu == "T4" else "L4") if pinned_gpu else None
-        rank_pref = preferred_gpu if (is_ultra and preferred_gpu) else "L4"
-        return ResourceProfile(
-            min_cpu=24 if is_ultra else 16,
-            desired_cpu=32 if is_ultra else 24,
-            min_memory_gb=96 if is_ultra else 64,
-            desired_memory_gb=128 if is_ultra else 96,
-            min_gpus=1,
-            desired_gpus=1,
-            min_gpu_memory_gb=16,
-            desired_gpu_memory_gb=24,
-            min_tensor_core_gen=3 if (is_ultra and pinned_gpu != "T4") else 2,
-            max_hourly_usd=10.0 if is_ultra else 5.0,
-            gpu=rank_pin,
-            preferred_gpu=None if rank_pin else rank_pref,
-            bottleneck="balanced",
-            min_disk_gb=1000,
-            timeout_seconds=75 * 60,
-            workload_key=wl_key,
-        )
-    raise ValueError(f"Unknown fast stage role: {role!r}")
 
 
 def rotate_zones_for_shard(role: str, zones: tuple[str, ...]) -> tuple[str, ...]:
@@ -1586,97 +1319,35 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
     wgs_fmt = choose_wgs_handoff_format(
         local=local, pipeline_profile=profile, override=getattr(args, "wgs_format", None)
     )
-    wgs_idx = "bai" if wgs_fmt == "bam" else "crai"
     recover_transloc = bool(ultra and len(chr_shards) > 1)
     include_sv_fusion = bool(fast)
-    outputs_by_role: dict[str, list[str]] = {}
-    for role in roles:
-        if role in shard_map:
-            sid = shard_map[role].shard_id
-            outputs_by_role[role] = [f"{sid}.vcf.gz", f"{sid}.vcf.gz.tbi"]
-        elif role in call_phase_map:
-            sid = call_phase_map[role].shard_id
-            shard_outs = [
-                f"germline_{sid}.vcf.gz",
-                f"germline_{sid}.vcf.gz.tbi",
-                f"somatic_{sid}.vcf.gz",
-                f"somatic_{sid}.vcf.gz.tbi",
-                f"phased_{sid}.vcf.gz",
-                f"phased_{sid}.vcf.gz.tbi",
-                f"sv_{sid}.vcf.gz",
-                f"sv_{sid}.vcf.gz.tbi",
-                f"phase_{sid}.tsv",
-                f"cn_bins_{sid}.json",
-            ]
-            if recover_transloc:
-                shard_outs.extend([
-                    f"tumor_transloc_{sid}.bam",
-                    f"tumor_transloc_{sid}.bam.bai",
-                    f"normal_transloc_{sid}.bam",
-                    f"normal_transloc_{sid}.bam.bai",
-                    f"tumor_global_stats_{sid}.json",
-                    f"normal_global_stats_{sid}.json",
-                ])
-            outputs_by_role[role] = shard_outs
-        elif ultra and role in ("normal", "tumor"):
-            outputs_by_role[role] = [
-                f"{role}_{s.shard_id}.{ext}" for s in chr_shards for ext in (wgs_fmt, f"{wgs_fmt}.{wgs_idx}")
-            ]
-        elif not local and role in ("normal", "tumor") and wgs_fmt == "cram":
-            outputs_by_role[role] = [f"{role}.cram", f"{role}.cram.crai"]
-        elif ultra and role == "rank_unified":
-            rank_outs = [
-                *FILES["rank_unified"],
-                "germline.vcf.gz",
-                "germline.vcf.gz.tbi",
-                "somatic.vcf.gz",
-                "somatic.vcf.gz.tbi",
-                "phased.vcf.gz",
-                "phased.vcf.gz.tbi",
-                "sv.vcf.gz",
-                "sv.vcf.gz.tbi",
-            ]
-            if recover_transloc:
-                rank_outs.append("translocation-recovery.yaml")
-            outputs_by_role[role] = rank_outs
-        else:
-            outputs_by_role[role] = READS[role] if local and role in ALIGN else FILES[role]
+    outputs_by_role = fused_stage_outputs_map(
+        roles,
+        ultra=ultra,
+        local=local,
+        wgs_format=wgs_fmt,
+        chr_shards=chr_shards,
+        shard_map=shard_map,
+        call_phase_map=call_phase_map,
+        recover_translocations=recover_transloc,
+    )
     stages = []
     preferred_gpu = getattr(args, "preferred_gpu", "G4") or "G4"
     for role in roles:
         pkey = _profile_key(role)
-        if is_somatic_shard(role) or is_call_phase_shard(role):
-            deps: tuple[str, ...] = ("normal", "tumor")
-        elif role == "somatic_gather":
-            deps = tuple(shard_roles)
-        elif role == "rank_unified":
-            if call_phase_roles:
-                deps = (*call_phase_roles, "rna")
-            else:
-                somatic_parent = "somatic_gather" if "somatic_gather" in roles else "somatic"
-                deps = (somatic_parent, "phase", "rna")
-        else:
-            deps = DEPS[role]
+        deps, inputs = fused_stage_dependencies_and_inputs(
+            role,
+            roles=roles,
+            outputs_by_role=outputs_by_role,
+            call_phase_map=call_phase_map,
+            shard_roles=shard_roles,
+            call_phase_roles=call_phase_roles,
+            wgs_format=wgs_fmt,
+            local=local,
+            include_sv_fusion=include_sv_fusion,
+            phase_inputs=worker.PHASE_INPUTS,
+        )
         required = outputs_by_role[role]
-        inputs = []
-        if role in call_phase_map:
-            sid = call_phase_map[role].shard_id
-            inputs = [
-                f"normal_{sid}.{wgs_fmt}",
-                f"normal_{sid}.{wgs_fmt}.{wgs_idx}",
-                f"tumor_{sid}.{wgs_fmt}",
-                f"tumor_{sid}.{wgs_fmt}.{wgs_idx}",
-            ]
-        else:
-            for parent in deps:
-                if role == "evidence" and parent == "phase":
-                    inputs.extend(worker.PHASE_INPUTS)
-                elif role == "rank_unified" and parent == "phase":
-                    inputs.extend(worker.PHASE_INPUTS)
-                    if include_sv_fusion:
-                        inputs.extend(("sv.vcf.gz", "sv.vcf.gz.tbi"))
-                else:
-                    inputs.extend(READS[parent] if local else outputs_by_role[parent])
         if fast:
             pinned = None if args.accelerator == "auto" else args.accelerator
             resources = fast_stage_profile(

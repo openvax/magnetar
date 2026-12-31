@@ -339,6 +339,18 @@ def build_parser() -> argparse.ArgumentParser:
     g_wf_site.add_argument("--shared-fs-root", default=None, help="Cluster shared filesystem path (e.g. GPFS/Lustre root).")
 
     g_wf_sched = p_wf_build.add_argument_group("Scheduling & tool selection")
+    g_wf_sched.add_argument(
+        "--pipeline-profile",
+        default="standard",
+        choices=("standard", "ultra"),
+        help="DAG topology: 'standard' multi-modality stages (default) or 'ultra' fused whole-chromosome sharded DAG (#306).",
+    )
+    g_wf_sched.add_argument(
+        "--shards",
+        type=int,
+        default=6,
+        help="Whole-chromosome shard count when --pipeline-profile ultra (default: %(default)s).",
+    )
     g_wf_sched.add_argument("--max-workers", type=int, help="Maximum concurrent runplz calls, including shards (default: 8).")
     g_wf_sched.add_argument("--gpu", action="store_true", help="Enable GPU acceleration on Parabricks/DeepSomatic/ClairS stages.")
     g_wf_sched.add_argument(
@@ -1162,6 +1174,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     resolve_patterns=not (args.preflight or args.submit),
                     stage_acceleration=stage_accel_overrides or None,
                     allow_realign=bool(args.allow_realign),
+                    pipeline_profile=args.pipeline_profile,
+                    shard_count=int(args.shards),
                 )
                 if args.preflight or args.submit:
                     wf_spec.metadata["mirror"] = rt.mirror
