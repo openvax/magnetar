@@ -491,7 +491,7 @@ def test_sample_report_hla_badge_reports_unassessed_alleles_truthfully():
                 "cn_evidence_available": True,
                 "loh_alleles": [],
                 "retained_alleles": ["HLA-A*01:01"],
-                "unassessed_alleles": ["HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:06"],
+                "unassessed_alleles": ["HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:01"],
                 "b2m_loh": False,
                 "somatic_variants": [],
             }
@@ -553,7 +553,7 @@ def test_sample_report_hla_badge_reports_unassessed_alleles_truthfully():
         tumor_profile={
             "hla_apm": {
                 "cn_evidence_available": True,
-                "loh_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+                "loh_alleles": ["HLA-B*08:01", "HLA-C*07:01"],
                 "retained_alleles": ["HLA-A*01:01"],
                 "unassessed_alleles": ["HLA-B*40:02"],
                 "b2m_loh": False,

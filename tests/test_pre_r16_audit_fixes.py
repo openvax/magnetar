@@ -422,14 +422,14 @@ def test_evaluate_colo829_audit_validates_hla_loh_report_and_strict_sleuth_gates
         "vaxrank_version": "3.161.0",
         "candidate_count": 2,
         "mhc_allele_status": {
-            "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
-            "loss_of_mhc": {"lost_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+            "masked_alleles": ["HLA-B*08:01", "HLA-C*07:01"],
+            "loss_of_mhc": {"lost_alleles": ["HLA-B*08:01", "HLA-C*07:01"]},
         },
         "candidates": [
             {
                 "tumor_evolution_and_mhc": {
                     "active_mhc_alleles": ["HLA-A*01:01", "HLA-B*40:02"],
-                    "masked_mhc_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+                    "masked_mhc_alleles": ["HLA-B*08:01", "HLA-C*07:01"],
                 },
                 "immunogenicity_and_geometry": {
                     "best_allele": "HLA-A*01:01",
@@ -459,7 +459,7 @@ def test_evaluate_colo829_audit_validates_hla_loh_report_and_strict_sleuth_gates
     }
     write_yaml(report_doc, report_path)
     parsed = worker.audit_vaxrank_report(report_path)
-    assert parsed["masked_alleles"] == ["HLA-B*08:01", "HLA-C*07:06"]
+    assert parsed["masked_alleles"] == ["HLA-B*08:01", "HLA-C*07:01"]
     assert parsed["active_alleles"] == ["HLA-A*01:01", "HLA-B*40:02"]
     assert parsed["explicit_mask_fields_present"] is True
 
@@ -476,7 +476,7 @@ def test_evaluate_colo829_audit_validates_hla_loh_report_and_strict_sleuth_gates
         "sleuth_checks": valid_sleuth_checks,
         "sleuth_findings": [],
     }
-    loh_excl = ("HLA-B*08:01", "HLA-C*07:06")
+    loh_excl = ("HLA-B*08:01", "HLA-C*07:01")
 
     # Missing allele provenance when LOH alleles are required MUST fail!
     no_prov = worker.evaluate_ranking_audit(dict(base_audit), expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl)
@@ -673,15 +673,15 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
             "vaxrank_version": "3.161.0",
             "candidate_count": 1,
             "mhc_allele_status": {
-                "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
-                "loss_of_mhc": {"lost_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+                "masked_alleles": ["HLA-B*08:01", "HLA-C*07:01"],
+                "loss_of_mhc": {"lost_alleles": ["HLA-B*08:01", "HLA-C*07:01"]},
             },
             "candidates": [
                 {
                     "target_epitope_score": 1.8,
                     "tumor_evolution_and_mhc": {
                         "active_mhc_alleles": ["HLA-C*03:04"],
-                        "masked_mhc_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+                        "masked_mhc_alleles": ["HLA-B*08:01", "HLA-C*07:01"],
                     },
                     "immunogenicity_and_geometry": {
                         "best_allele": "HLA-C*03:04",
@@ -697,12 +697,12 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
                             },
                             {
                                 "sequence": "RRSPTAPTPPL",
-                                "best_allele": "HLA-C*07:06",
+                                "best_allele": "HLA-C*07:01",
                                 "score": 0.0,
                                 "masked": True,
                                 "mask_reason": "dna_loh",
                                 "active_alleles": [],
-                                "masked_alleles": ["HLA-C*07:06"],
+                                "masked_alleles": ["HLA-C*07:01"],
                             },
                             {
                                 "sequence": "LLESGGREDLTY",
@@ -740,7 +740,7 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
         },
         "sleuth_findings": [],
     }
-    loh_excl = ("HLA-B*08:01", "HLA-C*07:06")
+    loh_excl = ("HLA-B*08:01", "HLA-C*07:01")
     assert worker.evaluate_ranking_audit(base_audit, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl)["passed"] is True
 
     # Score == 0.0 WITHOUT explicit masked=True MUST fail (no brittle score == 0.0 inference!).
@@ -748,7 +748,7 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
     write_yaml(
         {
             "candidate_count": 1,
-            "mhc_allele_status": {"masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+            "mhc_allele_status": {"masked_alleles": ["HLA-B*08:01", "HLA-C*07:01"]},
             "candidates": [
                 {
                     "immunogenicity_and_geometry": {
@@ -775,7 +775,7 @@ def test_audit_vaxrank_report_uses_explicit_masked_fields_not_zero_score_heurist
     write_yaml(
         {
             "candidate_count": 1,
-            "mhc_allele_status": {"masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"]},
+            "mhc_allele_status": {"masked_alleles": ["HLA-B*08:01", "HLA-C*07:01"]},
             "candidates": [
                 {
                     "target_epitope_score": 1.0,
@@ -822,11 +822,11 @@ def test_scheduler_auto_profile_and_ranked_csv_explicit_mhc_columns():
 
     ranked_csv = io.StringIO(
         "amino_acids,active_mhc_alleles,masked_mhc_alleles\n"
-        "XSYNTHPEPTIDEX,HLA-A*01:01;HLA-B*40:02,HLA-B*08:01;HLA-C*07:06\n"
+        "XSYNTHPEPTIDEX,HLA-A*01:01;HLA-B*40:02,HLA-B*08:01;HLA-C*07:01\n"
     )
     tbl = worker.audit_table(ranked_csv, "ranked.csv")
     assert tbl["observed_alleles"] == ["HLA-A*01:01", "HLA-B*40:02"]
-    assert tbl["masked_alleles"] == ["HLA-B*08:01", "HLA-C*07:06"]
+    assert tbl["masked_alleles"] == ["HLA-B*08:01", "HLA-C*07:01"]
 
 
 def test_build_rna_fingerprint_vcf_prioritizes_hom_alt_and_preserves_fai_order(tmp_path: Path, monkeypatch):

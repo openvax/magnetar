@@ -42,7 +42,7 @@ def _make_distinct_hla_sequences() -> dict[str, str]:
         "HLA-B*08:01": shared_backbone + "GGCTTAGCTTAAGGCTTAGCTTAA" + "ACGTCCATGGACGTCCATGGACGT" + "TGCAATCGATTGCAATCGATTGCA",
         "HLA-B*40:02": shared_backbone + "CGTACGTACGTACGTACGTTAGCA" + "TTAACCGGTTAACCGGTTAACCGG" + "GCTAGCTAGCTAGCTAGCTAGCTA",
         "HLA-C*03:04": shared_backbone + "CATGCATGCATGCATGCATGACTG" + "GCCAATTGGCCAATTGGCCAATTG" + "ATCGATCGATCGATCGATCGATCG",
-        "HLA-C*07:06": shared_backbone + "TGCATGCATGCATGCATGCATCGA" + "CCAATTGGCCAATTGGCCAATTGG" + "CGATCGATCGATCGATCGATCGAT",
+        "HLA-C*07:01": shared_backbone + "TGCATGCATGCATGCATGCATCGA" + "CCAATTGGCCAATTGGCCAATTGG" + "CGATCGATCGATCGATCGATCGAT",
     }
 
 
@@ -74,7 +74,7 @@ def test_load_imgt_hla_allele_sequences_selects_canonical_coding_alleles(tmp_pat
     assert loaded == {a: seqs[a] for a in typed}
     assert load_imgt_hla_allele_sequences(gz_path, typed) == loaded
     assert normalize_mhc_allele_two_field("B*08:01:01:01") == "HLA-B*08:01"
-    assert normalize_mhc_allele_two_field("HLA-C*07:06") == "HLA-C*07:06"
+    assert normalize_mhc_allele_two_field("HLA-C*07:01") == "HLA-C*07:01"
 
 
 def test_count_allele_specific_hla_reads_distinguishes_het_pairs_both_strands_and_paralog_exclusion():
@@ -89,7 +89,7 @@ def test_count_allele_specific_hla_reads_distinguishes_het_pairs_both_strands_an
         *[seqs["HLA-B*08:01"] for _ in range(15)],
         *[_revcomp(seqs["HLA-B*40:02"]) for _ in range(15)],
         *[seqs["HLA-C*03:04"] for _ in range(10)],
-        *[_revcomp(seqs["HLA-C*07:06"]) for _ in range(5)],
+        *[_revcomp(seqs["HLA-C*07:01"]) for _ in range(5)],
         *[shared_only_read for _ in range(25)],
         *[chimeric_read for _ in range(10)],
     ]
@@ -99,7 +99,7 @@ def test_count_allele_specific_hla_reads_distinguishes_het_pairs_both_strands_an
         "HLA-B*08:01": 15,
         "HLA-B*40:02": 15,
         "HLA-C*03:04": 10,
-        "HLA-C*07:06": 5,
+        "HLA-C*07:01": 5,
     }
 
 
@@ -140,7 +140,7 @@ def _make_cn_result(*, purity: float, chr6_tot_cn: float, chr6_minor_cn: int, ch
 
 
 def test_profile_hla_and_apm_calls_intact_dna_loh_rna_silenced_and_normal_calibrated(tmp_path):
-    typed = ("HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:06")
+    typed = ("HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:01")
     expr_tsv = tmp_path / "expression.tsv"
     expr_tsv.write_text(
         "gene_symbol\ttpm\nHLA-A\t420.0\nHLA-B\t380.0\nHLA-C\t290.0\nB2M\t1650.0\n",
@@ -158,14 +158,14 @@ def test_profile_hla_and_apm_calls_intact_dna_loh_rna_silenced_and_normal_calibr
             "HLA-B*08:01": 62,
             "HLA-B*40:02": 58,
             "HLA-C*03:04": 54,
-            "HLA-C*07:06": 56,
+            "HLA-C*07:01": 56,
         },
         hla_rna_allele_counts={
             "HLA-A*01:01": 400,
             "HLA-B*08:01": 195,
             "HLA-B*40:02": 205,
             "HLA-C*03:04": 150,
-            "HLA-C*07:06": 140,
+            "HLA-C*07:01": 140,
         },
         gene_expression_tsv=expr_tsv,
         output_dir=tmp_path / "intact",
@@ -176,7 +176,7 @@ def test_profile_hla_and_apm_calls_intact_dna_loh_rna_silenced_and_normal_calibr
     mhc_json = json.loads((tmp_path / "intact" / "COLO829.mhc_allele_status.json").read_text(encoding="utf-8"))
     assert all(row["status"] == "retained" for row in mhc_json["alleles"])
 
-    # 2. Single-haplotype DNA LOH (HLA-B*08:01 + HLA-C*07:06 lost on chr6p LOH segment)
+    # 2. Single-haplotype DNA LOH (HLA-B*08:01 + HLA-C*07:01 lost on chr6p LOH segment)
     cn_loh = _make_cn_result(purity=0.90, chr6_tot_cn=2.0, chr6_minor_cn=0, chr6_loh=True)
     prof_loh = profile_hla_and_apm(
         patient_id="COLO829_HLA_LOH",
@@ -187,22 +187,22 @@ def test_profile_hla_and_apm_calls_intact_dna_loh_rna_silenced_and_normal_calibr
             "HLA-B*08:01": 4,
             "HLA-B*40:02": 106,
             "HLA-C*03:04": 104,
-            "HLA-C*07:06": 5,
+            "HLA-C*07:01": 5,
         },
         hla_rna_allele_counts={
             "HLA-A*01:01": 350,
             "HLA-B*08:01": 0,
             "HLA-B*40:02": 320,
             "HLA-C*03:04": 260,
-            "HLA-C*07:06": 0,
+            "HLA-C*07:01": 0,
         },
         gene_expression_tsv=expr_tsv,
     )
-    assert set(prof_loh.loh_alleles) == {"HLA-B*08:01", "HLA-C*07:06"}
+    assert set(prof_loh.loh_alleles) == {"HLA-B*08:01", "HLA-C*07:01"}
     assert set(prof_loh.retained_alleles) == {"HLA-A*01:01", "HLA-B*40:02", "HLA-C*03:04"}
     assert prof_loh.unassessed_alleles == ()
 
-    # 3. RNA silencing with intact DNA (HLA-C*07:06 transcriptionally silenced despite 1:1 DNA)
+    # 3. RNA silencing with intact DNA (HLA-C*07:01 transcriptionally silenced despite 1:1 DNA)
     prof_rna_sil = profile_hla_and_apm(
         patient_id="COLO829_SIL",
         copy_number=cn_intact,
@@ -212,20 +212,20 @@ def test_profile_hla_and_apm_calls_intact_dna_loh_rna_silenced_and_normal_calibr
             "HLA-B*08:01": 50,
             "HLA-B*40:02": 50,
             "HLA-C*03:04": 50,
-            "HLA-C*07:06": 50,
+            "HLA-C*07:01": 50,
         },
         hla_rna_allele_counts={
             "HLA-A*01:01": 300,
             "HLA-B*08:01": 150,
             "HLA-B*40:02": 150,
             "HLA-C*03:04": 240,
-            "HLA-C*07:06": 0,
+            "HLA-C*07:01": 0,
         },
         gene_expression_tsv=expr_tsv,
     )
     by_allele = {o.allele: o for o in prof_rna_sil.allele_statuses}
-    assert by_allele["HLA-C*07:06"].status == "silenced_rna"
-    assert by_allele["HLA-C*07:06"].allele_estimated_tpm == 0.0
+    assert by_allele["HLA-C*07:01"].status == "silenced_rna"
+    assert by_allele["HLA-C*07:01"].allele_estimated_tpm == 0.0
     assert by_allele["HLA-C*03:04"].status == "intact"
 
     # 4. Matched-normal reference mapping bias calibration (2:1 normal bias 40:20 -> balanced tumor 80:40 = 0.50/0.50)
@@ -246,7 +246,7 @@ def test_profile_hla_and_apm_calls_intact_dna_loh_rna_silenced_and_normal_calibr
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
 def test_count_hla_allele_reads_from_bam_real_samtools_and_worker_shard_roundtrip(tmp_path, monkeypatch):
     seqs = _make_distinct_hla_sequences()
-    typed = ("HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:06")
+    typed = ("HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:01")
 
     hla_fa = tmp_path / "hla_nuc.fasta"
     fa_rows = []
@@ -265,7 +265,7 @@ def test_count_hla_allele_reads_from_bam_real_samtools_and_worker_shard_roundtri
             "HLA-B*08:01": 31353875,
             "HLA-B*40:02": 31354000,
             "HLA-C*03:04": 31268750,
-            "HLA-C*07:06": 31269000,
+            "HLA-C*07:01": 31269000,
         }
         rid = 0
         for allele, cnt in sorted(per_allele_counts.items(), key=lambda kv: pos_by_allele[kv[0]]):
@@ -283,19 +283,19 @@ def test_count_hla_allele_reads_from_bam_real_samtools_and_worker_shard_roundtri
 
     tum_bam = _write_indexed_bam(
         "tumor",
-        {"HLA-A*01:01": 12, "HLA-B*08:01": 10, "HLA-B*40:02": 10, "HLA-C*03:04": 8, "HLA-C*07:06": 8},
+        {"HLA-A*01:01": 12, "HLA-B*08:01": 10, "HLA-B*40:02": 10, "HLA-C*03:04": 8, "HLA-C*07:01": 8},
     )
     norm_bam = _write_indexed_bam(
         "normal",
-        {"HLA-A*01:01": 12, "HLA-B*08:01": 10, "HLA-B*40:02": 10, "HLA-C*03:04": 8, "HLA-C*07:06": 8},
+        {"HLA-A*01:01": 12, "HLA-B*08:01": 10, "HLA-B*40:02": 10, "HLA-C*03:04": 8, "HLA-C*07:01": 8},
     )
     rna_bam = _write_indexed_bam(
         "rna",
-        {"HLA-A*01:01": 20, "HLA-B*08:01": 14, "HLA-B*40:02": 16, "HLA-C*03:04": 12, "HLA-C*07:06": 12},
+        {"HLA-A*01:01": 20, "HLA-B*08:01": 14, "HLA-B*40:02": 16, "HLA-C*03:04": 12, "HLA-C*07:01": 12},
     )
 
     tum_counts = count_hla_allele_reads_from_bam(tum_bam, typed, hla_fa, genome_build="GRCh38", threads=2)
-    assert tum_counts == {"HLA-A*01:01": 12, "HLA-B*08:01": 10, "HLA-B*40:02": 10, "HLA-C*03:04": 8, "HLA-C*07:06": 8}
+    assert tum_counts == {"HLA-A*01:01": 12, "HLA-B*08:01": 10, "HLA-B*40:02": 10, "HLA-C*03:04": 8, "HLA-C*07:01": 8}
 
     # Verify discover_imgt_hla_fasta + run_unified_tumor_profile auto-measurement end-to-end
     monkeypatch.setenv("MAGNETAR_HLA_NUC_FASTA", str(hla_fa))
@@ -335,7 +335,7 @@ def test_count_hla_allele_reads_from_bam_real_samtools_and_worker_shard_roundtri
     loaded_t, loaded_n = worker.load_shard_hla_dna_allele_counts([shard_json])
     assert loaded_t == tum_counts and loaded_n == tum_counts
     rna_measured = worker.measure_hla_rna_allele_counts(typed, rna_bam=rna_bam, threads=2)
-    assert rna_measured == {"HLA-A*01:01": 20, "HLA-B*08:01": 14, "HLA-B*40:02": 16, "HLA-C*03:04": 12, "HLA-C*07:06": 12}
+    assert rna_measured == {"HLA-A*01:01": 20, "HLA-B*08:01": 14, "HLA-B*40:02": 16, "HLA-C*03:04": 12, "HLA-C*07:01": 12}
 
 
 def test_prebake_and_refresh_pin_verified_imgthla_3650_fasta():

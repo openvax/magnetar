@@ -14,7 +14,7 @@ Usage:
   python benchmarks/colo829.py launch [remote launcher flags...]
   python benchmarks/colo829.py evaluate <rank_output_dir> \\
       [--vaxrank-dir vaxrank] [--with-subline-loh-check] \\
-      [--check-loh-alleles HLA-B*08:01,HLA-C*07:06] [--json]
+      [--check-loh-alleles HLA-B*08:01,HLA-C*07:01] [--json]
 """
 
 from __future__ import annotations

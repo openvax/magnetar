@@ -1,6 +1,6 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.3.20",
+  "report_version": "0.3.23",
   "updated_date": "2026-12-31",
   "engineering_target_seconds": 3600,
   "runs": [
@@ -677,6 +677,85 @@
         "parakeet_clonality_healthy": true
       },
       "notes": "Cold 6-shard run on v0.3.19 + vx410 (vaxrank 4.1.0, isovar 2.40.0, topiary 6.68.0, mhctools 4.55.0, runplz 5.30.0). Record Wave 1 compute (23m 41s DNA, spearfish RNA 3m 04s off critical path) and tail-aware Wave 3 prewarm reuse (0.001s reuse, 12.8s setup_and_transfer, 10m 54s compute, vaxrank 4.1.0 8m 51s). Wave 2 took 25m 45s because us-central1-c/f were trimmed on g4-standard-96, spilling 4/6 shards from 96-vCPU g4-standard-96 (6m 53s-7m 17s) to 52-vCPU a3-highgpu-2g (10m 50s-16m 12s); addressed in v0.3.20."
+    },
+    {
+      "run_id": "colo829_ultra_r28_6shard_cram_v0322",
+      "date_utc": "2026-12-31",
+      "status": "completed",
+      "profile": "auto_ultra_cram",
+      "shard_count": 6,
+      "manifest": "benchmarks/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.3.22",
+      "baked_image": "magnetar-worker-grch38-gencode49-pb48-vx440-fb027-20261231",
+      "runplz_version": "5.30.1",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "phasing_tool": "longphase_2.1.2",
+      "wgs_handoff_format": "cram_v3.1",
+      "flyby_version": "0.2.7",
+      "vaxrank_version": "4.4.0",
+      "isovar_version": "2.41.2",
+      "varcode_version": "15.21.15",
+      "topiary_version": "6.72.0",
+      "mhctools_version": "4.55.1",
+      "parakeet_version": "2.2.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "snv_indel_sv_fusion_hla_constructs",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "elapsed_submit_to_verified_seconds": 3698.0,
+      "elapsed_dag_seconds": 3512.5,
+      "elapsed_first_download_to_vaxrank_report_seconds": 3280.0,
+      "elapsed_first_download_to_delivery_seconds": 3367.8,
+      "estimated_cost_usd": 31.03,
+      "scratch_reaped_bytes": 49519832455,
+      "egress_budget": {
+        "tier": "normal",
+        "used_gib": 139.768,
+        "actual_egress_gib": 46.14,
+        "max_run_gib": 512.0,
+        "degradations": 0
+      },
+      "stage_worker_seconds": {
+        "tumor": 1383.5,
+        "normal": 1383.9,
+        "rna": 1883.0,
+        "call_phase_shard_01": 347.6,
+        "call_phase_shard_03": 414.7,
+        "call_phase_shard_05": 416.7,
+        "call_phase_shard_00": 419.9,
+        "call_phase_shard_02": 461.5,
+        "call_phase_shard_04": 538.1,
+        "rank_unified": 904.8
+      },
+      "rank_unified_step_seconds": {
+        "setup_and_transfer": 12.7,
+        "gather_small_variants": 10.8,
+        "filter_for_evidence": 4.5,
+        "gather_germline_archive": 8.4,
+        "parakeet_dna_profile": 17.8,
+        "gather_sv_and_translocations": 85.9,
+        "fusion_reconcile_and_translate": 8.2,
+        "sleuth_and_profiler": 163.5,
+        "vaxrank": 780.4
+      },
+      "verified_counts": {
+        "somatic_small_variants": 42426,
+        "phased_germline": 8084646,
+        "merged_somatic_sv": 163,
+        "translated_rna_fusions": 16,
+        "ranked_windows": 181,
+        "isovar_rows": 650,
+        "epitopes_rows": 197060,
+        "required_controls_recovered": 5,
+        "flyby_cn_purity": 1.0,
+        "flyby_cn_ploidy": 3.118,
+        "flyby_clonality_clusters": 4,
+        "flyby_clonality_variants_fit": 41884,
+        "flyby_clonality_healthy": true,
+        "flyby_sv_cn_consistent": 126
+      },
+      "notes": "First cold sub-60-minute whole-genome COLO829 completion (54m 40s reads-to-Vaxrank-report, 58m 32s DAG, $31.03 actual all-in GCP spend) on v0.3.22 + vx440-fb027 with 6/6 Blackwell g4-standard-96 shards (11m 48s Wave 2 wall) and live flyby 0.2.7 (CN, 41,884-variant Parakeet clonality, RNA SKCM #1/142, and focal PTEN deletion inside chr10q 2+0 LOH). Vaxrank 4.4.0 spent 241s in WeasyPrint rendering all 42,044 WGS clonality rows (openvax/vaxrank#1414, fixed in vaxrank 4.5.2)."
     }
   ],
   "sv_ablations_svtype_strict": {

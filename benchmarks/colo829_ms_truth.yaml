@@ -22,19 +22,21 @@ germline_hla_alleles:
   - HLA-B*08:01
   - HLA-B*40:02
   - HLA-C*03:04
-  - HLA-C*07:06
+  - HLA-C*07:01
 
-# Full-gene WGS (LILAC / T1K) resolves HLA-C*07:06 to HLA-C*07:01:01; exons 2-3 (peptide-binding
-# groove) are identical, so MHC binding predictions are unchanged.
+# Verified across full-length PacBio HiFi WGS (including intron-spanning reads), Kinnex FLNC RNA,
+# OptiType, T1K, and Bowen-James et al. (2025, Fig. 3; HLA-HD): COLO829 carries HLA-C*07:01:01
+# (0 reads for C*07:06:01, which only differs in exons 5-6 outside the peptide-binding groove;
+# historical Cellosaurus/TCLP seq2HLA mis-called C*07:06; tracked in openvax/magnetar#342).
 hla_notes: >-
   PacBio/SMaHT ATCC stock retains balanced 2:2 chr6p21.3 MHC-I across all 5 alleles with complete
   chr15q21 B2M copy-neutral LOH (wild-type B2M retained and expressed). The separate Biognosys
-  DIA-MS culture passage lost the HLA-B*08:01 / HLA-C*07:06 haplotype, so all 5 confirmed MS
+  DIA-MS culture passage lost the HLA-B*08:01 / HLA-C*07:01 haplotype, so all 5 confirmed MS
   neoantigens are restricted to HLA-A*01:01 and HLA-B*40:02.
 
 subline_loh_alleles:
   - HLA-B*08:01
-  - HLA-C*07:06
+  - HLA-C*07:01
 
 searched_candidates_tsv: colo829_searched_candidates.tsv
 

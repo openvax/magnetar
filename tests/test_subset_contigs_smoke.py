@@ -177,7 +177,7 @@ def test_evaluate_ranking_audit_subset_contigs_enforces_loh_swap_and_design():
             "candidate_count": 2,
             "explicit_mask_fields_present": True,
             "active_alleles": ["HLA-A*01:01", "HLA-B*40:02", "HLA-C*03:04"],
-            "masked_alleles": ["HLA-B*08:01", "HLA-C*07:06"],
+            "masked_alleles": ["HLA-B*08:01", "HLA-C*07:01"],
             "unmasked_excluded_allele_leaks": [],
             "masked_positive_score_leaks": [],
             "missing_mask_reason_count": 0,
@@ -198,7 +198,7 @@ def test_evaluate_ranking_audit_subset_contigs_enforces_loh_swap_and_design():
             {"severity": "ALERT", "category": "rna_expression", "message": "subset transcriptome"}
         ],
     }
-    loh_excl = ("HLA-B*08:01", "HLA-C*07:06")
+    loh_excl = ("HLA-B*08:01", "HLA-C*07:01")
 
     ok = worker.evaluate_ranking_audit(
         base_subset_audit, expected_cancer_type="SKCM", loh_excluded_alleles=loh_excl, subset_contigs=("chr20",)

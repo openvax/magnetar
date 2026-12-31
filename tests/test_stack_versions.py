@@ -48,7 +48,7 @@ def test_parse_prebaked_worker_tools_reads_prebake_and_conda_lock():
     assert rows["clara-parabricks"].baked_version == "4.8.0-1"
     assert rows["clara-parabricks"].source == "prebake.sh"
     assert rows["spearfish"].baked_version == "0.5.1"
-    assert rows["isobath"].baked_version == "0.4.0"
+    assert rows["isobath"].baked_version == "0.5.0"
     assert rows["longphase"].baked_version == "2.1.2"
     assert rows["imgt-hla"].baked_version == "3650"
     for tool_name, expected in (
@@ -79,7 +79,7 @@ def test_collect_stack_versions_offline_and_with_update_checks():
 
     def fake_pypi(pkg: str) -> str:
         if pkg == "vaxrank":
-            return "4.5.0"
+            return "4.6.0"
         if pkg == "pirl-trufflepig":
             raise urllib.error.HTTPError("https://pypi.org/pypi/pirl-trufflepig/json", 404, "Not Found", {}, None)
         return py_map[pkg].pinned_version or "1.0.0"
@@ -98,7 +98,7 @@ def test_collect_stack_versions_offline_and_with_update_checks():
     )
     assert checked.checked_updates is True
     checked_py = {row.name: row for row in checked.python_packages}
-    assert checked_py["vaxrank"].latest_version == "4.5.0"
+    assert checked_py["vaxrank"].latest_version == "4.6.0"
     assert checked_py["vaxrank"].update_available is True
     assert checked_py["flyby"].update_available is False
     assert checked_py["pirl-trufflepig"].latest_version is None
@@ -113,7 +113,7 @@ def test_collect_stack_versions_offline_and_with_update_checks():
     assert "Cloud-worker Python stack" in table
     assert "Cloud-worker prebaked tools & databases" in table
     assert "Workflow container targets" in table
-    assert "4.5.0" in table and "update" in table
+    assert "4.6.0" in table and "update" in table
     assert "Warning:" in table
 
 
@@ -121,8 +121,8 @@ def test_cli_tools_versions_text_json_and_check_updates_guard(capsys):
     assert cli_main(["tools", "--versions"]) == 0
     text = capsys.readouterr().out
     assert "Cloud-worker Python stack" in text
-    assert "flyby" in text and "0.2.7" in text
-    assert "vaxrank" in text and "4.4.0" in text
+    assert "flyby" in text and "0.2.14" in text
+    assert "vaxrank" in text and "4.5.2" in text
     assert "clara-parabricks" in text and "4.8.0-1" in text
 
     assert cli_main(["tools", "--versions", "--json"]) == 0

@@ -480,9 +480,9 @@ def test_hrd_scars_drivers_biallelic_and_persistent_gpu_context(tmp_path: Path):
         bins,
         patient_id="COLO829",
         peptides=["AELLLLHGGAQL", "FIDSEPALV"],
-        typed_alleles=("HLA-A*01:01", "HLA-B*08:01", "HLA-C*07:06"),
+        typed_alleles=("HLA-A*01:01", "HLA-B*08:01", "HLA-C*07:01"),
         hla_policies={
-            "all-five": ("HLA-A*01:01", "HLA-B*08:01", "HLA-C*07:06"),
+            "all-five": ("HLA-A*01:01", "HLA-B*08:01", "HLA-C*07:01"),
             "hla-loh": ("HLA-A*01:01", "HLA-B*08:01"),
         },
         config=TumorProfilerConfig(backend="python", run_clonality=False),
