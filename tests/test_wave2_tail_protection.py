@@ -193,3 +193,47 @@ def test_worker_call_phase_shard_emits_severus_and_cn_telemetry_and_runner_uses_
 
     runner_src = inspect.getsource(runner.main)
     assert "idle_seconds=450" in runner_src
+
+
+def test_prewarm_proven_sibling_stockout_marks_zone_and_uses_120s_cooldown(tmp_path: Path):
+    """When a sibling shard already proved G4 available, a concurrent zone stockout uses 120s TTL (not 600s)."""
+    from runplz import CapacityExhausted
+
+    ledger = StockoutLedger(ttl_seconds=600.0)
+    plan_g4 = _make_gpu_plan(
+        machine="g4-standard-96",
+        gpu="G4",
+        gpu_count=2,
+        region="us-central1",
+        zones=("us-central1-b", "us-central1-c"),
+        provisioning="flex_start",
+    )
+    cand_b = plan_g4["candidates"][0]
+    cand_c = plan_g4["candidates"][1]
+    ledger.mark_available(cand_b)
+    assert ledger.is_proven_available(cand_b) is True
+
+    class _FailOncePool:
+        def warm(self, fn):
+            fut: Future = Future()
+            fut.set_exception(
+                CapacityExhausted("g4-standard-96 unavailable in us-central1-b", attempts=1, waited_seconds=90.0)
+            )
+            return fut
+
+    fn = SimpleNamespace(name="shard_01", app=SimpleNamespace(worker_pool=_FailOncePool()))
+    placement_pool = PlacementPool([(fn, plan_g4)], tmp_path / "p.jsonl", stockout_ledger=ledger)
+    ctrl = PrewarmController(
+        None,
+        {"normal": [("call_phase_shard_01", fn)]},
+        stockout_ledger=ledger,
+        placement_pools={"call_phase_shard_01": placement_pool},
+    )
+    ctrl.on_publication("normal")
+    # Zone b is marked stocked out (rank 2) while neutral alternate zone c stays rank 1.
+    assert ledger.zone_preference_rank(cand_b) == 2
+    assert ledger.zone_preference_rank(cand_c) == 1
+    # Regional stockout TTL is capped at 120s (not 600s) because a sibling shard proved G4 available.
+    key = ledger._key(cand_b)
+    _seen, entry_ttl = ledger._entries[key]
+    assert entry_ttl == 120.0

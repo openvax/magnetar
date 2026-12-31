@@ -179,21 +179,26 @@ def test_arrange_trims_slow_flex_start_fallback_zones(tmp_path: Path, monkeypatc
         zone: str
         fallback_zones: tuple[str, ...]
 
-    plan = _fake_plan(
+    # Preferred multi-GPU Blackwell (2x G4) keeps one alternate listed zone (e.g. c or f,
+    # rotated across sibling shards) at 45s wait before falling back to 52-vCPU a3-highgpu-2g.
+    plan_g4 = _fake_plan(
         machine="g4-standard-96",
+        gpu="G4",
+        gpu_count=2,
         region="us-central1",
         zones=("us-central1-b", "us-central1-c", "us-central1-f"),
         provisioning="flex_start",
     )
 
     class _PlanFn:
-        def __init__(self):
-            self.app = SimpleNamespace(gcp_config=_Cfg("us-central1-b", ("us-central1-c", "us-central1-f")))
+        def __init__(self, base_plan, zone, fallback_zones):
+            self._base_plan = base_plan
+            self.app = SimpleNamespace(gcp_config=_Cfg(zone, fallback_zones))
 
         def plan(self, backend, *, worker_lifetime_seconds=None):
             zones = (self.app.gcp_config.zone, *self.app.gcp_config.fallback_zones)
-            cands = [c for c in plan["candidates"] if c["zone"] in zones]
-            return {"ok": True, "candidates": cands, "worker": plan["worker"]}
+            cands = [c for c in self._base_plan["candidates"] if c["zone"] in zones]
+            return {"ok": True, "candidates": cands, "worker": self._base_plan["worker"]}
 
     def _fake_order_zones(scope, group, *, locality=None, flows=(), record=None):
         if record:
@@ -203,13 +208,32 @@ def test_arrange_trims_slow_flex_start_fallback_zones(tmp_path: Path, monkeypatc
         return list(group)
 
     monkeypatch.setattr(providers_mod, "order_zones", _fake_order_zones)
-    fn = _PlanFn()
-    pool = PlacementPool([(fn, plan)], tmp_path / "trim.jsonl", discover=True, demote_slow_flex_start=True)
-    out = pool.arrange(fn, plan, ())
-    assert [c["zone"] for c in out["candidates"]] == ["us-central1-b"]
-    assert fn.app.gcp_config.zone == "us-central1-b"
-    assert fn.app.gcp_config.fallback_zones == ()
-    assert out["_flex_start_slow"] is False
+    fn_g4 = _PlanFn(plan_g4, "us-central1-b", ("us-central1-c", "us-central1-f"))
+    pool_g4 = PlacementPool([(fn_g4, plan_g4)], tmp_path / "trim_g4.jsonl", discover=True, demote_slow_flex_start=True)
+    out_g4 = pool_g4.arrange(fn_g4, plan_g4, ())
+    assert [c["zone"] for c in out_g4["candidates"]] == ["us-central1-b", "us-central1-c"]
+    assert fn_g4.app.gcp_config.zone == "us-central1-b"
+    assert fn_g4.app.gcp_config.fallback_zones == ("us-central1-c",)
+    assert out_g4["_flex_start_slow"] is False
+
+    # Non-G4 (e.g. a3-highgpu-2g) and single-GPU G4 (g4-standard-48) still trim all slow fallback zones.
+    for machine, gpu, gcount in (("a3-highgpu-2g", "H100", 2), ("g4-standard-48", "G4", 1)):
+        plan_other = _fake_plan(
+            machine=machine,
+            gpu=gpu,
+            gpu_count=gcount,
+            region="us-central1",
+            zones=("us-central1-b", "us-central1-c", "us-central1-f"),
+            provisioning="flex_start",
+        )
+        fn_other = _PlanFn(plan_other, "us-central1-b", ("us-central1-c", "us-central1-f"))
+        pool_other = PlacementPool(
+            [(fn_other, plan_other)], tmp_path / f"trim_{machine}.jsonl", discover=True, demote_slow_flex_start=True
+        )
+        out_other = pool_other.arrange(fn_other, plan_other, ())
+        assert [c["zone"] for c in out_other["candidates"]] == ["us-central1-b"]
+        assert fn_other.app.gcp_config.fallback_zones == ()
+        assert out_other["_flex_start_slow"] is False
 
 
 def test_shared_reservations_prevent_gpu_family_oversubscription(tmp_path: Path, monkeypatch):

@@ -738,25 +738,39 @@ class PlacementPool:
                                 eligible=False,
                             )
                     order = trimmed_listed
-            # When some Flex-Start zones are forecast within 30 min and others are over 30 min,
-            # drop the slow fallback zones so we never burn extra 180s waits on dry zones before failing over.
+            # When some Flex-Start zones are forecast within 30 min and others are over 30 min
+            # or unknown, keep one alternate listed zone for preferred multi-GPU Blackwell (G4)
+            # shapes (rotated across sibling shards via rotate_zones_for_shard) so a stocked-out
+            # primary zone tries a sibling zone (e.g. us-central1-c/f) before dropping to
+            # slower 52-vCPU a3-highgpu-2g. For non-G4 or single-GPU shapes, trim all slow zones.
             if (
                 self.demote_slow_flex_start
                 and first.get("provisioning") == "flex_start"
                 and fast_zones
                 and slow_zones
             ):
-                trimmed = [c for c in order if c["zone"] not in slow_zones]
-                if trimmed:
-                    for dropped in order:
-                        if dropped["zone"] in slow_zones:
-                            self.record(
-                                "trimmed slow Flex-start fallback zone",
-                                machine=eff_machine,
-                                zone=dropped["zone"],
-                                provisioning=first["provisioning"],
-                                eligible=False,
-                            )
+                keep_slow_fallback = (
+                    1
+                    if (
+                        candidate_gpu_family(first) == "G4"
+                        and StockoutLedger._gpu_count(first) >= 2
+                    )
+                    else 0
+                )
+                fast_order = [c for c in order if c["zone"] not in slow_zones]
+                slow_order = [c for c in order if c["zone"] in slow_zones]
+                retained_slow = slow_order[:keep_slow_fallback]
+                dropped_slow = slow_order[keep_slow_fallback:]
+                trimmed = fast_order + retained_slow
+                if trimmed and dropped_slow:
+                    for dropped in dropped_slow:
+                        self.record(
+                            "trimmed slow Flex-start fallback zone",
+                            machine=eff_machine,
+                            zone=dropped["zone"],
+                            provisioning=first["provisioning"],
+                            eligible=False,
+                        )
                     order = trimmed
             # Prefer recently proven-available zones and demote recently rejected/timed-out
             # zones within the same region so sibling shards route around dry zones immediately.
@@ -1774,9 +1788,17 @@ class PrewarmController:
             is_quota_reject = is_quota_insert_rejection_error(exc)
             is_stockout_or_quota = is_stockout or is_quota_reject
             if is_stockout_or_quota and self.stockout_ledger is not None and candidate is not None:
+                proven_sibling = self.stockout_ledger.is_proven_available(candidate)
+                if is_stockout:
+                    self.stockout_ledger.mark_zone_stockout(candidate)
+                ttl = (
+                    60.0
+                    if (is_quota_reject and not is_stockout)
+                    else (120.0 if proven_sibling else None)
+                )
                 self.stockout_ledger.mark_stockout(
                     candidate,
-                    ttl_seconds=60.0 if (is_quota_reject and not is_stockout) else None,
+                    ttl_seconds=ttl,
                 )
             should_retry = False
             upstream_stage = ""

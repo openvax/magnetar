@@ -1114,9 +1114,9 @@ def test_placement_pool_arrange_survives_reuse_workers_plan_drift(tmp_path: Path
         monkeypatch.setattr(mprov, "order_zones", _fake_order_zones)
         pool = PlacementPool([(fn, orig_plan)], tmp_path / "placement.jsonl", demote_slow_flex_start=True)
         arranged = pool.arrange(fn, orig_plan, ())
-        assert [c["zone"] for c in arranged["candidates"]] == ["us-central1-b"]
+        assert [c["zone"] for c in arranged["candidates"]] == ["us-central1-b", "us-central1-c"]
         assert fn.app.gcp_config.zone == "us-central1-b"
-        assert fn.app.gcp_config.fallback_zones == ()
+        assert fn.app.gcp_config.fallback_zones == ("us-central1-c",)
 
 
 def test_ultra_shard_and_rank_profiles_include_high_availability_gpu_failover_shapes():
