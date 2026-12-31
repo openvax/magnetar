@@ -137,7 +137,18 @@ def _igi_multimodal_manifest() -> PatientManifest:
 
 def test_workflow_tool_views(tmp_path, capsys):
     assert cli_main(["tools", "--versions", "--json"]) == 0
-    rows = {row["tool"]: row for row in json.loads(capsys.readouterr().out)}
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == "magnetar.stack_versions.v1"
+    assert payload["checked_updates"] is False
+    py_by_name = {row["name"]: row for row in payload["python_packages"]}
+    assert py_by_name["magnetar"]["pinned_version"] == payload["magnetar_version"]
+    assert py_by_name["flyby"]["pinned_version"] == "0.2.6"
+    assert py_by_name["vaxrank"]["pinned_version"] == "4.4.0"
+    tools_by_name = {row["name"]: row for row in payload["worker_tools"]}
+    assert tools_by_name["clara-parabricks"]["baked_version"] == "4.8.0-1"
+    assert tools_by_name["spearfish"]["baked_version"] == "0.5.1"
+    assert tools_by_name["samtools"]["baked_version"] == "1.25"
+    rows = {row["tool"]: row for row in payload["workflow_targets"]}
     assert {name: row["container_image"] for name, row in rows.items()} == TOOL_CONTAINER_IMAGES
     assert rows["deepsomatic"]["target_version"] == "1.9.0"
     assert rows["parabricks"]["target_version"] == "4.8.0-1"

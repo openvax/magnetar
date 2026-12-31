@@ -38,7 +38,7 @@ from .cli_args import (
 from .cloud import GcpSite
 from .compare import benchmark_against_truth, compare_pipeline_runs
 from .consensus import reconcile_somatic_vcfs, reconcile_sv_vcfs
-from .doctor import run_doctor
+from .doctor import collect_stack_versions, format_stack_versions_table, run_doctor
 from .genomics_interpretation import (
     compute_hrd_scar_scores,
     compute_variant_qc_and_tmb,
@@ -68,7 +68,7 @@ from .read_router import (
     compute_global_alignment_stats,
     validate_consumer_subset_input,
 )
-from .registry import PRESETS, TOOL_CONTAINER_IMAGES, VALID_BACKENDS, list_presets, list_tools, tool_target
+from .registry import PRESETS, VALID_BACKENDS, list_presets, list_tools
 from .report import build_run_report, render_run_report_html, render_run_report_markdown, write_run_report
 from .rna_subset import RnaSubsetPolicy, build_antigen_locus_rna_subset
 from .runner import run_pipeline
@@ -456,8 +456,17 @@ def build_parser() -> argparse.ArgumentParser:
     # tools
     p_tools = sub.add_parser("tools", help="List curated optional bioinformatics tools.")
     view = p_tools.add_mutually_exclusive_group()
-    view.add_argument("--versions", action="store_true", help="List workflow image references and target versions.")
+    view.add_argument(
+        "--versions",
+        action="store_true",
+        help="List Python stack pins, prebaked cloud-worker tools, and workflow container targets.",
+    )
     view.add_argument("--workflow", metavar="SPEC", help="Inspect images and command templates in a saved workflow spec.")
+    p_tools.add_argument(
+        "--check-updates",
+        action="store_true",
+        help="With --versions, query PyPI and GitHub Releases for newer upstream versions.",
+    )
     p_tools.add_argument("--execution", action="store_true", help="Inspect CPU, GPU and read access policies.")
     add_json_output_arg(p_tools)
 
@@ -765,33 +774,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _show_tool_targets(workflow: str | None, output_json: bool) -> int:
-    rows: list[dict[str, Any]]
+def _show_tool_targets(workflow: str | None, output_json: bool, *, check_updates: bool = False) -> int:
     if workflow is not None:
         try:
             rows = load_workflow_spec(workflow).tool_report()
         except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             print(f"magnetar tools: cannot read workflow: {exc}", file=sys.stderr)
             return 2
-    else:
-        rows = [
-            {"tool": name, "container_image": image, "target_version": tool_target(name, image).target_version}
-            for name, image in sorted(TOOL_CONTAINER_IMAGES.items())
-        ]
+        if output_json:
+            print(json.dumps(rows, indent=2))
+        else:
+            print("Workflow targets (installed versions unverified)")
+            for row in rows:
+                label = f"{row['stage_id']} / " if "stage_id" in row else ""
+                print(f"{label}{row['tool']}  {row['target_version'] or 'unknown'}  {row['container_image']}")
+                if "stage_id" in row:
+                    template = row["shell"] or shlex.join(row["command_template"]) or "(no command)"
+                    print("    " + template.replace("\n", "\n    "))
+                    if row["params"]:
+                        print(f"    params = {json.dumps(row['params'], sort_keys=True)}")
+                    if row["scatter_by"]:
+                        print(f"    {row['scatter_by']} = {json.dumps(row['scatter_items'])}")
+        return 0
+
+    report = collect_stack_versions(check_updates=check_updates)
     if output_json:
-        print(json.dumps(rows, indent=2))
+        print(json.dumps(report.to_dict(), indent=2))
     else:
-        print("Workflow targets (installed versions unverified)")
-        for row in rows:
-            label = f"{row['stage_id']} / " if "stage_id" in row else ""
-            print(f"{label}{row['tool']}  {row['target_version'] or 'unknown'}  {row['container_image']}")
-            if "stage_id" in row:
-                template = row["shell"] or shlex.join(row["command_template"]) or "(no command)"
-                print("    " + template.replace("\n", "\n    "))
-                if row["params"]:
-                    print(f"    params = {json.dumps(row['params'], sort_keys=True)}")
-                if row["scatter_by"]:
-                    print(f"    {row['scatter_by']} = {json.dumps(row['scatter_items'])}")
+        print(format_stack_versions_table(report))
     return 0
 
 
@@ -863,6 +873,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 130
 
     if args.command == "tools":
+        if args.check_updates and not args.versions:
+            parser.error("--check-updates requires --versions")
         if args.execution:
             from .execution import ACCESS_BY_TOOL, stage_policy, tool_policy
 
@@ -890,7 +902,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             print(f"  Warning: {message}")
             return 0
         if args.versions or args.workflow is not None:
-            return _show_tool_targets(args.workflow, args.output_json)
+            return _show_tool_targets(args.workflow, args.output_json, check_updates=bool(args.check_updates))
         if args.output_json:
             print(json.dumps([t.to_dict() for t in list_tools()], indent=2))
         else:
@@ -929,7 +941,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"  [{item.status:<10s}] {item.name:<28s} {item.detail}{loc}")
             print("  Optional Python integrations:")
             for item in report.optional_packages:
-                print(f"  [{item.status:<10s}] {item.name:<28s} {item.detail}")
+                label = f"{item.name} {item.version}" if item.version else item.name
+                print(f"  [{item.status:<10s}] {label:<28s} {item.detail}")
             for w in report.warnings:
                 print(f"  Warning: {w}", file=sys.stderr)
         return 0

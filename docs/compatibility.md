@@ -18,9 +18,9 @@ pins, and historical benchmark baselines. Authoritative sources live in
 | Scope | Source of truth | Python | `runplz` | `vaxrank` / OpenVax stack | Parabricks / GPU callers | Notes |
 |---|---|---|---|---|---|---|
 | **Install floors** | `pyproject.toml` | `>=3.11` | `>=5.30.0` (`[runplz]`) | `>=4.0.0` (`[vaxrank]`) | Registry defaults (`docs/stages.md`) | Core `magnetar` has zero mandatory third-party deps (stdlib-only) |
-| **GitHub Actions CI** | `.github/workflows/checks.yml` | `3.11`, `3.12`, `3.13`, `3.14` | `==5.30.0` | Optional (stdlib + contract tests) | Mocked/offline in CI | Also pins `google-crc32c==1.9.1`; runs `ruff`, `ty`, and `pytest` |
-| **Cloud worker & prebaked image (`auto` / `ultra` / `fast`)** | `magnetar/cloud_pipeline/runner.py`, `worker.py`, `pins.py` (`LATEST_PINS`), `prebake.sh` | `3.12` (worker venv) | `==5.30.0` | `vaxrank==4.1.0`, `isovar==2.40.0`, `topiary==6.68.0`, `varcode==15.21.14`, `pyensembl==2.48.10`, `mhcflurry==2.5.46`, `mhctools==4.55.0`, `orfdata==0.89.0`, `parakeet==2.2.0`, `serializable==2.1.3`, `datacache==2.1.3`, `mhcgnomes==3.108.0`, `gtfparse==3.4.11`, `oncoref==1.67.38`, `hitlist==2.226.0`, `flyby==0.2.1`, `pirlygenes==6.5.3` | `nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1` (`sha256:44206e2b...3c`) | Single `rank_unified` primary Vaxrank run on 1 GPU (`vaxrank/`, native Parquet `epitopes.parquet`) |
-| **Cloud `legacy` parity profile** | `magnetar/cloud_pipeline/pins.py` (`PINS`) | `3.12` | `==5.30.0` | `vaxrank==3.134.0`, `isovar==2.8.1`, `topiary==6.18.0`, `varcode==14.11.0`, `pyensembl==2.47.0`, `mhcflurry==2.5.45`, `mhctools==4.31.0`, `orfdata==0.70.0` | `clara-parabricks:4.8.0-1` (workers) | Split CPU `evidence` extraction + GPU `rank` |
+| **GitHub Actions CI** | `.github/workflows/checks.yml` | `3.11`, `3.12`, `3.13`, `3.14` | `==5.30.1` | Optional (stdlib + contract tests) | Mocked/offline in CI | Also pins `google-crc32c==1.9.1`; runs `ruff`, `ty`, and `pytest` |
+| **Cloud worker & prebaked image (`auto` / `ultra` / `fast`)** | `magnetar/cloud_pipeline/runner.py`, `worker.py`, `pins.py` (`LATEST_PINS`), `prebake.sh` | `3.12` (worker venv) | `==5.30.1` | `vaxrank==4.4.0`, `isovar==2.41.2`, `topiary==6.71.2`, `varcode==15.21.15`, `pyensembl==2.48.10`, `mhcflurry==2.5.46`, `mhctools==4.55.1`, `orfdata==0.89.1`, `parakeet==2.2.0`, `serializable==2.1.3`, `datacache==2.1.3`, `mhcgnomes==3.108.0`, `gtfparse==3.4.11`, `oncoref==1.67.38`, `hitlist==2.226.0`, `flyby==0.2.6`, `pirlygenes==6.5.3` | `nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1` (`sha256:44206e2b...3c`) | Single `rank_unified` primary Vaxrank run on 1 GPU (`vaxrank/`, native Parquet `epitopes.parquet`) |
+| **Cloud `legacy` parity profile** | `magnetar/cloud_pipeline/pins.py` (`PINS`) | `3.12` | `==5.30.1` | `vaxrank==3.134.0`, `isovar==2.8.1`, `topiary==6.18.0`, `varcode==14.11.0`, `pyensembl==2.47.0`, `mhcflurry==2.5.45`, `mhctools==4.31.0`, `orfdata==0.70.0` | `clara-parabricks:4.8.0-1` (workers) | Split CPU `evidence` extraction + GPU `rank` |
 | **Historical Dec 18, 2026 `v7` baseline** | `docs/benchmarks.md` | `3.12` | Custom 3-VM scripts | `vaxrank 3.134.0`, `isovar 2.8.1`, `topiary 6.18.0`, `mhcflurry 2.5.44` | `clara-parabricks:4.6.0-1` | Severus `1.7`; GENCODE v44; completed in `6h 19m 29s` |
 | **Historical Dec 19–20, 2026 T4 / two-H100 reruns** | `docs/archive/colo829-rerun.md`, `docs/archive/colo829-h100.md` | `3.12` | `5.7.0` driver / `5.6.0` workers | `vaxrank 3.134.0`, `isovar 2.8.1`, `topiary 6.18.0` | `clara-parabricks:4.6.0-1` | Completed in `4h 37m 58s` (T4) and `4h 07m 57s` (two-H100) |
 | **Historical Dec 23, 2026 `r13` 4-shard `ultra` trace** | `docs/benchmarks.md` (`r13`) | `3.12` | `5.21.2` | `vaxrank 3.140.1` | `clara-parabricks:4.8.0-1` | **Failed at `136m 04s`** (no verified endpoint); predates `#121` shard balancing and `v0.2.17`–`v0.2.25` fixes |
@@ -30,18 +30,19 @@ pins, and historical benchmark baselines. Authoritative sources live in
 | Profile | Default entry point | Alignment & Calling DAG | Ranking Stage & Pins | Ranking Scope & Output Differences |
 |---|---|---|---|---|
 | **`legacy`** | Explicit `--pipeline-profile legacy` | Whole-genome `normal`, `tumor`, `rna` -> `germline` (DeepVariant) + `somatic` (single-process DeepSomatic) + `phase` (LongPhase/HiPhase + Severus, optional early phase checkpoint) | Split CPU `evidence` -> GPU `rank` (`PINS`: `vaxrank 3.134.0`) | Coding small-variant baseline (`coding.vcf.gz` + `germline-context.vcf`) into `vaxrank/` |
-| **`fast`** | Explicit `--pipeline-profile fast` | Whole-genome `normal`, `tumor`, `rna` -> `germline` + N disjoint `somatic_shard_*` -> `somatic_gather` + `phase` | Single `rank_unified` worker (`min_gpus=1`, `LATEST_PINS`: `vaxrank 4.1.0`) | Includes coding small variants, sanitized somatic SVs, and reconciled translated RNA fusions by default (`vaxrank_input_manifest.json` + `vaxrank/tumor_board_report.yaml`) |
-| **`auto` / `ultra`** | Default in `magnetar cloud run` & `magnetar cloud launch` (`--pipeline-profile auto`) | Whole-chromosome balanced sharded `normal` & `tumor` (BAM or CRAM v3.1) + `rna` -> N fused `call_phase_shard_*` (DeepVariant + auto-overlapped LongPhase/HiPhase + DeepSomatic + Severus + CN bins + `±10 kb` cross-shard translocation sidecars) -> `rank_unified` | Single `rank_unified` worker gathers germline/somatic/phased/SV shards, automatically recovers cross-shard BNDs, optionally builds antigen-locus RNA subset (`--rna-antigen-subset`), then runs `vaxrank 4.1.0` + Sleuth (with paired DNA/RNA donor fingerprinting) + audit | Emits merged `germline.vcf.gz`, `somatic.vcf.gz`, `phased.vcf.gz`, `sv.vcf.gz`, `translocation-recovery.yaml`, `fusions/reconciled_fusions.{json,translated.tsv}`, `vaxrank_input_manifest.json`, `vaxrank/tumor_board_report.yaml`, `audit.yaml`, `sample_report.{yaml,html}`, `metrics.yaml`, `step-timings.jsonl`; keeps transient RNA subset BAM in scratch unless `--retain-rna-subset` is set |
+| **`fast`** | Explicit `--pipeline-profile fast` | Whole-genome `normal`, `tumor`, `rna` -> `germline` + N disjoint `somatic_shard_*` -> `somatic_gather` + `phase` | Single `rank_unified` worker (`min_gpus=1`, `LATEST_PINS`: `vaxrank 4.4.0`) | Includes coding small variants, sanitized somatic SVs, and reconciled translated RNA fusions by default (`vaxrank_input_manifest.json` + `vaxrank/tumor_board_report.yaml`) |
+| **`auto` / `ultra`** | Default in `magnetar cloud run` & `magnetar cloud launch` (`--pipeline-profile auto`) | Whole-chromosome balanced sharded `normal` & `tumor` (BAM or CRAM v3.1) + `rna` -> N fused `call_phase_shard_*` (DeepVariant + auto-overlapped LongPhase/HiPhase + DeepSomatic + Severus + CN bins + `±10 kb` cross-shard translocation sidecars) -> `rank_unified` | Single `rank_unified` worker gathers germline/somatic/phased/SV shards, automatically recovers cross-shard BNDs, optionally builds antigen-locus RNA subset (`--rna-antigen-subset`), then runs `vaxrank 4.4.0` + Sleuth (with paired DNA/RNA donor fingerprinting) + audit | Emits merged `germline.vcf.gz`, `somatic.vcf.gz`, `phased.vcf.gz`, `sv.vcf.gz`, `translocation-recovery.yaml`, `fusions/reconciled_fusions.{json,translated.tsv}`, `vaxrank_input_manifest.json`, `vaxrank/tumor_board_report.yaml`, `audit.yaml`, `sample_report.{yaml,html}`, `metrics.yaml`, `step-timings.jsonl`; keeps transient RNA subset BAM in scratch unless `--retain-rna-subset` is set |
 
 ## Inspect a Plan
 
 ```sh
 magnetar tools --versions
+magnetar tools --versions --check-updates
 magnetar tools --workflow ./out/workflow_spec.json
 magnetar tools --workflow ./out/workflow_spec.json --json
 ```
 
-The first command reads [workflow defaults](../magnetar/registry.py).
+`magnetar tools --versions` reports three sections directly from their source-of-truth files (offline by default): the cloud-worker Python pins (`pins.py`) vs. locally installed versions, prebaked cloud-worker binaries and databases (`prebake.sh` and `linux-64.txt`), and [workflow container defaults](../magnetar/registry.py). Pass `--check-updates` to query PyPI and GitHub Releases for newer upstream versions.
 The [image table](stages.md#image-defaults) also covers images specific to
 typed stages such as DeepVariant. Both views accept `--json`. The workflow
 view reads the spec written by `magnetar workflow build` and shows stage IDs,
@@ -90,7 +91,7 @@ to a different CLI.
 ## What CI Catches
 
 [CI](../.github/workflows/checks.yml) runs `ruff`, `ty`, and `pytest` on
-Python 3.11–3.14 with `runplz==5.30.0` and `google-crc32c==1.9.1`. It checks
+Python 3.11–3.14 with `runplz==5.30.1` and `google-crc32c==1.9.1`. It checks
 the generated stage reference against the code, compares representative CPU
 and GPU plans against [`tests/workflow_commands.txt`](../tests/workflow_commands.txt),
 executes non-spending README/PacBio planning commands, and validates metadata

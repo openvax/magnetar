@@ -10,19 +10,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Environment readiness diagnostics (``magnetar doctor``) for local and cloud pipelines."""
+"""Environment readiness diagnostics (``magnetar doctor``) and stack version inspection."""
 
 from __future__ import annotations
 
+import importlib.metadata
 import importlib.util
+import json
+import os
+import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Sequence
+import urllib.error
+import urllib.request
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
-from .registry import VALID_BACKENDS, get_preset, get_tool
+from .registry import TOOL_CONTAINER_IMAGES, VALID_BACKENDS, get_preset, get_tool, tool_target
+from .version import __version__
 
 # Required local system executables per curated tool when executing locally
 # (tools marked auto_fetched=True can be built/downloaded automatically if build tools exist).
@@ -191,6 +200,45 @@ _CLOUD_CLIS: tuple[tuple[str, str], ...] = (
 )
 
 
+_MODULE_TO_DIST: dict[str, str] = {
+    "google.cloud.storage": "google-cloud-storage",
+    "trufflepig": "pirl-trufflepig",
+}
+
+PREBAKED_CONDA_TOOLS: tuple[str, ...] = (
+    "oarfish",
+    "hiphase",
+    "pbfusion",
+    "severus",
+    "minimap2",
+    "samtools",
+    "bcftools",
+    "htslib",
+    "cramino",
+    "pysam",
+)
+
+UPSTREAM_TOOL_REPOS: dict[str, str] = {
+    "spearfish": "COMBINE-lab/spearfish",
+    "isobath": "COMBINE-lab/isobath",
+    "oarfish": "COMBINE-lab/oarfish",
+    "longphase": "twolinin/longphase",
+    "hiphase": "PacificBiosciences/HiPhase",
+    "pbfusion": "PacificBiosciences/pbfusion",
+    "severus": "KolmogorovLab/Severus",
+    "minimap2": "lh3/minimap2",
+    "samtools": "samtools/samtools",
+    "bcftools": "samtools/bcftools",
+    "htslib": "samtools/htslib",
+    "cramino": "wdecoster/cramino",
+    "pysam": "pysam-developers/pysam",
+}
+
+STACK_VERSIONS_SCHEMA = "magnetar.stack_versions.v1"
+
+_PRERELEASE_RE = re.compile(r"(?:alpha|beta|rc|dev)", re.IGNORECASE)
+
+
 @dataclass(frozen=True)
 class CheckItem:
     """One environment readiness probe."""
@@ -200,9 +248,485 @@ class CheckItem:
     status: str  # "ok", "auto_fetch", "missing"
     detail: str
     resolved_path: str | None = None
+    version: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class PackageVersionRow:
+    """Version status for one Python package in Magnetar's cloud-worker or optional stack."""
+
+    name: str
+    scope: str  # "magnetar", "worker_base", "ranking", "optional"
+    pinned_version: str | None
+    installed_version: str | None
+    latest_version: str | None = None
+    update_available: bool | None = None
+    source: str = "pins.py"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerToolVersionRow:
+    """Version status for one prebaked cloud-worker bioinformatics binary, container, or database."""
+
+    name: str
+    baked_version: str | None
+    source: str  # "prebake.sh" or "linux-64.txt"
+    upstream_repo: str | None = None
+    latest_version: str | None = None
+    update_available: bool | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class StackVersionsReport:
+    """Complete version inventory across Python pins, prebaked worker tools, and workflow containers."""
+
+    magnetar_version: str
+    python_version: str
+    checked_updates: bool
+    python_packages: tuple[PackageVersionRow, ...]
+    worker_tools: tuple[WorkerToolVersionRow, ...]
+    workflow_targets: tuple[dict[str, Any], ...]
+    update_errors: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema": STACK_VERSIONS_SCHEMA,
+            "magnetar_version": self.magnetar_version,
+            "python_version": self.python_version,
+            "checked_updates": self.checked_updates,
+            "python_packages": [p.to_dict() for p in self.python_packages],
+            "worker_tools": [t.to_dict() for t in self.worker_tools],
+            "workflow_targets": list(self.workflow_targets),
+            "update_errors": list(self.update_errors),
+        }
+
+
+def installed_package_version(package_name: str) -> str | None:
+    """Return the installed distribution version for ``package_name``, or ``None`` if absent.
+
+    Parameters
+    ----------
+    package_name : str
+        Python package or import module name (e.g. ``"flyby"`` or ``"google.cloud.storage"``).
+
+    Returns
+    -------
+    str or None
+        Installed distribution version string, or ``None`` if not installed.
+    """
+    dist_name = _MODULE_TO_DIST.get(package_name, package_name)
+    try:
+        return importlib.metadata.version(dist_name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def compare_version_strings(current: str | None, latest: str | None) -> bool | None:
+    """Return True when ``latest`` is strictly newer than ``current``.
+
+    Parameters
+    ----------
+    current : str or None
+        Pinned or baked version string (e.g. ``"4.1.0"`` or ``"0.5.1"``).
+    latest : str or None
+        Upstream version or release tag (e.g. ``"v0.5.1"`` or ``"4.4.0"``).
+
+    Returns
+    -------
+    bool or None
+        ``True`` if ``latest`` is newer, ``False`` if up to date (or ``latest`` is a
+        prerelease while ``current`` is stable), or ``None`` when either value lacks
+        comparable numeric components.
+    """
+    if not current or not latest:
+        return None
+    cur_norm = str(current).strip().lstrip("vV")
+    lat_norm = str(latest).strip().lstrip("vV")
+    if not cur_norm or not lat_norm:
+        return None
+    if _PRERELEASE_RE.search(lat_norm) and not _PRERELEASE_RE.search(cur_norm):
+        return False
+    cur_parts = tuple(int(tok) for tok in re.findall(r"\d+", cur_norm.split("-", 1)[0]))
+    lat_parts = tuple(int(tok) for tok in re.findall(r"\d+", lat_norm.split("-", 1)[0]))
+    if not cur_parts or not lat_parts:
+        return None
+    width = max(len(cur_parts), len(lat_parts))
+    cur_padded = cur_parts + (0,) * (width - len(cur_parts))
+    lat_padded = lat_parts + (0,) * (width - len(lat_parts))
+    return lat_padded > cur_padded
+
+
+def parse_prebaked_worker_tools(
+    prebake_path: str | Path | None = None,
+    lockfile_path: str | Path | None = None,
+) -> tuple[WorkerToolVersionRow, ...]:
+    """Extract prebaked cloud-worker tool versions directly from ``prebake.sh`` and ``linux-64.txt``.
+
+    Parameters
+    ----------
+    prebake_path : str or Path, optional
+        Override path to ``prebake.sh`` (defaults to ``magnetar/cloud_pipeline/prebake.sh``).
+    lockfile_path : str or Path, optional
+        Override path to ``linux-64.txt`` (defaults to ``magnetar/cloud_pipeline/linux-64.txt``).
+
+    Returns
+    -------
+    tuple of WorkerToolVersionRow
+        Ordered inventory of prebaked containers, static binaries, conda tools, and reference DBs.
+    """
+    cloud_dir = Path(__file__).resolve().parent / "cloud_pipeline"
+    prebake = Path(prebake_path) if prebake_path is not None else cloud_dir / "prebake.sh"
+    lockfile = Path(lockfile_path) if lockfile_path is not None else cloud_dir / "linux-64.txt"
+
+    rows: list[WorkerToolVersionRow] = []
+    if prebake.is_file():
+        prebake_text = prebake.read_text(encoding="utf-8")
+        static_patterns: tuple[tuple[str, str], ...] = (
+            ("clara-parabricks", r'PARABRICKS_REF="[^":@]+:([^"@]+)'),
+            ("spearfish", r'SPEARFISH_VERSION="([^"]+)"'),
+            ("isobath", r'ISOBATH_VERSION="([^"]+)"'),
+            ("longphase", r'LONGPHASE_VERSION="([^"]+)"'),
+            ("imgt-hla", r'IMGTHLA_RELEASE="([^"]+)"'),
+        )
+        for name, pattern in static_patterns:
+            m = re.search(pattern, prebake_text)
+            if m:
+                rows.append(
+                    WorkerToolVersionRow(
+                        name=name,
+                        baked_version=m.group(1),
+                        source="prebake.sh",
+                        upstream_repo=UPSTREAM_TOOL_REPOS.get(name),
+                    )
+                )
+
+    if lockfile.is_file():
+        conda_versions: dict[str, str] = {}
+        for raw_line in lockfile.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith(("#", "@")):
+                continue
+            filename = line.split("#", 1)[0].rsplit("/", 1)[-1]
+            for ext in (".conda", ".tar.bz2"):
+                if filename.endswith(ext):
+                    filename = filename[: -len(ext)]
+                    break
+            parts = filename.rsplit("-", 2)
+            if len(parts) == 3:
+                pkg_name, pkg_ver, _ = parts
+                conda_versions[pkg_name] = pkg_ver
+        for name in PREBAKED_CONDA_TOOLS:
+            if name in conda_versions:
+                rows.append(
+                    WorkerToolVersionRow(
+                        name=name,
+                        baked_version=conda_versions[name],
+                        source="linux-64.txt",
+                        upstream_repo=UPSTREAM_TOOL_REPOS.get(name),
+                    )
+                )
+
+    return tuple(rows)
+
+
+def fetch_pypi_latest_version(package_name: str, *, timeout_seconds: float = 5.0) -> str:
+    """Query the PyPI JSON API for the latest published version of ``package_name``.
+
+    Parameters
+    ----------
+    package_name : str
+        PyPI distribution name (e.g. ``"vaxrank"`` or ``"flyby"``).
+    timeout_seconds : float, default=5.0
+        HTTP request timeout in seconds.
+
+    Returns
+    -------
+    str
+        Latest released version string reported by PyPI.
+    """
+    url = f"https://pypi.org/pypi/{package_name}/json"
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": f"magnetar/{__version__}"})
+    with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+        payload = json.load(resp)
+    return str(payload["info"]["version"])
+
+
+def fetch_github_latest_version(repo: str, *, timeout_seconds: float = 5.0) -> str:
+    """Query the GitHub REST API for the latest stable release tag of ``repo``.
+
+    Parameters
+    ----------
+    repo : str
+        GitHub repository in ``owner/name`` format.
+    timeout_seconds : float, default=5.0
+        HTTP request timeout in seconds.
+
+    Returns
+    -------
+    str
+        Latest stable tag name (without leading ``"v"``).
+    """
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": f"magnetar/{__version__}"}
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+
+    release_url = f"https://api.github.com/repos/{repo}/releases/latest"
+    req = urllib.request.Request(release_url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_seconds) as resp:
+            payload = json.load(resp)
+        tag = str(payload.get("tag_name") or "").strip()
+        if tag:
+            return tag.lstrip("vV")
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+
+    tags_url = f"https://api.github.com/repos/{repo}/tags?per_page=10"
+    req_tags = urllib.request.Request(tags_url, headers=headers)
+    with urllib.request.urlopen(req_tags, timeout=timeout_seconds) as resp:
+        tags = json.load(resp)
+    for item in tags:
+        name = str(item.get("name") or "").strip()
+        if name and not _PRERELEASE_RE.search(name):
+            return name.lstrip("vV")
+    raise ValueError(f"No stable release tags found for {repo}")
+
+
+def collect_stack_versions(
+    *,
+    check_updates: bool = False,
+    timeout_seconds: float = 5.0,
+    pypi_fetcher: Callable[[str], str] | None = None,
+    github_fetcher: Callable[[str], str] | None = None,
+    prebake_path: str | Path | None = None,
+    lockfile_path: str | Path | None = None,
+) -> StackVersionsReport:
+    """Collect Magnetar Python pins, prebaked cloud-worker tools, and workflow container targets.
+
+    Offline and instant by default; set ``check_updates=True`` to query PyPI and
+    GitHub Releases concurrently for newer upstream versions.
+
+    Parameters
+    ----------
+    check_updates : bool, default=False
+        When True, query PyPI (for Python packages) and GitHub Releases (for prebaked tools).
+    timeout_seconds : float, default=5.0
+        Per-request timeout when ``check_updates=True``.
+    pypi_fetcher : callable, optional
+        Custom ``(package_name) -> version`` fetcher (primarily for offline tests).
+    github_fetcher : callable, optional
+        Custom ``(owner_repo) -> version`` fetcher (primarily for offline tests).
+    prebake_path : str or Path, optional
+        Optional override path to ``prebake.sh``.
+    lockfile_path : str or Path, optional
+        Optional override path to ``linux-64.txt``.
+
+    Returns
+    -------
+    StackVersionsReport
+        Structured version inventory suitable for CLI tables or JSON export.
+    """
+    from .cloud_pipeline import pins as worker_pins
+
+    py_rows_raw: list[PackageVersionRow] = [
+        PackageVersionRow(
+            name="magnetar",
+            scope="magnetar",
+            pinned_version=__version__,
+            installed_version=__version__,
+            source="version.py",
+        )
+    ]
+    for pkg, ver in worker_pins.WORKER_BASE_PINS.items():
+        py_rows_raw.append(
+            PackageVersionRow(
+                name=pkg,
+                scope="worker_base",
+                pinned_version=ver,
+                installed_version=installed_package_version(pkg),
+                source="pins.py",
+            )
+        )
+    for pkg, ver in worker_pins.LATEST_PINS.items():
+        py_rows_raw.append(
+            PackageVersionRow(
+                name=pkg,
+                scope="ranking",
+                pinned_version=ver,
+                installed_version=installed_package_version(pkg),
+                source="pins.py",
+            )
+        )
+    for opt_pkg in ("tcrsift", "pirl-trufflepig"):
+        py_rows_raw.append(
+            PackageVersionRow(
+                name=opt_pkg,
+                scope="optional",
+                pinned_version=None,
+                installed_version=installed_package_version(opt_pkg),
+                source="optional",
+            )
+        )
+
+    worker_tools_raw = list(parse_prebaked_worker_tools(prebake_path=prebake_path, lockfile_path=lockfile_path))
+    update_errors: list[str] = []
+
+    if check_updates:
+        fetch_pypi = pypi_fetcher or (lambda name: fetch_pypi_latest_version(name, timeout_seconds=timeout_seconds))
+        fetch_gh = github_fetcher or (lambda repo: fetch_github_latest_version(repo, timeout_seconds=timeout_seconds))
+
+        pypi_latest: dict[str, str | None] = {}
+        gh_latest: dict[str, str | None] = {}
+
+        def _query_pypi(name: str) -> tuple[str, str | None, str | None]:
+            try:
+                return name, fetch_pypi(name), None
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    return name, None, None
+                return name, None, f"PyPI lookup failed for {name}: HTTP {exc.code}"
+            except (OSError, ValueError, KeyError, urllib.error.URLError) as exc:
+                return name, None, f"PyPI lookup failed for {name}: {exc}"
+
+        def _query_gh(name: str, repo: str) -> tuple[str, str | None, str | None]:
+            try:
+                return name, fetch_gh(repo), None
+            except (OSError, ValueError, KeyError, urllib.error.URLError) as exc:
+                return name, None, f"GitHub lookup failed for {name} ({repo}): {exc}"
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            py_futs = [pool.submit(_query_pypi, row.name) for row in py_rows_raw if row.name != "magnetar"]
+            gh_futs = [
+                pool.submit(_query_gh, row.name, row.upstream_repo)
+                for row in worker_tools_raw
+                if row.upstream_repo
+            ]
+            for fut in py_futs:
+                name, ver, err = fut.result()
+                pypi_latest[name] = ver
+                if err:
+                    update_errors.append(err)
+            for fut in gh_futs:
+                name, ver, err = fut.result()
+                gh_latest[name] = ver
+                if err:
+                    update_errors.append(err)
+
+        py_rows: list[PackageVersionRow] = []
+        for row in py_rows_raw:
+            latest = pypi_latest.get(row.name)
+            baseline = row.pinned_version or row.installed_version
+            py_rows.append(
+                PackageVersionRow(
+                    name=row.name,
+                    scope=row.scope,
+                    pinned_version=row.pinned_version,
+                    installed_version=row.installed_version,
+                    latest_version=latest,
+                    update_available=compare_version_strings(baseline, latest),
+                    source=row.source,
+                )
+            )
+
+        worker_tools: list[WorkerToolVersionRow] = []
+        for row in worker_tools_raw:
+            latest = gh_latest.get(row.name)
+            worker_tools.append(
+                WorkerToolVersionRow(
+                    name=row.name,
+                    baked_version=row.baked_version,
+                    source=row.source,
+                    upstream_repo=row.upstream_repo,
+                    latest_version=latest,
+                    update_available=compare_version_strings(row.baked_version, latest),
+                )
+            )
+    else:
+        py_rows = py_rows_raw
+        worker_tools = worker_tools_raw
+
+    workflow_targets = tuple(
+        {"tool": name, "container_image": image, "target_version": tool_target(name, image).target_version}
+        for name, image in sorted(TOOL_CONTAINER_IMAGES.items())
+    )
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    return StackVersionsReport(
+        magnetar_version=__version__,
+        python_version=py_ver,
+        checked_updates=check_updates,
+        python_packages=tuple(py_rows),
+        worker_tools=tuple(worker_tools),
+        workflow_targets=workflow_targets,
+        update_errors=tuple(update_errors),
+    )
+
+
+def format_stack_versions_table(report: StackVersionsReport) -> str:
+    """Format a :class:`StackVersionsReport` into aligned terminal sections.
+
+    Parameters
+    ----------
+    report : StackVersionsReport
+        Collected version report from :func:`collect_stack_versions`.
+
+    Returns
+    -------
+    str
+        Human-readable multi-section report text.
+    """
+    lines: list[str] = []
+    lines.append(f"Cloud-worker Python stack (magnetar {report.magnetar_version}, Python {report.python_version})")
+    if report.checked_updates:
+        lines.append(f"  {'PACKAGE':<18s} {'PINNED':<12s} {'INSTALLED':<12s} {'LATEST':<12s} STATUS")
+    else:
+        lines.append(f"  {'PACKAGE':<18s} {'PINNED':<12s} {'INSTALLED':<12s} SCOPE")
+    for pkg in report.python_packages:
+        pinned = pkg.pinned_version or "-"
+        installed = pkg.installed_version or "-"
+        if report.checked_updates:
+            latest = pkg.latest_version or "-"
+            status = "update" if pkg.update_available else ("ok" if pkg.update_available is False else "-")
+            lines.append(f"  {pkg.name:<18s} {pinned:<12s} {installed:<12s} {latest:<12s} {status}")
+        else:
+            lines.append(f"  {pkg.name:<18s} {pinned:<12s} {installed:<12s} {pkg.scope}")
+
+    lines.append("")
+    lines.append("Cloud-worker prebaked tools & databases (prebake.sh + linux-64.txt)")
+    if report.checked_updates:
+        lines.append(f"  {'TOOL':<18s} {'BAKED':<12s} {'SOURCE':<14s} {'LATEST':<12s} STATUS")
+    else:
+        lines.append(f"  {'TOOL':<18s} {'BAKED':<12s} SOURCE")
+    for tool in report.worker_tools:
+        baked = tool.baked_version or "-"
+        if report.checked_updates:
+            latest = tool.latest_version or "-"
+            status = "update" if tool.update_available else ("ok" if tool.update_available is False else "-")
+            lines.append(f"  {tool.name:<18s} {baked:<12s} {tool.source:<14s} {latest:<12s} {status}")
+        else:
+            lines.append(f"  {tool.name:<18s} {baked:<12s} {tool.source}")
+
+    lines.append("")
+    lines.append("Workflow container targets (installed versions unverified)")
+    for row in report.workflow_targets:
+        lines.append(f"  {row['tool']:<18s} {row['target_version'] or 'unknown':<14s} {row['container_image']}")
+
+    if report.update_errors:
+        lines.append("")
+        for err in report.update_errors:
+            lines.append(f"Warning: {err}")
+
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -335,6 +859,7 @@ def run_doctor(
     optional_packages: list[CheckItem] = []
     for mod_name, desc in _OPTIONAL_PYTHON_PACKAGES:
         spec = _find_spec_safe(mod_name)
+        pkg_ver = installed_package_version(mod_name) if spec is not None else None
         optional_packages.append(
             CheckItem(
                 name=mod_name,
@@ -342,6 +867,7 @@ def run_doctor(
                 status="ok" if spec is not None else "missing",
                 detail=desc,
                 resolved_path=str(spec.origin) if spec and spec.origin else None,
+                version=pkg_ver,
             )
         )
 
