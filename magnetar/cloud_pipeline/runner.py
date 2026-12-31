@@ -43,6 +43,7 @@ from magnetar.cloud import (
     region_from_subnet,
     region_from_zone,
     resolve_gcp_candidates,
+    validate_gcp_subnet,
 )
 from magnetar.cloud_pipeline import pins, sharding, worker
 from magnetar.dispatch import dispatch_ready, observe_run
@@ -2875,27 +2876,28 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
             allowed_remote = pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe") and gpu == "H100"
             if local or remote != "us-central1" or not allowed_remote or not getattr(args, "remote_subnet", None):
                 raise ValueError("Unapproved regional worker")
+            norm_remote_subnet = normalize_gcp_subnet(args.remote_subnet) or args.remote_subnet
             if gpu == "H100":
                 provision = getattr(args, "h100_provisioning", "flex_start")
                 if provision not in ("spot", "flex_start"):
                     raise ValueError("Unsupported H100 provisioning")
                 gcp.update(
                     zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
-                    subnet=args.remote_subnet, spot=provision == "spot", capacity_wait_seconds=0,
+                    subnet=norm_remote_subnet, spot=provision == "spot", capacity_wait_seconds=0,
                     flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
                 )
             elif is_g4:
                 provision = g4_provision
                 gcp.update(
                     zone="us-central1-b", fallback_zones=("us-central1-c", "us-central1-f"),
-                    subnet=args.remote_subnet, spot=g4_provision == "spot", capacity_wait_seconds=0,
+                    subnet=norm_remote_subnet, spot=g4_provision == "spot", capacity_wait_seconds=0,
                     flex_start=FlexStart(660, stage.resources.timeout_seconds) if g4_provision == "flex_start" else None,
                 )
             else:
                 provision = "on_demand"
                 gcp.update(
                     zone="us-central1-b", fallback_zones=("us-central1-a", "us-central1-c"),
-                    subnet=args.remote_subnet, spot=False, capacity_wait_seconds=0,
+                    subnet=norm_remote_subnet, spot=False, capacity_wait_seconds=0,
                 )
     results = result_prefix(spec, args, role)
     primary = links[role]["prefix"] if role in links else results
@@ -3546,6 +3548,19 @@ def main(argv: Sequence[str] | None = None):
         else:
             args.gcs_composite_parts = 0
         home_region = region_from_zone(args.zone, default="us-east1")
+        if args.mode != "plan":
+            try:
+                validate_gcp_subnet(args.project, home_region, args.subnet, role="--subnet")
+                if args.remote_subnet:
+                    remote_region = region_from_subnet(args.remote_subnet, default="us-central1")
+                    validate_gcp_subnet(
+                        args.project,
+                        remote_region,
+                        args.remote_subnet,
+                        role="--remote-subnet",
+                    )
+            except ValueError as exc:
+                parser.error(str(exc))
         data = verify_sources(
             args.manifest,
             args.storage,

@@ -76,6 +76,159 @@ def region_from_subnet(subnet: str | None, *, default: str = "us-central1") -> s
     return default
 
 
+def list_gcp_region_subnets(
+    project: str,
+    region: str,
+    *,
+    timeout_seconds: int = 20,
+    runner: Callable[..., Any] | None = None,
+) -> tuple[str, ...]:
+    """Return sorted GCE subnetwork names available in ``project`` and ``region``.
+
+    Parameters
+    ----------
+    project : str
+        GCP project ID.
+    region : str
+        GCP region name (for example ``"us-central1"``).
+    timeout_seconds : int, optional
+        Subprocess timeout in seconds for ``gcloud compute networks subnets list``.
+    runner : callable, optional
+        Optional ``subprocess.run``-compatible callable for testing.
+
+    Returns
+    -------
+    tuple[str, ...]
+        Sorted subnetwork names available in ``region``, or ``()`` if unreadable.
+    """
+    exec_fn = subprocess.run if runner is None else runner
+    try:
+        proc = exec_fn(
+            [
+                "gcloud",
+                "compute",
+                "networks",
+                "subnets",
+                "list",
+                f"--project={project}",
+                f"--regions={region}",
+                "--format=value(name)",
+                "--quiet",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    if getattr(proc, "returncode", 1) != 0:
+        return ()
+    stdout = str(getattr(proc, "stdout", "") or "")
+    return tuple(sorted({line.strip() for line in stdout.splitlines() if line.strip()}))
+
+
+def validate_gcp_subnet(
+    project: str,
+    region: str,
+    subnet: str,
+    *,
+    role: str = "--subnet",
+    timeout_seconds: int = 20,
+    runner: Callable[..., Any] | None = None,
+) -> str:
+    """Verify that a GCE subnetwork exists in ``project`` / ``region`` before launching compute.
+
+    Normalizes ``subnet`` via :func:`normalize_gcp_subnet`, rejects explicit
+    ``/regions/<other>/subnetworks/`` mismatches offline, and runs
+    ``gcloud compute networks subnets describe`` so a typo or wrong regional subnet fails in
+    seconds rather than after 30+ minutes of Wave 1 alignment (#337). When ``gcloud`` is
+    unavailable or lacks ``compute.subnetworks.get`` permission, logs a warning and returns
+    the normalized subnetwork name rather than blocking restricted service accounts.
+
+    Parameters
+    ----------
+    project : str
+        GCP project ID.
+    region : str
+        Expected GCP region (for example ``"us-east1"`` or ``"us-central1"``).
+    subnet : str
+        Bare subnetwork name or full/relative regional subnetwork URI.
+    role : str, optional
+        CLI option label used in error messages (default ``"--subnet"``).
+    timeout_seconds : int, optional
+        Subprocess timeout in seconds for ``gcloud``.
+    runner : callable, optional
+        Optional ``subprocess.run``-compatible callable for testing.
+
+    Returns
+    -------
+    str
+        Normalized bare GCE subnetwork name.
+    """
+    raw = str(subnet or "").strip()
+    normalized = normalize_gcp_subnet(raw)
+    if not normalized:
+        raise ValueError(f"{role} must be a non-empty GCE subnetwork name or URI (got {subnet!r})")
+    explicit_region_match = _SUBNET_REGION_RE.search(raw)
+    if explicit_region_match and explicit_region_match.group(1) != region:
+        raise ValueError(
+            f"{role} specifies region {explicit_region_match.group(1)!r}, "
+            f"which does not match expected region {region!r} (got {subnet!r})"
+        )
+    exec_fn = subprocess.run if runner is None else runner
+    try:
+        proc = exec_fn(
+            [
+                "gcloud",
+                "compute",
+                "networks",
+                "subnets",
+                "describe",
+                normalized,
+                f"--project={project}",
+                f"--region={region}",
+                "--format=value(selfLink)",
+                "--quiet",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOGGER.warning("Skipping %s preflight check (gcloud unavailable: %s)", role, exc)
+        return normalized
+    if getattr(proc, "returncode", 1) == 0:
+        return normalized
+    stderr = str(getattr(proc, "stderr", "") or "").strip()
+    lower = stderr.lower()
+    if any(tok in lower for tok in ("was not found", "could not fetch resource", "notfound", "404")):
+        available = list_gcp_region_subnets(
+            project,
+            region,
+            timeout_seconds=timeout_seconds,
+            runner=runner,
+        )
+        hint = (
+            f" Available subnets in {region}: {', '.join(available)}."
+            if available
+            else f" No subnets found in {project}/{region}."
+        )
+        raise ValueError(
+            f"{role} subnetwork {normalized!r} does not exist in project {project!r} region {region!r}.{hint}"
+        )
+    LOGGER.warning(
+        "Skipping %s preflight check for %s/%s/%s: %s",
+        role,
+        project,
+        region,
+        normalized,
+        stderr,
+    )
+    return normalized
+
+
 def default_zones_for_region(region: str, *, primary_zone: str | None = None) -> tuple[str, ...]:
     """Return ordered GCE zones for ``region`` with ``primary_zone`` placed first when matching."""
     known = GCP_REGION_ZONES.get(region, ())

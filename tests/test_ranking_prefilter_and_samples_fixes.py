@@ -527,7 +527,9 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
 
     def delayed_sv_gather(out_d, cpus, recover_translocations=False, shard_chrom_map=None, **_kw):
         time.sleep(0.15)
-        (out_d / "sv.vcf.gz").write_text("##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+        (out_d / "sv.vcf.gz").write_bytes(
+            gzip.compress(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
+        )
         timeline.append("sv_ready")
         return 1, None
 
