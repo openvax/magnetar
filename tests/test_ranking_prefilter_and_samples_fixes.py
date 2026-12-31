@@ -595,7 +595,7 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     patient_cfg = {
         "patient_id": "PT_DEMO",
         "cancer_type": "SKCM",
-        "hla_alleles": ["HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:06"],
+        "hla_alleles": ["HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:01"],
     }
     # Default rank_unified fails loudly when correctness gates fail while still persisting audit.yaml (#219)
     with pytest.raises(RuntimeError, match="PT_DEMO correctness gates failed"):

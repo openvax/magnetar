@@ -192,11 +192,30 @@ def test_living_benchmark_report_version_stamp_and_sanitized_timings_json():
     assert r26["elapsed_first_download_to_vaxrank_report_seconds"] == 4586.2
     assert r26["verified_counts"]["required_controls_recovered"] == 5
     assert r26["verified_counts"]["hla_alleles_intact"] == 5
+    r28 = runs_by_id["colo829_ultra_r28_6shard_cram_v0322"]
+    assert r28["status"] == "completed"
+    assert r28["correctness_gates_passed"] is True
+    assert r28["elapsed_dag_seconds"] == 3512.5
+    assert r28["elapsed_first_download_to_vaxrank_report_seconds"] == 3280.0
+    assert r28["verified_counts"]["required_controls_recovered"] == 5
+    assert r28["verified_counts"]["flyby_clonality_healthy"] is True
 
     sv = data["sv_ablations_svtype_strict"]
     assert sv["require_matching_svtype"] is True
     assert sv["methods"]["sharded_plus_sidecar_6shard"]["valle_inclan_2022"]["tp"] == 46
     assert sv["methods"]["minisv_tier2_chm13_hprc"]["status"] == "failed_build"
+
+    # #342: COLO829 benchmark/example manifests and truth use verified HLA-C*07:01 (not C*07:06).
+    for rel in ("benchmarks/colo829-gdc-v49.yaml", "examples/pacbio_wgs_kinnex.yaml"):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "HLA-C*07:01" in txt and "HLA-C*07:06" not in txt, rel
+    from magnetar.yaml_io import loads_yaml
+
+    truth = loads_yaml((REPO_ROOT / "benchmarks" / "colo829_ms_truth.yaml").read_text(encoding="utf-8"))
+    assert "HLA-C*07:01" in truth["germline_hla_alleles"]
+    assert "HLA-C*07:06" not in truth["germline_hla_alleles"]
+    assert "HLA-C*07:01" in truth["subline_loh_alleles"]
+    assert "HLA-C*07:06" not in truth["subline_loh_alleles"]
 
 
 def test_docs_links_cli_guide_and_no_stale_readme_floors():

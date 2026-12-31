@@ -9,7 +9,7 @@
 patient:
   id: COLO829
   cancer_type: SKCM
-  hla: [HLA-A*01:01, HLA-B*08:01, HLA-B*40:02, HLA-C*03:04, HLA-C*07:06]
+  hla: [HLA-A*01:01, HLA-B*08:01, HLA-B*40:02, HLA-C*03:04, HLA-C*07:01]
 
 reference:
   build: GRCh38

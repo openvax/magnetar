@@ -1765,7 +1765,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship the magnetar package (including magnetar/cloud_pipeline worker modules & assets).
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    deps = ["runplz==5.30.1"]
+    deps = ["runplz==5.31.1"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -2136,6 +2136,20 @@ echo "$lp_phase_help" | grep -q -- "--indels"
 lp_ht_help="$("$BIN_DIR/longphase" haplotag --help 2>&1 || true)"
 echo "$lp_ht_help" | grep -q -- "--tagSupplementary"
 echo "Verified longphase v${LONGPHASE_VERSION} (--indels & --tagSupplementary present)"
+ISOBATH_VERSION="0.5.0"
+ISOBATH_URL="https://github.com/COMBINE-lab/isobath/releases/download/v${ISOBATH_VERSION}/isobath-cli-x86_64-unknown-linux-musl.tar.xz"
+ISOBATH_SHA256="7e1fa89f6883f7e9b964e52856d1e99ab0b3b1fa01349652d76a211d4f7875e7"
+if ! "$BIN_DIR/isobath" --version 2>/dev/null | grep -q "${ISOBATH_VERSION}"; then
+  tmp_ib="/tmp/prebake-isobath"
+  rm -rf "$tmp_ib"
+  mkdir -p "$tmp_ib"
+  curl -fsSL --retry 3 "$ISOBATH_URL" -o "$tmp_ib/isobath.tar.xz"
+  echo "${ISOBATH_SHA256}  $tmp_ib/isobath.tar.xz" | sha256sum -c -
+  tar -xJf "$tmp_ib/isobath.tar.xz" -C "$tmp_ib"
+  sudo install -m 0755 "$tmp_ib/isobath-cli-x86_64-unknown-linux-musl/isobath" "$BIN_DIR/isobath"
+  rm -rf "$tmp_ib"
+fi
+echo "Verified $("$BIN_DIR/isobath" --version)"
 """
         + f'IMGTHLA_RELEASE="{IMGTHLA_RELEASE}"\n'
         + f'IMGTHLA_NUC_URL="{IMGTHLA_NUC_FASTA_URL}"\n'

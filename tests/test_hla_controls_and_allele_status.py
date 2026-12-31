@@ -38,7 +38,7 @@ def test_allele_specific_dna_loss_rna_silencing_and_baf_distinction_with_real_va
     (dna_dir / "patient_normal_dna_genotype.tsv").write_text(
         "HLA-A\t2\tHLA-A*01:01\t42\t60\tHLA-A*02:01\t40\t60\n"
         "HLA-B\t2\tHLA-B*08:01\t38\t60\tHLA-B*44:02\t39\t60\n"
-        "HLA-C\t2\tHLA-C*05:01\t35\t60\tHLA-C*07:06\t36\t60\n",
+        "HLA-C\t2\tHLA-C*05:01\t35\t60\tHLA-C*07:01\t36\t60\n",
         encoding="utf-8",
     )
     (tmp_path / "normal.pbstarphase.json").write_text(
@@ -47,7 +47,7 @@ def test_allele_specific_dna_loss_rna_silencing_and_baf_distinction_with_real_va
                 "gene_details": {
                     "HLA-A": {"diplotypes": [{"hap1": "01:01:01", "hap2": "02:01:01"}]},
                     "HLA-B": {"diplotypes": [{"hap1": "08:01:01", "hap2": "44:02:01"}]},
-                    "HLA-C": {"diplotypes": [{"hap1": "05:01:01", "hap2": "07:06:01"}]},
+                    "HLA-C": {"diplotypes": [{"hap1": "05:01:01", "hap2": "07:01:01"}]},
                 }
             }
         ),
@@ -61,14 +61,14 @@ def test_allele_specific_dna_loss_rna_silencing_and_baf_distinction_with_real_va
         "B*08:01\t46\t2\t0.04\t0\n"
         "B*44:02\t49\t88\t1.92\t0\n"
         "C*05:01\t42\t41\t1.00\t0\n"
-        "C*07:06\t43\t40\t0.98\t0\n",
+        "C*07:01\t43\t40\t0.98\t0\n",
         encoding="utf-8",
     )
-    # T1K RNA shows HLA-C*07:06 silenced (0 abundance, qual=0 ignored) while sister HLA-C*05:01 is robustly expressed (120)
+    # T1K RNA shows HLA-C*07:01 silenced (0 abundance, qual=0 ignored) while sister HLA-C*05:01 is robustly expressed (120)
     (rna_dir / "patient_rna_genotype.tsv").write_text(
         "HLA-A\t2\tHLA-A*01:01\t95\t60\tHLA-A*02:01\t88\t60\n"
         "HLA-B\t1\tHLA-B*44:02\t110\t60\t.\t0\t-1\n"
-        "HLA-C\t1\tHLA-C*05:01\t120\t60\tHLA-C*07:06\t0\t0\n",
+        "HLA-C\t1\tHLA-C*05:01\t120\t60\tHLA-C*07:01\t0\t0\n",
         encoding="utf-8",
     )
     (tmp_path / "mhc_baf_audit.json").write_text(
@@ -84,7 +84,7 @@ def test_allele_specific_dna_loss_rna_silencing_and_baf_distinction_with_real_va
         "HLA-B*08:01",
         "HLA-B*44:02",
         "HLA-C*05:01",
-        "HLA-C*07:06",
+        "HLA-C*07:01",
     )
     assert assembled.mhc_allele_status_path is not None
     status_doc = json.loads(Path(assembled.mhc_allele_status_path).read_text(encoding="utf-8"))
@@ -92,8 +92,8 @@ def test_allele_specific_dna_loss_rna_silencing_and_baf_distinction_with_real_va
     assert by_allele["HLA-B*08:01"]["status"] == "lost"
     assert by_allele["HLA-B*08:01"]["dna_loh"] is True
     assert by_allele["HLA-B*44:02"]["status"] == "retained"
-    assert by_allele["HLA-C*07:06"]["status"] == "silenced"
-    assert by_allele["HLA-C*07:06"]["bulk_rna_allele_ratio"] == 0.0
+    assert by_allele["HLA-C*07:01"]["status"] == "silenced"
+    assert by_allele["HLA-C*07:01"]["bulk_rna_allele_ratio"] == 0.0
     assert by_allele["HLA-C*05:01"]["status"] == "retained"
     assert by_allele["HLA-A*01:01"]["status"] == "retained"
     assert status_doc["chr6p_locus_imbalance"] is True
@@ -107,7 +107,7 @@ def test_allele_specific_dna_loss_rna_silencing_and_baf_distinction_with_real_va
         bundle = load_mhc_allele_status(assembled.mhc_allele_status_path)
         vx_by_allele = {r.allele: r for r in bundle.alleles}
         assert vx_by_allele["HLA-B*08:01"].status == "lost"
-        assert vx_by_allele["HLA-C*07:06"].status == "silenced"
+        assert vx_by_allele["HLA-C*07:01"].status == "silenced"
         assert vx_by_allele["HLA-B*44:02"].status == "retained"
         assert vx_by_allele["HLA-A*01:01"].status == "retained"
 

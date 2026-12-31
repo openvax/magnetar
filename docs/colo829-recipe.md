@@ -9,7 +9,7 @@ the [speed plan](archive/colo829-speed-plan.md). This is a research integration 
 
 ## Verify the environment
 
-Use Python 3.12, an editable Magnetar checkout, and `runplz==5.30.1`,
+Use Python 3.12, an editable Magnetar checkout, and `runplz==5.31.1`,
 matching the cloud pipeline workers (`magnetar/cloud_pipeline/runner.py`,
 `magnetar/cloud_pipeline/prebake.sh`) and CI (`.github/workflows/checks.yml`).
 See [tool versions and compatibility](compatibility.md) for the full
@@ -23,7 +23,7 @@ from runplz, hashing locally if the transfer lacks a verification record.
 The optional shared quota database applies to generated drivers.
 Run from the repository root. Supply a private output directory outside
 the checkout. Build a [small local Docker image](local-smoke-tests.md)
-with samtools, minimap2, and `runplz==5.30.1` for the paired test.
+with samtools, minimap2, and `runplz==5.31.1` for the paired test.
 
 ## Profile selection (`auto`, `ultra`, `fast`, `legacy`)
 

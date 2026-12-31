@@ -143,21 +143,21 @@ def test_unified_tumor_profiler_cn_purity_loh_hla_and_clonality_end_to_end(tmp_p
         patient_id="COLO829_SYN",
         specimen_id="COLO829_T",
         genome_build="GRCh38",
-        typed_alleles=("HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:06"),
+        typed_alleles=("HLA-A*01:01", "HLA-B*08:01", "HLA-B*40:02", "HLA-C*03:04", "HLA-C*07:01"),
         typing_source="kmer_em",
         hla_dna_allele_counts={
             "HLA-A*01:01": 100,
             "HLA-B*08:01": 16,  # lost in tumor (~14% normal stroma)
             "HLA-B*40:02": 104,  # retained / duplicated
             "HLA-C*03:04": 102,
-            "HLA-C*07:06": 15,  # lost in tumor
+            "HLA-C*07:01": 15,  # lost in tumor
         },
         hla_rna_allele_counts={
             "HLA-A*01:01": 240,
             "HLA-B*08:01": 4,
             "HLA-B*40:02": 220,
             "HLA-C*03:04": 180,
-            "HLA-C*07:06": 2,
+            "HLA-C*07:01": 2,
         },
         somatic_vcf=vcf,
         gene_expression_tsv=tpm,
@@ -182,7 +182,7 @@ def test_unified_tumor_profiler_cn_purity_loh_hla_and_clonality_end_to_end(tmp_p
     # 2. HLA LOH, somatic APM variants & RNA ASE
     assert profile.hla_apm.chr6p_mhc_loh is True
     assert profile.hla_apm.b2m_loh is False
-    assert set(profile.hla_apm.loh_alleles) == {"HLA-B*08:01", "HLA-C*07:06"}
+    assert set(profile.hla_apm.loh_alleles) == {"HLA-B*08:01", "HLA-C*07:01"}
     assert set(profile.hla_apm.retained_alleles) == {"HLA-A*01:01", "HLA-B*40:02", "HLA-C*03:04"}
     assert len(profile.hla_apm.somatic_variants) == 1
     assert profile.hla_apm.somatic_variants[0].gene == "B2M"

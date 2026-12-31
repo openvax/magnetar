@@ -251,7 +251,7 @@ def test_ranking_audit_correctness_gates_reject_zero_controls_and_loh_leak():
         expected_cancer_type="SKCM",
         expected_min_peptides=3,
         expected_min_predicted_peptides=5,
-        loh_excluded_alleles=("HLA-B*08:01", "HLA-C*07:06"),
+        loh_excluded_alleles=("HLA-B*08:01", "HLA-C*07:01"),
     )
     assert gate["passed"] is False
     assert "control_recovery:vaxrank/ranked.csv" in gate["failed_gates"]
@@ -278,7 +278,7 @@ def test_ranking_audit_correctness_gates_reject_zero_controls_and_loh_leak():
         expected_cancer_type="SKCM",
         expected_min_peptides=3,
         expected_min_predicted_peptides=5,
-        loh_excluded_alleles=("HLA-B*08:01", "HLA-C*07:06"),
+        loh_excluded_alleles=("HLA-B*08:01", "HLA-C*07:01"),
     )
     assert good_gate["passed"] is True
 
