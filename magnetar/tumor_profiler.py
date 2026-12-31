@@ -1340,7 +1340,22 @@ def count_hla_allele_reads_from_bam(
         Unambiguous read counts per typed allele.
     """
     bam = Path(bam_path)
-    if not bam.is_file() or not typed_alleles or not shutil.which("samtools"):
+    if not bam.is_file() or not typed_alleles:
+        return {}
+    if min_unique_hits == 2:
+        from .flyby_profile import count_hla_reads_with_flyby
+
+        fb_res = count_hla_reads_with_flyby(
+            bam,
+            typed_alleles,
+            allele_fasta,
+            genome_build=genome_build,
+            reference_fasta=reference_fasta,
+            k=k,
+        )
+        if fb_res is not None:
+            return fb_res[0]
+    if not shutil.which("samtools"):
         return {}
     allele_seqs = load_imgt_hla_allele_sequences(allele_fasta, typed_alleles)
     if not allele_seqs:

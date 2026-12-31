@@ -48,6 +48,7 @@ VENV_PACKAGES=(
   "gtfparse==3.4.11"
   "oncoref==1.67.38"
   "hitlist==2.226.0"
+  "flyby==0.2.1"
   "pyyaml>=6.0"
   "$VAXRANK_PIP_SPEC"
   "isovar==2.40.0"
@@ -830,7 +831,7 @@ identity: dict = {
     "ranking_packages": {},
 }
 for pkg in (
-    "runplz", "google-crc32c", "parakeet", "vaxrank", "isovar",
+    "runplz", "google-crc32c", "parakeet", "flyby", "vaxrank", "isovar",
     "topiary", "varcode", "pyensembl", "mhcflurry", "mhctools", "orfdata", "pirlygenes",
 ):
     try:
