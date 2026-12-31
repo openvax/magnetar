@@ -142,7 +142,7 @@ def test_workflow_tool_views(tmp_path, capsys):
     assert payload["checked_updates"] is False
     py_by_name = {row["name"]: row for row in payload["python_packages"]}
     assert py_by_name["magnetar"]["pinned_version"] == payload["magnetar_version"]
-    assert py_by_name["flyby"]["pinned_version"] == "0.2.6"
+    assert py_by_name["flyby"]["pinned_version"] == "0.2.7"
     assert py_by_name["vaxrank"]["pinned_version"] == "4.4.0"
     tools_by_name = {row["name"]: row for row in payload["worker_tools"]}
     assert tools_by_name["clara-parabricks"]["baked_version"] == "4.8.0-1"

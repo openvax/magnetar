@@ -365,9 +365,9 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd.count("--interval-file") == 1
     assert evidence.LATEST_PINS["vaxrank"] == "4.4.0"
     assert evidence.LATEST_PINS["isovar"] == "2.41.2"
-    assert evidence.LATEST_PINS["topiary"] == "6.71.2"
+    assert evidence.LATEST_PINS["topiary"] == "6.72.0"
     assert evidence.LATEST_PINS["mhctools"] == "4.55.1"
-    assert evidence.LATEST_PINS["mhcflurry"] == "2.5.46"
+    assert evidence.LATEST_PINS["mhcflurry"] == "2.5.47"
     assert evidence.LATEST_PINS["varcode"] == "15.21.15"
     assert evidence.LATEST_PINS["orfdata"] == "0.89.1"
     assert evidence.LATEST_PINS["pyensembl"] == "2.48.10"

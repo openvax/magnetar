@@ -121,7 +121,7 @@ def test_cli_tools_versions_text_json_and_check_updates_guard(capsys):
     assert cli_main(["tools", "--versions"]) == 0
     text = capsys.readouterr().out
     assert "Cloud-worker Python stack" in text
-    assert "flyby" in text and "0.2.6" in text
+    assert "flyby" in text and "0.2.7" in text
     assert "vaxrank" in text and "4.4.0" in text
     assert "clara-parabricks" in text and "4.8.0-1" in text
 
