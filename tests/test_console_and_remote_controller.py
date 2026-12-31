@@ -674,6 +674,101 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     assert bad_hours.value.code == 2
 
 
+def test_validate_gcp_subnet_preflight_catches_missing_and_mismatched_subnets(monkeypatch):
+    from types import SimpleNamespace
+
+    from magnetar import list_gcp_region_subnets, validate_gcp_subnet
+
+    calls: list[list[str]] = []
+
+    def fake_ok(argv, **kwargs):
+        calls.append(list(argv))
+        return SimpleNamespace(returncode=0, stdout="https://compute.googleapis.com/.../magnetar-ds-b96abc4906\n", stderr="")
+
+    assert (
+        validate_gcp_subnet(
+            "demo-proj",
+            "us-central1",
+            "projects/demo-proj/regions/us-central1/subnetworks/magnetar-ds-b96abc4906",
+            role="--remote-subnet",
+            runner=fake_ok,
+        )
+        == "magnetar-ds-b96abc4906"
+    )
+    assert calls[0][:5] == ["gcloud", "compute", "networks", "subnets", "describe"]
+    assert "magnetar-ds-b96abc4906" in calls[0]
+    assert "--region=us-central1" in calls[0]
+
+    # Explicit regional URI mismatch fails immediately without calling gcloud.
+    calls.clear()
+    with pytest.raises(ValueError, match="us-central1.*does not match expected region 'us-east1'"):
+        validate_gcp_subnet(
+            "demo-proj",
+            "us-east1",
+            "projects/demo-proj/regions/us-central1/subnetworks/magnetar-ds-b96abc4906",
+            role="--subnet",
+            runner=fake_ok,
+        )
+    assert calls == []
+
+    # 404 from gcloud fails loudly and includes available subnets in the target region (#337).
+    def fake_missing(argv, **kwargs):
+        calls.append(list(argv))
+        if argv[4] == "describe":
+            return SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="ERROR: (gcloud.compute.networks.subnets.describe) Could not fetch resource: The resource was not found",
+            )
+        return SimpleNamespace(
+            returncode=0,
+            stdout="parakeet-bench-us-central1\nmagnetar-ds-b96abc4906\n",
+            stderr="",
+        )
+
+    assert list_gcp_region_subnets("demo-proj", "us-central1", runner=fake_missing) == (
+        "magnetar-ds-b96abc4906",
+        "parakeet-bench-us-central1",
+    )
+    with pytest.raises(ValueError, match="magnetar-ds-b96abc4906, parakeet-bench-us-central1"):
+        validate_gcp_subnet(
+            "demo-proj",
+            "us-central1",
+            "projects/demo-proj/regions/us-central1/subnetworks/wrong-name",
+            role="--remote-subnet",
+            runner=fake_missing,
+        )
+
+    # Restricted IAM / missing gcloud warns and falls through without blocking restricted SAs.
+    def fake_denied(argv, **kwargs):
+        return SimpleNamespace(returncode=1, stdout="", stderr="ERROR: PERMISSION_DENIED")
+
+    assert validate_gcp_subnet("demo-proj", "us-east1", "private-us-east1", runner=fake_denied) == "private-us-east1"
+
+    # magnetar cloud launch rejects a nonexistent --remote-subnet BEFORE staging inputs or booting controller VM.
+    staged: list[str] = []
+    monkeypatch.setattr(launch_remote.subprocess, "run", lambda argv, **kw: staged.append(" ".join(map(str, argv))))
+    monkeypatch.setattr(
+        launch_remote,
+        "validate_gcp_subnet",
+        lambda project, region, subnet, *, role="--subnet": (
+            (_ for _ in ()).throw(ValueError(f"{role} subnetwork 'wrong' does not exist"))
+            if role == "--remote-subnet"
+            else "private-us-east1"
+        ),
+    )
+    with pytest.raises(SystemExit) as bad_remote:
+        launch_remote.main([
+            "--manifest", "gs://openvax-colo829/manifest.yaml",
+            "--project", "demo-proj",
+            "--subnet", "private-us-east1",
+            "--remote-subnet", "projects/demo-proj/regions/us-central1/subnetworks/wrong",
+            "--storage", "gs://openvax-colo829/runs",
+        ])
+    assert bad_remote.value.code == 2
+    assert staged == []
+
+
 def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Path):
     # 1. Valid bash syntax.
     subprocess.run(["bash", "-n", str(PREBAKE_SH)], check=True)

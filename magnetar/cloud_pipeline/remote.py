@@ -29,6 +29,9 @@ from magnetar.cloud import (
     RemoteControllerSpec,
     build_remote_controller_startup_script,
     launch_remote_controller,
+    region_from_subnet,
+    region_from_zone,
+    validate_gcp_subnet,
 )
 
 
@@ -332,6 +335,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         spec, local_uploads = build_controller_spec(args)
         if not args.dry_run:
+            home_region = region_from_zone(args.zone, default="us-east1")
+            validate_gcp_subnet(args.project, home_region, args.subnet, role="--subnet")
+            if getattr(args, "remote_subnet", None):
+                remote_region = region_from_subnet(args.remote_subnet, default="us-central1")
+                validate_gcp_subnet(
+                    args.project,
+                    remote_region,
+                    args.remote_subnet,
+                    role="--remote-subnet",
+                )
             for local_path, dest_uri in local_uploads:
                 subprocess.run(["gcloud", "storage", "cp", str(local_path), dest_uri], check=True)
         handle = launch_remote_controller(
