@@ -1859,6 +1859,8 @@ def compile_manifest_to_workflow(
     hmf_alignment_headers: Mapping[str, AlignmentHeaderSummary] | None = None,
     hmf_sample_identities: Mapping[str, Mapping[str, str]] | None = None,
     use_mutect2_cpu: bool = False,
+    pipeline_profile: str = "standard",
+    shard_count: int = 6,
 ) -> WorkflowSpec:
     """Compile a multi-modality :class:`PatientManifest` into a multi-container :class:`WorkflowSpec` DAG.
 
@@ -1879,6 +1881,21 @@ def compile_manifest_to_workflow(
     if not isinstance(manifest, PatientManifest):
         manifest = load_patient_manifest(manifest)
     rt = _coerce_runtime(runtime)
+    profile_norm = str(pipeline_profile or "standard").strip().lower()
+    if profile_norm not in ("standard", "ultra"):
+        raise ValueError(f"Unknown pipeline_profile {pipeline_profile!r}; choose 'standard' or 'ultra'.")
+    if profile_norm == "ultra":
+        from .ultra_dag import UltraDagConfig, build_fused_ultra_workflow
+
+        eff_manifest = manifest.with_mirror(mirror) if mirror else manifest
+        return build_fused_ultra_workflow(
+            eff_manifest,
+            output=output,
+            run_name=run_name,
+            runtime=rt,
+            config=UltraDagConfig(shard_count=int(shard_count)),
+            allow_realign=allow_realign,
+        )
     merged_stage_accel: dict[str, str] = dict(rt.stage_acceleration)
     if stage_acceleration:
         for k, v in stage_acceleration.items():
