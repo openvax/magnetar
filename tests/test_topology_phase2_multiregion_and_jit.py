@@ -20,6 +20,7 @@ import json
 import random
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1229,3 +1230,149 @@ def test_phase2_jit_drift_simulator_drops_midrun_stockout_cost_regret_below_1_4x
     assert p99_wall_regret < 1.45, f"Phase 2 JIT p99 wall regret too high: {p99_wall_regret:.3f}x"
     assert sum(jit_costs) < sum(static_costs), "Phase 2 JIT re-packing must beat static spillover cost"
     assert sum(jit_walls) < sum(static_walls), "Phase 2 JIT re-packing must beat static spillover wall time"
+
+
+def delivered_workflow(root, chunks=2, fmt="cram"):
+    args = runner.build_parser().parse_args([
+        "plan", "--directory", str(root), "--pipeline-profile", "ultra", "--emit-per-chrom-cram",
+        "--remote-subnet", "regions/us-central1/subnetworks/c1",
+        "--remote-subnet", "regions/us-east5/subnetworks/e5",
+    ])
+    args.storage = "gs://demo/results"
+    args.project = "demo"
+    args.subnet = "home"
+    args.wgs_format = fmt
+    args.stream_reads = True
+    sizes = {"normal": 55 << 30, "tumor": 55 << 30, "rna": 23 << 30}
+    data = {
+        role: {"uri": f"gs://demo/{role}", "version": "1", "size": size}
+        for role, size in {**sizes, "ref": 3 << 30, "gtf": 50 << 20}.items()
+    }
+    initial = runner.plan_cloud_topology(
+        input_sizes_bytes=sizes, fixed_wave1_chunks=chunks, fixed_wave2_shards=6,
+    )
+    roles = runner.ultra_roles(6, wave1_chunks=chunks)
+    meta = {"run_id": "r-jit"}
+    initial_spec = runner.build(root, roles, args, meta)
+    stages = {s.stage_id: s.to_dict() for s in initial_spec.stages}
+    delivery = runner.Delivery(root, runner.handoffs(stages, initial_spec, args), stages, False)
+    normal, tumor = _sample_chrom_bytes(15.5 if fmt == "cram" else 55)
+    for role in runner.wave1_dna_roles(chunks):
+        for name in stages[role]["outputs"]:
+            delivery.artifacts[name] = {"size": 150, "version": "1"}
+        for chrom, size in (normal if role.startswith("normal") else tumor).items():
+            delivery.artifacts[f"{role}_{chrom}.{fmt}"]["size"] = size // chunks
+    runner.save_cloud_budget(root, roles, args, sizes, ())
+    return {
+        "root": root, "args": args, "data": data, "delivery": delivery, "functions": dict.fromkeys(roles),
+        "meta": meta, "patient": None, "live_plan": initial, "started": time.monotonic() - 23 * 60, "verified_sizes": sizes,
+        "stockout_ledger": StockoutLedger(), "reservations": None, "egress_budget": None, "execution_policy": None,
+    }
+
+
+def gpu_check(stages, functions, **kwargs):
+    assert set(stages) == set(functions)
+    assert all(runner.is_call_phase_shard(k) or k == "rank_unified" for k in stages)
+    return {
+        "ok": True,
+        "regional_quotas": {
+            "us-east1": {"CPUS": 500, "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS": 0},
+            "us-central1": {"CPUS": 900, "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS": 0},
+            "us-east5": {"CPUS": 900, "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS": 8},
+        },
+        "seeded_stockouts": [
+            {"region": region, "machine": machine}
+            for region in ("us-east1", "us-central1")
+            for machine in ("g4-standard-96", "g4-standard-48", "g4-standard-192")
+        ],
+    }
+
+
+@pytest.mark.parametrize("chunks,fmt,pin", [(1, "cram", None), (2, "cram", None), (4, "bam", 3)])
+def test_after_dna_delivery_rebuilds_actual_runplz_inputs_and_ranking_map(tmp_path, monkeypatch, chunks, fmt, pin):
+    request = delivered_workflow(tmp_path, chunks, fmt)
+    request["args"].somatic_shards = pin
+    delivery = request["delivery"]
+    monkeypatch.setattr(runner, "preflight_gcp_placements", gpu_check)
+    additions, bindings, _ = runner.extend_cloud_workflow(set(runner.wave1_dna_roles(chunks)), **request)
+    plan = json.loads((tmp_path / "topology-plan-wave2.json").read_text())["selected"]
+    assert plan["wave2_assignments"][0]["region"] == "us-east5"
+    assert plan["wave2_shards"] == (pin or 4)
+    assert len(additions) == plan["wave2_shards"] + 1
+    assert set(additions) == set(bindings)
+    assert not (set(additions) & set(runner.wave1_dna_roles(chunks)))
+    mapped = json.loads(additions["rank_unified"]["params"]["shard_chrom_map_json"])
+    seen = []
+    for key, stage in additions.items():
+        if key == "rank_unified":
+            continue
+        chroms = [r[0] for r in json.loads(stage["params"]["shard_regions_json"])]
+        seen.extend(chroms)
+        assert all(mapped[c] == stage["params"]["shard_id"] for c in chroms)
+        names = delivery.inputs(key, None)
+        assert {f"{role}_{chrom}.{fmt}" for role in runner.wave1_dna_roles(chunks) for chrom in chroms} == {
+            name for name in names if name.endswith(f".{fmt}")
+        }
+    assert sorted(seen) == sorted(sharding.GRCH38_CONTIG_LENGTHS)
+    assert json.loads((tmp_path / "budget.json").read_text())["cost_model"]["shard_count"] == plan["wave2_shards"]
+
+
+@pytest.mark.parametrize("bad", [None, 0, -1, True, "10"])
+def test_incomplete_chromosome_receipts_block_dispatch(tmp_path, monkeypatch, bad):
+    request = delivered_workflow(tmp_path)
+    item = request["delivery"].artifacts["tumor_chunk_1_chrY.cram"]
+    item["size"] = bad
+    monkeypatch.setattr(runner, "preflight_gcp_placements", gpu_check)
+    with pytest.raises(ValueError, match="tumor_chunk_1_chrY"):
+        runner.extend_cloud_workflow(set(), **request)
+    assert not (tmp_path / "jobs_wave2").exists()
+
+
+def test_wave2_refresh_refuses_insufficient_remaining_budget(tmp_path, monkeypatch):
+    request = delivered_workflow(tmp_path)
+    request["args"].limit_usd = 20
+    monkeypatch.setattr(runner, "preflight_gcp_placements", gpu_check)
+    with pytest.raises(BudgetExceededError):
+        runner.extend_cloud_workflow(set(), **request)
+    assert not (tmp_path / "jobs_wave2").exists()
+
+
+@pytest.mark.parametrize("fail_at", [1, 2])
+def test_failed_capacity_refresh_never_swaps_delivery_graph(tmp_path, monkeypatch, fail_at):
+    request = delivered_workflow(tmp_path)
+    delivery = request["delivery"]
+    old_plans = delivery.plans
+    attempts = []
+
+    def check(stages, functions, **kwargs):
+        attempts.append(len(stages))
+        if len(attempts) == fail_at:
+            return {"ok": False, "errors": ["quota exhausted"]}
+        return gpu_check(stages, functions, **kwargs)
+
+    monkeypatch.setattr(runner, "preflight_gcp_placements", check)
+    with pytest.raises(RuntimeError, match="quota exhausted"):
+        runner.extend_cloud_workflow(set(), **request)
+    assert attempts == [7, 5][:fail_at]
+    assert delivery.plans is old_plans
+    assert not (tmp_path / "topology-plan-wave2.json").exists()
+
+
+@pytest.mark.parametrize(
+    "elapsed,rna_done,count,shape",
+    [(9, False, 5, "g4-standard-48"), (23, False, 4, "g4-standard-96"), (9, True, 4, "g4-standard-96")],
+)
+def test_measured_replan_accounts_for_remaining_rna_work(tmp_path, elapsed, rna_done, count, shape):
+    request = delivered_workflow(tmp_path)
+    args = request["args"]
+    capacity = runner.cloud_capacity(gpu_check({}, {}), args, request["stockout_ledger"])
+    plan, packed = runner.plan_delivered_chromosomes(
+        args, request["delivery"], runner.wave1_dna_roles(2), capacity, request["live_plan"],
+        elapsed_minutes=elapsed, rna_done=rna_done,
+        prior_budget=json.loads((tmp_path / "budget.json").read_text()),
+    )
+    assert len(packed) == plan.wave2_shards == count
+    assert plan.selected.wave2_assignments[0].machine_type == shape
+    assert plan.selected.wave1_rna_minutes == pytest.approx(
+        0 if rna_done else request["live_plan"].selected.wave1_rna_minutes - elapsed
+    )

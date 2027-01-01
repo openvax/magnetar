@@ -350,14 +350,24 @@ def dispatch_ready(
     on_stage_done=None,
     on_task_event=None,
     quota_wait_seconds=300,
+    extend_after=None,
 ):
-    """Submit ready shards through runplz. Stop new submissions and drain on error."""
+    """Submit ready shards through runplz. Stop new submissions and drain on error.
+
+    An optional (producer keys, planner) pair appends one batch of dependent
+    stages once all designated producers have delivered. Active siblings
+    keep their original handles, resource charges and publication state.
+    """
     import time
     from collections import deque
     from contextlib import suppress
 
     if type(max_workers) is not int or max_workers < 1:
         raise ValueError("max_workers must be a positive integer")
+    if extend_after is not None:
+        producers, plan_children = extend_after
+        if not producers or not set(producers).issubset(stages) or quota is not None or not handoff:
+            raise ValueError("Dynamic stages need known producers, receipt handoff and per-stage quota admission")
     if emit is None:
         def emit(*args):
             pass
@@ -663,6 +673,29 @@ def dispatch_ready(
                 for producer in (*stages[key].get("depends_on", ()), key):
                     if not handoff and stages[producer].get("temp_outputs") and completed.issuperset(consumers[producer]):
                         cleanup(producer)
+            if extend_after is not None and completed.issuperset(producers):
+                additions, bindings, new_limit = plan_children(frozenset(completed))
+                if not additions or set(additions) != set(bindings) or new_limit < 1:
+                    raise ValueError("Invalid dynamic stage bindings or worker limit")
+                for child, stage in additions.items():
+                    parents = set(stage["depends_on"])
+                    if child in stages or not parents or not parents.issubset(stages) or stage.get("scatter_by"):
+                        raise ValueError(f"Invalid dynamic stage or dependency order for {child}")
+                    stages[child] = stage
+                    functions[child] = bindings[child]
+                    deps[child] = parents - completed
+                    consumers[child] = []
+                    for parent in parents:
+                        consumers[parent].append(child)
+                    shards[child] = deque([None])
+                    remaining[child] = depth[child] = 1
+                    if not deps[child]:
+                        ready.append(child)
+                for child in reversed(additions):
+                    for parent in stages[child]["depends_on"]:
+                        depth[parent] = max(depth[parent], depth[child] + 1)
+                max_workers = new_limit
+                extend_after = None
         if len(completed) != len(stages):
             raise ValueError("Unresolved workflow dependencies")
     finally:

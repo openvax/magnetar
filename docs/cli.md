@@ -115,7 +115,8 @@ magnetar cloud launch \
 With `--pipeline-profile auto` or `ultra`, the controller plans the DNA workers and whole-chromosome shards together. The default `--optimize balanced` trades elapsed time against cost. Use `speed` or `cost` for other tradeoffs.
 
 - `--wave1-chunks N` requests one to four CPU workers **per DNA assay**. For example, `2` uses four DNA workers and one RNA worker. Use `1` to disable splitting. Each worker scans its entire input. Automatic splitting requires verified sizes, a full-genome job and at least one DNA input of 30 GiB or more.
-- `--somatic-shards N` sets the Wave 2 shard count independently. Each shard merges its own parts. `--emit-per-chrom-cram` writes separate files per chromosome. Repeat `--remote-subnet` to authorize additional GPU regions.
+- `--somatic-shards N` sets the Wave 2 shard count independently. Each shard merges its own parts. Repeat `--remote-subnet` to authorize additional GPU regions.
+- On full ultra runs, `--emit-per-chrom-cram` writes separate files per chromosome and delays GPU requests until both DNA deliveries finish. The controller refreshes capacity, packs the measured files, checks the budget again and writes `topology-plan-wave2.json`. RNA continues while the controller replans. The default path keeps prewarming enabled.
 - Check `topology-plan.json` for predicted cost and elapsed time. Full runs also check live quotas, then write `topology-plan-live.json` and refresh `budget.json` if placement changes. Explicit counts still have to fit quota and `--limit-usd`. These checks use estimates and cannot enforce an exact cloud bill.
 
 The fused cloud caller requires PacBio HiFi whole-genome DNA. The alignment API also accepts single-end Oxford Nanopore reads. See the [validation scope and cost model](benchmarks.md#wave-1-alignment-workers).

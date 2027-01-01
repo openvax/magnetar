@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +67,13 @@ from magnetar.matching import capability_rank_key, gpu_capabilities, plan_dag_lo
 from magnetar.operations import worker_decision
 from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger, build_prewarm_triggers
 from magnetar.preflight import run_preflight_checks
-from magnetar.topology import AssayKind, estimate_wave1_assay_minutes
+from magnetar.topology import (
+    AssayKind,
+    TopologyObjective,
+    capacity_snapshot_from_preflight,
+    estimate_wave1_assay_minutes,
+    replan_wave2_from_chrom_crams,
+)
 from magnetar.tumor_profiler import IMGTHLA_NUC_FASTA_SHA256, IMGTHLA_NUC_FASTA_URL, IMGTHLA_RELEASE
 from magnetar.ultra_dag import (
     FUSED_ALIGN_ROLES,
@@ -576,6 +583,21 @@ def cloud_dna_assay_kind(manifest: PatientManifest) -> AssayKind:
     raise ValueError("Cloud alignment requires matched DNA platforms")
 
 
+def cloud_capacity(preflight, args, stockout_ledger):
+    """Translate the authorized sites and the latest placement check into capacity."""
+    zone = getattr(args, "zone", "us-east1-b") or "us-east1-b"
+    home_region = region_from_zone(zone, default="us-east1")
+    sites = gcp_sites_for_stage("call_phase_shard_00", args)
+    if not any(site.is_home for site in sites):
+        sites = [*gcp_sites_for_stage("normal", args), *sites]
+    return capacity_snapshot_from_preflight(
+        preflight,
+        sites,
+        stockout_ledger=stockout_ledger,
+        home_region=home_region,
+    )
+
+
 def replan_topology_from_live_preflight(
     preflight: Mapping[str, Any],
     args,
@@ -586,19 +608,8 @@ def replan_topology_from_live_preflight(
     assay_kind: AssayKind = "hifi_wgs",
 ) -> Any:
     """Re-run dynamic topology planning against live preflight quotas, forecasts, and StockoutLedger."""
-    from magnetar.topology import capacity_snapshot_from_preflight
-
-    zone = getattr(args, "zone", "us-east1-b") or "us-east1-b"
-    home_region = region_from_zone(zone, default="us-east1")
-    sites = gcp_sites_for_stage("call_phase_shard_00", args)
-    if not any(site.is_home for site in sites):
-        sites = [*gcp_sites_for_stage("normal", args), *sites]
-    live_capacity = capacity_snapshot_from_preflight(
-        preflight,
-        sites,
-        stockout_ledger=stockout_ledger,
-        home_region=home_region,
-    )
+    live_capacity = cloud_capacity(preflight, args, stockout_ledger)
+    home_region = live_capacity.home_region
     remote_subnets = parse_gcp_remote_subnets(getattr(args, "remote_subnet", None))
     remote_regs = tuple(region_from_subnet(s, default="us-central1") for s in remote_subnets)
     return plan_cloud_topology(
@@ -1500,7 +1511,7 @@ def validate_cloud_options(args, *, roles: tuple[str, ...] | list[str] | None = 
     return None
 
 
-def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None):
+def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None, packed_shards=None):
     local = args.mode == "fixture"
     profile = getattr(args, "pipeline_profile", "legacy")
     fast = profile in ("fast", "ultra") and not local
@@ -1533,7 +1544,7 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
     call_phase_map = {}
     chr_shards = ()
     if call_phase_roles:
-        chr_shards = sharding.whole_chromosome_shards(
+        chr_shards = packed_shards or sharding.whole_chromosome_shards(
             len(call_phase_roles),
             contig_lengths=subset_lengths,
             contig_weights=sharding.CALIBRATED_FUSED_SHARD_WEIGHTS,
@@ -2572,6 +2583,7 @@ def bind_stage(
     reservations=None,
     egress_budget: CrossRegionEgressBudget | None = None,
     execution_policy: CloudExecutionPolicy | None = None,
+    preferred_placement: tuple[str, str] | None = None,
 ):
     """Compile independent jobs across property-equivalent shapes, then admit one placement at a time."""
     role = stage.stage_id
@@ -2657,7 +2669,14 @@ def bind_stage(
                 request[key] = getattr(primary_res, key)
         path = folder.parent / f"{role}.placements.jsonl"
         discover = args.mode in ("probe", "full")
-        rank_key = lambda candidate, _plan: capability_rank_key(candidate, profile=stage.resources)
+
+        def rank_key(candidate, _plan):
+            fit = capability_rank_key(candidate, profile=stage.resources)
+            if preferred_placement is None:
+                return fit
+            region, machine = preferred_placement
+            return (candidate.get("region") != region, candidate.get("machine") != machine, *fit)
+
         allow_spot = any(c.provisioning == "spot" for c in resolved)
         if not remote_regions:
             return PlacementPool(
@@ -3505,6 +3524,111 @@ def save_cloud_budget(root, roles, args, verified_sizes, subset_contigs):
     (root / "budget.json").write_text(json.dumps(cap, indent=2))
 
 
+def plan_delivered_chromosomes(
+    args, delivery, dna_roles, capacity, live_plan, *, elapsed_minutes, rna_done, prior_budget,
+):
+    """Repack verified alignment parts while reserving prior spend and all Wave 1 workers."""
+    subset = sharding.parse_subset_contigs(args.subset_contigs)
+    contigs = subset or tuple(sharding.GRCH38_CONTIG_LENGTHS)
+    sizes = {assay: dict.fromkeys(contigs, 0) for assay in ("normal", "tumor")}
+    for role in dna_roles:
+        for chrom in contigs:
+            name = f"{role}_{chrom}.{args.wgs_format}"
+            size = delivery.artifacts.get(name, {}).get("size")
+            if type(size) is not int or size <= 0:
+                raise ValueError(f"Expected a verified positive byte count for {name}")
+            sizes[_profile_key(role)][chrom] += size
+
+    wave1 = (*dna_roles, "rna")
+    reserved = max(
+        live_plan.selected.wave1_cost_usd,
+        sum(prior_budget["expected_workers_usd"][key] for key in wave1),
+    )
+    limit = args.limit_usd
+    egress = args.max_cross_region_gib
+    objective = TopologyObjective(
+        mode=args.optimize or "balanced",
+        prior_spend_usd=args.prior_usd + reserved,
+        budget_limit_usd=limit if limit and limit > 0 else None,
+        max_total_vms=24 - len(wave1),
+        fixed_wave2_shards=args.somatic_shards,
+        pinned_gpu=None if args.accelerator == "auto" else args.accelerator,
+        max_cross_region_gib=512.0 if egress is None else egress,
+    )
+    remaining_rna = 0.0 if rna_done else max(0.0, live_plan.selected.wave1_rna_minutes - elapsed_minutes)
+    return replan_wave2_from_chrom_crams(
+        sizes["normal"], sizes["tumor"], capacity=capacity, objective=objective,
+        rna_gib=prior_budget["cost_model"]["input_gib"]["rna"],
+        remaining_rna_minutes=remaining_rna, wgs_format=args.wgs_format,
+    )
+
+
+def check_pending_placements(root, stages, functions, ledger, *, filename):
+    """Check only pending GPU jobs. Active Wave 1 workers already consume quota."""
+    pending = {k: s for k, s in stages.items() if is_call_phase_shard(k) or k == "rank_unified"}
+    check = preflight_gcp_placements(
+        pending, {key: functions[key] for key in pending}, check_forecasts=True, stockout_ledger=ledger,
+    )
+    (root / filename).write_text(json.dumps(check, indent=2) + "\n")
+    if not check["ok"]:
+        raise RuntimeError("Wave 2 placement check failed: " + "; ".join(check["errors"]))
+    return check
+
+
+def extend_cloud_workflow(
+    completed, *, root, args, data, delivery, functions, meta, patient, live_plan,
+    started, verified_sizes, stockout_ledger, reservations, egress_budget, execution_policy,
+):
+    """Bind only the measured calling and ranking jobs after both DNA publications arrive."""
+    check = check_pending_placements(
+        root, delivery.stages, functions, stockout_ledger, filename="preflight-before-wave2.json",
+    )
+    wave1_chunks = live_plan.wave1_chunks_per_dna
+    dna_roles = wave1_dna_roles(wave1_chunks)
+    plan, packed = plan_delivered_chromosomes(
+        args, delivery, dna_roles, cloud_capacity(check, args, stockout_ledger), live_plan,
+        elapsed_minutes=(time.monotonic() - started) / 60, rna_done="rna" in completed,
+        prior_budget=json.loads((root / "budget.json").read_text()),
+    )
+    roles = ultra_roles(plan.wave2_shards, wave1_chunks=wave1_chunks)
+    subset = sharding.parse_subset_contigs(args.subset_contigs)
+    save_cloud_budget(root, roles, args, verified_sizes, subset)
+    spec = build(root, roles, args, meta, patient=patient, packed_shards=packed)
+    stages = {s.stage_id: s.to_dict() for s in spec.stages}
+    links = handoffs(stages, spec, args)
+    for key in (*dna_roles, "rna"):
+        if (
+            stages[key]["outputs"] != delivery.stages[key]["outputs"]
+            or links[key]["prefix"] != delivery.plans[key]["prefix"]
+        ):
+            raise ValueError(f"Wave 2 replan changed publication contract for {key}")
+        stages[key] = delivery.stages[key]
+
+    preferences = [
+        (group.region, group.machine_type)
+        for group in plan.selected.wave2_assignments
+        for _ in range(group.shard_count)
+    ]
+    preferences.append((plan.selected.wave3_region, plan.selected.wave3_machine))
+    jobs = [s for s in spec.stages if is_call_phase_shard(s.stage_id) or s.stage_id == "rank_unified"]
+    folder = root / "jobs_wave2"
+    prepare_code(folder, stream_reads=bool(args.stream_reads))
+    bindings = {
+        s.stage_id: bind_stage(
+            folder, spec, s, args, data, links, stages,
+            stockout_ledger=stockout_ledger, reservations=reservations, egress_budget=egress_budget,
+            execution_policy=execution_policy, preferred_placement=preferred,
+        )
+        for s, preferred in zip(jobs, preferences, strict=True)
+    }
+    check_pending_placements(root, stages, bindings, stockout_ledger, filename="preflight-wave2.json")
+    save_workflow_spec(spec, root / "workflow_spec.json")
+    (root / "topology-plan-wave2.json").write_text(json.dumps(plan.to_dict(), indent=2) + "\n")
+    delivery.plans = links
+    delivery.stages = stages
+    return {k: stages[k] for k in bindings}, bindings, spec.runtime.max_workers
+
+
 def main(argv: Sequence[str] | None = None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -3806,7 +3930,21 @@ def main(argv: Sequence[str] | None = None):
     on_task_event = None
     prewarm = None
     prewarm_stack = None
-    if not local and args.pipeline_profile in ("fast", "ultra"):
+    dispatch = dispatch_ready
+    if not local and args.mode == "full" and args.pipeline_profile == "ultra" and args.emit_per_chrom_cram:
+        # Do not prewarm a speculative GPU graph. Keep RNA in the same dispatch
+        # loop while we replace the pending jobs after the last DNA receipt.
+        extend = partial(
+            extend_cloud_workflow, root=root, args=args, data=data, delivery=delivery,
+            functions=functions, meta=meta, patient=patient_cfg, live_plan=live_plan,
+            started=start, verified_sizes=verified_sizes, stockout_ledger=stockout_ledger,
+            reservations=reservations, egress_budget=egress_budget, execution_policy=execution_policy,
+        )
+        producers = wave1_dna_roles(wave1_chunks)
+        dispatch = partial(dispatch_ready, extend_after=(producers, extend))
+        stages = {key: stages[key] for key in (*producers, "rna")}
+        functions = {key: functions[key] for key in stages}
+    elif not local and args.pipeline_profile in ("fast", "ultra"):
         from magnetar.placement import open_prewarm_scopes
 
         prewarm_targets = {s.stage_id for s in spec.stages if s.depends_on}
@@ -3859,7 +3997,7 @@ def main(argv: Sequence[str] | None = None):
             on_stage_done = _on_stage_done
     try:
         observe_run(
-            dispatch_ready, stages, functions, None, spec.runtime.max_workers, root, meta["run_id"],
+            dispatch, stages, functions, None, spec.runtime.max_workers, root, meta["run_id"],
             delivery, (None, spec.runtime.max_gpus, None),
             on_publication=on_publication,
             on_spawn=on_spawn,

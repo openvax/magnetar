@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.3.28` (updated 2027-01-01)**
+> **Living Technical Report — `magnetar v0.3.29` (updated 2027-01-01)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -13,7 +13,7 @@ Machine-readable sanitized timing and SV-benchmark summary: [`docs/benchmarks/co
 ## Wave 1 alignment workers
 
 Version 0.3.28 adds multi-worker alignment for independent long reads. The
-historical COLO829 runs above used one worker per assay. No timing below
+historical COLO829 runs used one worker per assay. No timing below
 comes from a new cloud run.
 
 ### Planning and accounting
@@ -50,6 +50,23 @@ bounds modeled cost at 1.65 times the cheapest feasible plan and wall
 time at 1.75 times the fastest. A speedup must cost at most $0.60 per
 minute saved, including the final step on the cost and time frontier.
 When the bounds conflict, planning stops before submission.
+
+### Replanning after DNA delivery
+
+Starting with 0.3.29, full ultra runs with `--emit-per-chrom-cram` defer
+GPU requests until both DNA assays publish all their parts. The controller
+sums verified file sizes by chromosome and assay. It refreshes regional
+quotas and forecasts, then repacks whole chromosomes using the measured
+sizes and the calibrated contig weights. It reserves the estimated cost
+of all alignment workers and accounts for any RNA work still in flight.
+A fixed shard count stays fixed. The controller checks the revised budget
+and actual placement candidates before submitting any calling job.
+
+The remaining-time estimate includes cold GPU starts. Deferring placement
+can add startup latency when capacity stays stable, but avoids paying for
+speculative workers that the new plan would discard. The full-run budget
+is in `budget.json`. The remaining plan in `topology-plan-wave2.json`
+includes the Wave 1 spending estimate. These estimates are not invoices.
 
 ### Read accounting and validation
 
