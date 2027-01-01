@@ -3681,7 +3681,7 @@ def main(argv: Sequence[str] | None = None):
             assay_kind = cloud_dna_assay_kind(manifest_obj)
             if args.mode == "full" and assay_kind not in ("hifi_wgs", "ont_wgs"):
                 parser.error("The fused cloud caller requires paired HiFi or ONT WGS. Use the platform-specific workflow.")
-            if assay_kind == "ont_wgs" and (args.pipeline_profile != "ultra" or args.gpu_align):
+            if assay_kind == "ont_wgs" and (args.pipeline_profile != "ultra" or getattr(args, "gpu_align", False)):
                 parser.error("ONT WGS requires the ultra profile and CPU minimap2 alignment")
             if assay_kind in ("hifi_wgs", "ont_wgs") and any(
                 a.is_rna and a.platform != "pacbio_hifi" for a in manifest_obj.assays
