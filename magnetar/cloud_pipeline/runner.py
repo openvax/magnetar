@@ -39,6 +39,7 @@ from magnetar.cloud import (
     gpu_vram_gb,
     load_baked_environment,
     normalize_gcp_subnet,
+    parse_gcp_remote_subnets,
     preflight_gcp_placements,
     region_from_subnet,
     region_from_zone,
@@ -537,6 +538,45 @@ def plan_cloud_topology(
     return plan_optimal_topology(dataset, cap_snapshot, objective)
 
 
+def replan_topology_from_live_preflight(
+    preflight: Mapping[str, Any],
+    args,
+    *,
+    input_sizes_bytes: Mapping[str, int | float] | None = None,
+    subset_contigs: Sequence[str] | None = None,
+    stockout_ledger: StockoutLedger | None = None,
+) -> Any:
+    """Re-run dynamic topology planning against live preflight quotas, forecasts, and StockoutLedger."""
+    from magnetar.topology import capacity_snapshot_from_preflight
+
+    zone = getattr(args, "zone", "us-east1-b") or "us-east1-b"
+    home_region = region_from_zone(zone, default="us-east1")
+    sites = gcp_sites_for_stage("call_phase_shard_00", args)
+    live_capacity = capacity_snapshot_from_preflight(
+        preflight,
+        sites,
+        stockout_ledger=stockout_ledger,
+        home_region=home_region,
+    )
+    remote_subnets = parse_gcp_remote_subnets(getattr(args, "remote_subnet", None))
+    remote_regs = tuple(region_from_subnet(s, default="us-central1") for s in remote_subnets)
+    return plan_cloud_topology(
+        input_sizes_bytes=input_sizes_bytes,
+        subset_contigs=subset_contigs,
+        optimize=getattr(args, "optimize", "balanced") or "balanced",
+        capacity=live_capacity,
+        limit_usd=getattr(args, "limit_usd", None),
+        prior_usd=float(getattr(args, "prior_usd", 0.0) or 0.0),
+        allow_remote=bool(remote_subnets),
+        home_region=home_region,
+        remote_regions=remote_regs,
+        accelerator=getattr(args, "accelerator", "auto") or "auto",
+        max_cross_region_gib=float(getattr(args, "max_cross_region_gib", None) or 512.0),
+        wgs_format=getattr(args, "wgs_format", "cram") or "cram",
+        fixed_wave2_shards=getattr(args, "somatic_shards", None),
+    )
+
+
 # Hardware preferences are per stage. A low-memory ranking worker is
 # never a substitute for a paired whole-genome caller.
 PROFILES = {
@@ -647,8 +687,8 @@ def resolve_provisioning_policy(
     return {"G4": mode, "H100": mode, "L4": mode, "A100": mode, "T4": mode}
 
 
-def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
-    """Build approved GcpSite list for a stage from CLI arguments."""
+def gcp_sites_for_stage(role: str, args, *, preferred_region: str | None = None) -> list[GcpSite]:
+    """Build approved GcpSite list for a stage from CLI arguments (supporting multi-region failover)."""
     zone = getattr(args, "zone", "us-east1-b") or "us-east1-b"
     home_region = region_from_zone(zone, default="us-east1")
     home_zones = rotate_zones_for_shard(
@@ -670,29 +710,40 @@ def gcp_sites_for_stage(role: str, args) -> list[GcpSite]:
         provisioning_by_gpu=prov_map,
         is_home=True,
     )
-    remote_subnet = getattr(args, "remote_subnet", None)
-    if not remote_subnet:
+    remote_subnets = parse_gcp_remote_subnets(getattr(args, "remote_subnet", None))
+    if not remote_subnets:
         return [home_site]
     pkey = _profile_key(role)
-    remote_region = region_from_subnet(remote_subnet, default="us-central1")
-    remote_zones = rotate_zones_for_shard(
-        role,
-        default_zones_for_region(remote_region) or ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
-    )
-    remote_site = GcpSite(
-        project=args.project or "example",
-        region=remote_region,
-        zones=remote_zones,
-        subnet=normalize_gcp_subnet(remote_subnet) or remote_subnet,
-        iap_tunnel=use_iap,
-        provisioning_by_gpu=prov_map,
-        is_home=False,
-    )
+    remote_sites: list[GcpSite] = []
+    for rem_sub in remote_subnets:
+        remote_region = region_from_subnet(rem_sub, default="us-central1")
+        if remote_region == home_region:
+            continue
+        remote_zones = rotate_zones_for_shard(
+            role,
+            default_zones_for_region(remote_region) or ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
+        )
+        remote_sites.append(
+            GcpSite(
+                project=args.project or "example",
+                region=remote_region,
+                zones=remote_zones,
+                subnet=normalize_gcp_subnet(rem_sub) or rem_sub,
+                iap_tunnel=use_iap,
+                provisioning_by_gpu=prov_map,
+                is_home=False,
+            )
+        )
+    if not remote_sites:
+        return [home_site]
+    pref_reg = preferred_region or getattr(args, "preferred_remote_region", None)
+    if pref_reg:
+        remote_sites.sort(key=lambda s: (0 if s.region == pref_reg else 1))
     is_ultra = getattr(args, "pipeline_profile", "legacy") == "ultra"
     if pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe") or (is_ultra and pkey == "rank_unified"):
         if getattr(args, "accelerator", "auto") == "H100" and pkey != "rank_unified":
-            return [remote_site]
-        return [home_site, remote_site]
+            return remote_sites
+        return [home_site, *remote_sites]
     return [home_site]
 
 
@@ -1440,6 +1491,7 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
         local=local, pipeline_profile=profile, override=getattr(args, "wgs_format", None)
     )
     recover_transloc = bool(ultra and len(chr_shards) > 1)
+    emit_per_chrom = bool(ultra and getattr(args, "emit_per_chrom_cram", False))
     include_sv_fusion = bool(fast)
     outputs_by_role = fused_stage_outputs_map(
         roles,
@@ -1450,6 +1502,7 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
         shard_map=shard_map,
         call_phase_map=call_phase_map,
         recover_translocations=recover_transloc,
+        emit_per_chrom_cram=emit_per_chrom,
     )
     stages = []
     preferred_gpu = getattr(args, "preferred_gpu", "G4") or "G4"
@@ -1466,6 +1519,7 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
             local=local,
             include_sv_fusion=include_sv_fusion,
             phase_inputs=worker.PHASE_INPUTS,
+            emit_per_chrom_cram=emit_per_chrom,
         )
         required = outputs_by_role[role]
         if fast:
@@ -1523,7 +1577,15 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
             params["shard_id"] = call_phase_map[role].shard_id
             params["shard_regions_json"] = json.dumps(call_phase_map[role].regions)
         elif ultra and role in ("normal", "tumor"):
-            params["emit_chr_shards_json"] = json.dumps([[s.shard_id, [list(r) for r in s.regions]] for s in chr_shards])
+            if emit_per_chrom:
+                emit_specs = sharding.per_chromosome_emit_specs(subset_lengths)
+                params["emit_chr_shards_json"] = json.dumps(
+                    [[sid, [list(r) for r in regs]] for sid, regs in emit_specs]
+                )
+            else:
+                params["emit_chr_shards_json"] = json.dumps(
+                    [[s.shard_id, [list(r) for r in s.regions]] for s in chr_shards]
+                )
         elif ultra and role == "rank_unified" and chr_shards:
             params["shard_chrom_map_json"] = json.dumps(
                 {r[0]: s.shard_id for s in chr_shards for r in s.regions}
@@ -2710,29 +2772,35 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
             )
         if remote:
             allowed_remote = pkey in ("somatic", "somatic_shard", "call_phase_shard", "probe") and gpu == "H100"
-            if local or remote != "us-central1" or not allowed_remote or not getattr(args, "remote_subnet", None):
+            remote_subs = parse_gcp_remote_subnets(getattr(args, "remote_subnet", None))
+            matched_remote_sub = next(
+                (s for s in remote_subs if region_from_subnet(s, default="us-central1") == remote),
+                None,
+            )
+            if local or not allowed_remote or matched_remote_sub is None:
                 raise ValueError("Unapproved regional worker")
-            norm_remote_subnet = normalize_gcp_subnet(args.remote_subnet) or args.remote_subnet
+            norm_remote_subnet = normalize_gcp_subnet(matched_remote_sub) or matched_remote_sub
+            rem_zones = default_zones_for_region(remote) or ("us-central1-a", "us-central1-b", "us-central1-c")
             if gpu == "H100":
                 provision = getattr(args, "h100_provisioning", "flex_start")
                 if provision not in ("spot", "flex_start"):
                     raise ValueError("Unsupported H100 provisioning")
                 gcp.update(
-                    zone="us-central1-a", fallback_zones=("us-central1-b", "us-central1-c"),
+                    zone=rem_zones[0], fallback_zones=rem_zones[1:3],
                     subnet=norm_remote_subnet, spot=provision == "spot", capacity_wait_seconds=0,
                     flex_start=FlexStart(660, stage.resources.timeout_seconds) if provision == "flex_start" else None,
                 )
             elif is_g4:
                 provision = g4_provision
                 gcp.update(
-                    zone="us-central1-b", fallback_zones=("us-central1-c", "us-central1-f"),
+                    zone=rem_zones[0], fallback_zones=rem_zones[1:3],
                     subnet=norm_remote_subnet, spot=g4_provision == "spot", capacity_wait_seconds=0,
                     flex_start=FlexStart(660, stage.resources.timeout_seconds) if g4_provision == "flex_start" else None,
                 )
             else:
                 provision = "on_demand"
                 gcp.update(
-                    zone="us-central1-b", fallback_zones=("us-central1-a", "us-central1-c"),
+                    zone=rem_zones[0], fallback_zones=rem_zones[1:3],
                     subnet=norm_remote_subnet, spot=False, capacity_wait_seconds=0,
                 )
     results = result_prefix(spec, args, role)
@@ -2884,12 +2952,22 @@ def execute(bindings):
             wgs_idx = "crai" if wgs_fmt == "cram" else "bai"
             if pkey == "call_phase_shard":
                 sid = stage.params["shard_id"]
-                expected = sorted([
+                per_shard_expected = sorted([
                     f"normal_{sid}.{wgs_fmt}",
                     f"normal_{sid}.{wgs_fmt}.{wgs_idx}",
                     f"tumor_{sid}.{wgs_fmt}",
                     f"tumor_{sid}.{wgs_fmt}.{wgs_idx}",
                 ])
+                if sorted(stage.inputs) == per_shard_expected:
+                    expected = per_shard_expected
+                else:
+                    chroms = list(dict.fromkeys(r[0] for r in json.loads(stage.params["shard_regions_json"])))
+                    expected = sorted(
+                        f"{prefix}_{chrom}.{ext}"
+                        for prefix in ("normal", "tumor")
+                        for chrom in chroms
+                        for ext in (wgs_fmt, f"{wgs_fmt}.{wgs_idx}")
+                    )
             elif pkey in ("somatic", "somatic_shard"):
                 expected = sorted([
                     f"normal.{wgs_fmt}",
@@ -3384,15 +3462,16 @@ def main(argv: Sequence[str] | None = None):
         else:
             args.gcs_composite_parts = 0
         home_region = region_from_zone(args.zone, default="us-east1")
+        remote_subnets = parse_gcp_remote_subnets(args.remote_subnet)
         if args.mode != "plan":
             try:
                 validate_gcp_subnet(args.project, home_region, args.subnet, role="--subnet")
-                if args.remote_subnet:
-                    remote_region = region_from_subnet(args.remote_subnet, default="us-central1")
+                for rem_sub in remote_subnets:
+                    remote_region = region_from_subnet(rem_sub, default="us-central1")
                     validate_gcp_subnet(
                         args.project,
                         remote_region,
-                        args.remote_subnet,
+                        rem_sub,
                         role="--remote-subnet",
                     )
             except ValueError as exc:
@@ -3412,10 +3491,8 @@ def main(argv: Sequence[str] | None = None):
         if args.pipeline_profile in ("ultra", "fast") and args.mode != "probe":
             from magnetar.topology import format_topology_plan_table
 
-            remote_regs = (
-                (region_from_subnet(args.remote_subnet, default="us-central1"),)
-                if args.remote_subnet
-                else ()
+            remote_regs = tuple(
+                region_from_subnet(s, default="us-central1") for s in remote_subnets
             )
             topo_plan = plan_cloud_topology(
                 input_sizes_bytes=verified_sizes or None,
@@ -3423,7 +3500,7 @@ def main(argv: Sequence[str] | None = None):
                 optimize=getattr(args, "optimize", "balanced") or "balanced",
                 limit_usd=args.limit_usd,
                 prior_usd=args.prior_usd,
-                allow_remote=bool(args.remote_subnet),
+                allow_remote=bool(remote_subnets),
                 home_region=home_region,
                 remote_regions=remote_regs,
                 accelerator=args.accelerator,
@@ -3438,6 +3515,10 @@ def main(argv: Sequence[str] | None = None):
                     if args.pipeline_profile == "ultra"
                     else fast_roles(somatic_shards)
                 )
+            if topo_plan.selected.wave2_assignments:
+                w2_pref_reg = topo_plan.selected.wave2_assignments[0].region
+                if w2_pref_reg != home_region:
+                    args.preferred_remote_region = w2_pref_reg
             (root / "topology-plan.json").write_text(json.dumps(topo_plan.to_dict(), indent=2) + "\n")
             print(format_topology_plan_table(topo_plan), flush=True)
         cap = budget(
@@ -3475,11 +3556,13 @@ def main(argv: Sequence[str] | None = None):
             }
         (root / "equivalence-plan.json").write_text(json.dumps(equiv_report, indent=2))
     if not local and args.pipeline_profile in ("fast", "ultra") and args.remote_subnet and args.mode in ("plan", "full"):
+        primary_remote_sub = parse_gcp_remote_subnets(args.remote_subnet)[0]
         locality_plan = plan_cloud_locality(
             spec,
             data,
             home_region=region_from_zone(args.zone, default="us-east1"),
-            remote_region=region_from_subnet(args.remote_subnet, default="us-central1"),
+            remote_region=getattr(args, "preferred_remote_region", None)
+            or region_from_subnet(primary_remote_sub, default="us-central1"),
             wgs_format=args.wgs_format,
         )
         (root / "locality-plan.json").write_text(json.dumps(locality_plan, indent=2))
@@ -3519,6 +3602,63 @@ def main(argv: Sequence[str] | None = None):
             print(f"PREFLIGHT ADVISORY: {advisory}", flush=True)
         if not preflight["ok"]:
             raise RuntimeError("Pre-flight GCP placement check failed: " + "; ".join(preflight["errors"]))
+        # Bridge live preflight quotas, Flex-Start forecasts, and seeded StockoutLedger into
+        # topology planning before launching Wave 1 so shard count and preferred spillover region
+        # adapt to real-time GPU availability (#346 Phase 2).
+        from magnetar.topology import TopologyPlanningError, format_topology_plan_table
+
+        try:
+            live_plan = replan_topology_from_live_preflight(
+                preflight,
+                args,
+                input_sizes_bytes=verified_sizes or None,
+                subset_contigs=subset_contigs,
+                stockout_ledger=stockout_ledger,
+            )
+            (root / "topology-plan-live.json").write_text(
+                json.dumps(live_plan.to_dict(), indent=2) + "\n",
+                encoding="utf-8",
+            )
+            new_pref_region = (
+                live_plan.selected.wave2_assignments[0].region
+                if live_plan.selected.wave2_assignments
+                else None
+            )
+            home_reg = region_from_zone(args.zone, default="us-east1")
+            if new_pref_region == home_reg:
+                new_pref_region = None
+            shards_changed = args.somatic_shards is None and live_plan.wave2_shards != somatic_shards
+            region_changed = new_pref_region != getattr(args, "preferred_remote_region", None)
+            if shards_changed or region_changed:
+                if shards_changed:
+                    somatic_shards = live_plan.wave2_shards
+                    roles = (
+                        ultra_roles(somatic_shards)
+                        if args.pipeline_profile == "ultra"
+                        else fast_roles(somatic_shards)
+                    )
+                if region_changed:
+                    args.preferred_remote_region = new_pref_region
+                print("LIVE TOPOLOGY REPLAN (from preflight quotas/forecasts):", flush=True)
+                print(format_topology_plan_table(live_plan), flush=True)
+                spec = build(root, roles, args, meta, patient=patient_cfg)
+                save_workflow_spec(spec, root / "workflow_spec.json")
+                stages = {s.stage_id: s.to_dict() for s in spec.stages}
+                links = handoffs(stages, spec, args)
+                replan_folder = root / "jobs_live"
+                prepare_code(replan_folder, stream_reads=bool(args.stream_reads))
+                functions = {
+                    s.stage_id: bind_stage(
+                        replan_folder, spec, s, args, data, links, stages,
+                        stockout_ledger=stockout_ledger,
+                        reservations=reservations,
+                        egress_budget=egress_budget,
+                        execution_policy=execution_policy,
+                    )
+                    for s in spec.stages
+                }
+        except TopologyPlanningError as exc:
+            LOGGER.warning("Live preflight topology replan skipped (%s); keeping initial topology.", exc)
     delivery = Delivery(root, links, stages, local)
     invocation = uuid.uuid4().hex
     progress = {"invocation": invocation, "started_at": datetime.now(UTC).isoformat(), "state": "running"}

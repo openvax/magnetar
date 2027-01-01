@@ -382,6 +382,7 @@ def fused_stage_outputs_map(
     shard_map: Mapping[str, Any] | None = None,
     call_phase_map: Mapping[str, Any] | None = None,
     recover_translocations: bool = False,
+    emit_per_chrom_cram: bool = False,
 ) -> dict[str, list[str]]:
     """Compute declared output filenames for every stage in a fused or legacy DAG.
 
@@ -444,9 +445,15 @@ def fused_stage_outputs_map(
                 )
             outputs_by_role[role] = shard_outs
         elif ultra and role in ("normal", "tumor"):
-            outputs_by_role[role] = [
-                f"{role}_{s.shard_id}.{ext}" for s in chr_shards for ext in (wgs_format, f"{wgs_format}.{wgs_idx}")
-            ]
+            if emit_per_chrom_cram:
+                chrom_ids = list(dict.fromkeys(r[0] for s in chr_shards for r in s.regions))
+                outputs_by_role[role] = [
+                    f"{role}_{chrom}.{ext}" for chrom in chrom_ids for ext in (wgs_format, f"{wgs_format}.{wgs_idx}")
+                ]
+            else:
+                outputs_by_role[role] = [
+                    f"{role}_{s.shard_id}.{ext}" for s in chr_shards for ext in (wgs_format, f"{wgs_format}.{wgs_idx}")
+                ]
         elif not local and role in ("normal", "tumor") and wgs_format == "cram":
             outputs_by_role[role] = [f"{role}.cram", f"{role}.cram.crai"]
         elif ultra and role == "rank_unified":
@@ -483,6 +490,7 @@ def fused_stage_dependencies_and_inputs(
     local: bool = False,
     include_sv_fusion: bool = True,
     phase_inputs: Sequence[str] = FUSED_PHASE_INPUTS,
+    emit_per_chrom_cram: bool = False,
 ) -> tuple[tuple[str, ...], list[str]]:
     """Compute upstream stage dependencies and input filenames for one fused DAG stage.
 
@@ -532,13 +540,23 @@ def fused_stage_dependencies_and_inputs(
     call_phase_map_eff = call_phase_map or {}
     inputs: list[str] = []
     if role in call_phase_map_eff:
-        sid = call_phase_map_eff[role].shard_id
-        inputs = [
-            f"normal_{sid}.{wgs_format}",
-            f"normal_{sid}.{wgs_format}.{wgs_idx}",
-            f"tumor_{sid}.{wgs_format}",
-            f"tumor_{sid}.{wgs_format}.{wgs_idx}",
-        ]
+        shard_obj = call_phase_map_eff[role]
+        if emit_per_chrom_cram:
+            chroms = list(dict.fromkeys(r[0] for r in shard_obj.regions))
+            inputs = [
+                f"{prefix}_{chrom}.{ext}"
+                for prefix in ("normal", "tumor")
+                for chrom in chroms
+                for ext in (wgs_format, f"{wgs_format}.{wgs_idx}")
+            ]
+        else:
+            sid = shard_obj.shard_id
+            inputs = [
+                f"normal_{sid}.{wgs_format}",
+                f"normal_{sid}.{wgs_format}.{wgs_idx}",
+                f"tumor_{sid}.{wgs_format}",
+                f"tumor_{sid}.{wgs_format}.{wgs_idx}",
+            ]
     else:
         for parent in deps:
             if role == "evidence" and parent == "phase":
@@ -583,6 +601,7 @@ class UltraDagConfig:
     pinned_gpu: str | None = None
     gpu_align: bool = False
     recover_translocations: bool = True
+    emit_per_chrom_cram: bool = False
     container_image: str = "ubuntu:24.04"
 
     def __post_init__(self) -> None:
@@ -715,6 +734,7 @@ def build_fused_ultra_workflow(
         chr_shards=chr_shards,
         call_phase_map=call_phase_map,
         recover_translocations=recover_transloc,
+        emit_per_chrom_cram=cfg.emit_per_chrom_cram,
     )
 
     pinned_gpu = cfg.pinned_gpu or rt.gpu_model
@@ -730,6 +750,7 @@ def build_fused_ultra_workflow(
             wgs_format=wgs_fmt,
             local=False,
             include_sv_fusion=True,
+            emit_per_chrom_cram=cfg.emit_per_chrom_cram,
         )
         required = outputs_by_role[role]
         resources = fused_stage_resource_profile(
@@ -756,9 +777,15 @@ def build_fused_ultra_workflow(
             params["shard_id"] = call_phase_map[role].shard_id
             params["shard_regions_json"] = json.dumps(call_phase_map[role].regions)
         elif role in ("normal", "tumor"):
-            params["emit_chr_shards_json"] = json.dumps(
-                [[s.shard_id, [list(r) for r in s.regions]] for s in chr_shards]
-            )
+            if cfg.emit_per_chrom_cram:
+                emit_specs = sharding.per_chromosome_emit_specs(subset_lengths)
+                params["emit_chr_shards_json"] = json.dumps(
+                    [[sid, [list(r) for r in regs]] for sid, regs in emit_specs]
+                )
+            else:
+                params["emit_chr_shards_json"] = json.dumps(
+                    [[s.shard_id, [list(r) for r in s.regions]] for s in chr_shards]
+                )
         elif role == "rank_unified":
             params["shard_chrom_map_json"] = json.dumps(
                 {r[0]: s.shard_id for s in chr_shards for r in s.regions}
@@ -794,6 +821,7 @@ def build_fused_ultra_workflow(
         "shard_count": len(chr_shards),
         "wgs_format": wgs_fmt,
         "recover_translocations": recover_transloc,
+        "emit_per_chrom_cram": cfg.emit_per_chrom_cram,
         "patient": {
             "patient_id": manifest.patient_id,
             "cancer_type": manifest.cancer_type,

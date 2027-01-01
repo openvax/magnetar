@@ -224,6 +224,20 @@ def add_stage_acceleration_args(group: argparse._ActionsContainer) -> None:
     )
 
 
+class _CommaOrRepeatRemoteSubnetAction(argparse.Action):
+    """Accept single, comma-separated, or repeated ``--remote-subnet`` values while keeping ``str``."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        current = getattr(namespace, self.dest, None)
+        incoming = str(values or "").strip()
+        if not incoming:
+            return
+        if current:
+            setattr(namespace, self.dest, f"{current},{incoming}")
+        else:
+            setattr(namespace, self.dest, incoming)
+
+
 def add_cloud_pipeline_option_groups(
     parser: argparse.ArgumentParser,
     *,
@@ -332,10 +346,20 @@ def add_cloud_pipeline_option_groups(
     )
     g_topo.add_argument(
         "--remote-subnet",
+        action=_CommaOrRepeatRemoteSubnetAction,
         default=None,
         help=(
-            "Secondary-region VPC subnet authorizing cross-region GPU spillover "
-            "(e.g. us-central1 for G4/H100/A100/L4) under the run-wide egress budget."
+            "One or more secondary-region VPC subnets authorizing cross-region GPU spillover "
+            "(comma-separated or repeated, e.g. us-central1 and us-east5 for multi-region G4/H100 failover) "
+            "under the run-wide egress budget."
+        ),
+    )
+    g_topo.add_argument(
+        "--emit-per-chrom-cram",
+        action="store_true",
+        help=(
+            "Opt-in: emit 24 per-chromosome CRAMs from Wave 1 alignment so Wave 2 can dynamically "
+            "re-pack any shard count just-in-time if regional GPU capacity changes mid-run."
         ),
     )
     g_topo.add_argument(

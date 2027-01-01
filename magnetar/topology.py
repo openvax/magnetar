@@ -44,15 +44,18 @@ from typing import Any, Literal
 
 from magnetar.cloud import (
     GCP_BOOT_DISK_HOURLY_USD,
+    GcpSite,
     MachineOfferingSpec,
+    default_zones_for_region,
     gcp_machine_catalog,
 )
 from magnetar.cloud_pipeline.sharding import (
     CALIBRATED_FUSED_SHARD_WEIGHTS,
     GRCH38_CONTIG_LENGTHS,
+    SomaticShard,
     whole_chromosome_shards,
 )
-from magnetar.matching import gpu_capabilities
+from magnetar.matching import canonical_gpu_name, gpu_capabilities
 
 TOPOLOGY_PLAN_SCHEMA = "magnetar.topology_plan.v1"
 
@@ -68,6 +71,37 @@ DEFAULT_WAVE3_TIMEOUT_MINUTES: float = 75.0
 DEFAULT_SCRATCH_DISK_GIB: float = 1000.0
 DEFAULT_CONTROLLER_HOURLY_USD: float = 0.1573  # e2-standard-4 ($0.134/hr) + 100 GB pd-ssd ($0.0233/hr)
 DEFAULT_CROSS_REGION_USD_PER_GIB: float = 0.02
+
+# Mapping from GCE regional quota metric names to canonical GPU family labels.
+GCP_QUOTA_METRIC_TO_GPU: dict[str, str] = {
+    "NVIDIA_RTX_PRO_6000_GPUS": "G4",
+    "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS": "G4",
+    "NVIDIA_H100_GPUS": "H100",
+    "PREEMPTIBLE_NVIDIA_H100_GPUS": "H100",
+    "NVIDIA_H100_MEGA_GPUS": "H100_MEGA",
+    "PREEMPTIBLE_NVIDIA_H100_MEGA_GPUS": "H100_MEGA",
+    "NVIDIA_H200_GPUS": "H200",
+    "PREEMPTIBLE_NVIDIA_H200_GPUS": "H200",
+    "NVIDIA_B200_GPUS": "B200",
+    "PREEMPTIBLE_NVIDIA_B200_GPUS": "B200",
+    "NVIDIA_A100_GPUS": "A100",
+    "PREEMPTIBLE_NVIDIA_A100_GPUS": "A100",
+    "NVIDIA_A100_80GB_GPUS": "A100_80GB",
+    "PREEMPTIBLE_NVIDIA_A100_80GB_GPUS": "A100_80GB",
+    "NVIDIA_L4_GPUS": "L4",
+    "PREEMPTIBLE_NVIDIA_L4_GPUS": "L4",
+    "NVIDIA_T4_GPUS": "T4",
+    "PREEMPTIBLE_NVIDIA_T4_GPUS": "T4",
+}
+
+# Family-specific GCE CPU quota metrics that constrain specific CPU machine families.
+GCP_FAMILY_CPU_QUOTA_METRICS: dict[str, str] = {
+    "n2d": "N2D_CPUS",
+    "n2": "N2_CPUS",
+    "c3": "C3_CPUS",
+    "c2d": "C2D_CPUS",
+    "c2": "C2_CPUS",
+}
 
 # Default safety/tradeoff profiles per optimization mode.
 OPTIMIZE_MODE_DEFAULTS: dict[OptimizeMode, dict[str, float]] = {
@@ -192,11 +226,18 @@ def roofline_call_phase_shard_minutes(
 
     vcpus = max(4.0, float(offering.vcpus or 16))
     gpu_caps = gpu_capabilities(offering.gpu) if offering.gpu else None
-    total_tflops = (
-        float(gpu_caps.tflops_fp16) * max(1, int(offering.gpu_count))
-        if (gpu_caps is not None and offering.gpu_count > 0)
-        else 0.0
-    )
+    if gpu_caps is not None and offering.gpu_count > 0:
+        # Sharded single-chromosome Parabricks DeepVariant/DeepSomatic saturates past 2 GPUs;
+        # lower-bandwidth 24 GB L4/T4 cards also trail HBM/GDDR7 Blackwell/Hopper/Ampere per TFLOP.
+        eff_gpu_count = (
+            float(offering.gpu_count)
+            if offering.gpu_count <= 2
+            else 2.0 + 0.25 * float(offering.gpu_count - 2)
+        )
+        bw_factor = 0.70 if gpu_caps.vram_gb <= 24 else 1.0
+        total_tflops = float(gpu_caps.tflops_fp16) * eff_gpu_count * bw_factor
+    else:
+        total_tflops = 0.0
 
     # Transfer sizes: CRAM v3.1 compresses uBAM by ~0.29x (~5 GiB per 18.3 GiB COLO829 shard).
     fmt_scale = 0.29 if str(wgs_format or "cram").strip().lower() == "cram" else 1.05
@@ -375,11 +416,18 @@ def estimate_wave3_rank_minutes(
 
     vcpus = max(4.0, float(offering.vcpus or 16))
     gpu_caps = gpu_capabilities(offering.gpu) if offering.gpu else None
-    total_tflops = (
-        float(gpu_caps.tflops_fp16) * max(1, int(offering.gpu_count))
-        if (gpu_caps is not None and offering.gpu_count > 0)
-        else 0.0
-    )
+    if gpu_caps is not None and offering.gpu_count > 0:
+        # Sharded single-chromosome Parabricks DeepVariant/DeepSomatic saturates past 2 GPUs;
+        # lower-bandwidth 24 GB L4/T4 cards also trail HBM/GDDR7 Blackwell/Hopper/Ampere per TFLOP.
+        eff_gpu_count = (
+            float(offering.gpu_count)
+            if offering.gpu_count <= 2
+            else 2.0 + 0.25 * float(offering.gpu_count - 2)
+        )
+        bw_factor = 0.70 if gpu_caps.vram_gb <= 24 else 1.0
+        total_tflops = float(gpu_caps.tflops_fp16) * eff_gpu_count * bw_factor
+    else:
+        total_tflops = 0.0
 
     dna_gib = n_gib + t_gib
     rank_cpu = amdahl_speedup(min(vcpus, 48.0), reference_units=48.0, serial_fraction=0.18)
@@ -1379,15 +1427,19 @@ def plan_optimal_topology(
 
     # 2. Eligible Wave 2 GPU offerings (across home and allowed remote regions).
     pinned = obj.pinned_gpu.upper() if obj.pinned_gpu and obj.pinned_gpu.lower() != "auto" else None
-    w2_gpu_caps = [
+    all_w2_gpu_caps = [
         c
         for c in capacity.offerings
         if c.offering.gpu is not None
         and c.offering.gpu_count >= 1
+        and c.offering.vcpus >= 24
+        and c.offering.memory_gb >= 128
         and capacity.max_instances_for(c) >= 1
         and (obj.allow_t4 or c.offering.gpu != "T4")
         and (pinned is None or c.offering.gpu.upper() == pinned)
     ]
+    right_sized_w2 = [c for c in all_w2_gpu_caps if c.offering.gpu_count <= 4]
+    w2_gpu_caps = right_sized_w2 if right_sized_w2 else all_w2_gpu_caps
     if not w2_gpu_caps:
         raise NoFeasibleTopologyError(
             f"No eligible GPU offering available for Wave 2 calling (pinned_gpu={pinned!r}, allow_t4={obj.allow_t4})"
@@ -1616,6 +1668,734 @@ def format_topology_plan_table(plan: TopologyPlan) -> str:
     return "\n".join(lines)
 
 
+def _quota_headroom_from_entry(entry: Any) -> int | None:
+    """Extract non-negative integer quota headroom from a ``runplz.quota`` or numeric entry."""
+    if isinstance(entry, bool):
+        return None
+    if isinstance(entry, (int, float)):
+        val = float(entry)
+        return max(0, math.floor(val)) if math.isfinite(val) else None
+    if isinstance(entry, Mapping):
+        if entry.get("headroom") is not None:
+            raw_h = float(entry["headroom"])
+            return max(0, math.floor(raw_h)) if math.isfinite(raw_h) else None
+        if entry.get("limit") is not None:
+            lim = float(entry["limit"])
+            used = float(entry.get("usage") or 0.0)
+            if math.isfinite(lim) and math.isfinite(used):
+                return max(0, math.floor(lim - used))
+    return None
+
+
+def capacity_snapshot_from_preflight(
+    preflight_report: Mapping[str, Any],
+    sites: Sequence[GcpSite | Mapping[str, Any]],
+    *,
+    stockout_ledger: Any | None = None,
+    catalog: Sequence[MachineOfferingSpec] | None = None,
+    default_instances_per_offering: int = 6,
+    home_region: str | None = None,
+    hourly_usd_overrides: Mapping[str, float] | None = None,
+) -> CapacitySnapshot:
+    """Translate a live ``preflight_gcp_placements()`` report and ``StockoutLedger`` into a ``CapacitySnapshot``.
+
+    Combines regional quota headroom (general ``CPUS``, family-specific ``N2D_CPUS``/``C3_CPUS``,
+    and per-accelerator ``NVIDIA_*_GPUS`` / ``PREEMPTIBLE_NVIDIA_*_GPUS`` metrics), Flex-Start
+    zone wait forecasts, seeded dry-pool stockouts, per-stage quota-fit assessments, and active
+    ``StockoutLedger`` bans into a provider-agnostic :class:`CapacitySnapshot` ready for
+    :func:`plan_optimal_topology` or :func:`replan_wave2_from_chrom_crams`.
+
+    Parameters
+    ----------
+    preflight_report : Mapping[str, Any]
+        Structured output returned by :func:`magnetar.cloud.preflight_gcp_placements`.
+    sites : sequence of GcpSite or Mapping
+        Approved cloud sites (home region + any authorized remote spillover regions).
+    stockout_ledger : StockoutLedger | None, optional
+        Optional live stockout ledger whose active bans / proven families override static defaults.
+    catalog : sequence of MachineOfferingSpec, optional
+        Machine catalog to evaluate (defaults to :func:`magnetar.cloud.gcp_machine_catalog`).
+    default_instances_per_offering : int, default=6
+        Baseline concurrent instance ceiling per offering when quota does not specify a tighter cap.
+    home_region : str, optional
+        Explicit home storage region override (defaults to the first ``is_home=True`` site).
+    hourly_usd_overrides : Mapping[str, float], optional
+        Optional per-machine hourly USD rate overrides.
+
+    Returns
+    -------
+    CapacitySnapshot
+        Live capacity snapshot reflecting current quotas, Flex-Start waits, and stockouts.
+    """
+    if not sites:
+        raise ValueError("sites must be non-empty")
+    if default_instances_per_offering < 1:
+        raise ValueError("default_instances_per_offering must be >= 1")
+
+    specs = list(catalog) if catalog is not None else list(gcp_machine_catalog())
+    price_ovr = hourly_usd_overrides or {}
+
+    # Normalize sites and deduplicate by region while preserving preference order.
+    norm_sites: list[tuple[str, bool, tuple[str, ...], Mapping[str, str]]] = []
+    seen_regions: set[str] = set()
+    resolved_home: str | None = home_region
+    for item in sites:
+        if isinstance(item, GcpSite):
+            reg = item.region
+            is_home = bool(item.is_home)
+            zones = tuple(item.zones) if item.zones else default_zones_for_region(reg)
+            prov_map: Mapping[str, str] = item.provisioning_by_gpu
+        elif isinstance(item, Mapping):
+            reg = str(item.get("region") or "").strip()
+            is_home = bool(item.get("is_home", False))
+            raw_z = item.get("zones")
+            zones = tuple(str(z) for z in raw_z) if raw_z else default_zones_for_region(reg)
+            raw_p = item.get("provisioning_by_gpu")
+            prov_map = dict(raw_p) if isinstance(raw_p, Mapping) else {}
+        else:
+            raise TypeError(f"Unsupported site entry: {type(item).__name__}")
+        if not reg or reg in seen_regions:
+            continue
+        seen_regions.add(reg)
+        if is_home and resolved_home is None:
+            resolved_home = reg
+        norm_sites.append((reg, is_home, zones, prov_map))
+
+    if not norm_sites:
+        raise ValueError("No valid regions found in sites")
+    if resolved_home is None:
+        resolved_home = norm_sites[0][0]
+
+    # Parse regional quotas from preflight_report["regional_quotas"].
+    raw_reg_quotas = preflight_report.get("regional_quotas")
+    quotas_by_region: dict[str, dict[str, int]] = {}
+    if isinstance(raw_reg_quotas, Mapping):
+        for reg, metrics in raw_reg_quotas.items():
+            if not isinstance(metrics, Mapping):
+                continue
+            parsed_m: dict[str, int] = {}
+            for m_name, m_val in metrics.items():
+                headroom = _quota_headroom_from_entry(m_val)
+                if headroom is not None:
+                    parsed_m[str(m_name)] = headroom
+            quotas_by_region[str(reg)] = parsed_m
+
+    # Index stage candidate quota assessments by (region, machine).
+    stage_fits: dict[tuple[str, str], list[bool]] = {}
+    raw_stages = preflight_report.get("stages")
+    if isinstance(raw_stages, Mapping):
+        for st_rep in raw_stages.values():
+            if not isinstance(st_rep, Mapping):
+                continue
+            for crow in st_rep.get("candidates") or ():
+                if not isinstance(crow, Mapping):
+                    continue
+                reg = str(crow.get("region") or "")
+                mach = str(crow.get("machine") or "")
+                if reg and mach:
+                    stage_fits.setdefault((reg, mach), []).append(bool(crow.get("fits_quota", True)))
+
+    # Index Flex-Start forecasts by (region, machine, provisioning) and (region, machine).
+    forecasts_exact: dict[tuple[str, str, str], Mapping[str, Any]] = {}
+    forecasts_any: dict[tuple[str, str], Mapping[str, Any]] = {}
+    raw_forecasts = preflight_report.get("forecasts")
+    if isinstance(raw_forecasts, Mapping):
+        for fval in raw_forecasts.values():
+            if not isinstance(fval, Mapping):
+                continue
+            reg = str(fval.get("region") or "")
+            mach = str(fval.get("machine") or "")
+            prov = str(fval.get("provisioning") or "")
+            if reg and mach:
+                if prov:
+                    forecasts_exact[(reg, mach, prov)] = fval
+                forecasts_any[(reg, mach)] = fval
+
+    # Index seeded dry stockouts by (region, machine) and monotonically by (region, gpu_family).
+    spec_by_name = {s.name: s for s in specs}
+    seeded_pairs: set[tuple[str, str]] = set()
+    seeded_family_min_gpus: dict[tuple[str, str], int] = {}
+    dry_family_min_gpus: dict[tuple[str, str], int] = {}
+    for row in preflight_report.get("seeded_stockouts") or ():
+        if isinstance(row, Mapping):
+            reg = str(row.get("region") or "")
+            mach = str(row.get("machine") or "")
+            if reg and mach:
+                seeded_pairs.add((reg, mach))
+                sp = spec_by_name.get(mach)
+                if sp is not None and sp.gpu and sp.gpu_count > 0:
+                    fam = canonical_gpu_name(sp.gpu) or sp.gpu
+                    prev_g = seeded_family_min_gpus.get((reg, fam))
+                    seeded_family_min_gpus[(reg, fam)] = sp.gpu_count if prev_g is None else min(prev_g, sp.gpu_count)
+    for (reg, mach), fval in forecasts_any.items():
+        if fval.get("dry") or fval.get("all_slow") or fval.get("all_unlisted"):
+            sp = spec_by_name.get(mach)
+            if sp is not None and sp.gpu and sp.gpu_count > 0:
+                fam = canonical_gpu_name(sp.gpu) or sp.gpu
+                prev_g = dry_family_min_gpus.get((reg, fam))
+                dry_family_min_gpus[(reg, fam)] = sp.gpu_count if prev_g is None else min(prev_g, sp.gpu_count)
+
+    # Legacy GCE GPU metrics are always reported in regional_quotas when quota exists;
+    # Cloud-Quotas-v2-only families (G4/H100/H200/B200) may be omitted by legacy describe calls.
+    legacy_reported_gpu_families = {"A100", "A100_80GB", "L4", "T4"}
+    regional_vcpu_limits: dict[str, int] = {}
+    regional_gpu_limits: dict[tuple[str, str], int] = {}
+    entries: list[RegionOfferingCapacity] = []
+
+    for reg, is_home, zones, prov_map in norm_sites:
+        reg_q = quotas_by_region.get(reg, {})
+        if "CPUS" in reg_q:
+            regional_vcpu_limits[reg] = reg_q["CPUS"]
+
+        # Aggregate regional GPU limits per canonical GPU family for this region.
+        gpu_metrics_by_fam: dict[str, dict[str, int]] = {}
+        for m_name, headroom in reg_q.items():
+            fam = GCP_QUOTA_METRIC_TO_GPU.get(m_name)
+            if fam is not None:
+                gpu_metrics_by_fam.setdefault(fam, {})[m_name] = headroom
+        for fam, m_dict in gpu_metrics_by_fam.items():
+            default_prov = str(prov_map.get(fam) or ("flex_start" if fam in ("G4", "H100") else "on_demand")).lower()
+            preempt_vals = [v for k, v in m_dict.items() if k.startswith("PREEMPTIBLE_")]
+            regular_vals = [v for k, v in m_dict.items() if not k.startswith("PREEMPTIBLE_")]
+            if default_prov in ("flex_start", "spot") and preempt_vals:
+                regional_gpu_limits[(reg, fam)] = min(preempt_vals)
+            elif default_prov == "on_demand" and regular_vals:
+                regional_gpu_limits[(reg, fam)] = min(regular_vals)
+            else:
+                regional_gpu_limits[(reg, fam)] = min(m_dict.values())
+
+        for base_spec in specs:
+            if base_spec.hourly_usd is None:
+                continue
+            supported = base_spec.supported_zones(reg, zones)
+            if not supported:
+                continue
+            offering = (
+                replace(base_spec, hourly_usd=float(price_ovr[base_spec.name]))
+                if base_spec.name in price_ovr
+                else base_spec
+            )
+            gpu_fam = canonical_gpu_name(offering.gpu) if offering.gpu else None
+            if gpu_fam:
+                prov = str(
+                    prov_map.get(gpu_fam)
+                    or prov_map.get(offering.gpu or "")
+                    or ("flex_start" if gpu_fam in ("G4", "H100") else "on_demand")
+                ).lower()
+            else:
+                prov = "on_demand"
+
+            avail = int(default_instances_per_offering)
+            wait_m = 0.0 if not gpu_fam else 0.5
+
+            # Apply general and family-specific CPU quotas.
+            if "CPUS" in reg_q and offering.vcpus > 0:
+                avail = min(avail, max(0, reg_q["CPUS"] // offering.vcpus))
+            fam_prefix = offering.name.split("-", 1)[0].lower()
+            fam_cpu_metric = GCP_FAMILY_CPU_QUOTA_METRICS.get(fam_prefix)
+            if fam_cpu_metric and fam_cpu_metric in reg_q and offering.vcpus > 0:
+                avail = min(avail, max(0, reg_q[fam_cpu_metric] // offering.vcpus))
+
+            # Apply regional GPU quota for this offering's GPU family.
+            obs_fits = stage_fits.get((reg, offering.name))
+            if gpu_fam and offering.gpu_count > 0:
+                gpu_cap = regional_gpu_limits.get((reg, gpu_fam))
+                if gpu_cap is not None:
+                    avail = min(avail, max(0, gpu_cap // offering.gpu_count))
+                elif reg_q and gpu_fam in legacy_reported_gpu_families and not (obs_fits and any(obs_fits)):
+                    # Legacy GPU family absent from regional_quotas snapshot and unverified in stages.
+                    avail = 0
+
+            # Apply stage quota-fit failures observed during preflight.
+            if obs_fits and not any(obs_fits):
+                avail = 0
+
+            # Apply Flex-Start zone wait forecast (exact match + monotonic same-family propagation).
+            finfo = forecasts_exact.get((reg, offering.name, prov)) or forecasts_any.get((reg, offering.name))
+            has_explicit_fast = bool(finfo and finfo.get("fast_zones") and not finfo.get("dry"))
+            if finfo is not None:
+                if finfo.get("all_unlisted"):
+                    avail = 0
+                    wait_m = 60.0
+                elif finfo.get("dry") or finfo.get("all_slow"):
+                    wait_m = 35.0
+                elif finfo.get("fast_zones"):
+                    wait_m = 0.5 if not finfo.get("slow_zones") else 2.0
+            if gpu_fam and not has_explicit_fast:
+                dry_min = dry_family_min_gpus.get((reg, gpu_fam))
+                if dry_min is not None and offering.gpu_count >= dry_min:
+                    wait_m = max(wait_m, 35.0)
+
+            # Apply preflight seeded dry-pool stockouts (exact + monotonic family propagation).
+            if (reg, offering.name) in seeded_pairs:
+                avail = 0
+                wait_m = max(wait_m, 35.0)
+            elif gpu_fam and not has_explicit_fast:
+                seeded_min = seeded_family_min_gpus.get((reg, gpu_fam))
+                if seeded_min is not None:
+                    wait_m = max(wait_m, 35.0)
+                    if offering.gpu_count >= seeded_min:
+                        avail = 0
+
+            # Apply live StockoutLedger bans and proven-available hints.
+            if stockout_ledger is not None:
+                cand_dict = offering.to_candidate_dict(region=reg, zone=supported[0], provisioning=prov)
+                if stockout_ledger.is_stocked_out(cand_dict):
+                    avail = 0
+                    wait_m = max(wait_m, 35.0)
+                elif gpu_fam and stockout_ledger.is_proven_available(cand_dict):
+                    wait_m = min(wait_m, 0.5)
+
+            entries.append(
+                RegionOfferingCapacity(
+                    region=reg,
+                    offering=offering,
+                    available_instances=max(0, avail),
+                    forecast_wait_minutes=wait_m,
+                    is_home_region=is_home or reg == resolved_home,
+                    egress_usd_per_gib=0.0 if (is_home or reg == resolved_home) else DEFAULT_CROSS_REGION_USD_PER_GIB,
+                )
+            )
+
+    if not entries:
+        raise NoFeasibleTopologyError("No catalog offerings match approved sites and zones")
+
+    return CapacitySnapshot(
+        offerings=tuple(entries),
+        home_region=resolved_home,
+        regional_vcpu_limits=regional_vcpu_limits,
+        regional_gpu_limits=regional_gpu_limits,
+    )
+
+
+def replan_wave2_from_chrom_crams(
+    chrom_normal_bytes: Mapping[str, int],
+    chrom_tumor_bytes: Mapping[str, int],
+    *,
+    capacity: CapacitySnapshot,
+    objective: TopologyObjective | None = None,
+    rna_gib: float = 0.0,
+    remaining_rna_minutes: float = 0.0,
+    wgs_format: str = "cram",
+    contig_lengths: Mapping[str, int] | None = None,
+    contig_weights: Mapping[str, float] | None = None,
+) -> tuple[TopologyPlan, tuple[SomaticShard, ...]]:
+    """Re-pack Wave 2 shards just-in-time from measured per-chromosome CRAMs and live capacity.
+
+    Called at ``t = Wave 1 end`` when Wave 1 emits per-chromosome CRAMs (e.g., 24 primary
+    GRCh38 chromosomes). Optimizes strictly over remaining Wave 2 + Wave 3 wall time and
+    cost without re-aligning Wave 1, factoring in exact measured per-chromosome byte weights,
+    any remaining Wave 1 RNA wall overlap, local multi-chromosome CRAM merge overhead on
+    Wave 2 workers, sunk Wave 1 spend (``objective.prior_spend_usd``), and refreshed live
+    regional GPU availability/stockouts.
+
+    Parameters
+    ----------
+    chrom_normal_bytes : Mapping[str, int]
+        Measured byte size of each emitted normal chromosome CRAM/BAM keyed by contig name.
+    chrom_tumor_bytes : Mapping[str, int]
+        Measured byte size of each emitted tumor chromosome CRAM/BAM keyed by contig name.
+    capacity : CapacitySnapshot
+        Refreshed live capacity snapshot at the end of Wave 1.
+    objective : TopologyObjective, optional
+        Optimization policy, budget cap (including ``prior_spend_usd``), and anti-blowup bounds.
+    rna_gib : float, default=0.0
+        Bulk RNA input GiB fed into Wave 3 ``rank_unified``.
+    remaining_rna_minutes : float, default=0.0
+        Remaining Wave 1 RNA alignment wall minutes still running concurrently with Wave 2.
+    wgs_format : str, default="cram"
+        Wave 1 -> Wave 2 DNA handoff format (``"cram"`` or ``"bam"``).
+    contig_lengths : Mapping[str, int], optional
+        Optional contig lengths (defaults to GRCh38 lengths for known contigs).
+    contig_weights : Mapping[str, float], optional
+        Optional explicit per-contig runtime weights overriding measured byte + calibrated blend.
+
+    Returns
+    -------
+    tuple[TopologyPlan, tuple[SomaticShard, ...]]
+        ``(plan, packed_shards)`` where ``packed_shards`` partitions every emitted chromosome
+        across ``plan.wave2_shards`` balanced whole-chromosome shards with zero gaps or overlaps.
+    """
+    obj = objective or TopologyObjective()
+    rem_rna_m = _validate_finite_nonnegative("remaining_rna_minutes", remaining_rna_minutes)
+    r_gib = _validate_finite_nonnegative("rna_gib", rna_gib)
+
+    # Canonicalize emitted contig list (GRCh38 order first, then any custom contigs).
+    raw_contigs = list(dict.fromkeys([*chrom_normal_bytes.keys(), *chrom_tumor_bytes.keys()]))
+    if not raw_contigs:
+        raise ValueError("chrom_normal_bytes and chrom_tumor_bytes must contain at least one contig")
+    grch38_rank = {c: idx for idx, c in enumerate(GRCH38_CONTIG_LENGTHS)}
+    contigs = sorted(raw_contigs, key=lambda c: (grch38_rank.get(c, 10_000), c))
+
+    per_chr_n: dict[str, int] = {}
+    per_chr_t: dict[str, int] = {}
+    for chrom in contigs:
+        nb = int(chrom_normal_bytes.get(chrom, 0))
+        tb = int(chrom_tumor_bytes.get(chrom, 0))
+        if nb < 0 or tb < 0:
+            raise ValueError(f"Negative chromosome byte size for {chrom!r}: normal={nb}, tumor={tb}")
+        per_chr_n[chrom] = nb
+        per_chr_t[chrom] = tb
+
+    total_n_bytes = sum(per_chr_n.values())
+    total_t_bytes = sum(per_chr_t.values())
+    if total_n_bytes + total_t_bytes <= 0:
+        raise ValueError("Total measured chromosome bytes must be positive")
+
+    fmt = str(wgs_format or "cram").strip().lower()
+    fmt_scale = 0.29 if fmt == "cram" else 1.05
+    eff_n_gib = (total_n_bytes / float(1 << 30)) / fmt_scale
+    eff_t_gib = (total_t_bytes / float(1 << 30)) / fmt_scale
+    eff_dna_gib = eff_n_gib + eff_t_gib
+
+    # Resolve contig lengths & measured+calibrated runtime weights.
+    lengths: dict[str, int] = {}
+    for chrom in contigs:
+        if contig_lengths is not None and chrom in contig_lengths:
+            lengths[chrom] = int(contig_lengths[chrom])
+        elif chrom in GRCH38_CONTIG_LENGTHS:
+            lengths[chrom] = GRCH38_CONTIG_LENGTHS[chrom]
+        else:
+            lengths[chrom] = max(1_000_000, per_chr_n[chrom] + per_chr_t[chrom])
+
+    if contig_weights is not None:
+        weights = {c: float(contig_weights.get(c, 1.0)) for c in contigs}
+    else:
+        total_b = float(total_n_bytes + total_t_bytes)
+        all_known = all(c in CALIBRATED_FUSED_SHARD_WEIGHTS for c in contigs)
+        cal_total = sum(CALIBRATED_FUSED_SHARD_WEIGHTS[c] for c in contigs) if all_known else 1.0
+        weights = {}
+        for chrom in contigs:
+            byte_frac = (per_chr_n[chrom] + per_chr_t[chrom]) / total_b
+            if all_known and cal_total > 0.0:
+                cal_frac = CALIBRATED_FUSED_SHARD_WEIGHTS[chrom] / cal_total
+                weights[chrom] = round(100.0 * (0.65 * byte_frac + 0.35 * cal_frac), 4)
+            else:
+                weights[chrom] = round(100.0 * byte_frac, 4)
+
+    pinned = obj.pinned_gpu.upper() if obj.pinned_gpu and obj.pinned_gpu.lower() != "auto" else None
+    all_w2_gpu_caps = [
+        c
+        for c in capacity.offerings
+        if c.offering.gpu is not None
+        and c.offering.gpu_count >= 1
+        and c.offering.vcpus >= 24
+        and c.offering.memory_gb >= 128
+        and capacity.max_instances_for(c) >= 1
+        and (obj.allow_t4 or c.offering.gpu != "T4")
+        and (pinned is None or c.offering.gpu.upper() == pinned)
+    ]
+    right_sized_w2 = [c for c in all_w2_gpu_caps if c.offering.gpu_count <= 4]
+    w2_gpu_caps = right_sized_w2 if right_sized_w2 else all_w2_gpu_caps
+    if not w2_gpu_caps:
+        raise NoFeasibleTopologyError(
+            f"No eligible GPU offering available for JIT Wave 2 replan (pinned_gpu={pinned!r})"
+        )
+    w2_gpu_caps.sort(
+        key=lambda c: (
+            roofline_call_phase_shard_minutes(
+                offering=c.offering,
+                normal_shard_gib=9.0,
+                tumor_shard_gib=9.0,
+                cross_region=not c.is_home_region,
+                forecast_wait_minutes=c.forecast_wait_minutes,
+                wgs_format=fmt,
+            )["wall_m"],
+            c.total_hourly_usd,
+        )
+    )
+
+    w3_gpu_caps = sorted(
+        w2_gpu_caps,
+        key=lambda c: (
+            estimate_wave3_rank_minutes(
+                offering=c.offering,
+                normal_gib=eff_n_gib,
+                tumor_gib=eff_t_gib,
+                rna_gib=r_gib,
+                shard_count=min(6, len(contigs)),
+                cross_region=not c.is_home_region,
+                forecast_wait_minutes=c.forecast_wait_minutes,
+            )["wall_m"]
+            * (1.0 + 0.04 * c.total_hourly_usd),
+            c.total_hourly_usd,
+        ),
+    )
+    best_w3_caps: list[RegionOfferingCapacity] = []
+    seen_w3: set[tuple[str, str]] = set()
+    for c in w3_gpu_caps:
+        key = (c.region, c.offering.name)
+        if key not in seen_w3:
+            seen_w3.add(key)
+            best_w3_caps.append(c)
+        if len(best_w3_caps) >= 3:
+            break
+    for c in w3_gpu_caps:
+        if c.is_home_region and (c.region, c.offering.name) not in seen_w3:
+            best_w3_caps.append(c)
+            break
+
+    guardrails: list[str] = ["jit_wave2_replan_from_chrom_crams"]
+    max_contigs = len(contigs)
+    if obj.fixed_wave2_shards is not None:
+        shard_choices = [min(obj.fixed_wave2_shards, max_contigs)]
+        guardrails.append(f"fixed_wave2_shards:{shard_choices[0]}")
+    else:
+        cap_s = min(obj.max_wave2_shards, max_contigs)
+        s_set = {s for s in (1, 2, 3, 4, 5, 6, 8, 10, 12) if 1 <= s <= cap_s}
+        for c in w2_gpu_caps:
+            avail_c = capacity.max_instances_for(c)
+            if 1 <= avail_c <= cap_s:
+                s_set.add(avail_c)
+        shard_choices = sorted(s_set)
+
+    shards_cache: dict[int, tuple[SomaticShard, ...]] = {
+        s: whole_chromosome_shards(s, contig_lengths=lengths, contig_weights=weights)
+        for s in shard_choices
+    }
+
+    def _evaluate_jit(
+        s: int,
+        mix: tuple[tuple[RegionOfferingCapacity, int], ...],
+        w3_cap: RegionOfferingCapacity,
+        timeout_headroom: float,
+    ) -> CandidatePlanSummary:
+        packed = shards_cache[s]
+        expanded: list[RegionOfferingCapacity] = []
+        for cap, cnt in mix:
+            expanded.extend([cap] * int(cnt))
+        expanded.sort(
+            key=lambda c: roofline_call_phase_shard_minutes(
+                offering=c.offering,
+                normal_shard_gib=9.0,
+                tumor_shard_gib=9.0,
+                cross_region=not c.is_home_region,
+                forecast_wait_minutes=c.forecast_wait_minutes,
+                wgs_format=fmt,
+            )["wall_m"]
+        )
+
+        w2_max_wall_m = 0.0
+        w2_max_compute_m = 0.0
+        w2_cost_usd = 0.0
+        egress_gib = 0.0
+        egress_usd = 0.0
+        max_scratch_gib = 0.0
+        for sh, cap in zip(packed, expanded, strict=True):
+            sh_chroms = [r[0] for r in sh.regions]
+            n_sh_bytes = sum(per_chr_n[c] for c in sh_chroms)
+            t_sh_bytes = sum(per_chr_t[c] for c in sh_chroms)
+            n_sh = (n_sh_bytes / float(1 << 30)) / fmt_scale
+            t_sh = (t_sh_bytes / float(1 << 30)) / fmt_scale
+            prewarmed = cap.forecast_wait_minutes <= 5.0
+            sh_est = roofline_call_phase_shard_minutes(
+                offering=cap.offering,
+                normal_shard_gib=n_sh,
+                tumor_shard_gib=t_sh,
+                cross_region=not cap.is_home_region,
+                prewarmed=prewarmed,
+                forecast_wait_minutes=cap.forecast_wait_minutes,
+                wgs_format=fmt,
+            )
+            # Local multi-chromosome CRAM concat/merge overhead on NVMe (~5-15s for 2-6 chroms).
+            concat_m = (0.08 + 0.025 * max(0, len(sh_chroms) - 1)) if len(sh_chroms) > 1 else 0.0
+            sh_wall = sh_est["wall_m"] + concat_m
+            sh_compute = sh_est["compute_m"] + concat_m
+            sh_billed = sh_est["billed_m"] + concat_m
+            w2_max_wall_m = max(w2_max_wall_m, sh_wall)
+            w2_max_compute_m = max(w2_max_compute_m, sh_compute)
+            w2_cost_usd += (sh_billed / 60.0) * cap.total_hourly_usd
+            max_scratch_gib = max(max_scratch_gib, (n_sh + t_sh) * 2.4 + 25.0)
+            if not cap.is_home_region:
+                sh_egress = (n_sh_bytes + t_sh_bytes) / float(1 << 30)
+                egress_gib += sh_egress
+                egress_usd += sh_egress * cap.egress_usd_per_gib
+
+        w3_cross = not w3_cap.is_home_region
+        w3_prewarmed = max(w2_max_wall_m, rem_rna_m) >= 8.0 and w3_cap.forecast_wait_minutes <= 5.0
+        w3_est = estimate_wave3_rank_minutes(
+            offering=w3_cap.offering,
+            normal_gib=eff_n_gib,
+            tumor_gib=eff_t_gib,
+            rna_gib=r_gib,
+            shard_count=s,
+            cross_region=w3_cross,
+            prewarmed=w3_prewarmed,
+            forecast_wait_minutes=w3_cap.forecast_wait_minutes,
+        )
+        w3_wall_m = w3_est["wall_m"]
+        w3_cost_usd = (w3_est["billed_m"] / 60.0) * w3_cap.total_hourly_usd
+        if w3_cross:
+            w3_egress = r_gib * 0.48 + eff_dna_gib * 0.062
+            egress_gib += w3_egress
+            egress_usd += w3_egress * w3_cap.egress_usd_per_gib
+
+        pre_w3_m = max(w2_max_wall_m, rem_rna_m)
+        wall_m = pre_w3_m + w3_wall_m
+        bottleneck = (
+            "wave1_rna"
+            if rem_rna_m > w2_max_wall_m
+            else ("wave2_call_phase" if w2_max_wall_m >= w3_wall_m else "wave3_rank")
+        )
+        controller_cost = ((wall_m + 3.0) / 60.0) * capacity.controller_hourly_usd
+        storage_ops = max(0.03, 0.001 * (eff_dna_gib + r_gib))
+        egress_total = egress_usd + storage_ops
+        remaining_cost = w2_cost_usd + w3_cost_usd + egress_total + controller_cost
+        expected_cost = obj.prior_spend_usd + remaining_cost
+        worst_case = obj.prior_spend_usd + remaining_cost * obj.contingency_factor
+
+        total_vms = s + 1
+        rejection: str | None = None
+        if total_vms > obj.max_total_vms:
+            rejection = f"total_vms={total_vms} exceeds max_total_vms={obj.max_total_vms}"
+        elif any(cnt > capacity.max_instances_for(cap) for cap, cnt in mix):
+            rejection = "wave2 shard count exceeds regional offering availability/quota"
+        elif capacity.max_instances_for(w3_cap) < 1:
+            rejection = f"wave3 {w3_cap.offering.name} unavailable in {w3_cap.region}"
+        elif w2_max_compute_m > timeout_headroom * obj.wave2_timeout_minutes:
+            rejection = f"wave2 shard compute {w2_max_compute_m:.1f}m exceeds timeout headroom"
+        elif w3_est["compute_m"] > timeout_headroom * obj.wave3_timeout_minutes:
+            rejection = f"wave3 compute {w3_est['compute_m']:.1f}m exceeds timeout headroom"
+        elif any(max_scratch_gib > 0.85 * cap.scratch_disk_gib for cap, _ in mix):
+            rejection = f"shard scratch working set {max_scratch_gib:.0f} GiB exceeds 85% disk ceiling"
+        elif egress_gib > obj.max_cross_region_gib + 1e-6:
+            rejection = f"egress {egress_gib:.1f} GiB exceeds max_cross_region_gib={obj.max_cross_region_gib:.1f}"
+        elif obj.budget_limit_usd is not None and obj.budget_limit_usd > 0.0 and worst_case > obj.budget_limit_usd + 1e-6:
+            rejection = f"worst_case_cost_usd=${worst_case:.2f} exceeds budget_limit_usd=${obj.budget_limit_usd:.2f}"
+
+        if rejection is None:
+            reg_vcpus: dict[str, int] = {}
+            reg_gpus: dict[tuple[str, str], int] = {}
+            for cap, cnt in mix:
+                reg_vcpus[cap.region] = reg_vcpus.get(cap.region, 0) + cnt * cap.offering.vcpus
+                if cap.offering.gpu:
+                    k = (cap.region, cap.offering.gpu)
+                    reg_gpus[k] = reg_gpus.get(k, 0) + cnt * cap.offering.gpu_count
+            for reg, used in reg_vcpus.items():
+                lim = capacity.regional_vcpu_limits.get(reg)
+                if lim is not None and used > lim:
+                    rejection = f"wave2 vCPUs {used} exceeds {reg} limit {lim}"
+                    break
+            if rejection is None:
+                for (reg, gpu), used in reg_gpus.items():
+                    lim = capacity.regional_gpu_limits.get((reg, gpu))
+                    if lim is not None and used > lim:
+                        rejection = f"wave2 {gpu} count {used} exceeds {reg} limit {lim}"
+                        break
+
+        assignments = tuple(
+            ShardPlacementPlan(
+                region=cap.region,
+                machine_type=cap.offering.name,
+                gpu=cap.offering.gpu,
+                gpu_count=cap.offering.gpu_count,
+                vcpus=cap.offering.vcpus,
+                shard_count=int(cnt),
+                hourly_usd=round(cap.total_hourly_usd, 4),
+            )
+            for cap, cnt in mix
+            if int(cnt) > 0
+        )
+        return CandidatePlanSummary(
+            wave1_chunks_per_dna=1,
+            wave1_region=capacity.home_region,
+            wave1_machine="completed",
+            wave2_shards=s,
+            wave2_assignments=assignments,
+            wave3_region=w3_cap.region,
+            wave3_machine=w3_cap.offering.name,
+            wave1_dna_minutes=0.0,
+            wave1_rna_minutes=round(rem_rna_m, 2),
+            wave2_minutes=round(w2_max_wall_m, 2),
+            wave3_minutes=round(w3_wall_m, 2),
+            wall_minutes=round(wall_m, 2),
+            wave1_cost_usd=0.0,
+            wave2_cost_usd=round(w2_cost_usd, 2),
+            wave3_cost_usd=round(w3_cost_usd, 2),
+            egress_cost_usd=round(egress_total, 2),
+            controller_cost_usd=round(controller_cost, 2),
+            expected_cost_usd=round(expected_cost, 2),
+            worst_case_cost_usd=round(worst_case, 2),
+            egress_gib=round(egress_gib, 2),
+            total_vms=total_vms,
+            peak_vms=max(s, 1),
+            bottleneck_wave=bottleneck,
+            feasible=rejection is None,
+            rejection_reason=rejection,
+        )
+
+    def _enumerate_jit(timeout_headroom: float) -> list[CandidatePlanSummary]:
+        out: list[CandidatePlanSummary] = []
+        for s in shard_choices:
+            mixes: list[tuple[tuple[RegionOfferingCapacity, int], ...]] = []
+            for cap in w2_gpu_caps:
+                if capacity.max_instances_for(cap) >= s:
+                    mixes.append(((cap, s),))
+            if len(w2_gpu_caps) >= 2 and s >= 2:
+                primary = w2_gpu_caps[0]
+                p_avail = capacity.max_instances_for(primary)
+                if 0 < p_avail < s:
+                    rem = s - p_avail
+                    for sec in w2_gpu_caps[1:4]:
+                        if capacity.max_instances_for(sec) >= rem:
+                            mixes.append(((primary, p_avail), (sec, rem)))
+            for mix in mixes:
+                w2_regions = {cap.region for cap, _ in mix}
+                w3_cands = [
+                    c for c in best_w3_caps if c.region in w2_regions or c.is_home_region
+                ] or best_w3_caps[:1]
+                for w3_cap in w3_cands[:2]:
+                    out.append(_evaluate_jit(s, mix, w3_cap, timeout_headroom))
+        return out
+
+    all_cands = _enumerate_jit(0.70)
+    feasible = [c for c in all_cands if c.feasible]
+    if not feasible:
+        relaxed = _enumerate_jit(0.95)
+        feasible_rel = [c for c in relaxed if c.feasible]
+        if feasible_rel:
+            all_cands = relaxed
+            feasible = feasible_rel
+            guardrails.append("relaxed_timeout_headroom_to_95pct")
+        else:
+            if obj.budget_limit_usd is not None and obj.budget_limit_usd > 0.0:
+                budget_only = [
+                    c
+                    for c in relaxed
+                    if c.rejection_reason is not None and c.rejection_reason.startswith("worst_case_cost_usd=")
+                ]
+                if budget_only:
+                    min_w = min(c.worst_case_cost_usd for c in budget_only)
+                    raise BudgetExceededError(
+                        f"JIT Wave 2 replan requires ${min_w:.2f} worst-case, exceeding budget_limit_usd=${obj.budget_limit_usd:.2f}",
+                        min_feasible_cost_usd=min_w,
+                        budget_limit_usd=obj.budget_limit_usd,
+                    )
+            reasons = sorted({c.rejection_reason for c in relaxed if c.rejection_reason})[:4]
+            raise NoFeasibleTopologyError(
+                f"No feasible JIT Wave 2 topology across {len(relaxed)} candidate(s): {'; '.join(reasons) or 'none'}"
+            )
+
+    frontier = extract_pareto_frontier(feasible)
+    selected, sel_guardrails = select_from_pareto_frontier(frontier, obj)
+    packed_shards = shards_cache[selected.wave2_shards]
+    rationale = (
+        f"JIT Wave 2 replan ({obj.mode}): packed {len(contigs)} chromosome CRAMs into "
+        f"{selected.wave2_shards} shard(s) via {selected.label()} "
+        f"(est {selected.wall_minutes:.1f}m remaining, ${selected.expected_cost_usd:.2f} total expected)."
+    )
+    plan = TopologyPlan(
+        selected=selected,
+        pareto_frontier=frontier,
+        mode=obj.mode,
+        candidates_evaluated=len(all_cands),
+        candidates_feasible=len(feasible),
+        guardrails_applied=(*guardrails, *sel_guardrails),
+        rationale=rationale,
+    )
+    return plan, packed_shards
+
+
 __all__ = [
     "DEFAULT_CONTROLLER_HOURLY_USD",
     "DEFAULT_CROSS_REGION_USD_PER_GIB",
@@ -1623,6 +2403,8 @@ __all__ = [
     "DEFAULT_WAVE1_TIMEOUT_MINUTES",
     "DEFAULT_WAVE2_TIMEOUT_MINUTES",
     "DEFAULT_WAVE3_TIMEOUT_MINUTES",
+    "GCP_FAMILY_CPU_QUOTA_METRICS",
+    "GCP_QUOTA_METRIC_TO_GPU",
     "OPTIMIZE_MODE_DEFAULTS",
     "TOPOLOGY_PLAN_SCHEMA",
     "VALID_ASSAY_KINDS",
@@ -1640,6 +2422,7 @@ __all__ = [
     "TopologyPlan",
     "TopologyPlanningError",
     "amdahl_speedup",
+    "capacity_snapshot_from_preflight",
     "default_gcp_capacity_snapshot",
     "estimate_calibrated_stage_minutes",
     "estimate_sidecar_merge_minutes",
@@ -1649,6 +2432,7 @@ __all__ = [
     "extract_pareto_frontier",
     "format_topology_plan_table",
     "plan_optimal_topology",
+    "replan_wave2_from_chrom_crams",
     "roofline_call_phase_shard_minutes",
     "select_from_pareto_frontier",
 ]

@@ -111,7 +111,7 @@ magnetar cloud launch \
 ```
 
 Key behaviors handled automatically by the scheduler (no manual flags required):
-- **Topology (`--pipeline-profile auto`, `--optimize balanced|speed|cost`)**: dynamically selects chromosome shard counts and machine shapes via `magnetar.topology.plan_optimal_topology()` from verified input sizes, `--subset-contigs`, live capacity/stockouts, and `--limit-usd` (printing the Pareto frontier and writing `topology-plan.json`). Override explicitly with `--somatic-shards N` if desired.
+- **Topology (`--pipeline-profile auto`, `--optimize balanced|speed|cost`)**: dynamically selects chromosome shard counts and machine shapes via `magnetar.topology.plan_optimal_topology()` from verified input sizes, `--subset-contigs`, live preflight quotas/Flex-Start forecasts/stockouts (`capacity_snapshot_from_preflight()`), and `--limit-usd` (printing the Pareto frontier and writing `topology-plan.json`). Override explicitly with `--somatic-shards N`, supply multiple spillover regions via comma-separated or repeated `--remote-subnet` (e.g. `us-central1` + `us-east5`), or opt into `--emit-per-chrom-cram` for 24-chromosome JIT Wave 2 re-packing.
 - **Internal I/O format**: uses CRAM v3.1 for Wave 1→2 WGS handoffs, enables parallel GCS composite uploads when `--scratch-storage` has 0-day soft-delete, and streams generation-pinned GCS inputs directly.
 - **Cross-region egress protection**: tracks cumulative cross-region transfer across all stages under a configurable budget (default `512 GiB`, overridable via `--max-cross-region-gib` or `MAGNETAR_MAX_CROSS_REGION_RUN_GIB`) and degrades gracefully back to home-region placement as the cap approaches.
 

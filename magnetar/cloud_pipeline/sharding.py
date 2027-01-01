@@ -8,7 +8,7 @@ the :class:`SomaticShard` wrapper used by the Magnetar cloud pipeline.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -306,6 +306,27 @@ def subset_contig_regions(
     lengths = contig_lengths or GRCH38_CONTIG_LENGTHS
     validated = parse_subset_contigs(contigs, contig_lengths=lengths)
     return tuple((chrom, 0, int(lengths[chrom])) for chrom in validated)
+
+
+def per_chromosome_emit_specs(
+    contig_lengths: Mapping[str, int] | None = None,
+) -> list[tuple[str, list[tuple[str, int, int]]]]:
+    """Return one Wave 1 emit specification per chromosome for JIT Wave 2 shard packing.
+
+    Each entry has the exact ``(shard_id, [(chrom, 0, length)])`` shape expected by
+    ``worker.align(..., emit_chr_shards=...)`` and ``reconcile_chr_shard_alignments()``,
+    using the chromosome name itself (e.g. ``"chr1"``..``"chrY"``) as ``shard_id`` so
+    Wave 2 can dynamically re-pack any shard count ``S`` after Wave 1 finishes.
+    """
+    lengths = contig_lengths if contig_lengths is not None else GRCH38_CONTIG_LENGTHS
+    if not lengths:
+        raise ValueError("contig_lengths must be non-empty")
+    specs: list[tuple[str, list[tuple[str, int, int]]]] = []
+    for chrom, length in lengths.items():
+        if not chrom or int(length) <= 0:
+            raise ValueError(f"Invalid contig length entry: {chrom!r}: {length!r}")
+        specs.append((str(chrom), [(str(chrom), 0, int(length))]))
+    return specs
 
 
 def write_shard_bed(shard: SomaticShard, path: str | Path, *, padded: bool = False) -> Path:

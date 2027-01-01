@@ -30,6 +30,7 @@ GCP_REGION_ZONES: dict[str, tuple[str, ...]] = {
     "us-central1": ("us-central1-a", "us-central1-b", "us-central1-c", "us-central1-f"),
     "us-east5": ("us-east5-a", "us-east5-b", "us-east5-c"),
     "us-west1": ("us-west1-a", "us-west1-b", "us-west1-c"),
+    "us-west4": ("us-west4-a", "us-west4-b", "us-west4-c"),
     "europe-west4": ("europe-west4-a", "europe-west4-b", "europe-west4-c"),
 }
 _SUBNET_REGION_RE = re.compile(r"(?:^|/)regions/([a-z]+-[a-z0-9]+)/subnetworks/")
@@ -74,6 +75,62 @@ def region_from_subnet(subnet: str | None, *, default: str = "us-central1") -> s
         if known_region in raw:
             return known_region
     return default
+
+
+def parse_gcp_remote_subnets(remote_subnet: str | Sequence[str] | None) -> tuple[str, ...]:
+    """Parse one or more remote GCE subnets from a string, comma-list, or sequence.
+
+    Preserves user-specified order while deduplicating identical ``(region, subnet)``
+    entries. Raises ``ValueError`` on empty list items or conflicting subnet names
+    for the same GCP region so multi-region spillover targets stay unambiguous.
+
+    Parameters
+    ----------
+    remote_subnet : str, sequence of str, or None
+        Single subnet string, comma-separated list of subnets, or sequence of subnet strings.
+
+    Returns
+    -------
+    tuple[str, ...]
+        Ordered, deduplicated raw subnet specifications.
+    """
+    if remote_subnet is None:
+        return ()
+    raw_items: list[str]
+    if isinstance(remote_subnet, str):
+        if not remote_subnet.strip():
+            return ()
+        raw_items = remote_subnet.split(",")
+    else:
+        raw_items = []
+        for entry in remote_subnet:
+            if entry is None:
+                continue
+            s = str(entry)
+            if not s.strip():
+                raise ValueError(f"Empty remote subnet entry in {remote_subnet!r}")
+            raw_items.extend(s.split(","))
+
+    parsed: list[str] = []
+    seen_region_to_name: dict[str, str] = {}
+    for item in raw_items:
+        tok = item.strip()
+        if not tok:
+            raise ValueError(f"Empty remote subnet entry in {remote_subnet!r}")
+        norm = normalize_gcp_subnet(tok)
+        if not norm:
+            raise ValueError(f"Invalid remote subnet {tok!r}")
+        reg = region_from_subnet(tok, default="us-central1")
+        prev = seen_region_to_name.get(reg)
+        if prev is not None:
+            if prev != norm:
+                raise ValueError(
+                    f"Conflicting remote subnets for region {reg!r}: {prev!r} vs {norm!r}"
+                )
+            continue
+        seen_region_to_name[reg] = norm
+        parsed.append(tok)
+    return tuple(parsed)
 
 
 def list_gcp_region_subnets(
@@ -256,10 +313,13 @@ GCP_FAMILY_ZONES: dict[str, dict[str, tuple[str, ...]]] = {
         "us-east1": ("us-east1-b", "us-east1-d"),
         "us-central1": ("us-central1-b", "us-central1-c", "us-central1-f"),
         "us-east5": ("us-east5-a", "us-east5-b", "us-east5-c"),
+        "us-west4": ("us-west4-a", "us-west4-b", "us-west4-c"),
     },
     "g2-standard": {
         "us-east1": ("us-east1-b", "us-east1-c", "us-east1-d"),
         "us-central1": ("us-central1-a", "us-central1-b", "us-central1-c"),
+        "us-east5": ("us-east5-a", "us-east5-b", "us-east5-c"),
+        "us-west4": ("us-west4-a", "us-west4-b", "us-west4-c"),
     },
     "a2-highgpu": {
         "us-east1": ("us-east1-b",),
@@ -270,6 +330,7 @@ GCP_FAMILY_ZONES: dict[str, dict[str, tuple[str, ...]]] = {
     },
     "a3-highgpu": {
         "us-central1": ("us-central1-a", "us-central1-b", "us-central1-c"),
+        "us-east5": ("us-east5-a", "us-east5-b", "us-east5-c"),
     },
 }
 
@@ -1250,6 +1311,11 @@ def preflight_gcp_placements(
     for rep in stage_reports.values():
         rep.pop("_raw_candidates", None)
 
+    regional_quotas: dict[str, dict[str, Any]] = {}
+    for (_, region), snap in snapshots.items():
+        if isinstance(snap, Mapping) and isinstance(snap.get("regional_quotas"), Mapping):
+            regional_quotas[region] = dict(snap["regional_quotas"])
+
     return {
         "schema": PREFLIGHT_PLACEMENT_SCHEMA,
         "observed_at": datetime.now(UTC).isoformat(),
@@ -1257,6 +1323,7 @@ def preflight_gcp_placements(
         "waves": wave_reports,
         "stages": stage_reports,
         "forecasts": forecasts,
+        "regional_quotas": regional_quotas,
         "seeded_stockouts": seeded_stockouts,
         "advisories": advisories,
         "errors": errors,
