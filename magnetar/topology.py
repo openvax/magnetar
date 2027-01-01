@@ -56,6 +56,7 @@ from magnetar.cloud_pipeline.sharding import (
     whole_chromosome_shards,
 )
 from magnetar.matching import canonical_gpu_name, gpu_capabilities
+from magnetar.ultra_dag import is_call_phase_shard_role
 
 TOPOLOGY_PLAN_SCHEMA = "magnetar.topology_plan.v1"
 
@@ -71,6 +72,9 @@ DEFAULT_WAVE3_TIMEOUT_MINUTES: float = 75.0
 DEFAULT_SCRATCH_DISK_GIB: float = 1000.0
 DEFAULT_CONTROLLER_HOURLY_USD: float = 0.1573  # e2-standard-4 ($0.134/hr) + 100 GB pd-ssd ($0.0233/hr)
 DEFAULT_CROSS_REGION_USD_PER_GIB: float = 0.02
+# Measured source bytes of the COLO829 Kinnex BAM used to calibrate r28 and r29.
+REFERENCE_RNA_GIB = 13_592_276_300 / (1 << 30)
+DEFAULT_INPUT_GIB: dict[str, float] = {"normal": 55.0, "tumor": 55.0, "rna": REFERENCE_RNA_GIB}
 
 # Mapping from GCE regional quota metric names to canonical GPU family labels.
 GCP_QUOTA_METRIC_TO_GPU: dict[str, str] = {
@@ -378,8 +382,8 @@ def estimate_wave1_assay_minutes(
             compute_m = 1.8 + chunk_gib / (1.8 * gpu_speed)
         else:
             cpu_speed = amdahl_speedup(vcpus, reference_units=224.0, serial_fraction=0.08)
-            # Spliced minimap2 (~0.85 GiB/min at 224 vCPU) + spearfish/pbfusion/bam_reset (~3.0m at 23 GiB).
-            compute_m = 1.0 + chunk_gib / (0.85 * cpu_speed) + 2.9 * (chunk_gib / 23.0)
+            # ~26.4 min mapping and ~3 min quantification per reference input at 224 vCPU.
+            compute_m = 1.0 + chunk_gib / (0.48 * cpu_speed) + 3.0 * (chunk_gib / REFERENCE_RNA_GIB)
         merge_m = (1.5 + 0.5 * (chunks - 1) + 0.02 * gib) if chunks > 1 else 0.0
         compute_m += merge_m
 
@@ -418,29 +422,26 @@ def estimate_wave3_rank_minutes(
 
     vcpus = max(4.0, float(offering.vcpus or 16))
     gpu_caps = gpu_capabilities(offering.gpu) if offering.gpu else None
-    if gpu_caps is not None and offering.gpu_count > 0:
-        # Sharded single-chromosome Parabricks DeepVariant/DeepSomatic saturates past 2 GPUs;
-        # lower-bandwidth 24 GB L4/T4 cards also trail HBM/GDDR7 Blackwell/Hopper/Ampere per TFLOP.
-        eff_gpu_count = (
-            float(offering.gpu_count)
-            if offering.gpu_count <= 2
-            else 2.0 + 0.25 * float(offering.gpu_count - 2)
-        )
-        bw_factor = 0.70 if gpu_caps.vram_gb <= 24 else 1.0
-        total_tflops = float(gpu_caps.tflops_fp16) * eff_gpu_count * bw_factor
-    else:
-        total_tflops = 0.0
+    # The fused worker gives Vaxrank CUDA_VISIBLE_DEVICES=0. Additional
+    # devices on the same VM affect price but do not accelerate this step.
+    device_tflops = float(gpu_caps.tflops_fp16) if gpu_caps and offering.gpu_count > 0 else 0.0
 
     dna_gib = n_gib + t_gib
     rank_cpu = amdahl_speedup(min(vcpus, 48.0), reference_units=48.0, serial_fraction=0.18)
-    work_scale = max(0.08, 0.70 * (r_gib / 23.0) + 0.30 * (dna_gib / 110.0))
+    work_scale = max(0.08, 0.70 * (r_gib / REFERENCE_RNA_GIB) + 0.30 * (dna_gib / 110.0))
 
     transfer_m = (0.35 + 0.025 * (r_gib + 0.08 * dna_gib)) * (1.4 if cross_region else 1.0)
     sidecar_m = estimate_sidecar_merge_minutes(shard_count, total_dna_gib=dna_gib, vcpus=vcpus)
     # Fixed startup/load/writers (~1.4m) + Isovar/Vaxrank CPU passes (~7.2m on 48 vCPU at COLO829 scale).
-    vaxrank_cpu_m = 1.4 + (7.2 * work_scale) / rank_cpu
-    if total_tflops > 0:
-        gpu_speed = amdahl_speedup(max(total_tflops, 65.0), reference_units=495.0, serial_fraction=0.25)
+    # r31 had slower host-side passes even after allowing for its 32 vCPUs.
+    # Treat this as a G2 host estimate, separate from single-device inference.
+    host_factor = 1.5 if offering.family == "g2-standard" else 1.0
+    sidecar_m *= host_factor
+    vaxrank_cpu_m = 1.4 + (7.2 * work_scale * host_factor) / rank_cpu
+    if device_tflops > 0 and offering.gpu == "L4":
+        mhc_gpu_m = (40.0 / 60.0) * work_scale  # r31, 199,710 rows
+    elif device_tflops > 0:
+        gpu_speed = amdahl_speedup(max(device_tflops, 65.0), reference_units=495.0, serial_fraction=0.25)
         mhc_gpu_m = (0.40 * work_scale) / gpu_speed
     else:
         mhc_gpu_m = 3.5 * work_scale
@@ -510,9 +511,8 @@ def estimate_calibrated_stage_minutes(
     float
         Estimated stage compute duration in minutes (minimum ``1.0``).
     """
-    defaults = {"normal": 55.0, "tumor": 55.0, "rna": 23.0}
     sizes = {
-        **defaults,
+        **DEFAULT_INPUT_GIB,
         **{k: float(v) for k, v in (input_gib or {}).items() if v is not None and float(v) >= 0.0},
     }
     gfrac = max(0.005, min(1.0, float(genome_fraction)))
@@ -655,11 +655,38 @@ class CapacitySnapshot:
     regional_vcpu_limits: Mapping[str, int] = field(default_factory=dict)
     regional_gpu_limits: Mapping[tuple[str, str], int] = field(default_factory=dict)
     controller_hourly_usd: float = DEFAULT_CONTROLLER_HOURLY_USD
+    # Missing lists mean offline planning. Empty lists explicitly disallow a wave.
+    calling_offers: frozenset[tuple[str, str]] | None = None
+    ranking_offers: frozenset[tuple[str, str]] | None = None
 
     def __post_init__(self) -> None:
         if not self.offerings:
             raise ValueError("CapacitySnapshot.offerings must be non-empty")
         _validate_finite_nonnegative("controller_hourly_usd", self.controller_hourly_usd)
+
+    def eligible_gpus(
+        self, objective: TopologyObjective, *, stage: Literal["calling", "ranking"]
+    ) -> list[RegionOfferingCapacity]:
+        """Return only quota-eligible shapes offered to this stage by the live placement pools."""
+        allowed = self.calling_offers if stage == "calling" else self.ranking_offers
+        pinned = (objective.pinned_gpu or "auto").upper()
+        choices = [
+            cap for cap in self.offerings
+            if cap.offering.gpu and cap.offering.gpu_count >= 1
+            and (allowed is None or (cap.region, cap.offering.name) in allowed)
+            and self.max_instances_for(cap) >= 1
+            and (objective.allow_t4 or cap.offering.gpu != "T4")
+            and (pinned == "AUTO" or cap.offering.gpu.upper() == pinned)
+        ]
+        if stage == "calling":
+            choices = [c for c in choices if c.offering.vcpus >= 24 and c.offering.memory_gb >= 128]
+            choices = [c for c in choices if c.offering.gpu_count <= 4] or choices
+        if not choices:
+            wave = "Wave 2 calling" if stage == "calling" else "Wave 3 ranking"
+            raise NoFeasibleTopologyError(
+                f"No eligible GPU offering available for {wave} (pinned_gpu={pinned!r}, allow_t4={objective.allow_t4})"
+            )
+        return choices
 
     def max_instances_for(self, cap: RegionOfferingCapacity) -> int:
         """Return effective concurrent instance limit after applying regional vCPU/GPU quotas."""
@@ -1172,7 +1199,7 @@ def evaluate_topology_candidate(
     w3_wall_m = w3_est["wall_m"]
     w3_cost_usd = (w3_est["billed_m"] / 60.0) * wave3_cap.total_hourly_usd
     if w3_cross:
-        w3_egress = dataset.effective_rna_gib * 0.48 + dataset.effective_dna_gib * 0.062
+        w3_egress = dataset.effective_rna_gib * 0.82 + dataset.effective_dna_gib * 0.062
         egress_gib += w3_egress
         egress_usd += w3_egress * wave3_cap.egress_usd_per_gib
 
@@ -1442,24 +1469,7 @@ def plan_optimal_topology(
     w1_caps = w1_caps[:2]
 
     # 2. Eligible Wave 2 GPU offerings (across home and allowed remote regions).
-    pinned = obj.pinned_gpu.upper() if obj.pinned_gpu and obj.pinned_gpu.lower() != "auto" else None
-    all_w2_gpu_caps = [
-        c
-        for c in capacity.offerings
-        if c.offering.gpu is not None
-        and c.offering.gpu_count >= 1
-        and c.offering.vcpus >= 24
-        and c.offering.memory_gb >= 128
-        and capacity.max_instances_for(c) >= 1
-        and (obj.allow_t4 or c.offering.gpu != "T4")
-        and (pinned is None or c.offering.gpu.upper() == pinned)
-    ]
-    right_sized_w2 = [c for c in all_w2_gpu_caps if c.offering.gpu_count <= 4]
-    w2_gpu_caps = right_sized_w2 if right_sized_w2 else all_w2_gpu_caps
-    if not w2_gpu_caps:
-        raise NoFeasibleTopologyError(
-            f"No eligible GPU offering available for Wave 2 calling (pinned_gpu={pinned!r}, allow_t4={obj.allow_t4})"
-        )
+    w2_gpu_caps = capacity.eligible_gpus(obj, stage="calling")
 
     # Order Wave 2 GPU offerings by single-shard speed then price/performance.
     w2_gpu_caps.sort(
@@ -1477,15 +1487,7 @@ def plan_optimal_topology(
     )
 
     # 3. Eligible Wave 3 GPU offerings (prefer 1-GPU right-sized hosts, then fastest available).
-    w3_gpu_caps = [
-        c
-        for c in capacity.offerings
-        if c.offering.gpu is not None
-        and c.offering.gpu_count >= 1
-        and capacity.max_instances_for(c) >= 1
-        and (obj.allow_t4 or c.offering.gpu != "T4")
-        and (pinned is None or c.offering.gpu.upper() == pinned)
-    ]
+    w3_gpu_caps = capacity.eligible_gpus(obj, stage="ranking")
     w3_gpu_caps.sort(
         key=lambda c: (
             estimate_wave3_rank_minutes(
@@ -1812,18 +1814,29 @@ def capacity_snapshot_from_preflight(
 
     # Index stage candidate quota assessments by (region, machine).
     stage_fits: dict[tuple[str, str], list[bool]] = {}
+    calling_offers: list[frozenset[tuple[str, str]]] = []
+    ranking_offers: frozenset[tuple[str, str]] | None = None
     raw_stages = preflight_report.get("stages")
     if isinstance(raw_stages, Mapping):
-        for st_rep in raw_stages.values():
+        for sid, st_rep in raw_stages.items():
             if not isinstance(st_rep, Mapping):
                 continue
+            offers = set()
             for crow in st_rep.get("candidates") or ():
                 if not isinstance(crow, Mapping):
                     continue
                 reg = str(crow.get("region") or "")
                 mach = str(crow.get("machine") or "")
                 if reg and mach:
-                    stage_fits.setdefault((reg, mach), []).append(bool(crow.get("fits_quota", True)))
+                    fits = bool(crow.get("fits_quota", True))
+                    stage_fits.setdefault((reg, mach), []).append(fits)
+                    if fits:
+                        offers.add((reg, mach))
+            if "candidates" in st_rep:
+                if is_call_phase_shard_role(str(sid)):
+                    calling_offers.append(frozenset(offers))
+                elif sid == "rank_unified":
+                    ranking_offers = frozenset(offers)
 
     # Index Flex-Start forecasts by (region, machine, provisioning) and (region, machine).
     forecasts_exact: dict[tuple[str, str, str], Mapping[str, Any]] = {}
@@ -1995,6 +2008,9 @@ def capacity_snapshot_from_preflight(
     return CapacitySnapshot(
         offerings=tuple(entries),
         home_region=resolved_home,
+        # The packing model can assign any chromosome to any calling worker.
+        calling_offers=frozenset.intersection(*calling_offers) if calling_offers else None,
+        ranking_offers=ranking_offers,
         regional_vcpu_limits=regional_vcpu_limits,
         regional_gpu_limits=regional_gpu_limits,
     )
@@ -2105,24 +2121,7 @@ def replan_wave2_from_chrom_crams(
             else:
                 weights[chrom] = round(100.0 * byte_frac, 4)
 
-    pinned = obj.pinned_gpu.upper() if obj.pinned_gpu and obj.pinned_gpu.lower() != "auto" else None
-    all_w2_gpu_caps = [
-        c
-        for c in capacity.offerings
-        if c.offering.gpu is not None
-        and c.offering.gpu_count >= 1
-        and c.offering.vcpus >= 24
-        and c.offering.memory_gb >= 128
-        and capacity.max_instances_for(c) >= 1
-        and (obj.allow_t4 or c.offering.gpu != "T4")
-        and (pinned is None or c.offering.gpu.upper() == pinned)
-    ]
-    right_sized_w2 = [c for c in all_w2_gpu_caps if c.offering.gpu_count <= 4]
-    w2_gpu_caps = right_sized_w2 if right_sized_w2 else all_w2_gpu_caps
-    if not w2_gpu_caps:
-        raise NoFeasibleTopologyError(
-            f"No eligible GPU offering available for JIT Wave 2 replan (pinned_gpu={pinned!r})"
-        )
+    w2_gpu_caps = capacity.eligible_gpus(obj, stage="calling")
     w2_gpu_caps.sort(
         key=lambda c: (
             roofline_call_phase_shard_minutes(
@@ -2138,7 +2137,7 @@ def replan_wave2_from_chrom_crams(
     )
 
     w3_gpu_caps = sorted(
-        w2_gpu_caps,
+        capacity.eligible_gpus(obj, stage="ranking"),
         key=lambda c: (
             estimate_wave3_rank_minutes(
                 offering=c.offering,
@@ -2261,7 +2260,7 @@ def replan_wave2_from_chrom_crams(
         w3_wall_m = w3_est["wall_m"]
         w3_cost_usd = (w3_est["billed_m"] / 60.0) * w3_cap.total_hourly_usd
         if w3_cross:
-            w3_egress = r_gib * 0.48 + eff_dna_gib * 0.062
+            w3_egress = r_gib * 0.82 + eff_dna_gib * 0.062
             egress_gib += w3_egress
             egress_usd += w3_egress * w3_cap.egress_usd_per_gib
 

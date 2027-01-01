@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1030,7 +1031,7 @@ def preflight_gcp_placements(
         Mapping of ``stage_id`` to compiled :class:`PlacementPool` or ``runplz`` function.
     check_forecasts : bool, optional
         When True, probes live Flex-Start zone wait forecasts once per unique
-        ``(project, region, machine, provisioning, zones)`` tuple.
+        ``(project, region, machine, provisioning, zones)`` tuple, up to three at a time.
     stockout_ledger : StockoutLedger | None, optional
         When provided, dry/slow Flex-Start primaries (forecast ``over 30 min`` or unlisted in
         all zones) are seeded into the ledger whenever every stage using them has at least one
@@ -1067,23 +1068,14 @@ def preflight_gcp_placements(
     errors: list[str] = []
     seeded_stockouts: list[dict[str, Any]] = []
 
-    # Cache unique Flex-Start zone forecasts across sibling shards (1 probe per shape instead of 6).
-    forecast_cache: dict[tuple[str, str, str, str, tuple[str, ...]], dict[str, Any]] = {}
+    # Rotated sibling shards share one probe. Group only quota-eligible requests.
+    ForecastKey = tuple[str, str, str, str, tuple[str, ...]]
+    groups: dict[ForecastKey, list[dict[str, Any]]] = {}
+    forecast_rows: dict[ForecastKey, list[dict[str, Any]]] = {}
 
-    def _probe_flex_start(group: list[dict[str, Any]]) -> dict[str, Any]:
-        first = group[0]
+    def probe_flex_start(key: ForecastKey) -> dict[str, Any]:
+        group = groups[key]
         zones = tuple(str(c["zone"]) for c in group)
-        # Canonicalize zone ordering so rotated sibling shards share one Flex-Start probe (#291).
-        canonical_zones = tuple(sorted(set(zones)))
-        key = (
-            str(first.get("project") or ""),
-            str(first.get("region") or ""),
-            str(first.get("machine") or ""),
-            str(first.get("provisioning") or ""),
-            canonical_zones,
-        )
-        if key in forecast_cache:
-            return forecast_cache[key]
         fast_zones: list[str] = []
         slow_zones: list[str] = []
         listed_zones: list[str] = []
@@ -1130,8 +1122,6 @@ def preflight_gcp_placements(
             "dry": bool(all_unlisted or all_slow),
             **({"error": probe_error} if probe_error else {}),
         }
-        forecast_cache[key] = info
-        forecasts[f"{key[1]}/{key[2]}:{key[3]}"] = info
         return info
 
     # Map candidate tuple -> list of stage IDs where it is quota-viable, and per-stage viable list.
@@ -1148,7 +1138,6 @@ def preflight_gcp_placements(
             continue
         cand_rows: list[dict[str, Any]] = []
         viable_count = 0
-        non_dry_viable = 0
         for plan in plans:
             group = [c for c in (plan.get("candidates") or ()) if c.get("provider") == "gcp"]
             if not group:
@@ -1180,14 +1169,8 @@ def preflight_gcp_placements(
                 and ch.get("requested") is not None
                 and ch["headroom"] < ch["requested"]
             ]
-            finfo: dict[str, Any] | None = None
-            if check_forecasts and fits and cand.get("provisioning") == "flex_start":
-                finfo = _probe_flex_start(group)
-            is_dry = bool(finfo and finfo.get("dry"))
             if fits:
                 viable_count += 1
-                if not is_dry:
-                    non_dry_viable += 1
                 ckey = (
                     str(cand.get("provider") or "gcp"),
                     str(cand.get("region") or ""),
@@ -1207,24 +1190,36 @@ def preflight_gcp_placements(
                     "quota_status": "fits_v2_unreported" if unreported_v2 else str(assessment.get("status") or "unknown"),
                     "fits_quota": fits,
                     "shortfalls": shortfalls,
-                    "dry_forecast": is_dry,
+                    "dry_forecast": False,
                     "checks": checks,
                 }
             )
-        stage_non_dry_viable[sid] = non_dry_viable
+            if check_forecasts and fits and cand.get("provisioning") == "flex_start":
+                key = (*scope_key, str(cand["machine"]), "flex_start", tuple(sorted({str(c["zone"]) for c in group})))
+                groups.setdefault(key, group)
+                forecast_rows.setdefault(key, []).append(cand_rows[-1])
         stage_ok = viable_count > 0
         stage_reports[sid] = {
             "ok": stage_ok,
             "viable_count": viable_count,
-            "non_dry_viable_count": non_dry_viable,
-            "candidates": [
-                {k: v for k, v in row.items() if k != "checks"}
-                for row in cand_rows
-            ],
             "_raw_candidates": cand_rows,
         }
         if not stage_ok:
             errors.append(f"{sid}: 0 of {len(cand_rows)} GCP candidates fit regional quota")
+
+    # Each probe also has a bounded per-zone pool. Keep the outer fanout
+    # small and apply results in request order on the controller thread.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        forecast_cache = dict(zip(groups, pool.map(probe_flex_start, groups), strict=True))
+    for key, info in forecast_cache.items():
+        forecasts[f"{key[1]}/{key[2]}:{key[3]}"] = info
+        for row in forecast_rows[key]:
+            row["dry_forecast"] = info["dry"]
+    for sid, report in stage_reports.items():
+        rows = report.get("_raw_candidates", [])
+        stage_non_dry_viable[sid] = sum(1 for r in rows if r["fits_quota"] and not r["dry_forecast"])
+        report["non_dry_viable_count"] = stage_non_dry_viable[sid]
+        report["candidates"] = [{k: v for k, v in row.items() if k != "checks"} for row in rows]
 
     # Seed StockoutLedger for dry Flex-Start candidates when every stage using them has a viable non-dry fallback.
     for info in forecast_cache.values():

@@ -185,10 +185,13 @@ def test_preflight_deduplicates_rotated_zones_and_refreshes_stale_quota_snapshot
         snap_calls += 1
         return {"schema_version": 1, "snap_id": snap_calls, "regional_quotas": {"CPUS": {"limit": 500, "usage": 0}}}
 
+    assessments = []
+
     def fake_assess(cand, snap, max_age=300):
         assert max_age == 300
-        # Simulate first snapshot expiring mid-preflight on shard 1
-        if snap["snap_id"] == 1 and probe_calls >= 1:
+        # Expire on the second shard, independent of forecast scheduling.
+        assessments.append(snap["snap_id"])
+        if snap["snap_id"] == 1 and len(assessments) >= 2:
             return {"status": "unknown", "reason": "stale or invalid timestamp", "checks": []}
         return {"status": "fits", "checks": []}
 
@@ -205,4 +208,5 @@ def test_preflight_deduplicates_rotated_zones_and_refreshes_stale_quota_snapshot
     assert probe_calls == 1
     # Stale snapshot was automatically refreshed rather than falsely failing quota!
     assert snap_calls == 2
+    assert assessments[:4] == [1, 1, 2, 2]
 

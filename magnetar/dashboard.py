@@ -259,9 +259,12 @@ def _derive_stage_phase(
     for entry in stage_decisions:
         dec = str(entry.get("decision") or "")
         reason = str(entry.get("reason") or "").lower()
-        if dec in ("publication", "verified", "task released") or "verif" in reason:
+        # A fused shard can release one task while another is still computing.
+        if dec == "task started":
+            phase = "computing"
+        elif dec in ("publication", "verified") or "verif" in reason:
             phase = "verifying"
-        elif dec in ("task started", "telemetry") and phase != "verifying":
+        elif dec in ("task released", "telemetry") and phase != "verifying":
             phase = "computing"
         elif dec in ("allocated", "reused", "task waiting") and phase == "provisioning":
             phase = "staging"

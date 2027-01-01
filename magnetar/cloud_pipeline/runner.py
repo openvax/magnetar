@@ -68,9 +68,11 @@ from magnetar.operations import worker_decision
 from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger, build_prewarm_triggers
 from magnetar.preflight import run_preflight_checks
 from magnetar.topology import (
+    DEFAULT_INPUT_GIB,
     AssayKind,
     TopologyObjective,
     capacity_snapshot_from_preflight,
+    estimate_calibrated_stage_minutes,
     estimate_wave1_assay_minutes,
     replan_wave2_from_chrom_crams,
 )
@@ -812,13 +814,6 @@ def stage_max_per_family(role: str, pipeline_profile: str) -> int:
     return 1
 
 
-DEFAULT_INPUT_GIB: dict[str, float] = {
-    "normal": 55.0,
-    "tumor": 55.0,
-    "rna": 23.0,
-}
-
-
 def subset_genome_fraction(subset_contigs: Sequence[str] | None) -> float:
     """Return fraction of GRCh38 primary assembly length covered by ``subset_contigs`` (1.0 for full genome)."""
     if not subset_contigs:
@@ -916,7 +911,6 @@ def estimate_stage_duration_minutes(
     gpu_speed = effective_parallel_speedup(max(total_tflops, 65.0), reference_units=990.0, serial_fraction=0.20)
     normal_gib = sizes["normal"] * gfrac
     tumor_gib = sizes["tumor"] * gfrac
-    rna_gib = sizes["rna"] * gfrac
 
     if pkey in ("normal", "tumor"):
         chunks = max(1, int(chunk_count))
@@ -934,13 +928,10 @@ def estimate_stage_duration_minutes(
             # Empirically calibrated from PacBio HiFi WGS minimap2 + CRAM merge (~2.50 GiB/min at 224 vCPU).
             cpu_speed = effective_parallel_speedup(vcpus, reference_units=224.0, serial_fraction=0.08)
             minutes = 1.2 + data_gib / (2.50 * cpu_speed)
-    elif pkey == "rna":
-        if gpu_align and total_tflops > 0:
-            minutes = 2.0 + rna_gib / (1.8 * gpu_speed)
-        else:
-            # Spliced Kinnex minimap2 (~0.80 GiB/min at 224 vCPU) + multi-threaded spearfish/pbfusion (~0.9m per 23 GiB).
-            cpu_speed = effective_parallel_speedup(vcpus, reference_units=224.0, serial_fraction=0.08)
-            minutes = 1.2 + rna_gib / (0.80 * cpu_speed) + 0.9 * (rna_gib / 23.0)
+    elif pkey in ("rna", "rank_unified"):
+        minutes = estimate_calibrated_stage_minutes(
+            pkey, offering=offering, input_gib=sizes, genome_fraction=gfrac, shard_count=shards, gpu_align=gpu_align,
+        )
     elif pkey == "call_phase_shard":
         from magnetar.topology import roofline_call_phase_shard_minutes
 
@@ -953,12 +944,6 @@ def estimate_stage_duration_minutes(
             include_lifecycle_overhead=False,
         )
         minutes = sh_est["compute_m"]
-    elif pkey == "rank_unified":
-        # Fixed startup/model load/writers (~2.5m) + Isovar/SV/fusion CPU scaling + batched GPU MHCflurry scoring.
-        rank_cpu = effective_parallel_speedup(min(vcpus, 48.0), reference_units=48.0, serial_fraction=0.22)
-        work_scale = (0.70 * (rna_gib / 23.0)) + (0.30 * ((normal_gib + tumor_gib) / 110.0))
-        mhc_m = (0.40 * max(0.25, work_scale)) / gpu_speed if total_tflops > 0 else 2.5 * max(0.25, work_scale)
-        minutes = 2.5 + (6.8 * work_scale) / rank_cpu + mhc_m
     elif pkey == "germline":
         minutes = 1.5 + normal_gib / (2.4 * gpu_speed)
     elif pkey == "somatic":
@@ -2589,7 +2574,6 @@ def bind_stage(
     reservations=None,
     egress_budget: CrossRegionEgressBudget | None = None,
     execution_policy: CloudExecutionPolicy | None = None,
-    preferred_placement: tuple[str, str] | None = None,
 ):
     """Compile independent jobs across property-equivalent shapes, then admit one placement at a time."""
     role = stage.stage_id
@@ -2677,11 +2661,7 @@ def bind_stage(
         discover = args.mode in ("probe", "full")
 
         def rank_key(candidate, _plan):
-            fit = capability_rank_key(candidate, profile=stage.resources)
-            if preferred_placement is None:
-                return fit
-            region, machine = preferred_placement
-            return (candidate.get("region") != region, candidate.get("machine") != machine, *fit)
+            return capability_rank_key(candidate, profile=stage.resources)
 
         allow_spot = any(c.provisioning == "spot" for c in resolved)
         if not remote_regions:
@@ -3441,6 +3421,10 @@ def build_cloud_prewarm_controller(
             lead_min_seen[sid] = len(cp_parents)
             for cp_parent in cp_parents:
                 lead_tasks[cp_parent] = ("severus_and_cn",)
+            # Task signals apply to every child. Never wake a separate RNA
+            # consumer before publication just to overlap the rank VM boot.
+            if sid == "rank_unified" and "rna" in parents and len(triggers.get("rna", ())) == 1:
+                lead_tasks["rna"] = ("indexed_rna_quant",)
     min_pub = {role: 1 << 20 for role in stages if _profile_key(role) in ALIGN}
     placement_pools = {sid: fn for sid, fn in functions.items() if isinstance(fn, PlacementPool)}
     return PrewarmController(
@@ -3583,6 +3567,34 @@ def check_pending_placements(root, stages, functions, ledger, *, filename):
     return check
 
 
+def prefer_topology_placements(functions, selected):
+    """Use the same per-stage preferences for prewarming, dispatch and late replanning.
+
+    Keep all candidates and the original fallback order. Stockouts, reservations,
+    proven availability, active workers and the transfer policy still take priority.
+    """
+    shards = sorted(sid for sid in functions if is_call_phase_shard(sid))
+    preferences = [
+        (group.region, group.machine_type)
+        for group in selected.wave2_assignments
+        for _ in range(group.shard_count)
+    ]
+    preferences.append((selected.wave3_region, selected.wave3_machine))
+    for sid, preferred in zip([*shards, "rank_unified"], preferences, strict=True):
+        pool = functions[sid]
+        if not isinstance(pool, PlacementPool):
+            continue
+
+        def rank(candidate, plan, choice=preferred, fallback=pool.rank_key):
+            different = (candidate["region"], candidate["machine"]) != choice
+            return different, fallback(candidate, plan) if fallback is not None else ()
+
+        # Prewarming reads remaining in sequence. Locality-aware dispatch
+        # later recalculates the priority with actual input sizes.
+        pool.rank_key = rank
+        pool.remaining.sort(key=lambda item: rank(item[1]["candidates"][0], item[1])[0])
+
+
 def extend_cloud_workflow(
     completed, *, root, args, data, delivery, functions, meta, patient, live_plan,
     started, verified_sizes, stockout_ledger, reservations, egress_budget, execution_policy,
@@ -3612,12 +3624,6 @@ def extend_cloud_workflow(
             raise ValueError(f"Wave 2 replan changed publication contract for {key}")
         stages[key] = delivery.stages[key]
 
-    preferences = [
-        (group.region, group.machine_type)
-        for group in plan.selected.wave2_assignments
-        for _ in range(group.shard_count)
-    ]
-    preferences.append((plan.selected.wave3_region, plan.selected.wave3_machine))
     jobs = [s for s in spec.stages if is_call_phase_shard(s.stage_id) or s.stage_id == "rank_unified"]
     folder = root / "jobs_wave2"
     prepare_code(folder, stream_reads=bool(args.stream_reads))
@@ -3625,10 +3631,11 @@ def extend_cloud_workflow(
         s.stage_id: bind_stage(
             folder, spec, s, args, data, links, stages,
             stockout_ledger=stockout_ledger, reservations=reservations, egress_budget=egress_budget,
-            execution_policy=execution_policy, preferred_placement=preferred,
+            execution_policy=execution_policy,
         )
-        for s, preferred in zip(jobs, preferences, strict=True)
+        for s in jobs
     }
+    prefer_topology_placements(bindings, plan.selected)
     check_pending_placements(root, stages, bindings, stockout_ledger, filename="preflight-wave2.json")
     save_workflow_spec(spec, root / "workflow_spec.json")
     (root / "topology-plan-wave2.json").write_text(json.dumps(plan.to_dict(), indent=2) + "\n")
@@ -3934,6 +3941,8 @@ def main(argv: Sequence[str] | None = None):
             (root / "preflight-placement-live.json").write_text(json.dumps(checked, indent=2) + "\n")
             if not checked["ok"]:
                 raise RuntimeError("Live placement check failed: " + "; ".join(checked["errors"]))
+        if args.pipeline_profile == "ultra" and not args.emit_per_chrom_cram:
+            prefer_topology_placements(functions, live_plan.selected)
     delivery = Delivery(root, links, stages, local)
     invocation = uuid.uuid4().hex
     progress = {"invocation": invocation, "started_at": datetime.now(UTC).isoformat(), "state": "running"}

@@ -789,10 +789,14 @@ def test_wave1_chunking_guardrails_prevent_small_input_and_rna_bound_blowups():
         plan = plan_optimal_topology(small, abundant, TopologyObjective(mode=mode, allow_wave1_chunking=True))
         assert plan.wave1_chunks_per_dna == 1, f"Small dataset over-chunked in {mode} mode"
 
-    # 2. RNA-dominated workload (55+55 GiB DNA + 48 GiB RNA -> RNA takes ~62m) must NOT waste Wave 1 DNA VMs.
+    # 2. RNA-dominated workload (55+55 GiB DNA + 48 GiB RNA -> RNA takes ~112m) must NOT waste Wave 1 DNA VMs.
     rna_bound = DatasetProfile(normal_dna_gib=55.0, tumor_dna_gib=55.0, rna_gib=48.0)
     for mode in ("cost", "balanced", "speed"):
-        plan = plan_optimal_topology(rna_bound, abundant, TopologyObjective(mode=mode, allow_wave1_chunking=True))
+        with pytest.raises(NoFeasibleTopologyError, match="timeout"):
+            plan_optimal_topology(rna_bound, abundant, TopologyObjective(mode=mode, allow_wave1_chunking=True))
+        plan = plan_optimal_topology(
+            rna_bound, abundant, TopologyObjective(mode=mode, allow_wave1_chunking=True, wave1_timeout_minutes=150),
+        )
         assert plan.wave1_chunks_per_dna == 1, f"RNA-bound dataset wasted Wave 1 DNA chunks in {mode} mode"
 
     # 3. DNA-dominated deep WGS (150+150 GiB DNA, 20 GiB RNA) DOES scale up N_align >= 2 cleanly.
@@ -959,7 +963,7 @@ def test_live_plan_tracks_cpu_quota_pins_and_assay():
             "us-central1": {"CPUS": 1200, "PREEMPTIBLE_NVIDIA_RTX_PRO_6000_GPUS": 16},
         },
     }
-    sizes = {"normal": 55 << 30, "tumor": 55 << 30, "rna": 20 << 30}
+    sizes = {"normal": 55 << 30, "tumor": 55 << 30, "rna": 13_592_276_300}
 
     def replan(kind="hifi_wgs"):
         return runner.replan_topology_from_live_preflight(preflight, args, input_sizes_bytes=sizes, assay_kind=kind)
@@ -1129,7 +1133,8 @@ def test_cloud_plan_pins_one_worker_image_per_invocation(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("overlap", [False, True])
-def test_ont_shard_dispatches_both_callers_and_longphase(tmp_path, monkeypatch, overlap):
+@pytest.mark.parametrize("delivered", [None, True, False])
+def test_ont_shard_dispatches_both_callers_and_records_delivery(tmp_path, monkeypatch, overlap, delivered):
     monkeypatch.chdir(tmp_path)
     for sample in ("tumor", "normal"):
         for suffix in ("bam", "bam.bai"):
@@ -1142,7 +1147,16 @@ def test_ont_shard_dispatches_both_callers_and_longphase(tmp_path, monkeypatch, 
 
     def record_phasing(*, plan, **kwargs):
         models["phasing"] = plan.platform
-        raise RuntimeError("probe stopped at phasing")
+        return {"elapsed_s": 1.0}
+
+    def run_tasks(*tasks):
+        if "phasing" not in models:
+            return [task() for task in tasks]
+        # Omit the external SV and CN tools. Exercise the worker's actual checkpoint branch.
+        return [0, 0, *(task() for task in tasks[2:])]
+
+    monkeypatch.setattr(worker, "parallel", run_tasks)
+    monkeypatch.setattr(worker, "publish_shard_small_variants", lambda *args: {"delivery_ok": delivered})
 
     monkeypatch.delenv("MAGNETAR_PHASING_TOOL", raising=False)
     monkeypatch.setattr(worker, "available_worker_phasing_tools", lambda: ("hiphase", "longphase"))
@@ -1153,8 +1167,13 @@ def test_ont_shard_dispatches_both_callers_and_longphase(tmp_path, monkeypatch, 
         "gpu": "G4", "host_gib": 128, "tiny": True, "cpus": 48, "dna_platform": "ont",
         "overlap_hiphase": overlap,
     }
-    with pytest.raises(RuntimeError, match="probe stopped"):
-        worker.call_phase_shard(tmp_path, config, {})
+    if delivered is not None:
+        config["shard_checkpoint"] = {"prefix": str(tmp_path / "checkpoint")}
+    worker.call_phase_shard(tmp_path, config, {})
+    summary = json.loads((tmp_path / "shard-summary-shard_00.json").read_text())
+    assert summary["early_checkpoint_ok"] is delivered
+    assert ("early_checkpoint_publish_s" in summary["timings"]) == (delivered is not None)
+    assert summary["phasing_plan"]["platform_flag"] == "--ont"
     assert models == {"germline": "ont", "somatic_shard": "ont", "phasing": "ont"}
 
 

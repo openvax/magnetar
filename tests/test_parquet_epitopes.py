@@ -112,3 +112,81 @@ def test_parquet_epitope_audit_sample_report_and_benchmark_evaluator(tmp_path: P
     res = colo829_bench.evaluate_rank_output_dir(rank_dir, validation_peptides=("AEAATLYGI", "FIDSEPALV"))
     assert res["correctness_gates"]["passed"] is True
     assert res["controls_recovered"]["vaxrank/epitopes.parquet"] == ["AEAATLYGI", "FIDSEPALV"]
+
+
+@pytest.mark.parametrize("suffix", [".tsv", ".tsv.gz", ".parquet"])
+def test_control_recovery_distinguishes_sequence_from_variant_and_allele(tmp_path, suffix):
+    import csv
+
+    truth = colo829_bench.load_benchmark_truth()
+    control = next(e for e in truth["confirmed_ms_epitopes"] if e["peptide"] == "AELLLLHGGAQL")
+    source = "chr9 g.21971155_21971156delCG"
+    ranked = {
+        "amino_acids": "VLAELLLLHGGAQLK", "gene_name": "CDKN2A", "source_rank": "5",
+        "chr": "chr9", "pos": "21971155", "ref": "CG", "alt": "",
+        "source_identifier": source + ":CDKN2A-201",
+    }
+    row = {
+        "peptide": control["peptide"], "allele": "HLA-B*40:02", "source_identifier": source,
+        "gene_name": "CDKN2A", "affinity": 37.17, "score": 0.7,
+    }
+    records = [
+        dict(row, allele="", score=0.99, affinity=None),
+        dict(row, affinity=float("nan"), score=float("nan")),
+        row, dict(row, allele="HLA-B*08:01", score=0.8, affinity=201.4),
+        dict(row, allele="HLA-B*08:01", score=0.95, affinity=None),
+    ]
+    path = tmp_path / ("epitopes" + suffix)
+    if suffix == ".parquet":
+        pa = pytest.importorskip("pyarrow")
+        pq = pytest.importorskip("pyarrow.parquet")
+        pq.write_table(pa.Table.from_pylist(records), path, row_group_size=2)
+    else:
+        with (gzip.open if suffix == ".tsv.gz" else open)(path, "wt") as f:
+            writer = csv.DictWriter(f, fieldnames=list(row), delimiter="\t")
+            writer.writeheader()
+            writer.writerows(records)
+    # A better-ranked window at a different variant must not take credit for this hit.
+    result = colo829_bench.evaluate_ms_and_searched_candidates(
+        ranked_rows=[dict(ranked, pos="42", source_rank="1"), ranked],
+        passing_rows=[], isovar_rows=[], epitopes_path=path,
+        truth={"confirmed_ms_epitopes": [control]}, searched_candidates=[],
+    )["ms_epitope_validation"]
+    ep = result["epitopes"][0]
+    assert result["matched_source_and_allele"] == 1
+    assert ep["ranked_source_rank"] == 1
+    assert ep["matched_source_allele_rank"] == 5
+    assert ep["restricted_allele_ic50_nm"] == pytest.approx(37.17)
+    assert ep["epitopes_best_allele"] == "HLA-B*08:01"
+    assert ep["epitopes_best_ic50_nm"] == pytest.approx(201.4)
+
+
+@pytest.mark.parametrize("mismatch", [
+    {"source_identifier": "chr2 g.197402055G"}, {"gene_name": "OTHER"},
+    {"allele": "HLA-B*08:01"}, {"affinity": "NaN"}, {"affinity": "inf"}, {"affinity": "0"},
+    {"affinity": "-1"}, {"affinity": ""}, {"allele": ""}, {"source_identifier": ""},
+])
+def test_ms_control_rejects_incomplete_or_conflicting_affinity_evidence(tmp_path, mismatch):
+    import csv
+
+    truth = colo829_bench.load_benchmark_truth()
+    control = next(e for e in truth["confirmed_ms_epitopes"] if e["gene"] == "SF3B1")
+    source = "chr2 g.197402055G>A"
+    row = {
+        "source_identifier": source, "gene_name": "SF3B1", "peptide": "AEAATLYGI",
+        "allele": "HLA-B*40:02", "affinity": 24.7, **mismatch,
+    }
+    path = tmp_path / "epitopes.tsv"
+    with path.open("w") as f:
+        writer = csv.DictWriter(f, fieldnames=list(row), delimiter="\t")
+        writer.writeheader()
+        writer.writerow(row)
+    result = colo829_bench.evaluate_ms_and_searched_candidates(
+        ranked_rows=[{"amino_acids": "XAEAATLYGI", "gene_name": "SF3B1",
+                      "chr": "2", "pos": "197402055", "ref": "G", "alt": "A", "source_identifier": source}],
+        passing_rows=[], isovar_rows=[], epitopes_path=path,
+        truth={"confirmed_ms_epitopes": [control]}, searched_candidates=[],
+    )["ms_epitope_validation"]
+    assert result["recovered_in_ranked"] == result["recovered_in_epitopes_tsv"] == 1
+    assert result["matched_source_and_allele"] == 0
+    assert result["epitopes"][0]["restricted_allele_ic50_nm"] is None

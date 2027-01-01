@@ -178,7 +178,7 @@ def test_capacity_snapshot_from_preflight_parses_quotas_forecasts_and_stockouts(
     assert by_key[("us-central1", "g4-standard-96")].forecast_wait_minutes == 0.5
     assert cap.max_instances_for(by_key[("us-central1", "a3-highgpu-2g")]) == 0
 
-    dataset = DatasetProfile(normal_dna_gib=55.0, tumor_dna_gib=55.0, rna_gib=23.0)
+    dataset = DatasetProfile(normal_dna_gib=55.0, tumor_dna_gib=55.0, rna_gib=13_592_276_300 / (1 << 30))
     plan = plan_optimal_topology(dataset, cap, TopologyObjective(mode="balanced"))
     assert plan.wave2_shards == 4
     assert plan.selected.wave2_assignments[0].machine_type == "g4-standard-96"
@@ -663,7 +663,7 @@ def test_replan_topology_from_live_preflight_adapts_shard_count_under_partial_g4
     plan = runner.replan_topology_from_live_preflight(
         preflight,
         args,
-        input_sizes_bytes={"normal": 55 << 30, "tumor": 55 << 30, "rna": 23 << 30},
+        input_sizes_bytes={"normal": 55 << 30, "tumor": 55 << 30, "rna": 13_592_276_300},
     )
     assert plan.wave2_shards == 4
     assert plan.selected.wave2_assignments == (plan.selected.wave2_assignments[0],)
@@ -1243,7 +1243,7 @@ def delivered_workflow(root, chunks=2, fmt="cram"):
     args.subnet = "home"
     args.wgs_format = fmt
     args.stream_reads = True
-    sizes = {"normal": 55 << 30, "tumor": 55 << 30, "rna": 23 << 30}
+    sizes = {"normal": 55 << 30, "tumor": 55 << 30, "rna": 13_592_276_300}
     data = {
         role: {"uri": f"gs://demo/{role}", "version": "1", "size": size}
         for role, size in {**sizes, "ref": 3 << 30, "gtf": 50 << 20}.items()
@@ -1376,3 +1376,32 @@ def test_measured_replan_accounts_for_remaining_rna_work(tmp_path, elapsed, rna_
     assert plan.selected.wave1_rna_minutes == pytest.approx(
         0 if rna_done else request["live_plan"].selected.wave1_rna_minutes - elapsed
     )
+
+
+@pytest.mark.parametrize("jit", [False, True])
+@pytest.mark.parametrize("rank_available", [False, True])
+def test_plans_use_only_the_shapes_offered_to_their_respective_stage(jit, rank_available):
+    site = GcpSite(project="p", region="us-central1", zones=("us-central1-b",), subnet="s", is_home=True)
+    caller = {"region": site.region, "machine": "g4-standard-96", "fits_quota": True}
+    rank = dict(caller, machine="a3-highgpu-1g")
+    stages = {
+        "call_phase_shard_00": {"candidates": [caller, dict(caller, machine="g4-standard-192")]},
+        "call_phase_shard_01": {"candidates": [caller]},
+        "rank_unified": {"candidates": [rank] if rank_available else []},
+    }
+    cap = capacity_snapshot_from_preflight({"stages": stages}, [site])
+    objective = TopologyObjective(mode="speed", fixed_wave2_shards=2)
+
+    def plan():
+        if jit:
+            return replan_wave2_from_chrom_crams(*_sample_chrom_bytes(), capacity=cap, objective=objective)[0]
+        return plan_optimal_topology(DatasetProfile(56, 55, 12.66), cap, objective)
+
+    if not rank_available:
+        with pytest.raises(NoFeasibleTopologyError, match="Wave 3 ranking"):
+            plan()
+        return
+    selected = plan().selected
+    assert selected.wave2_shards == 2
+    assert {group.machine_type for group in selected.wave2_assignments} == {caller["machine"]}
+    assert selected.wave3_machine == rank["machine"]

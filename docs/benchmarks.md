@@ -1,20 +1,138 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.3.30` (updated 2027-01-01)**
+> **Living Technical Report — `magnetar v0.3.31` (updated 2027-01-01)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
->
-> **Status on 2027-01-01:** Fastest cold 6-shard whole-genome COLO829 completion remains **`r28`** (`v0.3.22`, `vx440-fb027`, `6x g4-standard-96` + `1x g4-standard-48`), which broke the 60-minute target at **`54m 40s` (`3,280.0s`) reads-to-Vaxrank-report** (`58m 32s` DAG elapsed, **`$31.03`** all-in GCP spend). Latest verified cold run **`r29`** (`v0.3.23`, `vx452-fb0214`, `vaxrank 4.5.2`, `flyby 0.2.14`, `parakeet 2.3.0`, `runplz 5.31.1`, `isobath 0.5.0`, corrected `HLA-C*07:01`) finished in **`1h 08m 25s` (`4,105.4s`) reads-to-Vaxrank-report** (`1h 09m 57s` reads-to-GCS-verified, **`1h 13m 21s` (`4,401.0s`) DAG elapsed**, **`$41.75`** all-in GCP spend) after a `us-central1` G4 stockout shifted Wave 2 and Wave 3 onto `6x a3-highgpu-2g` + `1x a3-highgpu-1g`. `r29` passed **7/7 correctness gates** (`5/5` DIA-MS peptides, Sleuth `SKCM` + `paired_identity=passed`, `HLA-C*07:01` verified across all tables, focal `PTEN` deletion inside chr10q `2+0` LOH), confirmed the `vaxrank 4.5.2` WeasyPrint PDF speedup (**`241s / 6.48 MB` → `7.3s / 165 KiB`**, 33× faster) and `flyby 0.2.14` 41,884-variant Parakeet clonality speedup (**`2.10s → 0.79s`**), and auto-reaped **`49.52 GB`** of transient scratch (`#316`).
 
-Machine-readable sanitized timing and SV-benchmark summary: [`docs/benchmarks/colo829_timings.json`](benchmarks/colo829_timings.json).
+**January 1, 2027.** The fastest cold run was **r30**. Its report was ready
+**45m 16s** after the first read fetch. Verified delivery took **52m 19s**
+from workflow submission. The estimated cost was **$30.28**. All five
+previously measured DIA-MS peptides matched their expected source and
+restricted allele. [Download the sanitized timing data](benchmarks/colo829_timings.json).
+
+## Cold runs with dynamic worker counts
+
+All times are elapsed minutes and seconds. Each run used one RNA worker.
+The DNA column counts workers **per sample**, with separate normal and
+tumor inputs. All alignment workers had 224 vCPUs. Machine labels give
+the GPU family and host vCPU count. Totals exclude the controller.
+
+| Run | VMs | DNA | Calling VMs, rank VM | DNA time | Calling | RNA wait | Rank wait | Rank work | Reads → report | Submit → verified |
+| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| r28 | 10 | 1 | 6 × G4-96, G4-48 | 23:16 | 11:48 | 0:00 | 4:30 | 15:03 | 54:38 | 58:33 |
+| r29 | 10 | 1 | 6 × H100-52, H100-26 | 23:34 | 28:25 | 0:00 | 1:48 | 14:38 | 68:25 | 73:21 |
+| r30 | 11 | 2 | 5 × G4-96, G4-48 | 16:05 | 12:14 | 2:35 | 2:53 | 11:29 | 45:16 | 52:19 |
+| r31 | 14 | 3 | 6 × G4-96, L4-32 | 12:37 | 15:15 | 3:03 | 5:52 | 23:14 | 60:01 | 64:25 |
+
+The first five time columns sum to reads-to-report time before rounding.
+Calling includes the gap from DNA completion to the last caller starting,
+plus that caller's work. RNA wait counts only RNA work that continued past
+calling. Rank wait includes publication and startup after both paths
+finished. Rank work includes transfer and runs through the end of Vaxrank.
+Submission starts the workflow clock after controller setup and preflight.
+From controller startup through delivery, r30 took 55m 25s and r31 took
+68m 18s. Run r28 uses the retained step timestamp here, about two seconds earlier
+than its original summary.
+
+* **r30** used v0.3.29 in balanced mode. It reused all six prewarmed GPU
+  workers. DNA time fell by 7m 12s relative to r28. RNA finished 2m 35s
+  after the callers. PDF rendering and the software versions also changed
+  since r28, so the full difference cannot be attributed to CPU count.
+* **r31** used v0.3.30 with the speed objective and per-chromosome CRAM
+  output. It published 144 files for 24 chromosomes across six DNA
+  workers before requesting GPUs. Three zones rejected the planned
+  48-vCPU L4 rank worker over 131 seconds. A 32-vCPU L4 worker ran the
+  job. The report missed the one-hour target by 0.95 seconds. Neither run
+  used the changes introduced in v0.3.31.
+
+Relative to r30, r31 saved 3m 27s on DNA. Calling took 3m 01s longer,
+largely because the last caller started later. Waiting for RNA cost an
+additional 27s and the rank worker started 2m 59s later relative to input
+completion. Ranking itself took 11m 45s longer. Vaxrank increased from
+529s to 1,112s and SV gathering from 85s to 213s. The batched MHC step
+within Vaxrank took 20.5s and 39.9s. These are two observations with
+different host machines, scheduling strategies and chromosome groups.
+
+### Estimated cost in US dollars
+
+| Run | DNA | RNA | Calling | Rank | Controller | Transfer | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| r28 | $8.48 | $5.59 | $12.39 | $1.74 | $0.16 | $1.07 | $29.42 |
+| r29 | $8.60 | $5.39 | $24.45 | $2.37 | $0.20 | $1.07 | $42.07 |
+| r30 | $12.14 | $5.54 | $10.28 | $1.11 | $0.15 | $1.07 | $30.28 |
+| r31 | $14.51 | $5.56 | $9.53 | $1.05 | $0.18 | $0.72 | $31.57 |
+
+The estimates use [catalog rates](../magnetar/cloud.py) from worker
+startup through deletion, $0.24 per worker-hour for disk and $0.1573 per
+controller-hour. For r28 and r29 the insert completion time approximates
+worker startup. Remote transfer uses $0.02 per GiB of verified inputs
+and published outputs for each worker outside the storage region. This
+counts both crossings when one remote worker publishes data and another
+retrieves it. The original r28 and r29 estimates of $31.03 and $41.75
+remain in the historical records. All figures are estimates. Totals
+use unrounded components.
+
+### Callsets and DIA-MS controls
+
+| Run | Small calls | Shared with r29 | SV records | Shared with r29 | Windows at the same rank | DIA-MS matches | RNA assembled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| r28 | 42,426 | 42,426 | 163 | 163 | 181 | 5/5 | 3/5 |
+| r29 | 42,426 | 42,426 | 163 | 163 | 181 | 5/5 | 3/5 |
+| r30 | 42,428 | 42,412 | 163 | 153 | 181 | 5/5 | 3/5 |
+| r31 | 42,427 | 42,414 | 160 | 147 | 181 | 5/5 | 3/5 |
+
+Small calls match by chromosome, position, reference and alternate
+allele. Structural variant (SV) records also match end, length and
+orientation where present. Windows match by source identifier, amino
+acid sequence and source rank. The two new runs independently accounted
+for 9,151,893 normal and 8,123,376 tumor primary reads. Unmapped and
+noncanonical reads are recorded separately in the timing data.
+
+Across all four runs, 849 of 1,003 exact SMaHT DAC small variants
+matched. The [SV benchmark](../magnetar/translocation_recovery.py)
+matched 47 of 54 SMaHT events in r28 through r30. In r31 it matched
+the same 47 plus a chromosome 15 inversion at 23,440,460–23,461,733
+represented by breakends in the callset. All four runs matched the
+same 46 of 68 Valle-Inclán events. Interchromosomal matches were
+4 of 4 for SMaHT and 5 of 13 for Valle-Inclán. The evaluator matches
+events one to one using SV type, orientation, a 500 bp breakpoint
+tolerance and a minimum size ratio of 0.5. The public reference sets
+cover a subset of the observed calls. Agreement on these events and the
+ranked windows does not establish identical whole-genome calls.
+
+| Previously measured peptide | Source | HLA restriction | Source rank | Assembled by Isovar |
+| --- | --- | --- | ---: | --- |
+| AEAATLYGI | SF3B1 P718L | HLA-B*40:02 | 2 | Yes |
+| FIDSEPALV | NOMO2 S687F | HLA-A*01:01 | 3 | Yes |
+| AELLLLHGGAQL | CDKN2A A68fs | HLA-B*40:02 | 5 | No |
+| AELLLLHGGA | CDKN2A A68fs | HLA-B*40:02 | 5 | No |
+| LLESGGREDLTY | EPHB4 P346L | HLA-A*01:01 | 28 | Yes |
+
+Run the benchmark evaluator on a downloaded ranking directory with
+`python benchmarks/colo829.py evaluate DIR --json`. The
+`matched_source_and_allele` count requires the peptide in a ranked window
+with the expected gene and normalized variant, and a corresponding
+source with a positive finite affinity for the restricted HLA allele.
+This checks recovery of [historical observations](../benchmarks/colo829_ms_truth.yaml).
+No new mass spectra were acquired. All five appeared in the predicted
+protein sequences. The two CDKN2A peptides come from the same p16
+window. A separate check verifies two distinct CDKN2A windows.
+
+Both new runs passed seven worker checks and eleven offline checks.
+Sample identity passed and BRAF V600E had RNA support. The cell line
+retained a stromal-marker warning. All 16 translated fusions had RNA
+junction reads and lacked DNA confirmation. All 13 fusion candidates
+in the review report lacked expression scores. These are
+[unresolved evidence fields](https://github.com/openvax/vaxrank/issues/1436).
 
 ---
 
 ## Wave 1 alignment workers
 
 Version 0.3.28 adds multi-worker alignment for independent long reads. The
-historical COLO829 runs used one worker per assay. No timing below
-comes from a new cloud run.
+COLO829 runs through r29 used one worker per assay. Runs r30 and r31
+used two and three workers per DNA assay, respectively. Both kept RNA
+on a single worker.
 
 ### Planning and accounting
 
@@ -35,21 +153,52 @@ a conservative policy for small inputs.
 
 For a reproducible **model example**, call
 `magnetar.cloud_pipeline.runner.plan_cloud_topology` with
-`input_sizes_bytes={"normal": 55 << 30, "tumor": 55 << 30, "rna": 23 << 30}`
+`input_sizes_bytes={"normal": 60229222292, "tumor": 59496303291, "rna": 13592276300}`
 and the default GCP capacity assumptions. The planner may change the
 shard count when the DNA worker count changes.
 
 | DNA workers per assay | Shards | Total workers | DNA scanned | DNA minutes | Report minutes | Expected USD | With contingency |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1, fixed | 5 | 9 | 110 GiB | 26.16 | 52.64 | 27.56 | 34.46 |
-| 2, automatic | 4 | 10 | 220 GiB | 16.68 | 47.70 | 29.78 | 37.23 |
+| 1, fixed | 5 | 9 | 111.5 GiB | 26.60 | 52.92 | 27.63 | 34.54 |
+| 2, automatic | 4 | 10 | 223.0 GiB | 16.91 | 46.81 | 29.86 | 37.32 |
 
-In this example the RNA branch takes 33.16 minutes. Its overlap with
-calling limits how much faster the report can finish. Balanced mode
+In v0.3.31 the RNA estimate uses the measured 12.659 GiB source size.
+The old model assumed 23 GiB in the calibration tests and predicted only
+17.52 minutes of compute at the real size. The revised model estimates
+30.37 minutes of compute and 2.2 minutes for startup. These rates reflect
+this Kinnex file and compression. The RNA worker takes 32.57 minutes in
+this example. Its overlap with calling limits how much faster the report
+can finish. Balanced mode
 bounds modeled cost at 1.65 times the cheapest feasible plan and wall
 time at 1.75 times the fastest. A speedup must cost at most $0.60 per
 minute saved, including the final step on the cost and time frontier.
 When the bounds conflict, planning stops before submission.
+
+### Matching estimated and available machines
+
+In r31 both plans selected six 192-vCPU G4 machines. The live calling
+pools offered only 96- and 48-vCPU G4s, and all six callers ran on
+96-vCPU machines. Starting in v0.3.31, a live plan considers only the
+region and machine pairs shared by every calling pool. Ranking uses
+its own eligible machines. The selected shape guides prewarming and
+dispatch, subject to availability, quota and transfer checks.
+
+In a read-only replay with six distinct Flex-Start forecasts, three
+concurrent probes reduced preflight time from 35.18 to 17.79 seconds
+with the same zone classifications. This single comparison excludes
+VM startup. When RNA finishes last, a multi-shard run can now start
+warming the ranking VM at the final indexed RNA pass after fusion
+detection finishes. An active fusion task or missing index defers the
+RNA signal to publication. All input receipts remain mandatory.
+
+The rank estimate counts one visible GPU because the worker sets
+`CUDA_VISIBLE_DEVICES=0` for Vaxrank. It uses 40 seconds for the L4
+MHC batch at this workload and a provisional 1.5 multiplier on the
+variable CPU and SV gathering times for G2 hosts after vCPU scaling.
+The multiplier is based on one 32-vCPU run. Other G2 sizes have yet to
+be benchmarked. Replaying the initial r31 capacity report with these
+changes selects two workers per DNA sample, four G4-96 callers and a
+G4-48 rank worker in balanced mode. This is a forecast.
 
 ### Replanning after DNA delivery
 
@@ -87,10 +236,12 @@ names, flags, positions, mapping quality, CIGAR, read groups and SA, MM and
 ML tags. It exercises both BAM and CRAM handoffs and 500 seeded planning
 scenarios. Header provenance, equal-coordinate ordering, downstream
 variant calls and clinical equivalence are outside this comparison.
-The next validation step is a matched single-worker and multi-worker
-run with the same input generations, references, software and shards.
-Compare observed scan rates, elapsed time, billed cost, read counts and
-callsets before using these estimates as benchmark results.
+The new runs change several factors at once. To isolate the observed
+[callset differences](https://github.com/openvax/magnetar/issues/363),
+hold the reference, software, GPU type and chromosome groups fixed while
+varying only the number of alignment workers. Then reuse one alignment
+to test alternate chromosome groups. Compare exact alleles, normalized
+structural events, phase blocks and ranked sources in each experiment.
 
 In v0.3.30, matched tumor and normal DNA select the platform for alignment,
 [DeepVariant](https://docs.nvidia.com/clara/parabricks/v4.8.0/tool-reference/tools/deepvariant),

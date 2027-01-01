@@ -6,6 +6,8 @@ from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from magnetar.cloud_pipeline import runner, worker
 from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger
 
@@ -237,3 +239,90 @@ def test_prewarm_proven_sibling_stockout_marks_zone_and_uses_120s_cooldown(tmp_p
     key = ledger._key(cand_b)
     _seen, entry_ttl = ledger._entries[key]
     assert entry_ttl == 120.0
+
+
+@pytest.mark.parametrize("rna_last", [True, False])
+@pytest.mark.parametrize("failed", [True, False])
+def test_rank_can_overlap_indexed_rna_tail_only_after_all_parents(rna_last, failed):
+    warmed = []
+    shards = ["call_phase_shard_00", "call_phase_shard_01"]
+    stages = {"rank_unified": {"depends_on": [*shards, "rna"]}}
+    target = SimpleNamespace(name="rank_unified")
+    pool = SimpleNamespace(warm=lambda fn: warmed.append(fn.name) or "rank-worker")
+    ctrl = runner.build_cloud_prewarm_controller(pool, stages, {"rank_unified": target})
+    assert ctrl is not None
+    if failed:
+        ctrl.on_failure("rna")
+    assert ctrl.on_publication(shards[0]) == []
+    assert ctrl.on_task_event("rna", kind="admit", task="align_rna") == []
+    events = [("rna", "indexed_rna_quant"), (shards[1], "severus_and_cn")]
+    if rna_last:
+        events.reverse()
+    for stage, task in events:
+        assert warmed == []
+        ctrl.on_task_event(stage, kind="admit", task=task)
+    expected = [] if failed else ["rank_unified"]
+    assert warmed == expected
+    for stage, task in events:
+        assert ctrl.on_task_event(stage, kind="release", task=task) == []
+        assert ctrl.on_publication(stage, fields={"uploaded_bytes": 50 << 20}) == []
+    assert warmed == expected
+
+
+@pytest.mark.parametrize("other_child", [True, False])
+def test_indexed_rna_does_not_warm_unrelated_or_single_shard_children(other_child):
+    shards = ["call_phase_shard_00", "call_phase_shard_01"] if other_child else ["call_phase_shard_00"]
+    stages = {"rank_unified": {"depends_on": [*shards, "rna"]}}
+    if other_child:
+        stages["qc"] = {"depends_on": ["rna"]}
+    warmed = []
+    pool = SimpleNamespace(warm=lambda fn: warmed.append(fn.name) or "worker")
+    ctrl = runner.build_cloud_prewarm_controller(pool, stages, {k: SimpleNamespace(name=k) for k in stages})
+    assert ctrl is not None
+    for shard in shards:
+        ctrl.on_publication(shard)
+    assert ctrl.on_task_event("rna", kind="admit", task="indexed_rna_quant") == []
+    assert warmed == []
+    ctrl.on_publication("rna", fields={"uploaded_bytes": 50 << 20})
+    assert set(warmed) == set(stages)
+
+
+@pytest.mark.parametrize(
+    "indexed,fusion_first,fail", [(True, True, False), (False, True, False), (True, False, False), (True, True, True)]
+)
+def test_rna_worker_signals_only_short_indexed_tail(tmp_path, monkeypatch, indexed, fusion_first, fail):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+    Path("fusion.bam").touch()
+    Path("transcripts.sfi" if indexed else "transcripts.fa").touch()
+    events = []
+
+    def simulate_command(cmd, *args):
+        if cmd == "reset":
+            Path("rna_quant_reads.fq").touch()
+        else:
+            assert cmd == "oarfish"
+            assert events == ([("admit", "indexed_rna_quant")] if indexed and fusion_first else [])
+            if fail:
+                raise RuntimeError("quantification failed")
+            Path("oarfish.quant").write_text("tname\tlen\tnum_reads\nENST000001.1\t1000\t50\n")
+
+    # Exercise both legal completion orders deterministically.
+    def ordered(expression, fusion):
+        for fn in ((fusion, expression) if fusion_first else (expression, fusion)):
+            fn()
+
+    monkeypatch.setattr(worker, "parallel", ordered)
+    monkeypatch.setattr(worker, "fusions", lambda *_: None)
+    monkeypatch.setattr(worker, "ensure_bam_reset_fastq", lambda: "reset")
+    monkeypatch.setattr(worker, "run", simulate_command)
+    monkeypatch.setattr(worker, "emit_telemetry", lambda kind, task: events.append((kind, task)))
+    genes = {"ENST000001.1": ("ENSG000001.1", "BRAF")}
+    if fail:
+        with pytest.raises(RuntimeError, match="quantification failed"):
+            worker.quantify(tmp_path, genes, 224, quant_mode="oarfish-reads")
+    else:
+        worker.quantify(tmp_path, genes, 224, quant_mode="oarfish-reads")
+        assert "BRAF" in Path("expression.tsv").read_text()
+    assert events == ([(k, "indexed_rna_quant") for k in ("admit", "release")] if indexed and fusion_first else [])
+    assert not Path("rna_quant_reads.fq").exists()
