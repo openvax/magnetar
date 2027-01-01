@@ -60,7 +60,9 @@ covers a subset and has no full-genome time.
 The refreshed image pins Vaxrank 4.13.1, Isovar 2.47.1 and runplz
 5.35.1. Full non-legacy launches report newer releases before provisioning.
 The worker verifies the installed Python versions against the selected
-pins. These changes have no measured COLO829 timing yet.
+pins. An explicit G4 request in the ultra profile now covers ranking
+and calling across the approved regions. Automatic placement still
+allows other GPU families. These changes have no measured COLO829 timing yet.
 
 The optional RNA path saves the initial primary FASTQ locally during
 CPU alignment. It strips alignment tag comments only on the quantification

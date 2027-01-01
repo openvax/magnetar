@@ -25,6 +25,7 @@ from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from magnetar.cli_args import validate_regional_placement
 from magnetar.cloud import (
     RemoteControllerHandle,
     RemoteControllerSpec,
@@ -289,10 +290,7 @@ def build_controller_spec(
         raise ValueError("Use --baked-env instead of --native-image / --native-image-id")
     if bool(native_image) != bool(native_image_id):
         raise ValueError("Specify both --native-image and --native-image-id for NativeEnvironment")
-    if args.accelerator == "H100" and not getattr(args, "remote_subnet", None):
-        raise ValueError("--accelerator H100 requires --remote-subnet")
-    if getattr(args, "remote_subnet", None) and args.accelerator not in ("H100", "auto"):
-        raise ValueError("--remote-subnet requires --accelerator auto or H100")
+    validate_regional_placement(args)
     max_duration_s = round(float(args.controller_max_hours) * 3600)
     storage_base = args.storage.rstrip("/")
     console_slug = args.controller_name or "latest"

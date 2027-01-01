@@ -27,6 +27,7 @@ from runplz import FlexStart, storage
 from runplz.storage import publication
 
 import magnetar
+from magnetar.cli_args import validate_regional_placement
 from magnetar.cloud import (
     DEFAULT_FLEX_START_WAIT_SECONDS,
     GCP_BOOT_DISK_HOURLY_USD,
@@ -3658,6 +3659,7 @@ def main(argv: Sequence[str] | None = None):
     args = parser.parse_args(argv)
     local = args.mode == "fixture"
     try:
+        validate_regional_placement(args)
         subset_contigs = sharding.parse_subset_contigs(args.subset_contigs)
         resolved_profile, somatic_shards = resolve_execution_profile(
             args.pipeline_profile,
@@ -3668,11 +3670,6 @@ def main(argv: Sequence[str] | None = None):
     except ValueError as exc:
         parser.error(str(exc))
     args.pipeline_profile = resolved_profile
-    if (
-        (args.accelerator == "H100" and not args.remote_subnet)
-        or (args.remote_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
-    ):
-        parser.error("Remote regional placement requires --remote-subnet and a compatible cloud profile")
     if local:
         roles = (*ALIGN, "verify")
     elif args.mode == "probe":

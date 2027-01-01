@@ -15,7 +15,11 @@ matching the cloud pipeline workers (`magnetar/cloud_pipeline/runner.py`,
 See [tool versions and compatibility](compatibility.md) for the full
 version matrix across install floors, worker pins, and historical runs.
 For a matched r30 comparison, use `--wave1-chunks 2 --somatic-shards 5`
-and leave per-chromosome delivery off. Use a separate output prefix per run.
+and leave per-chromosome delivery off. Set `--pipeline-profile ultra` and
+`--accelerator G4` to require Blackwell for both calling and ranking.
+Supply only approved remote subnets. Reject mismatched machine sizes when
+comparing with r30, since the pin constrains the GPU family only.
+Use a separate output prefix per run.
 Compare the pinned image with and without `--reuse-rna-reads` on the same
 CPU and GPU shapes. The previous worker image requires its matching
 controller revision. A full launch checks for newer Python releases

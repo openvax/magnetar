@@ -426,7 +426,9 @@ def fused_stage_resource_profile(
         )
     if pkey == "rank_unified":
         is_ultra = pipeline_profile == "ultra"
-        rank_pin = ("T4" if pinned_gpu == "T4" else "L4") if pinned_gpu else None
+        rank_pin = pinned_gpu
+        if pinned_gpu and pinned_gpu != "T4" and not (is_ultra and pinned_gpu == "G4"):
+            rank_pin = "L4"
         rank_pref = preferred_gpu if (is_ultra and preferred_gpu) else "L4"
         return ResourceProfile(
             min_cpu=24 if is_ultra else 16,
