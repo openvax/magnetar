@@ -29,6 +29,7 @@ from magnetar.cloud import (
     RemoteControllerSpec,
     build_remote_controller_startup_script,
     launch_remote_controller,
+    parse_gcp_remote_subnets,
     region_from_subnet,
     region_from_zone,
     validate_gcp_subnet,
@@ -217,7 +218,10 @@ def build_cloud_workflow_command(
     if args.pipeline_profile in ("auto", "fast", "ultra") and args.somatic_shards is not None:
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
     if args.remote_subnet:
-        argv.extend(["--remote-subnet", args.remote_subnet])
+        for rem_sub in parse_gcp_remote_subnets(args.remote_subnet):
+            argv.extend(["--remote-subnet", rem_sub])
+    if getattr(args, "emit_per_chrom_cram", False):
+        argv.append("--emit-per-chrom-cram")
     max_egress_gib = getattr(args, "max_cross_region_gib", None)
     if max_egress_gib is not None:
         argv.extend(["--max-cross-region-gib", str(max_egress_gib)])
@@ -341,13 +345,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             home_region = region_from_zone(args.zone, default="us-east1")
             validate_gcp_subnet(args.project, home_region, args.subnet, role="--subnet")
             if getattr(args, "remote_subnet", None):
-                remote_region = region_from_subnet(args.remote_subnet, default="us-central1")
-                validate_gcp_subnet(
-                    args.project,
-                    remote_region,
-                    args.remote_subnet,
-                    role="--remote-subnet",
-                )
+                for rem_sub in parse_gcp_remote_subnets(args.remote_subnet):
+                    remote_region = region_from_subnet(rem_sub, default="us-central1")
+                    validate_gcp_subnet(
+                        args.project,
+                        remote_region,
+                        rem_sub,
+                        role="--remote-subnet",
+                    )
             for local_path, dest_uri in local_uploads:
                 subprocess.run(["gcloud", "storage", "cp", str(local_path), dest_uri], check=True)
         handle = launch_remote_controller(

@@ -3662,6 +3662,143 @@ def execute_phasing_stage(
     }
 
 
+def assemble_shard_input_bam(
+    prefix: str,
+    *,
+    shard_id: str,
+    chroms: Sequence[str],
+    work_dir: str | Path = ".",
+    reference_fasta: str | Path = "ref.fa",
+    decode_threads: int = 16,
+    samtools_view_flags: Sequence[str] = ("-b", "-1"),
+) -> Path:
+    """Materialize an indexed shard BAM from pre-grouped shard or per-chromosome Wave 1 handoffs.
+
+    Supports three Wave 1 -> Wave 2 layouts seamlessly:
+    1. Pre-grouped shard CRAM (``{prefix}_{shard_id}.cram``) decoded to indexed BAM.
+    2. Pre-grouped shard BAM (``{prefix}_{shard_id}.bam``) symlinked via relative path.
+    3. Per-chromosome CRAMs or BAMs (``{prefix}_{chrom}.cram`` / ``.bam`` for every
+       chromosome in ``chroms``), assembled in a single streaming ``samtools merge`` pass
+       for JIT Wave 2 shard re-packing without re-aligning Wave 1.
+
+    Raises ``FileNotFoundError`` immediately if per-chromosome assembly is active and
+    any chromosome assigned to the shard is missing.
+    """
+    base = Path(work_dir)
+    dst_bam = base / f"{prefix}.bam"
+    dst_bai = base / f"{prefix}.bam.bai"
+    threads = max(2, int(decode_threads))
+    view_flags = tuple(samtools_view_flags) if samtools_view_flags else ("-b", "-1")
+    merge_comp_flags = ("-u",) if "-u" in view_flags else ("-l", "1")
+
+    cram_aln = base / f"{prefix}_{shard_id}.cram"
+    if cram_aln.is_file():
+        if not dst_bam.is_file():
+            run(
+                "samtools",
+                "view",
+                "-@",
+                threads,
+                *view_flags,
+                "--write-index",
+                "-T",
+                str(reference_fasta),
+                "-o",
+                f"{dst_bam}##idx##{dst_bai}",
+                cram_aln,
+            )
+            if not dst_bai.is_file():
+                run("samtools", "index", "-@", threads, dst_bam)
+        return dst_bam
+
+    src_aln = base / f"{prefix}_{shard_id}.bam"
+    src_idx = base / f"{prefix}_{shard_id}.bam.bai"
+    if src_aln.is_file():
+        if not dst_bam.exists() and not dst_bam.is_symlink():
+            os.symlink(src_aln.name, dst_bam)
+        if src_idx.is_file() and not dst_bai.exists() and not dst_bai.is_symlink():
+            os.symlink(src_idx.name, dst_bai)
+        return dst_bam
+
+    ordered_chroms = list(dict.fromkeys(str(c) for c in chroms))
+    if ordered_chroms:
+        per_chr_crams = [base / f"{prefix}_{c}.cram" for c in ordered_chroms]
+        present_crams = [p for p in per_chr_crams if p.is_file()]
+        if present_crams:
+            missing = [c for c, p in zip(ordered_chroms, per_chr_crams, strict=True) if not p.is_file()]
+            if missing:
+                raise FileNotFoundError(
+                    f"Missing per-chromosome CRAM(s) for {prefix} ({shard_id}): {', '.join(missing)}"
+                )
+            if not dst_bam.is_file():
+                if len(per_chr_crams) == 1:
+                    run(
+                        "samtools",
+                        "view",
+                        "-@",
+                        threads,
+                        *view_flags,
+                        "--write-index",
+                        "-T",
+                        str(reference_fasta),
+                        "-o",
+                        f"{dst_bam}##idx##{dst_bai}",
+                        per_chr_crams[0],
+                    )
+                else:
+                    run(
+                        "samtools",
+                        "merge",
+                        "-@",
+                        threads,
+                        "--write-index",
+                        "-O",
+                        "bam",
+                        *merge_comp_flags,
+                        "--reference",
+                        str(reference_fasta),
+                        "-o",
+                        f"{dst_bam}##idx##{dst_bai}",
+                        *per_chr_crams,
+                    )
+                if not dst_bai.is_file():
+                    run("samtools", "index", "-@", threads, dst_bam)
+            return dst_bam
+
+        per_chr_bams = [base / f"{prefix}_{c}.bam" for c in ordered_chroms]
+        present_bams = [p for p in per_chr_bams if p.is_file()]
+        if present_bams:
+            missing = [c for c, p in zip(ordered_chroms, per_chr_bams, strict=True) if not p.is_file()]
+            if missing:
+                raise FileNotFoundError(
+                    f"Missing per-chromosome BAM(s) for {prefix} ({shard_id}): {', '.join(missing)}"
+                )
+            if not dst_bam.is_file():
+                if len(per_chr_bams) == 1:
+                    if not dst_bam.exists() and not dst_bam.is_symlink():
+                        os.symlink(per_chr_bams[0].name, dst_bam)
+                    one_bai = base / f"{prefix}_{ordered_chroms[0]}.bam.bai"
+                    if one_bai.is_file() and not dst_bai.exists() and not dst_bai.is_symlink():
+                        os.symlink(one_bai.name, dst_bai)
+                else:
+                    run(
+                        "samtools",
+                        "merge",
+                        "-@",
+                        threads,
+                        "--write-index",
+                        *merge_comp_flags,
+                        "-o",
+                        f"{dst_bam}##idx##{dst_bai}",
+                        *per_chr_bams,
+                    )
+                if not dst_bai.is_file():
+                    run("samtools", "index", "-@", threads, dst_bam)
+            return dst_bam
+
+    return dst_bam
+
+
 def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     """Fused whole-chromosome GPU+CPU worker: DeepVariant + (DeepSomatic || Phasing) + (Severus || CN bins)."""
     from dataclasses import asdict
@@ -3679,52 +3816,32 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     overlap_hiphase = should_overlap_hiphase(config, cpus)
     scratch_profile = detect_scratch_storage_profile(Path.cwd())
 
+    def _has_cram_or_multi_chrom_inputs(prefix: str) -> bool:
+        if Path(f"{prefix}_{sid}.cram").is_file():
+            return True
+        if any(Path(f"{prefix}_{c}.cram").is_file() for c in chroms):
+            return True
+        return len(chroms) > 1 and any(Path(f"{prefix}_{c}.bam").is_file() for c in chroms)
+
     def _link_shard_input(prefix: str, *, decode_threads: int = 16) -> str:
-        cram_aln = Path(f"{prefix}_{sid}.cram")
-        if cram_aln.is_file():
-            # When Wave 1->2 transfers compact CRAM v3.1 (74% smaller over GCS), decode locally
-            # to storage-calibrated indexed BAM (-u on NVMe, -b -1 on PD-SSD; tumor decode overlaps
-            # under DeepVariant) so Parabricks, LongPhase/HiPhase, and Severus see canonical BAM.
-            dst_bam = Path(f"{prefix}.bam")
-            dst_bai = Path(f"{prefix}.bam.bai")
-            if not dst_bam.is_file():
-                run(
-                    "samtools",
-                    "view",
-                    "-@",
-                    max(2, decode_threads),
-                    *scratch_profile.samtools_view_flags,
-                    "--write-index",
-                    "-T",
-                    "ref.fa",
-                    "-o",
-                    f"{dst_bam}##idx##{dst_bai}",
-                    cram_aln,
-                )
-                if not dst_bai.is_file():
-                    run("samtools", "index", "-@", max(2, decode_threads), dst_bam)
-            return dst_bam.name
-        src_aln = Path(f"{prefix}_{sid}.bam")
-        src_idx = Path(f"{prefix}_{sid}.bam.bai")
-        dst_aln = Path(f"{prefix}.bam")
-        dst_idx = Path(f"{prefix}.bam.bai")
-        if src_aln.is_file():
-            # Use relative symlinks inside the working directory so Docker mounts (-v $cwd:/work)
-            # resolve /work/normal.bam -> normal_shard_XX.bam instead of a dangling host path.
-            if not dst_aln.exists() and not dst_aln.is_symlink():
-                os.symlink(src_aln.name, dst_aln)
-            if src_idx.is_file() and not dst_idx.exists() and not dst_idx.is_symlink():
-                os.symlink(src_idx.name, dst_idx)
-            return dst_aln.name
-        return f"{prefix}.bam"
+        return assemble_shard_input_bam(
+            prefix,
+            shard_id=sid,
+            chroms=chroms,
+            work_dir=Path.cwd(),
+            reference_fasta="ref.fa",
+            decode_threads=decode_threads,
+            samtools_view_flags=scratch_profile.samtools_view_flags,
+        ).name
 
     timings: dict[str, float] = {}
     t_prep = time.monotonic()
+    normal_needs_decode = _has_cram_or_multi_chrom_inputs("normal")
     normal_in = _link_shard_input("normal", decode_threads=min(32, max(4, cpus // 2)))
-    if Path(f"normal_{sid}.cram").is_file():
+    if normal_needs_decode:
         timings["normal_cram_decode_s"] = round(time.monotonic() - t_prep, 3)
 
-    # Overlap tumor CRAM decode behind DeepVariant when tumor is already on disk or fetched async.
+    # Overlap tumor CRAM decode / per-chrom merge behind DeepVariant when staged or fetched async.
     tumor_prepare_future = None
     if tumor_fetch_future is not None:
         def _fetch_and_prepare_tumor() -> str:
@@ -3734,7 +3851,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
         tumor_pool = ThreadPoolExecutor(max_workers=1)
         tumor_prepare_future = tumor_pool.submit(_fetch_and_prepare_tumor)
         tumor_in = ""
-    elif Path(f"tumor_{sid}.cram").is_file():
+    elif _has_cram_or_multi_chrom_inputs("tumor"):
         tumor_pool = ThreadPoolExecutor(max_workers=1)
         tumor_prepare_future = tumor_pool.submit(_link_shard_input, "tumor", decode_threads=min(16, max(2, cpus // 4)))
         tumor_in = ""
