@@ -199,6 +199,14 @@ def test_living_benchmark_report_version_stamp_and_sanitized_timings_json():
     assert r28["elapsed_first_download_to_vaxrank_report_seconds"] == 3280.0
     assert r28["verified_counts"]["required_controls_recovered"] == 5
     assert r28["verified_counts"]["flyby_clonality_healthy"] is True
+    r29 = runs_by_id["colo829_ultra_r29_6shard_cram_v0323"]
+    assert r29["status"] == "completed"
+    assert r29["correctness_gates_passed"] is True
+    assert r29["elapsed_dag_seconds"] == 4401.0
+    assert r29["elapsed_first_download_to_vaxrank_report_seconds"] == 4105.4
+    assert r29["verified_counts"]["required_controls_recovered"] == 5
+    assert r29["verified_counts"]["flyby_clonality_healthy"] is True
+    assert r29["verified_counts"]["vaxrank_pdf_bytes"] == 169228
 
     sv = data["sv_ablations_svtype_strict"]
     assert sv["require_matching_svtype"] is True
