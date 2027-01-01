@@ -199,13 +199,8 @@ def test_monte_carlo_1000_synthetic_worlds_zero_blowups():
         # 2. Hard anti-blowup bounds (far tighter than 10x!)
         min_cost = min(c.expected_cost_usd for c in frontier)
         min_wall = min(c.wall_minutes for c in frontier)
-        if "envelope_relaxed_to_pareto" not in plan.guardrails_applied:
-            assert sel.expected_cost_usd <= obj.resolved_max_cost_inflation() * min_cost + 0.05
-            assert sel.wall_minutes <= obj.resolved_max_wall_slowdown() * min_wall + 0.05
-        else:
-            # Even when extreme pricing/speed spreads relax the tight envelope, NEVER anywhere near 10x!
-            assert sel.expected_cost_usd <= 5.0 * min_cost + 1.0
-            assert sel.wall_minutes <= 5.0 * min_wall + 1.0
+        assert sel.expected_cost_usd <= obj.resolved_max_cost_inflation() * min_cost + 1e-6
+        assert sel.wall_minutes <= obj.resolved_max_wall_slowdown() * min_wall + 1e-6
 
         # 3. Hard operational caps
         assert 1 <= sel.wave1_chunks_per_dna <= obj.max_wave1_chunks_per_assay

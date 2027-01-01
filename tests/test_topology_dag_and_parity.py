@@ -200,6 +200,6 @@ def test_plan_cloud_topology_serializes_clean_json_schema():
     direct = plan_optimal_topology(
         DatasetProfile(normal_dna_gib=55.0, tumor_dna_gib=55.0, rna_gib=23.0),
         default_gcp_capacity_snapshot(),
-        TopologyObjective(mode="balanced", budget_limit_usd=100.0),
+        TopologyObjective(mode="balanced", budget_limit_usd=100.0, allow_wave1_chunking=True, dna_timeout_minutes=45),
     )
-    assert direct.wave2_shards == plan.wave2_shards
+    assert direct.selected == plan.selected

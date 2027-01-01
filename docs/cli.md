@@ -110,8 +110,16 @@ magnetar cloud launch \
   --baked-env gs://magnetar-images-us-east1/latest-grch38-gencode49.yaml
 ```
 
-Key behaviors handled automatically by the scheduler (no manual flags required):
-- **Topology (`--pipeline-profile auto`, `--optimize balanced|speed|cost`)**: dynamically selects chromosome shard counts and machine shapes via `magnetar.topology.plan_optimal_topology()` from verified input sizes, `--subset-contigs`, live preflight quotas/Flex-Start forecasts/stockouts (`capacity_snapshot_from_preflight()`), and `--limit-usd` (printing the Pareto frontier and writing `topology-plan.json`). Override explicitly with `--somatic-shards N`, supply multiple spillover regions via comma-separated or repeated `--remote-subnet` (e.g. `us-central1` + `us-east5`), or opt into `--emit-per-chrom-cram` for 24-chromosome JIT Wave 2 re-packing.
+### Choosing the worker count
+
+With `--pipeline-profile auto` or `ultra`, the controller plans the DNA workers and whole-chromosome shards together. The default `--optimize balanced` trades elapsed time against cost. Use `speed` or `cost` for other tradeoffs.
+
+- `--wave1-chunks N` requests one to four CPU workers **per DNA assay**. For example, `2` uses four DNA workers and one RNA worker. Use `1` to disable splitting. Each worker scans its entire input. Automatic splitting requires verified sizes, a full-genome job and at least one DNA input of 30 GiB or more.
+- `--somatic-shards N` sets the Wave 2 shard count independently. Each shard merges its own parts. `--emit-per-chrom-cram` writes separate files per chromosome. Repeat `--remote-subnet` to authorize additional GPU regions.
+- Check `topology-plan.json` for predicted cost and elapsed time. Full runs also check live quotas, then write `topology-plan-live.json` and refresh `budget.json` if placement changes. Explicit counts still have to fit quota and `--limit-usd`. These checks use estimates and cannot enforce an exact cloud bill.
+
+The fused cloud caller requires PacBio HiFi whole-genome DNA. The alignment API also accepts single-end Oxford Nanopore reads. See the [validation scope and cost model](benchmarks.md#wave-1-alignment-workers).
+
 - **Internal I/O format**: uses CRAM v3.1 for Wave 1→2 WGS handoffs, enables parallel GCS composite uploads when `--scratch-storage` has 0-day soft-delete, and streams generation-pinned GCS inputs directly.
 - **Cross-region egress protection**: tracks cumulative cross-region transfer across all stages under a configurable budget (default `512 GiB`, overridable via `--max-cross-region-gib` or `MAGNETAR_MAX_CROSS_REGION_RUN_GIB`) and degrades gracefully back to home-region placement as the cap approaches.
 

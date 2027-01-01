@@ -120,17 +120,86 @@ def is_call_phase_shard_role(role: str) -> bool:
     return role.startswith("call_phase_shard_")
 
 
+_ALIGN_CHUNK_RE = re.compile(r"^(normal|tumor)_chunk_(\d+)$")
+
+
+def is_align_chunk_role(role: str) -> bool:
+    """Return True when ``role`` names a Wave 1 multi-VM DNA alignment chunk stage.
+
+    Parameters
+    ----------
+    role : str
+        Workflow stage identifier.
+
+    Returns
+    -------
+    bool
+        Whether the stage is a numbered normal or tumor alignment worker.
+    """
+    return _ALIGN_CHUNK_RE.match(role) is not None
+
+
+def align_chunk_assay_and_index(role: str) -> tuple[str, int]:
+    """Parse ``('normal' | 'tumor', chunk_index)`` from a Wave 1 chunk stage ID.
+
+    Parameters
+    ----------
+    role : str
+        Workflow stage identifier.
+
+    Returns
+    -------
+    tuple[str, int]
+        DNA assay role and zero-based worker index.
+    """
+    match = _ALIGN_CHUNK_RE.match(role)
+    if match is None:
+        raise ValueError(f"Not a Wave 1 alignment chunk role: {role!r}")
+    return match.group(1), int(match.group(2))
+
+
+def wave1_dna_roles(wave1_chunks: int = 1) -> tuple[str, ...]:
+    """Return Wave 1 DNA stage IDs for ``wave1_chunks`` parallel VMs per assay (1..4).
+
+    Parameters
+    ----------
+    wave1_chunks : int, default=1
+        CPU workers per DNA assay.
+
+    Returns
+    -------
+    tuple[str, ...]
+        All normal workers followed by all tumor workers.
+    """
+    n = wave1_chunks
+    if type(n) is not int or not 1 <= n <= 4:
+        raise ValueError(f"wave1_chunks must be between 1 and 4 (got {wave1_chunks!r})")
+    if n == 1:
+        return ("normal", "tumor")
+    return (
+        *(f"normal_chunk_{k}" for k in range(n)),
+        *(f"tumor_chunk_{k}" for k in range(n)),
+    )
+
+
 def is_temp_stage_role(role: str) -> bool:
     """Return True when all outputs of ``role`` are ephemeral scratch handoffs."""
-    return role in FUSED_TEMP_ROLES or is_somatic_shard_role(role) or is_call_phase_shard_role(role)
+    return (
+        role in FUSED_TEMP_ROLES
+        or is_align_chunk_role(role)
+        or is_somatic_shard_role(role)
+        or is_call_phase_shard_role(role)
+    )
 
 
 def fused_role_key(role: str) -> str:
-    """Normalize a concrete shard stage ID (e.g., ``call_phase_shard_03``) to its profile key."""
+    """Normalize a concrete shard or Wave 1 chunk stage ID to its profile key."""
     if is_call_phase_shard_role(role):
         return "call_phase_shard"
     if is_somatic_shard_role(role):
         return "somatic_shard"
+    if is_align_chunk_role(role):
+        return align_chunk_assay_and_index(role)[0]
     return role
 
 
@@ -155,7 +224,12 @@ def fused_fast_roles(somatic_shards: int = 6) -> tuple[str, ...]:
     return (*FUSED_ALIGN_ROLES, "germline", *shard_roles, "somatic_gather", "phase", "rank_unified")
 
 
-def fused_ultra_roles(num_shards: int = 6, *, include_rna: bool = True) -> tuple[str, ...]:
+def fused_ultra_roles(
+    num_shards: int = 6,
+    *,
+    include_rna: bool = True,
+    wave1_chunks: int = 1,
+) -> tuple[str, ...]:
     """Return the ordered stage roles for the fused whole-chromosome ``ultra`` DAG.
 
     Parameters
@@ -164,6 +238,8 @@ def fused_ultra_roles(num_shards: int = 6, *, include_rna: bool = True) -> tuple
         Number of balanced whole-chromosome ``call_phase_shard_*`` workers (>= 1).
     include_rna : bool, default=True
         Whether to include the concurrent bulk ``rna`` alignment/quant/fusion stage.
+    wave1_chunks : int, default=1
+        Number of parallel Wave 1 alignment VMs per long-read DNA assay (1..4).
 
     Returns
     -------
@@ -172,7 +248,8 @@ def fused_ultra_roles(num_shards: int = 6, *, include_rna: bool = True) -> tuple
     """
     if num_shards < 1:
         raise ValueError("num_shards must be >= 1")
-    wave1 = FUSED_ALIGN_ROLES if include_rna else ("normal", "tumor")
+    dna_roles = wave1_dna_roles(wave1_chunks)
+    wave1 = (*dna_roles, "rna") if include_rna else dna_roles
     shard_roles = tuple(f"call_phase_shard_{i:02d}" for i in range(num_shards))
     return (*wave1, *shard_roles, "rank_unified")
 
@@ -444,16 +521,19 @@ def fused_stage_outputs_map(
                     ]
                 )
             outputs_by_role[role] = shard_outs
-        elif ultra and role in ("normal", "tumor"):
+        elif ultra and (role in ("normal", "tumor") or is_align_chunk_role(role)):
             if emit_per_chrom_cram:
                 chrom_ids = list(dict.fromkeys(r[0] for s in chr_shards for r in s.regions))
-                outputs_by_role[role] = [
+                aln_outs = [
                     f"{role}_{chrom}.{ext}" for chrom in chrom_ids for ext in (wgs_format, f"{wgs_format}.{wgs_idx}")
                 ]
             else:
-                outputs_by_role[role] = [
+                aln_outs = [
                     f"{role}_{s.shard_id}.{ext}" for s in chr_shards for ext in (wgs_format, f"{wgs_format}.{wgs_idx}")
                 ]
+            if is_align_chunk_role(role):
+                aln_outs.append(f"{role}.shard-counts.json")
+            outputs_by_role[role] = aln_outs
         elif not local and role in ("normal", "tumor") and wgs_format == "cram":
             outputs_by_role[role] = [f"{role}.cram", f"{role}.cram.crai"]
         elif ultra and role == "rank_unified":
@@ -524,8 +604,11 @@ def fused_stage_dependencies_and_inputs(
     """
     wgs_idx = "bai" if wgs_format == "bam" else "crai"
     has_rna = "rna" in roles
-    if is_somatic_shard_role(role) or is_call_phase_shard_role(role):
-        deps: tuple[str, ...] = ("normal", "tumor")
+    if is_align_chunk_role(role):
+        deps: tuple[str, ...] = ()
+    elif is_somatic_shard_role(role) or is_call_phase_shard_role(role):
+        chunks = tuple(r for r in roles if is_align_chunk_role(r))
+        deps = chunks or ("normal", "tumor")
     elif role == "somatic_gather":
         deps = tuple(shard_roles)
     elif role == "rank_unified":
@@ -541,22 +624,24 @@ def fused_stage_dependencies_and_inputs(
     inputs: list[str] = []
     if role in call_phase_map_eff:
         shard_obj = call_phase_map_eff[role]
+        prefixes = deps
         if emit_per_chrom_cram:
             chroms = list(dict.fromkeys(r[0] for r in shard_obj.regions))
             inputs = [
                 f"{prefix}_{chrom}.{ext}"
-                for prefix in ("normal", "tumor")
+                for prefix in prefixes
                 for chrom in chroms
                 for ext in (wgs_format, f"{wgs_format}.{wgs_idx}")
             ]
         else:
             sid = shard_obj.shard_id
             inputs = [
-                f"normal_{sid}.{wgs_format}",
-                f"normal_{sid}.{wgs_format}.{wgs_idx}",
-                f"tumor_{sid}.{wgs_format}",
-                f"tumor_{sid}.{wgs_format}.{wgs_idx}",
+                f"{prefix}_{sid}.{ext}"
+                for prefix in prefixes
+                for ext in (wgs_format, f"{wgs_format}.{wgs_idx}")
             ]
+        if any(is_align_chunk_role(parent) for parent in deps):
+            inputs.extend(f"{prefix}.shard-counts.json" for prefix in prefixes)
     else:
         for parent in deps:
             if role == "evidence" and parent == "phase":
@@ -591,7 +676,9 @@ class UltraDagConfig:
     recover_translocations : bool, default=True
         When True (and ``shard_count > 1``), emit cross-shard translocation sidecars.
     container_image : str, default="ubuntu:24.04"
-        Default stage container image for containerized ``runplz`` backends.
+        Default stage container image for containerized runplz backends.
+    wave1_chunks : int, default=1
+        Number of independent CPU workers per long-read DNA assay (1 to 4).
     """
 
     shard_count: int = 6
@@ -603,10 +690,14 @@ class UltraDagConfig:
     recover_translocations: bool = True
     emit_per_chrom_cram: bool = False
     container_image: str = "ubuntu:24.04"
+    wave1_chunks: int = 1
 
     def __post_init__(self) -> None:
         if self.shard_count < 1:
             raise ValueError(f"UltraDagConfig.shard_count must be >= 1, got {self.shard_count}")
+        wave1_dna_roles(self.wave1_chunks)
+        if self.wave1_chunks > 1 and (self.gpu_align or self.subset_contigs):
+            raise ValueError("Wave 1 chunks require full-genome CPU alignment")
         fmt = str(self.wgs_format or "cram").strip().lower()
         if fmt not in ("cram", "bam"):
             raise ValueError(f"UltraDagConfig.wgs_format must be 'cram' or 'bam', got {self.wgs_format!r}")
@@ -704,6 +795,13 @@ def build_fused_ultra_workflow(
     if rt.mirror:
         manifest = manifest.with_mirror(rt.mirror)
     tumor_dna, normal_dna, tumor_rna = select_fused_ultra_assays(manifest, allow_realign=allow_realign)
+    if cfg.wave1_chunks > 1:
+        for dna_assay in (normal_dna, tumor_dna):
+            if dna_assay.assay_type != "wgs" or not dna_assay.is_long_read or dna_assay.all_fastq_2:
+                raise ValueError(
+                    "Wave 1 chunking is only supported for independent single-end long-read WGS "
+                    f"(pacbio_hifi or ont), got {dna_assay.assay_id!r}"
+                )
 
     run = named_run_metadata(run_name, sample=manifest.patient_id)
     out_uri = f"{str(output).rstrip('/')}/{run['run_id']}" if run else str(output).rstrip("/")
@@ -719,7 +817,11 @@ def build_fused_ultra_workflow(
         contig_weights=sharding.CALIBRATED_FUSED_SHARD_WEIGHTS,
     )
 
-    roles = fused_ultra_roles(len(chr_shards), include_rna=(tumor_rna is not None))
+    roles = fused_ultra_roles(
+        len(chr_shards),
+        include_rna=(tumor_rna is not None),
+        wave1_chunks=cfg.wave1_chunks,
+    )
     call_phase_roles = tuple(r for r in roles if is_call_phase_shard_role(r))
     call_phase_map = dict(zip(call_phase_roles, chr_shards, strict=True))
     recover_transloc = bool(cfg.recover_translocations and len(chr_shards) > 1)
@@ -773,10 +875,14 @@ def build_fused_ultra_workflow(
             "pipeline_profile": "ultra",
             "wgs_format": wgs_fmt,
         }
+        assay = normal_dna if fused_role_key(role) == "normal" else tumor_dna
         if role in call_phase_map:
             params["shard_id"] = call_phase_map[role].shard_id
             params["shard_regions_json"] = json.dumps(call_phase_map[role].regions)
-        elif role in ("normal", "tumor"):
+            if cfg.wave1_chunks > 1:
+                params["wave1_chunks"] = str(cfg.wave1_chunks)
+        elif role in ("normal", "tumor") or is_align_chunk_role(role):
+            params["dna_platform"] = assay.platform
             if cfg.emit_per_chrom_cram:
                 emit_specs = sharding.per_chromosome_emit_specs(subset_lengths)
                 params["emit_chr_shards_json"] = json.dumps(
@@ -786,6 +892,11 @@ def build_fused_ultra_workflow(
                 params["emit_chr_shards_json"] = json.dumps(
                     [[s.shard_id, [list(r) for r in s.regions]] for s in chr_shards]
                 )
+            if is_align_chunk_role(role):
+                assay_name, chunk_idx = align_chunk_assay_and_index(role)
+                params["wave1_chunk_assay"] = assay_name
+                params["wave1_chunk_stride"] = str(cfg.wave1_chunks)
+                params["wave1_chunk_offset"] = str(chunk_idx)
         elif role == "rank_unified":
             params["shard_chrom_map_json"] = json.dumps(
                 {r[0]: s.shard_id for s in chr_shards for r in s.regions}
@@ -796,8 +907,8 @@ def build_fused_ultra_workflow(
         stages.append(
             StageSpec(
                 stage_id=role,
-                tool="call_phase_shard" if is_call_phase_shard_role(role) else role,
-                modality=tumor_rna.platform if role == "rna" and tumor_rna is not None else tumor_dna.platform,
+                tool=fused_role_key(role),
+                modality=tumor_rna.platform if role == "rna" and tumor_rna is not None else assay.platform,
                 container_image=cfg.container_image,
                 resources=resources,
                 depends_on=deps,
@@ -811,7 +922,7 @@ def build_fused_ultra_workflow(
 
     eff_rt = replace(
         rt,
-        max_workers=max(rt.max_workers, len(chr_shards) + 3),
+        max_workers=max(rt.max_workers, len(chr_shards) + 2 * cfg.wave1_chunks + 1),
         max_gpus=max(rt.max_gpus or 0, 64 if not is_local else (rt.max_gpus or 1)),
     )
     patient_slug = re.sub(r"[^a-z0-9_-]+", "-", manifest.patient_id.lower()).strip("-_") or "patient"
@@ -819,6 +930,7 @@ def build_fused_ultra_workflow(
         "schema": ULTRA_DAG_SCHEMA,
         "pipeline_profile": "ultra",
         "shard_count": len(chr_shards),
+        "wave1_chunks": cfg.wave1_chunks,
         "wgs_format": wgs_fmt,
         "recover_translocations": recover_transloc,
         "emit_per_chrom_cram": cfg.emit_per_chrom_cram,

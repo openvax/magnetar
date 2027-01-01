@@ -217,6 +217,8 @@ def build_cloud_workflow_command(
         argv.extend(["--optimize", str(optimize)])
     if args.pipeline_profile in ("auto", "fast", "ultra") and args.somatic_shards is not None:
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
+    if getattr(args, "wave1_chunks", None) is not None:
+        argv.extend(["--wave1-chunks", str(args.wave1_chunks)])
     if args.remote_subnet:
         for rem_sub in parse_gcp_remote_subnets(args.remote_subnet):
             argv.extend(["--remote-subnet", rem_sub])

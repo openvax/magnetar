@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.3.25` (updated 2027-01-01)**
+> **Living Technical Report — `magnetar v0.3.28` (updated 2027-01-01)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -9,6 +9,75 @@
 Machine-readable sanitized timing and SV-benchmark summary: [`docs/benchmarks/colo829_timings.json`](benchmarks/colo829_timings.json).
 
 ---
+
+## Wave 1 alignment workers
+
+Version 0.3.28 adds multi-worker alignment for independent long reads. The
+historical COLO829 runs above used one worker per assay. No timing below
+comes from a new cloud run.
+
+### Planning and accounting
+
+For each candidate the scheduler estimates the longer of the two parallel
+paths, DNA alignment plus calling or RNA processing, then adds ranking.
+It counts two groups of DNA workers, a single RNA worker when present,
+the calling shards and one rank worker. With the default ceiling of 24
+workers, additional chunks compete for the same budget as additional
+shards. Worker count is distinct from peak concurrency.
+
+Each CPU worker scans the whole source, even when it aligns only a fraction
+of the reads. The model assumes 128 MiB/s per stream and overlaps that
+scan with mapping. It charges for repeated reads, per-worker startup,
+sorting, shard emission and merge overhead. It counts each part once for
+regional handoff. Network contention, read length skew and queue delays
+can change the outcome. The 30 GiB threshold for automatic splitting is
+a conservative policy for small inputs.
+
+For a reproducible **model example**, call
+`magnetar.cloud_pipeline.runner.plan_cloud_topology` with
+`input_sizes_bytes={"normal": 55 << 30, "tumor": 55 << 30, "rna": 23 << 30}`
+and the default GCP capacity assumptions. The planner may change the
+shard count when the DNA worker count changes.
+
+| DNA workers per assay | Shards | Total workers | DNA scanned | DNA minutes | Report minutes | Expected USD | With contingency |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1, fixed | 5 | 9 | 110 GiB | 26.16 | 52.64 | 27.56 | 34.46 |
+| 2, automatic | 4 | 10 | 220 GiB | 16.68 | 47.70 | 29.78 | 37.23 |
+
+In this example the RNA branch takes 33.16 minutes. Its overlap with
+calling limits how much faster the report can finish. Balanced mode
+bounds modeled cost at 1.65 times the cheapest feasible plan and wall
+time at 1.75 times the fastest. A speedup must cost at most $0.60 per
+minute saved, including the final step on the cost and time frontier.
+When the bounds conflict, planning stops before submission.
+
+### Read accounting and validation
+
+Workers number primary records in input order after excluding secondary
+and supplementary records according to the [SAM specification](https://samtools.github.io/hts-specs/SAMv1.pdf).
+Worker *k* takes records whose index modulo the worker count is *k*.
+Each runs [minimap2](https://github.com/lh3/minimap2) against the same
+complete reference. The secondary-output policy stays unchanged.
+[Samtools merge](https://www.htslib.org/doc/samtools-merge.html) combines
+coordinate-sorted parts inside each calling worker and retains one
+read group for the assay. Both sets of receipts must account for every
+primary read, including unmapped reads and excluded contigs, before calling.
+
+The [test suite](../tests/test_topology_phase3_wave1_chunking.py) compares
+mapped record multisets from one to four workers using synthetic reads
+with duplicated regions, split mappings and modification tags. It checks
+names, flags, positions, mapping quality, CIGAR, read groups and SA, MM and
+ML tags. It exercises both BAM and CRAM handoffs and 500 seeded planning
+scenarios. Header provenance, equal-coordinate ordering, downstream
+variant calls and clinical equivalence are outside this comparison.
+The next validation step is a matched single-worker and multi-worker
+run with the same input generations, references, software and shards.
+Compare observed scan rates, elapsed time, billed cost, read counts and
+callsets before using these estimates as benchmark results.
+
+The alignment layer supports HiFi and ONT. The cloud calling command
+still uses PacBio models. Full cloud runs reject incompatible DNA before
+submission pending [platform-specific routing](https://github.com/openvax/magnetar/issues/349).
 
 ## December 24 validation scope
 

@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict, deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, suppress
 from datetime import UTC, datetime
@@ -39,6 +39,8 @@ from magnetar.io_architecture import (
     merge_inline_qc_reports,
     parse_inline_qc_json,
 )
+from magnetar.manifest import infer_minimap2_preset
+from magnetar.ultra_dag import fused_role_key, is_align_chunk_role
 
 PARABRICKS_IMAGE = "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1"
 PARABRICKS_IMAGE_DIGEST = "sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c"
@@ -906,15 +908,16 @@ def ensure_sa_stream_fix() -> Path | None:
         return None
 
 
-def ensure_bam_reset_fastq() -> Path | None:
+def ensure_bam_reset_fastq(*, partitioned: bool = False) -> Path | None:
     """Return path to compiled single-pass C99+htslib ``bam_reset_fastq`` binary if available."""
-    existing = shutil.which("bam_reset_fastq")
+    # Existing worker images may predate --stride and the total_primary_seen QC field.
+    existing = None if partitioned else shutil.which("bam_reset_fastq")
     if existing:
         return Path(existing)
     src = BASE / "bam_reset_fastq.c"
     if not src.is_file():
         return None
-    binary = Path("bam_reset_fastq").resolve()
+    binary = Path("bam_reset_fastq_partitioned" if partitioned else "bam_reset_fastq").resolve()
     if binary.is_file():
         return binary
     try:
@@ -1952,16 +1955,28 @@ def demux_fastq_stream(
     batch_records: int = 500,
     chunk_bytes: int = 4 << 20,
     cancel_event: threading.Event | None = None,
+    read_stride: int = 1,
+    read_offset: int = 0,
+    counts: dict[str, int] | None = None,
 ) -> int:
     """Block-buffered round-robin FASTQ demultiplexer feeding parallel minimap2 workers.
 
     Scans 4-line FASTQ boundaries directly over contiguous byte buffers (avoiding
     per-line ``splitlines()`` list allocations on 18-68M-line PacBio FASTQ streams)
     and slices whole multi-record batches straight into each partition queue.
-    Aborts immediately if ``cancel_event`` is set by a failing consumer (#149).
+    When ``read_stride > 1``, emits only records whose 0-based primary index satisfies
+    ``index % read_stride == read_offset`` (exact deterministic fallback matching C99
+    ``bam_reset_fastq --stride N --offset K``). Aborts immediately if ``cancel_event``
+    is set by a failing consumer (#149).
     """
+    stride = int(read_stride)
+    offset = int(read_offset)
+    if not 1 <= stride <= 4 or offset < 0 or offset >= stride:
+        raise ValueError(f"Invalid read partition stride={stride} offset={offset}")
+
     pieces = len(queues)
     count = 0
+    seen_records = 0
     part_idx = 0
     in_batch = 0
     buf = bytearray()
@@ -1995,7 +2010,22 @@ def demux_fastq_stream(
                 break
             if nl4 == nl3 + 1:
                 raise ValueError("Partial FASTQ record")
+            rec_start = pos
             pos = nl4 + 1
+            rec_idx = seen_records
+            seen_records += 1
+            if stride > 1:
+                if (rec_idx % stride) != offset:
+                    continue
+                buf.extend(data[rec_start:pos])
+                count += 1
+                in_batch += 1
+                if in_batch >= batch_records:
+                    _put_cancelable(queues[part_idx], bytes(buf), cancel_event)
+                    buf.clear()
+                    in_batch = 0
+                    part_idx = (part_idx + 1) % pieces
+                continue
             count += 1
             in_batch += 1
             if in_batch >= batch_records:
@@ -2009,7 +2039,7 @@ def demux_fastq_stream(
                 batch_start = pos
                 in_batch = 0
                 part_idx = (part_idx + 1) % pieces
-        if pos > batch_start:
+        if stride == 1 and pos > batch_start:
             buf.extend(data[batch_start:pos])
         del pending[:pos]
 
@@ -2023,10 +2053,16 @@ def demux_fastq_stream(
             qual = lines[idx + 3]
             if not name.startswith(b"@") or not qual:
                 raise ValueError("Partial FASTQ record")
+            rec_idx = seen_records
+            seen_records += 1
+            if stride > 1 and (rec_idx % stride) != offset:
+                continue
             buf.extend(name)
             buf.extend(lines[idx + 1])
             buf.extend(lines[idx + 2])
             buf.extend(qual)
+            if not qual.endswith(b"\n"):
+                buf.extend(b"\n")
             count += 1
             in_batch += 1
             if in_batch >= batch_records:
@@ -2037,6 +2073,8 @@ def demux_fastq_stream(
     if buf:
         _put_cancelable(queues[part_idx], bytes(buf), cancel_event)
         buf.clear()
+    if counts is not None:
+        counts.update(total_primary_seen=seen_records, emitted_reads=count)
     return count
 
 
@@ -2112,7 +2150,19 @@ def align(
     out_format: str = "bam",
     gpu_align_chunks: int = 1,
     patient: dict[str, Any] | None = None,
+    read_stride: int = 1,
+    read_offset: int = 0,
+    dna_platform: str = "pacbio_hifi",
 ):
+    stride = int(read_stride)
+    offset = int(read_offset)
+    if not 1 <= stride <= 4 or offset < 0 or offset >= stride:
+        raise ValueError(f"Invalid Wave 1 chunk partition: read_stride={stride}, read_offset={offset}")
+    if stride > 1:
+        if role not in ("normal", "tumor") or dna_platform not in ("pacbio_hifi", "ont"):
+            raise ValueError("Wave 1 chunking requires long-read DNA, not RNA or paired-end reads")
+        if devices or not emit_chr_shards:
+            raise ValueError("Wave 1 chunking requires CPU alignment and chromosome shard outputs")
     if devices and not tiny:
         return align_gpu(
             role,
@@ -2127,6 +2177,7 @@ def align(
             gpu_align_chunks=gpu_align_chunks,
             patient=patient,
         )
+    emit_prefix = f"{role}_chunk_{offset}" if stride > 1 else role
     pctx = resolve_patient_context({"patient": patient} if patient else None)
     rna = role == "rna"
     dna_parts_dir = prepare_dna_parts_tmpfs(role=role) if (emit_chr_shards and not rna and not tiny) else None
@@ -2134,11 +2185,12 @@ def align(
     idx_ext = "bai" if ext == "bam" else "crai"
     sample = pctx["normal_sample_id"] if role == "normal" else pctx["tumor_sample_id"]
     group = pctx["rna_sample_id"] if role == "rna" else sample
-    rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:PACBIO"
+    platform = "ONT" if not rna and dna_platform == "ont" else "PACBIO"
+    rg = rf"@RG\tID:{group}\tSM:{sample}\tPL:{platform}"
     pieces = 2 if tiny else (min(18, max(1, cpus // 12)) if rna else min(16, max(1, cpus // 10)))
     threads = max(1, cpus // pieces - (2 if rna else 1))
     sort_mem = align_sort_memory(role, cpus, tiny=tiny)
-    preset = "splice:hq" if rna else "map-hifi"
+    preset = "splice:hq" if rna else infer_minimap2_preset(dna_platform)
     minimap2_bin = os.environ.get("MAGNETAR_MINIMAP2_BIN", "minimap2")
     prebaked = os.environ.get("MAGNETAR_PREBAKED_DIR")
     baked_mmi = verify_prebaked_mmi(prebaked, preset) if (prebaked and not tiny) else None
@@ -2288,13 +2340,20 @@ def align(
             feeders.append(t)
         reads = "-" if stream else "input.bam"
         batch_records = 1 if tiny else 500
-        reset_bin = ensure_bam_reset_fastq()
-        reset_qc_path = None if tiny else (out / f"{role}.reset-qc.json")
+        reset_bin = ensure_bam_reset_fastq(partitioned=True) if stride > 1 else ensure_bam_reset_fastq()
+        reset_qc_path = None if tiny and stride == 1 else (out / f"{emit_prefix}.reset-qc.json")
+        reset_counts: dict[str, int] = {}
+        demux_stride = 1
+        demux_offset = 0
         if reset_bin is not None:
             reset_argv = [str(reset_bin), "--input", reads, "--output", "-", "--threads", str(min(24, max(4, cpus // 8)))]
+            if stride > 1:
+                reset_argv.extend(["--stride", str(stride), "--offset", str(offset)])
             if reset_qc_path is not None:
                 reset_argv.extend(["--qc-out", str(reset_qc_path)])
         else:
+            demux_stride = stride
+            demux_offset = offset
             reset_argv = [
                 "bash",
                 "-euo",
@@ -2322,6 +2381,9 @@ def align(
                     queues,
                     batch_records=batch_records,
                     cancel_event=cancel_event,
+                    read_stride=demux_stride,
+                    read_offset=demux_offset,
+                    counts=reset_counts,
                 )
             except BaseException as exc:
                 producer_error = exc
@@ -2455,12 +2517,13 @@ def align(
             def _merge_chr_shard(sid, regions):
                 bed = Path(f"shard_{sid}.bed")
                 bed.write_text("".join(f"{c}\t{s}\t{e}\n" for c, s, e in regions))
-                saln = out / f"{role}_{sid}.{ext}"
-                sidx = out / f"{role}_{sid}.{ext}.{idx_ext}"
+                saln = out / f"{emit_prefix}_{sid}.{ext}"
+                sidx = out / f"{emit_prefix}_{sid}.{ext}.{idx_ext}"
                 fmt_args = ["-O", "cram,version=3.1", "--reference", "ref.fa"] if ext == "cram" else ["-l", "1"]
                 run(
                     "samtools",
                     "merge",
+                    "-c",  # All partitions carry the same assay read group.
                     "--write-index",
                     "-L",
                     bed,
@@ -2489,7 +2552,21 @@ def align(
             )
             reconcil["merge_elapsed_s"] = round(time.monotonic() - t_merge0, 3)
             reconcil["dna_parts_tmpfs"] = str(dna_parts_dir) if dna_parts_dir is not None else None
-            (out / f"{role}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
+            if stride > 1:
+                if reset_bin is not None:
+                    assert reset_qc_path is not None
+                    reset_counts = json.loads(reset_qc_path.read_text(encoding="utf-8"))
+                    if (reset_counts["stride"], reset_counts["offset"]) != (stride, offset):
+                        raise ValueError("Native reset partition does not match the assigned chunk")
+                if count != reset_counts["emitted_reads"]:
+                    raise ValueError("Read count changed between reset and alignment")
+                reconcil.update(
+                    read_stride=stride,
+                    read_offset=offset,
+                    chunk_primary_count=count,
+                    total_input_primary_seen=reset_counts["total_primary_seen"],
+                )
+            (out / f"{emit_prefix}.shard-counts.json").write_text(json.dumps(reconcil, indent=2) + "\n")
             return count
         finally:
             emit_telemetry("release", f"merge_{role}")
@@ -3662,6 +3739,53 @@ def execute_phasing_stage(
     }
 
 
+def verify_wave1_chunk_conservation(
+    chunk_receipts: Sequence[Mapping[str, Any]],
+    *,
+    expected_chunks: int,
+) -> dict[str, Any]:
+    """Validate every chunk against the same primary count before either caller starts.
+
+    Parameters
+    ----------
+    chunk_receipts : sequence of mappings
+        Shard reconciliation reports in chunk offset order for one assay.
+    expected_chunks : int
+        Number of workers assigned to that assay.
+
+    Returns
+    -------
+    dict
+        Verified primary counts, including reads outside the assigned chromosomes.
+    """
+    n = expected_chunks
+    if type(n) is not int or not 1 <= n <= 4 or len(chunk_receipts) != n:
+        raise ValueError(f"Wave 1 expected {n} chunk receipts, got {len(chunk_receipts)}")
+    total = chunk_receipts[0].get("total_input_primary_seen")
+    if type(total) is not int or total <= 0:
+        raise ValueError("Missing or invalid total_input_primary_seen in Wave 1 receipts")
+    for offset, rec in enumerate(chunk_receipts):
+        if rec.get("reconciled") is not True:
+            raise ValueError("Wave 1 chunk failed internal shard reconciliation")
+        if rec.get("read_stride") != n or rec.get("read_offset") != offset:
+            raise ValueError(f"Invalid or duplicate Wave 1 partition for offset {offset}")
+        if rec.get("total_input_primary_seen") != total:
+            raise ValueError("Wave 1 chunks disagreed on total_input_primary_seen")
+        expected = (total + n - 1 - offset) // n
+        if rec.get("chunk_primary_count") != expected or rec.get("input_primary_total") != expected:
+            raise ValueError(f"Wave 1 read conservation failed at chunk {offset}, expected {expected} primary reads")
+        counts = [rec.get(key, -1) for key in (
+            "sharded_primary_total", "excluded_unmapped_primary", "excluded_noncanonical_primary"
+        )]
+        if any(type(v) is not int or v < 0 for v in counts) or sum(counts) != expected:
+            raise ValueError(f"Wave 1 shard accounting failed at chunk {offset}")
+    return {
+        "conserved": True,
+        "sum_chunk_primary": total,
+        "sum_sharded_primary": sum(rec["sharded_primary_total"] for rec in chunk_receipts),
+    }
+
+
 def assemble_shard_input_bam(
     prefix: str,
     *,
@@ -3671,18 +3795,21 @@ def assemble_shard_input_bam(
     reference_fasta: str | Path = "ref.fa",
     decode_threads: int = 16,
     samtools_view_flags: Sequence[str] = ("-b", "-1"),
+    wave1_chunks: int = 1,
 ) -> Path:
-    """Materialize an indexed shard BAM from pre-grouped shard or per-chromosome Wave 1 handoffs.
+    """Materialize an indexed shard BAM from pre-grouped shard, per-chromosome, or multi-chunk Wave 1 handoffs.
 
-    Supports three Wave 1 -> Wave 2 layouts seamlessly:
-    1. Pre-grouped shard CRAM (``{prefix}_{shard_id}.cram``) decoded to indexed BAM.
-    2. Pre-grouped shard BAM (``{prefix}_{shard_id}.bam``) symlinked via relative path.
-    3. Per-chromosome CRAMs or BAMs (``{prefix}_{chrom}.cram`` / ``.bam`` for every
-       chromosome in ``chroms``), assembled in a single streaming ``samtools merge`` pass
-       for JIT Wave 2 shard re-packing without re-aligning Wave 1.
+    Supports four Wave 1 -> Wave 2 layouts seamlessly with zero intermediate Wave 1.5 merge VM:
+    1. Multi-chunk Wave 1 CRAM/BAM parts (``{prefix}_chunk_{0..N-1}_{shard_id}.{cram|bam}`` or
+       per-chromosome ``{prefix}_chunk_{0..N-1}_{chrom}.{cram|bam}``) merged inline via one
+       streaming ``samtools merge`` pass.
+    2. Pre-grouped shard CRAM (``{prefix}_{shard_id}.cram``) decoded to indexed BAM.
+    3. Pre-grouped shard BAM (``{prefix}_{shard_id}.bam``) symlinked via relative path.
+    4. Per-chromosome CRAMs or BAMs (``{prefix}_{chrom}.cram`` / ``.bam`` for every
+       chromosome in ``chroms``) merged inline for JIT Wave 2 re-packing.
 
-    Raises ``FileNotFoundError`` immediately if per-chromosome assembly is active and
-    any chromosome assigned to the shard is missing.
+    Raises ``FileNotFoundError`` immediately if multi-chunk or per-chromosome assembly
+    is active and any expected chunk part or chromosome is missing.
     """
     base = Path(work_dir)
     dst_bam = base / f"{prefix}.bam"
@@ -3690,6 +3817,30 @@ def assemble_shard_input_bam(
     threads = max(2, int(decode_threads))
     view_flags = tuple(samtools_view_flags) if samtools_view_flags else ("-b", "-1")
     merge_comp_flags = ("-u",) if "-u" in view_flags else ("-l", "1")
+    ordered_chroms = list(dict.fromkeys(str(c) for c in chroms))
+    if not 1 <= wave1_chunks <= 4:
+        raise ValueError("wave1_chunks must be between 1 and 4")
+    if wave1_chunks > 1:
+        for ids in ([shard_id], ordered_chroms):
+            for ext in ("cram", "bam"):
+                parts = [
+                    base / f"{prefix}_chunk_{k}_{sid}.{ext}"
+                    for k in range(wave1_chunks) for sid in ids
+                ]
+                if not any(part.is_file() for part in parts):
+                    continue
+                missing = [part.name for part in parts if not part.is_file()]
+                if missing:
+                    raise FileNotFoundError(f"Missing Wave 1 chunk parts: {', '.join(missing)}")
+                ref_args = ("--reference", str(reference_fasta)) if ext == "cram" else ()
+                run(
+                    "samtools", "merge", "-c", "-@", threads, "--write-index", "-O", "bam",
+                    *merge_comp_flags, *ref_args, "-o", f"{dst_bam}##idx##{dst_bai}", *parts,
+                )
+                if not dst_bai.is_file():
+                    run("samtools", "index", "-@", threads, dst_bam)
+                return dst_bam
+        raise FileNotFoundError(f"Missing Wave 1 chunk handoffs for {prefix} ({shard_id})")
 
     cram_aln = base / f"{prefix}_{shard_id}.cram"
     if cram_aln.is_file():
@@ -3720,7 +3871,6 @@ def assemble_shard_input_bam(
             os.symlink(src_idx.name, dst_bai)
         return dst_bam
 
-    ordered_chroms = list(dict.fromkeys(str(c) for c in chroms))
     if ordered_chroms:
         per_chr_crams = [base / f"{prefix}_{c}.cram" for c in ordered_chroms]
         present_crams = [p for p in per_chr_crams if p.is_file()]
@@ -3815,8 +3965,20 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     gpu = config["gpu"]
     overlap_hiphase = should_overlap_hiphase(config, cpus)
     scratch_profile = detect_scratch_storage_profile(Path.cwd())
+    wave1_chunks = int(config.get("wave1_chunks", 1))
+    if not 1 <= wave1_chunks <= 4:
+        raise ValueError("wave1_chunks must be between 1 and 4")
+    if wave1_chunks > 1:
+        for assay in ("normal", "tumor"):
+            receipts = [
+                json.loads(Path(f"{assay}_chunk_{k}.shard-counts.json").read_text(encoding="utf-8"))
+                for k in range(wave1_chunks)
+            ]
+            verify_wave1_chunk_conservation(receipts, expected_chunks=wave1_chunks)
 
     def _has_cram_or_multi_chrom_inputs(prefix: str) -> bool:
+        if wave1_chunks > 1:
+            return True
         if Path(f"{prefix}_{sid}.cram").is_file():
             return True
         if any(Path(f"{prefix}_{c}.cram").is_file() for c in chroms):
@@ -3832,6 +3994,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             reference_fasta="ref.fa",
             decode_threads=decode_threads,
             samtools_view_flags=scratch_profile.samtools_view_flags,
+            wave1_chunks=wave1_chunks,
         ).name
 
     timings: dict[str, float] = {}
@@ -5622,7 +5785,7 @@ def verify_stage_publication_outputs(
     budget_bytes: int | None = None,
 ) -> dict:
     """Verify all promised stage deliverables exist and total published size (including metrics) fits budget (#174)."""
-    max_bytes = budget_bytes if budget_bytes is not None else ((180 if role in ("normal", "tumor", "rna") else 10) << 30)
+    max_bytes = budget_bytes if budget_bytes is not None else ((180 if fused_role_key(role) in ("normal", "tumor", "rna") else 10) << 30)
     missing_or_empty = [
         name for name in required_files if not (out / name).is_file() or not (out / name).stat().st_size
     ]
@@ -7300,6 +7463,11 @@ def _ensure_worker_dns(host: str = "storage.googleapis.com") -> None:
 def execute(config, bindings):
     """Bind only declared immutable inputs and write only within the assigned worker."""
     role = config["role"]
+    base_role = fused_role_key(role)
+    if is_align_chunk_role(role) and (
+        config["wave1_chunk_stride"] < 2 or role != f"{base_role}_chunk_{config['wave1_chunk_offset']}"
+    ):
+        raise ValueError("Wave 1 chunk configuration disagrees with stage ID")
     tiny = config["tiny"]
     n = config["devices"]
     cpus = config["cpus"]
@@ -7426,8 +7594,12 @@ def execute(config, bindings):
                     4, 8, scratch=40, transfers=2, priority=3,
                 )
             elif bindings and defer_tumor_fetch:
-                normal_bindings = {k: v for k, v in bindings.items() if not k.startswith("tumor_")}
-                deferred_tumor_bindings = {k: v for k, v in bindings.items() if k.startswith("tumor_")}
+                # Validate both assays before DeepVariant while overlapping the bulky tumor data.
+                deferred_tumor_bindings = {
+                    k: v for k, v in bindings.items()
+                    if k.startswith("tumor_") and not k.endswith(".shard-counts.json")
+                }
+                normal_bindings = {k: v for k, v in bindings.items() if k not in deferred_tumor_bindings}
                 normal_handoff_metrics: dict = {}
                 tumor_handoff_metrics: dict = {}
                 record["handoff_batches"] = {"normal": normal_handoff_metrics, "tumor": tumor_handoff_metrics}
@@ -7475,7 +7647,7 @@ def execute(config, bindings):
                 )
             tasks["tools-reference"] = Task(prepare_reference, 6, 12, 32, 1, priority=2)
             if "reads" in inputs and not stream:
-                if subset_contigs and role in ("normal", "tumor", "rna"):
+                if subset_contigs and base_role in ("normal", "tumor", "rna"):
                     from magnetar.cloud_pipeline import sharding as _sharding
 
                     subset_regions = _sharding.subset_contig_regions(subset_contigs)
@@ -7543,9 +7715,9 @@ def execute(config, bindings):
                 if bindings:
                     st["input_bytes"] = sum(int(item.get("size", 0)) for item in bindings.values())
             record["ready"] = time.time()
-            if role in ("normal", "tumor", "rna"):
+            if base_role in ("normal", "tumor", "rna"):
                 substep_timings: dict[str, Any] = {}
-                if role == "rna" and not tiny:
+                if base_role == "rna" and not tiny:
                     with tlog.step("annotation"):
                         t_ann = time.monotonic()
                         genes = annotation()
@@ -7557,7 +7729,7 @@ def execute(config, bindings):
                 with tlog.step(f"align_{role}") as st:
                     t_aln = time.monotonic()
                     count = align(
-                        role,
+                        base_role,
                         out,
                         cpus,
                         tiny,
@@ -7568,11 +7740,14 @@ def execute(config, bindings):
                         out_format=config.get("wgs_format", "bam"),
                         gpu_align_chunks=int(config.get("gpu_align_chunks", 1) or 1),
                         patient=config.get("patient"),
+                        read_stride=int(config.get("wave1_chunk_stride", 1) or 1),
+                        read_offset=int(config.get("wave1_chunk_offset", 0) or 0),
+                        dna_platform=config.get("dna_platform", "pacbio_hifi"),
                     )
                     substep_timings["align_s"] = round(time.monotonic() - t_aln, 3)
                     st["details"] = {"reads": count}
                 emit_telemetry("release", f"align_{role}")
-                if not tiny and role == "rna":
+                if not tiny and base_role == "rna":
                     with tlog.step("quantify_rna") as st:
                         q_timings = quantify(out, genes, cpus)
                         substep_timings.update(q_timings or {})

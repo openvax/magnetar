@@ -345,6 +345,16 @@ def add_cloud_pipeline_option_groups(
         help="Override scheduler-selected chromosome shard count (default: dynamically chosen by magnetar.topology from input size, quota, and --optimize).",
     )
     g_topo.add_argument(
+        "--wave1-chunks",
+        type=int,
+        default=None,
+        choices=(1, 2, 3, 4),
+        help=(
+            "Override scheduler-selected Wave 1 alignment VMs per long-read DNA assay (1..4; "
+            "default: dynamically chosen by magnetar.topology when profitable, strictly disabled for Illumina/WES)."
+        ),
+    )
+    g_topo.add_argument(
         "--remote-subnet",
         action=_CommaOrRepeatRemoteSubnetAction,
         default=None,

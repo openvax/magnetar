@@ -365,7 +365,9 @@ def estimate_wave1_assay_minutes(
             align_m = 1.2 + chunk_gib / (4.5 * gpu_speed)
         else:
             cpu_speed = amdahl_speedup(vcpus, reference_units=224.0, serial_fraction=0.08)
-            align_m = 0.8 + chunk_gib / (2.52 * cpu_speed)
+            # Each worker still scans every byte. Assume a 128 MiB/s stream per
+            # worker until we have paired multi-VM measurements. Reading overlaps mapping.
+            align_m = 0.8 + max(chunk_gib / (2.52 * cpu_speed), gib / 7.5)
         # Emit per-shard CRAMs; slight merge/coordination overhead when chunk_count > 1.
         emit_m = 0.4 + 0.014 * chunk_gib + (0.04 * max(0, shard_count - 1))
         merge_m = (0.85 + 0.35 * (chunks - 1) + 0.012 * gib) if chunks > 1 else 0.0
@@ -607,7 +609,7 @@ class DatasetProfile:
 
     @property
     def supports_wave1_read_chunking(self) -> bool:
-        """Long-read single-end DNA assays split cleanly across alignment VMs with exact parity."""
+        """Whether the assay permits partitioning by independent long reads."""
         return self.assay_kind in ("hifi_wgs", "ont_wgs")
 
 
@@ -789,6 +791,8 @@ class TopologyObjective:
     max_wall_slowdown_ratio: float | None = None
     min_wall_savings_minutes: float | None = None
     min_relative_wall_savings: float | None = None
+    fixed_wave1_chunks: int | None = None
+    dna_timeout_minutes: float | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_OPTIMIZE_MODES:
@@ -799,8 +803,14 @@ class TopologyObjective:
         if self.target_minutes is not None:
             _validate_finite_positive("target_minutes", self.target_minutes)
         _validate_finite_nonnegative("max_cross_region_gib", self.max_cross_region_gib)
-        if self.max_wave1_chunks_per_assay < 1:
-            raise ValueError("max_wave1_chunks_per_assay must be >= 1")
+        if type(self.max_wave1_chunks_per_assay) is not int or not 1 <= self.max_wave1_chunks_per_assay <= 4:
+            raise ValueError("max_wave1_chunks_per_assay must be between 1 and 4")
+        if self.fixed_wave1_chunks is not None and (
+            type(self.fixed_wave1_chunks) is not int or not 1 <= self.fixed_wave1_chunks <= self.max_wave1_chunks_per_assay
+        ):
+            raise ValueError("fixed_wave1_chunks must be between 1 and max_wave1_chunks_per_assay")
+        if self.dna_timeout_minutes is not None:
+            _validate_finite_positive("dna_timeout_minutes", self.dna_timeout_minutes)
         if self.max_wave2_shards < 1:
             raise ValueError("max_wave2_shards must be >= 1")
         if self.max_total_vms < 1:
@@ -1017,7 +1027,11 @@ def evaluate_topology_candidate(
     capacity: CapacitySnapshot | None = None,
 ) -> CandidatePlanSummary:
     """Evaluate exact critical-path wall clock, all-in USD, egress, and feasibility for one topology."""
-    n_chunks = max(1, int(wave1_chunks_per_dna))
+    n_chunks = wave1_chunks_per_dna
+    if type(n_chunks) is not int or not 1 <= n_chunks <= objective.max_wave1_chunks_per_assay:
+        raise ValueError("wave1_chunks_per_dna must be between 1 and max_wave1_chunks_per_assay")
+    if n_chunks > 1 and (not dataset.supports_wave1_read_chunking or dataset.size_source != "verified"):
+        raise ValueError("Wave 1 chunking requires verified long-read WGS inputs")
     total_shards = sum(int(cnt) for _, cnt in wave2_caps_and_counts)
     has_rna = dataset.effective_rna_gib > 0.0
     has_dna = dataset.effective_dna_gib > 0.0
@@ -1177,7 +1191,7 @@ def evaluate_topology_candidate(
         bottleneck = "wave3_rank"
 
     controller_cost_usd = ((wall_m + 6.0) / 60.0) * controller_hourly_usd
-    storage_ops_usd = max(0.05, 0.002 * (dataset.effective_dna_gib + dataset.effective_rna_gib))
+    storage_ops_usd = max(0.05, 0.002 * (n_chunks * dataset.effective_dna_gib + dataset.effective_rna_gib))
     egress_total_usd = egress_usd + storage_ops_usd
     expected_cost_usd = (
         w1_cost_usd + w2_cost_usd + w3_cost_usd + egress_total_usd + controller_cost_usd + objective.prior_spend_usd
@@ -1185,7 +1199,8 @@ def evaluate_topology_candidate(
     worst_case_cost_usd = objective.prior_spend_usd + (expected_cost_usd - objective.prior_spend_usd) * objective.contingency_factor
 
     total_vms = w1_vms + total_shards + 1
-    peak_vms = max(min(w1_vms, max(1, w1_avail)), total_shards, 1)
+    rna_overlap = int(w1_rna_m > w1_dna_m)
+    peak_vms = max(min(w1_vms, max(1, w1_avail)), total_shards + rna_overlap, 1)
 
     # 5. Hard feasibility guardrails (G2, G5, G6, G7)
     rejection: str | None = None
@@ -1202,6 +1217,10 @@ def evaluate_topology_candidate(
         rejection = "wave2 shard count exceeds regional offering availability/quota"
     elif (capacity.max_instances_for(wave3_cap) if capacity else wave3_cap.available_instances) < 1:
         rejection = f"wave3 {wave3_cap.offering.name} unavailable in {wave3_cap.region}"
+    elif objective.dna_timeout_minutes is not None and (
+        max(w1_norm["compute_m"], w1_tum["compute_m"]) > timeout_headroom * objective.dna_timeout_minutes
+    ):
+        rejection = f"wave1 DNA compute exceeds {timeout_headroom:.0%} of {objective.dna_timeout_minutes}m timeout"
     elif max(w1_norm["compute_m"], w1_tum["compute_m"], w1_rna["compute_m"]) > timeout_headroom * objective.wave1_timeout_minutes:
         rejection = f"wave1 compute exceeds {timeout_headroom:.0%} of {objective.wave1_timeout_minutes}m timeout"
     elif w2_max_compute_m > timeout_headroom * objective.wave2_timeout_minutes:
@@ -1298,38 +1317,35 @@ def select_from_pareto_frontier(
     max_cost_allowed = min_cost * objective.resolved_max_cost_inflation()
     max_wall_allowed = min_wall * objective.resolved_max_wall_slowdown()
 
-    # Step 1: Apply G2 (no latency blowup) & G3 (no cost explosion) envelope.
-    in_envelope = [
-        c
-        for c in frontier
-        if c.expected_cost_usd <= max_cost_allowed + 1e-6 and c.wall_minutes <= max_wall_allowed + 1e-6
-    ]
+    # Check both the whole upgrade and its last step, including the first
+    # point that clears the wall ceiling and any explicit deadline choice.
+    max_usd_per_min = objective.resolved_max_usd_per_min()
+    in_envelope = []
+    for i, c in enumerate(frontier):
+        if c.expected_cost_usd > max_cost_allowed + 1e-6 or c.wall_minutes > max_wall_allowed + 1e-6:
+            continue
+        if i and objective.mode == "balanced" and any(
+            c.expected_cost_usd - base.expected_cost_usd > max_usd_per_min * (base.wall_minutes - c.wall_minutes) + 1e-6
+            for base in (frontier[0], frontier[i - 1])
+        ):
+            continue
+        in_envelope.append(c)
     if not in_envelope:
-        # Extreme price/speed spread: honor wall cap for speed mode, cost cap for cost mode,
-        # or minimum Euclidean normalized regret for balanced mode — always strictly on Pareto frontier.
-        guardrails.append("envelope_relaxed_to_pareto")
-        if objective.mode == "cost":
-            in_envelope = [frontier[0]]
-        elif objective.mode == "speed":
-            in_envelope = [frontier[-1]]
-        else:
-            best = min(
-                frontier,
-                key=lambda c: (c.expected_cost_usd / max(min_cost, 0.01)) + (c.wall_minutes / max(min_wall, 0.1)),
-            )
-            in_envelope = [best]
+        raise NoFeasibleTopologyError(
+            f"No Pareto plan meets both the cost ceiling (${max_cost_allowed:.2f}) "
+            f"and the wall-time ceiling ({max_wall_allowed:.2f} min) within the {objective.mode} spending policy"
+        )
 
     # Step 2: Explicit target_minutes override (cheapest Pareto point meeting target).
     if objective.target_minutes is not None:
-        meeting = [c for c in frontier if c.wall_minutes <= objective.target_minutes + 1e-6]
+        meeting = [c for c in in_envelope if c.wall_minutes <= objective.target_minutes + 1e-6]
         if meeting:
             guardrails.append(f"target_minutes_met:{objective.target_minutes:g}m")
             return meeting[0], tuple(guardrails)
         guardrails.append(f"target_minutes_unachievable:{objective.target_minutes:g}m")
-        return frontier[-1], tuple(guardrails)
+        return in_envelope[-1], tuple(guardrails)
 
     # Step 3: Walk envelope cheapest -> fastest applying G1 marginal efficiency gate.
-    max_usd_per_min = objective.resolved_max_usd_per_min()
     min_saved = objective.resolved_min_wall_savings()
     min_rel = objective.resolved_min_relative_savings()
 
@@ -1521,10 +1537,19 @@ def plan_optimal_topology(
         obj.allow_wave1_chunking
         and dataset.supports_wave1_read_chunking
         and dataset.size_source == "verified"
+        and dataset.genome_fraction == 1.0
+        and dataset.effective_dna_gib > 0
     )
-    chunk_choices = (
-        list(range(1, obj.max_wave1_chunks_per_assay + 1)) if can_chunk_w1 else [1]
-    )
+    if obj.fixed_wave1_chunks is not None:
+        if obj.fixed_wave1_chunks > 1 and not can_chunk_w1:
+            raise ValueError("Wave 1 chunking requires enabled, verified full-genome long-read WGS inputs")
+        chunk_choices = [obj.fixed_wave1_chunks]
+        guardrails.append(f"fixed_wave1_chunks:{obj.fixed_wave1_chunks}")
+    elif can_chunk_w1 and max(dataset.effective_normal_gib, dataset.effective_tumor_gib) >= 30.0:
+        # Each worker streams the entire source. Avoid duplicating that I/O for small assays.
+        chunk_choices = list(range(1, obj.max_wave1_chunks_per_assay + 1))
+    else:
+        chunk_choices = [1]
 
     def _enumerate(timeout_headroom: float) -> list[CandidatePlanSummary]:
         evaluated: list[CandidatePlanSummary] = []
@@ -1607,6 +1632,10 @@ def plan_optimal_topology(
                         min_feasible_cost_usd=min_worst,
                         budget_limit_usd=obj.budget_limit_usd,
                     )
+            if not relaxed and obj.fixed_wave1_chunks:
+                raise NoFeasibleTopologyError(
+                    f"Insufficient quota for {obj.fixed_wave1_chunks} Wave 1 chunks per DNA assay"
+                )
             reasons = sorted({c.rejection_reason for c in relaxed if c.rejection_reason})[:4]
             raise NoFeasibleTopologyError(
                 f"No feasible topology found across {len(relaxed)} candidate(s); "
@@ -1693,7 +1722,7 @@ def capacity_snapshot_from_preflight(
     *,
     stockout_ledger: Any | None = None,
     catalog: Sequence[MachineOfferingSpec] | None = None,
-    default_instances_per_offering: int = 6,
+    default_instances_per_offering: int | None = None,
     home_region: str | None = None,
     hourly_usd_overrides: Mapping[str, float] | None = None,
 ) -> CapacitySnapshot:
@@ -1715,8 +1744,9 @@ def capacity_snapshot_from_preflight(
         Optional live stockout ledger whose active bans / proven families override static defaults.
     catalog : sequence of MachineOfferingSpec, optional
         Machine catalog to evaluate (defaults to :func:`magnetar.cloud.gcp_machine_catalog`).
-    default_instances_per_offering : int, default=6
-        Baseline concurrent instance ceiling per offering when quota does not specify a tighter cap.
+    default_instances_per_offering : int, optional
+        Ceiling before quota checks. Defaults to six, or nine for CPU workers
+        with observed regional headroom (four per DNA assay plus one RNA worker).
     home_region : str, optional
         Explicit home storage region override (defaults to the first ``is_home=True`` site).
     hourly_usd_overrides : Mapping[str, float], optional
@@ -1729,7 +1759,7 @@ def capacity_snapshot_from_preflight(
     """
     if not sites:
         raise ValueError("sites must be non-empty")
-    if default_instances_per_offering < 1:
+    if default_instances_per_offering is not None and default_instances_per_offering < 1:
         raise ValueError("default_instances_per_offering must be >= 1")
 
     specs = list(catalog) if catalog is not None else list(gcp_machine_catalog())
@@ -1885,7 +1915,9 @@ def capacity_snapshot_from_preflight(
             else:
                 prov = "on_demand"
 
-            avail = int(default_instances_per_offering)
+            avail = default_instances_per_offering
+            if avail is None:
+                avail = 9 if not gpu_fam and "CPUS" in reg_q else 6
             wait_m = 0.0 if not gpu_fam else 0.5
 
             # Apply general and family-specific CPU quotas.
