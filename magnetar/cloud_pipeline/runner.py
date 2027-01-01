@@ -61,11 +61,12 @@ from magnetar.locality import (
     Route,
     Site,
 )
-from magnetar.manifest import load_patient_manifest
+from magnetar.manifest import PatientManifest, load_patient_manifest
 from magnetar.matching import capability_rank_key, gpu_capabilities, plan_dag_locality
 from magnetar.operations import worker_decision
 from magnetar.placement import PlacementPool, PrewarmController, StockoutLedger, build_prewarm_triggers
 from magnetar.preflight import run_preflight_checks
+from magnetar.topology import AssayKind, estimate_wave1_assay_minutes
 from magnetar.tumor_profiler import IMGTHLA_NUC_FASTA_SHA256, IMGTHLA_NUC_FASTA_URL, IMGTHLA_RELEASE
 from magnetar.ultra_dag import (
     FUSED_ALIGN_ROLES,
@@ -73,15 +74,18 @@ from magnetar.ultra_dag import (
     FUSED_READS_OUTPUTS,
     FUSED_STAGE_FILES,
     FUSED_TEMP_ROLES,
+    align_chunk_assay_and_index,
     fused_fast_roles,
     fused_role_key,
     fused_stage_dependencies_and_inputs,
     fused_stage_outputs_map,
     fused_stage_resource_profile,
     fused_ultra_roles,
+    is_align_chunk_role,
     is_call_phase_shard_role,
     is_somatic_shard_role,
     is_temp_stage_role,
+    wave1_dna_roles,
 )
 from magnetar.workflow import BackendRuntimeConfig, ResourceProfile, StageSpec, WorkflowSpec, save_workflow_spec
 
@@ -92,6 +96,7 @@ DEPS = FUSED_LEGACY_DEPS
 FILES = FUSED_STAGE_FILES
 is_somatic_shard = is_somatic_shard_role
 is_call_phase_shard = is_call_phase_shard_role
+is_align_chunk = is_align_chunk_role
 is_temp_role = is_temp_stage_role
 _profile_key = fused_role_key
 fast_roles = fused_fast_roles
@@ -430,6 +435,7 @@ def resolve_execution_profile(
             input_sizes_bytes=input_sizes_bytes,
             subset_contigs=parsed_subset,
             optimize=optimize or "balanced",
+            allow_wave1_chunking=resolved == "ultra",
             capacity=capacity,
             limit_usd=limit_usd,
             prior_usd=prior_usd,
@@ -464,8 +470,10 @@ def plan_cloud_topology(
     accelerator: str = "auto",
     max_cross_region_gib: float = 512.0,
     wgs_format: str = "cram",
+    assay_kind: AssayKind = "hifi_wgs",
+    fixed_wave1_chunks: int | None = None,
     fixed_wave2_shards: int | None = None,
-    allow_wave1_chunking: bool = False,
+    allow_wave1_chunking: bool = True,
 ) -> Any:
     """Build a :class:`~magnetar.topology.TopologyPlan` for cloud pipeline execution."""
     from magnetar.topology import (
@@ -487,10 +495,11 @@ def plan_cloud_topology(
         c: sharding.CALIBRATED_FUSED_SHARD_WEIGHTS.get(c, round(length / 1e7, 2))
         for c, length in contig_lengths.items()
     }
-    has_measured = bool(
-        input_sizes_bytes
-        and any(isinstance(v, (int, float)) and v > 0 for v in input_sizes_bytes.values())
-    )
+    measured = input_sizes_bytes or {}
+    for name, size in measured.items():
+        if type(size) not in (float, int) or not math.isfinite(size) or size < 0:
+            raise ValueError(f"Invalid input size for {name}")
+    has_measured = all(measured.get(role, 0) > 0 for role in ALIGN)
     sizes_gib = {
         **DEFAULT_INPUT_GIB,
         **{
@@ -503,7 +512,7 @@ def plan_cloud_topology(
         normal_dna_gib=sizes_gib["normal"],
         tumor_dna_gib=sizes_gib["tumor"],
         rna_gib=sizes_gib["rna"],
-        assay_kind="hifi_wgs",
+        assay_kind=assay_kind,
         genome_fraction=gfrac,
         contig_lengths=contig_lengths,
         contig_weights=contig_weights,
@@ -516,6 +525,11 @@ def plan_cloud_topology(
         else default_gcp_capacity_snapshot(
             home_region=home_region,
             remote_regions=tuple(remote_regions) if allow_remote else (),
+            # Explicit sizes are provisional until the live quota check before submission.
+            available_overrides=(
+                {(home_region, "n2d-standard-224"): 2 * fixed_wave1_chunks + 1}
+                if fixed_wave1_chunks in (3, 4) else None
+            ),
         )
     )
     mode_norm = str(optimize or "balanced").strip().lower()
@@ -531,11 +545,35 @@ def plan_cloud_topology(
         budget_limit_usd=eff_limit,
         prior_spend_usd=float(prior_usd),
         max_cross_region_gib=float(max_cross_region_gib),
-        allow_wave1_chunking=allow_wave1_chunking,
+        allow_wave1_chunking=allow_wave1_chunking and not parsed_subset,
+        fixed_wave1_chunks=fixed_wave1_chunks,
+        dna_timeout_minutes=(
+            fast_stage_profile("normal", pipeline_profile="ultra").timeout_seconds / 60.0
+            if allow_wave1_chunking and dataset.supports_wave1_read_chunking else None
+        ),
         pinned_gpu=pinned,
         fixed_wave2_shards=fixed_wave2_shards,
     )
     return plan_optimal_topology(dataset, cap_snapshot, objective)
+
+
+def cloud_dna_assay_kind(manifest: PatientManifest) -> AssayKind:
+    """Resolve the paired DNA technology without silently treating unsupported inputs as HiFi."""
+    dna = [a for a in manifest.assays if a.is_dna]
+    if len(dna) != 2 or {a.role for a in dna} != {"normal", "tumor"}:
+        raise ValueError("Expected exactly one normal and one tumor DNA assay")
+    if any(a.is_multi_file or a.all_fastq_2 for a in dna):
+        raise ValueError("Cloud alignment requires one single-end BAM or uBAM per DNA assay")
+    if any(a.assay_type == "wes" for a in dna):
+        return "wes"
+    platforms = {a.platform for a in dna}
+    if platforms == {"pacbio_hifi"}:
+        return "hifi_wgs"
+    if platforms == {"ont"}:
+        return "ont_wgs"
+    if platforms == {"illumina"}:
+        return "illumina_wgs"
+    raise ValueError("Cloud alignment requires matched DNA platforms")
 
 
 def replan_topology_from_live_preflight(
@@ -545,6 +583,7 @@ def replan_topology_from_live_preflight(
     input_sizes_bytes: Mapping[str, int | float] | None = None,
     subset_contigs: Sequence[str] | None = None,
     stockout_ledger: StockoutLedger | None = None,
+    assay_kind: AssayKind = "hifi_wgs",
 ) -> Any:
     """Re-run dynamic topology planning against live preflight quotas, forecasts, and StockoutLedger."""
     from magnetar.topology import capacity_snapshot_from_preflight
@@ -552,6 +591,8 @@ def replan_topology_from_live_preflight(
     zone = getattr(args, "zone", "us-east1-b") or "us-east1-b"
     home_region = region_from_zone(zone, default="us-east1")
     sites = gcp_sites_for_stage("call_phase_shard_00", args)
+    if not any(site.is_home for site in sites):
+        sites = [*gcp_sites_for_stage("normal", args), *sites]
     live_capacity = capacity_snapshot_from_preflight(
         preflight,
         sites,
@@ -571,9 +612,13 @@ def replan_topology_from_live_preflight(
         home_region=home_region,
         remote_regions=remote_regs,
         accelerator=getattr(args, "accelerator", "auto") or "auto",
-        max_cross_region_gib=float(getattr(args, "max_cross_region_gib", None) or 512.0),
+        max_cross_region_gib=512.0 if getattr(args, "max_cross_region_gib", None) is None else args.max_cross_region_gib,
         wgs_format=getattr(args, "wgs_format", "cram") or "cram",
         fixed_wave2_shards=getattr(args, "somatic_shards", None),
+        fixed_wave1_chunks=getattr(args, "wave1_chunks", None),
+        allow_wave1_chunking=getattr(args, "pipeline_profile", "ultra") in ("auto", "ultra")
+        and not getattr(args, "gpu_align", False),
+        assay_kind=assay_kind,
     )
 
 
@@ -807,6 +852,7 @@ def estimate_stage_duration_minutes(
     input_gib: Mapping[str, float] | None = None,
     genome_fraction: float = 1.0,
     shard_count: int = 1,
+    chunk_count: int = 1,
     pipeline_profile: str = "ultra",
     gpu_align: bool = False,
     empirical_durations: Mapping[str, float] | None = None,
@@ -840,7 +886,7 @@ def estimate_stage_duration_minutes(
     """
     pkey = _profile_key(role)
     if empirical_durations:
-        for key in (role, pkey):
+        for key in ((role,) if is_align_chunk(role) else (role, pkey)):
             raw = empirical_durations.get(key)
             if isinstance(raw, (int, float)) and math.isfinite(raw) and raw > 0:
                 return round(float(raw) / 60.0, 2), "empirical"
@@ -862,7 +908,15 @@ def estimate_stage_duration_minutes(
     rna_gib = sizes["rna"] * gfrac
 
     if pkey in ("normal", "tumor"):
+        chunks = max(1, int(chunk_count))
         data_gib = normal_gib if pkey == "normal" else tumor_gib
+        if pipeline_profile == "ultra" and not gpu_align:
+            estimate = estimate_wave1_assay_minutes(
+                "normal" if pkey == "normal" else "tumor",
+                offering=offering, data_gib=data_gib, chunk_count=chunks, shard_count=shards,
+            )
+            # ResolvedGcpCandidate.estimate_usd adds its own per-worker lifecycle buffer.
+            return estimate["compute_m"], "throughput_model"
         if gpu_align and total_tflops > 0:
             minutes = 1.5 + data_gib / (4.5 * gpu_speed)
         else:
@@ -991,6 +1045,10 @@ def budget(
             1,
             sum(1 for r in roles if is_call_phase_shard(r) or is_somatic_shard(r)),
         )
+        wave1_chunk_count = max(
+            1,
+            sum(1 for r in roles if is_align_chunk(r) and align_chunk_assay_and_index(r)[0] == "normal"),
+        )
         pinned = None if accelerator == "auto" else accelerator
         expected_workers: dict[str, float] = {}
         expected_minutes: dict[str, float] = {}
@@ -1024,6 +1082,7 @@ def budget(
                 input_gib=input_gib,
                 genome_fraction=gfrac,
                 shard_count=shard_count,
+                chunk_count=wave1_chunk_count if is_align_chunk(role) else 1,
                 pipeline_profile=pipeline_profile,
                 gpu_align=gpu_align,
                 empirical_durations=empirical_durations,
@@ -1053,6 +1112,8 @@ def budget(
             allow_remote=allow_remote,
             wgs_format=wgs_format,
         )
+        repeated_gib = (wave1_chunk_count - 1) * (input_gib["normal"] + input_gib["tumor"]) * gfrac
+        storage_net_usd = round(storage_net_usd + 0.002 * repeated_gib, 2)
         expected_compute = sum(expected_workers.values())
         contingency_usd = round(max(2.0, 0.25 * expected_compute), 2)
         expected_total = round(expected_compute + prior + storage_net_usd, 2)
@@ -1081,6 +1142,8 @@ def budget(
                 "input_sizes_source": "verified_manifest" if input_sizes_bytes else "default_reference",
                 "genome_fraction": round(gfrac, 4),
                 "shard_count": shard_count,
+                "wave1_chunks_per_dna": wave1_chunk_count,
+                "dna_source_read_gib": (input_gib["normal"] + input_gib["tumor"]) * gfrac * wave1_chunk_count,
                 "wgs_format": wgs_format,
                 "cross_region_egress_gib": egress_gib,
                 "stages": stage_models,
@@ -1366,14 +1429,15 @@ def stage_external_inputs(role: str, data: dict, *, local: bool, remote: bool) -
     inputs = data.copy() if role == "probe" and not remote else {}
     if remote and role == "probe":
         inputs["ref"] = data["ref"]
-    if role in ALIGN and role in data:
-        inputs["reads"] = data[role]
-        bai_key = f"{role}_bai"
+    base_role = _profile_key(role)
+    if base_role in ALIGN and base_role in data:
+        inputs["reads"] = data[base_role]
+        bai_key = f"{base_role}_bai"
         if bai_key in data:
             inputs["reads_bai"] = data[bai_key]
     if role not in ("verify", "probe", "somatic_gather") and "ref" in data:
         inputs["ref"] = data["ref"]
-    if not local and role in ("rna", "evidence", "rank_unified") and "gtf" in data:
+    if not local and base_role in ("rna", "evidence", "rank_unified") and "gtf" in data:
         inputs["gtf"] = data["gtf"]
     return inputs
 
@@ -1408,6 +1472,12 @@ def validate_cloud_options(args, *, roles: tuple[str, ...] | list[str] | None = 
             "(use `magnetar workflow build` / `compile_manifest_to_workflow()` for personal-normal refinement; #104/#146)"
         )
     subset_contigs = sharding.parse_subset_contigs(getattr(args, "subset_contigs", None))
+    if (getattr(args, "wave1_chunks", None) or 1) > 1 and (
+        getattr(args, "pipeline_profile", "auto") not in ("auto", "ultra")
+        or getattr(args, "mode", None) in ("fixture", "probe")
+        or subset_contigs or getattr(args, "gpu_align", False)
+    ):
+        raise ValueError("--wave1-chunks > 1 requires full-genome CPU alignment with --pipeline-profile auto or ultra")
     if subset_contigs and getattr(args, "mode", None) == "fixture":
         raise ValueError("--subset-contigs is not supported in local --mode fixture")
     if getattr(args, "coding_first_shard", False):
@@ -1469,9 +1539,17 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
             contig_weights=sharding.CALIBRATED_FUSED_SHARD_WEIGHTS,
         )
         call_phase_map = dict(zip(call_phase_roles, chr_shards, strict=True))
+    wave1_chunks = max(
+        1,
+        sum(1 for r in roles if is_align_chunk(r) and align_chunk_assay_and_index(r)[0] == "normal"),
+    )
+    if wave1_chunks > 1:
+        if not ultra or subset_contigs or getattr(args, "gpu_align", False):
+            raise ValueError("Wave 1 chunks require full-genome CPU alignment in the ultra profile")
+        metadata = {**metadata, "wave1_chunks": wave1_chunks}
     scratch_base = getattr(args, "scratch_storage", None) or args.storage
     prefix = "/workspace/published" if local else scratch_base.rstrip("/") + "/scratch"
-    max_workers = max(4, max(len(shard_roles), len(call_phase_roles)) + 3) if fast else 4
+    max_workers = max(4, max(len(shard_roles), len(call_phase_roles)) + 2 * wave1_chunks + 1) if fast else 4
     rt = BackendRuntimeConfig(
         backend="local" if local else "gcp",
         handoff_root=prefix,
@@ -1576,7 +1654,9 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
         elif role in call_phase_map:
             params["shard_id"] = call_phase_map[role].shard_id
             params["shard_regions_json"] = json.dumps(call_phase_map[role].regions)
-        elif ultra and role in ("normal", "tumor"):
+            if wave1_chunks > 1:
+                params["wave1_chunks"] = str(wave1_chunks)
+        elif ultra and (role in ("normal", "tumor") or is_align_chunk(role)):
             if emit_per_chrom:
                 emit_specs = sharding.per_chromosome_emit_specs(subset_lengths)
                 params["emit_chr_shards_json"] = json.dumps(
@@ -1586,6 +1666,11 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
                 params["emit_chr_shards_json"] = json.dumps(
                     [[s.shard_id, [list(r) for r in s.regions]] for s in chr_shards]
                 )
+            if is_align_chunk(role):
+                assay_name, chunk_idx = align_chunk_assay_and_index(role)
+                params["wave1_chunk_assay"] = assay_name
+                params["wave1_chunk_stride"] = str(wave1_chunks)
+                params["wave1_chunk_offset"] = str(chunk_idx)
         elif ultra and role == "rank_unified" and chr_shards:
             params["shard_chrom_map_json"] = json.dumps(
                 {r[0]: s.shard_id for s in chr_shards for r in s.regions}
@@ -1597,7 +1682,7 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
         stages.append(
             StageSpec(
                 role,
-                tool="call_phase_shard" if is_call_phase_shard(role) else ("somatic_shard" if is_somatic_shard(role) else role),
+                tool=pkey,
                 container_image=args.image if local else "ubuntu:24.04",
                 resources=resources,
                 depends_on=deps,
@@ -1686,12 +1771,14 @@ def plan_cloud_locality(
     )
     stage_ids = {s.stage_id for s in spec.stages}
     shard_ids = sorted(sid for sid in stage_ids if is_somatic_shard(sid) or is_call_phase_shard(sid))
+    normal_chunks = sorted(sid for sid in stage_ids if is_align_chunk(sid) and align_chunk_assay_and_index(sid)[0] == "normal")
+    tumor_chunks = sorted(sid for sid in stage_ids if is_align_chunk(sid) and align_chunk_assay_and_index(sid)[0] == "tumor")
     # Somatic / call_phase shards target GPU-rich region; DNA alignments + germline + phase can colocate with it.
     candidates = {}
     for sid in stage_ids:
         if sid == "somatic" or sid in shard_ids:
             candidates[sid] = (remote,)
-        elif sid in ("normal", "tumor", "germline", "phase", "somatic_gather"):
+        elif sid in ("normal", "tumor", "germline", "phase", "somatic_gather") or is_align_chunk(sid):
             candidates[sid] = (home, remote)
         else:
             candidates[sid] = (home,)
@@ -1701,7 +1788,7 @@ def plan_cloud_locality(
     # Infer CRAM vs BAM directly from spec outputs when wgs_format is omitted:
     # aligned HiFi CRAM v3.1 is ~0.32x raw uBAM (72.5% smaller than ~1.15x level-1 BAM).
     if wgs_format is None:
-        normal_stage = next((s for s in spec.stages if s.stage_id == "normal"), None)
+        normal_stage = next((s for s in spec.stages if s.stage_id == "normal" or s.stage_id == "normal_chunk_0"), None)
         eff_fmt = (
             "cram"
             if normal_stage and any(str(name).endswith(".cram") for name in normal_stage.outputs)
@@ -1721,6 +1808,8 @@ def plan_cloud_locality(
         for sid, size in (
             ("normal", normal_raw + ref_size),
             ("tumor", tumor_raw + ref_size),
+            *((cid, normal_raw + ref_size) for cid in normal_chunks),
+            *((cid, tumor_raw + ref_size) for cid in tumor_chunks),
             ("germline", ref_size),
             ("somatic", ref_size),
             ("phase", ref_size),
@@ -1742,8 +1831,18 @@ def plan_cloud_locality(
         (("phase", "rank_unified"), vcf_bytes),
     ]
     for sid in shard_ids:
-        edge_pairs.append((("normal", sid), shard_normal_bam))
-        edge_pairs.append((("tumor", sid), shard_tumor_bam))
+        if normal_chunks:
+            per_chunk_n = max(1, shard_normal_bam // len(normal_chunks))
+            for cid in normal_chunks:
+                edge_pairs.append(((cid, sid), per_chunk_n))
+        else:
+            edge_pairs.append((("normal", sid), shard_normal_bam))
+        if tumor_chunks:
+            per_chunk_t = max(1, shard_tumor_bam // len(tumor_chunks))
+            for cid in tumor_chunks:
+                edge_pairs.append(((cid, sid), per_chunk_t))
+        else:
+            edge_pairs.append((("tumor", sid), shard_tumor_bam))
         if is_call_phase_shard(sid):
             edge_pairs.append(((sid, "rank_unified"), shard_vcf_bytes * 4))
         else:
@@ -2832,7 +2931,7 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "gpu_gib": gpu_vram_gb(gpu),
         "cpus": stage.resources.min_cpu,
         "host_gib": stage.resources.min_memory_gb,
-        "stream_reads": role in ALIGN and bool(stream_reads_flag),
+        "stream_reads": _profile_key(role) in ALIGN and bool(stream_reads_flag),
         "wgs_format": choose_wgs_handoff_format(
             local=local, pipeline_profile=profile, override=getattr(args, "wgs_format", None)
         ),
@@ -2842,6 +2941,13 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         "include_sv_fusion_candidates": bool(profile in ("fast", "ultra") and not local),
         "gpu_align_chunks": int(getattr(args, "gpu_align_chunks", 1) or 1),
     }
+    if "wave1_chunk_stride" in stage.params:
+        config["wave1_chunk_stride"] = int(stage.params["wave1_chunk_stride"])
+        config["wave1_chunk_offset"] = int(stage.params["wave1_chunk_offset"])
+    if "dna_platform" in stage.params:
+        config["dna_platform"] = stage.params["dna_platform"]
+    if "wave1_chunks" in stage.params:
+        config["wave1_chunks"] = int(stage.params["wave1_chunks"])
     if is_shard or is_cp_shard:
         config["shard_id"] = stage.params["shard_id"]
         config["shard_regions"] = json.loads(stage.params["shard_regions_json"])
@@ -2952,22 +3058,27 @@ def execute(bindings):
             wgs_idx = "crai" if wgs_fmt == "cram" else "bai"
             if pkey == "call_phase_shard":
                 sid = stage.params["shard_id"]
-                per_shard_expected = sorted([
-                    f"normal_{sid}.{wgs_fmt}",
-                    f"normal_{sid}.{wgs_fmt}.{wgs_idx}",
-                    f"tumor_{sid}.{wgs_fmt}",
-                    f"tumor_{sid}.{wgs_fmt}.{wgs_idx}",
-                ])
+                n_w1_chunks = int(stage.params.get("wave1_chunks", "1") or "1")
+                prefixes = wave1_dna_roles(n_w1_chunks)
+                per_shard_expected = [
+                    f"{p}_{sid}.{ext}" for p in prefixes for ext in (wgs_fmt, f"{wgs_fmt}.{wgs_idx}")
+                ]
+                if n_w1_chunks > 1:
+                    per_shard_expected.extend(f"{p}.shard-counts.json" for p in prefixes)
+                per_shard_expected.sort()
                 if sorted(stage.inputs) == per_shard_expected:
                     expected = per_shard_expected
                 else:
                     chroms = list(dict.fromkeys(r[0] for r in json.loads(stage.params["shard_regions_json"])))
-                    expected = sorted(
-                        f"{prefix}_{chrom}.{ext}"
-                        for prefix in ("normal", "tumor")
+                    chrom_expected = [
+                        f"{p}_{chrom}.{ext}"
+                        for p in prefixes
                         for chrom in chroms
                         for ext in (wgs_fmt, f"{wgs_fmt}.{wgs_idx}")
-                    )
+                    ]
+                    if n_w1_chunks > 1:
+                        chrom_expected.extend(f"{p}.shard-counts.json" for p in prefixes)
+                    expected = sorted(chrom_expected)
             elif pkey in ("somatic", "somatic_shard"):
                 expected = sorted([
                     f"normal.{wgs_fmt}",
@@ -3291,7 +3402,7 @@ def build_cloud_prewarm_controller(
     lead_groups: dict[str, tuple[Collection[str], ...]] = {}
     lead_min_seen: dict[str, int] = {}
     lead_tasks: dict[str, tuple[str, ...]] = {
-        role: (f"merge_{role}",) for role in ("normal", "tumor") if role in stages
+        role: (f"merge_{_profile_key(role)}",) for role in stages if _profile_key(role) in ("normal", "tumor")
     }
     for sid, parents in req_parents.items():
         cp_parents = tuple(p for p in parents if is_call_phase_shard(p))
@@ -3303,7 +3414,7 @@ def build_cloud_prewarm_controller(
             lead_min_seen[sid] = len(cp_parents)
             for cp_parent in cp_parents:
                 lead_tasks[cp_parent] = ("severus_and_cn",)
-    min_pub = {role: 1 << 20 for role in ("normal", "tumor", "rna") if role in stages}
+    min_pub = {role: 1 << 20 for role in stages if _profile_key(role) in ALIGN}
     placement_pools = {sid: fn for sid, fn in functions.items() if isinstance(fn, PlacementPool)}
     return PrewarmController(
         pool,
@@ -3377,6 +3488,23 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def save_cloud_budget(root, roles, args, verified_sizes, subset_contigs):
+    """Check the spend limit against the concrete stages and persist the approved estimate."""
+    cap = budget(
+        roles,
+        args.accelerator,
+        args.prior_usd,
+        args.limit_usd,
+        allow_remote=bool(args.remote_subnet),
+        pipeline_profile=args.pipeline_profile,
+        input_sizes_bytes=verified_sizes or None,
+        subset_contigs=subset_contigs,
+        wgs_format=args.wgs_format,
+    )
+    print(cap, flush=True)
+    (root / "budget.json").write_text(json.dumps(cap, indent=2))
+
+
 def main(argv: Sequence[str] | None = None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -3412,10 +3540,15 @@ def main(argv: Sequence[str] | None = None):
     except (ValueError, FileNotFoundError) as exc:
         parser.error(str(exc))
     patient_cfg: dict[str, Any] | None = None
+    assay_kind: AssayKind = "hifi_wgs"
     sample_slug = "fixture" if local else "patient"
     if not local and args.manifest:
         manifest_obj = load_patient_manifest(args.manifest)
         patient_cfg = extract_patient_config(manifest_obj)
+        if args.mode in ("plan", "full"):
+            assay_kind = cloud_dna_assay_kind(manifest_obj)
+            if args.mode == "full" and assay_kind != "hifi_wgs":
+                parser.error("The fused cloud caller requires PacBio HiFi WGS. Use the platform-specific workflow.")
         sample_slug = re.sub(r"[^a-z0-9_-]+", "-", manifest_obj.patient_id.lower()).strip("-_") or "patient"
     meta = named_run_metadata("pacbio-" + args.mode, sample=sample_slug)
     root = args.directory.resolve() / meta["run_id"]
@@ -3488,6 +3621,7 @@ def main(argv: Sequence[str] | None = None):
             for name in ALIGN
             if isinstance(data.get(name), dict) and isinstance(data[name].get("size"), (int, float))
         }
+        wave1_chunks = 1
         if args.pipeline_profile in ("ultra", "fast") and args.mode != "probe":
             from magnetar.topology import format_topology_plan_table
 
@@ -3504,36 +3638,28 @@ def main(argv: Sequence[str] | None = None):
                 home_region=home_region,
                 remote_regions=remote_regs,
                 accelerator=args.accelerator,
-                max_cross_region_gib=float(getattr(args, "max_cross_region_gib", None) or 512.0),
+                max_cross_region_gib=512.0 if getattr(args, "max_cross_region_gib", None) is None else args.max_cross_region_gib,
                 wgs_format=args.wgs_format,
                 fixed_wave2_shards=args.somatic_shards,
+                assay_kind=assay_kind,
+                fixed_wave1_chunks=args.wave1_chunks,
+                allow_wave1_chunking=args.pipeline_profile == "ultra" and not getattr(args, "gpu_align", False),
             )
             if args.somatic_shards is None and topo_plan.wave2_shards != somatic_shards:
                 somatic_shards = topo_plan.wave2_shards
-                roles = (
-                    ultra_roles(somatic_shards)
-                    if args.pipeline_profile == "ultra"
-                    else fast_roles(somatic_shards)
-                )
+            wave1_chunks = topo_plan.wave1_chunks_per_dna
+            roles = (
+                ultra_roles(somatic_shards, wave1_chunks=wave1_chunks)
+                if args.pipeline_profile == "ultra"
+                else fast_roles(somatic_shards)
+            )
             if topo_plan.selected.wave2_assignments:
                 w2_pref_reg = topo_plan.selected.wave2_assignments[0].region
                 if w2_pref_reg != home_region:
                     args.preferred_remote_region = w2_pref_reg
             (root / "topology-plan.json").write_text(json.dumps(topo_plan.to_dict(), indent=2) + "\n")
             print(format_topology_plan_table(topo_plan), flush=True)
-        cap = budget(
-            roles,
-            args.accelerator,
-            args.prior_usd,
-            args.limit_usd,
-            allow_remote=bool(args.remote_subnet),
-            pipeline_profile=args.pipeline_profile,
-            input_sizes_bytes=verified_sizes or None,
-            subset_contigs=subset_contigs,
-            wgs_format=args.wgs_format,
-        )
-        print(cap, flush=True)
-        (root / "budget.json").write_text(json.dumps(cap, indent=2))
+        save_cloud_budget(root, roles, args, verified_sizes, subset_contigs)
         args.stream_reads = should_stream_reads(local=False, subset_contigs=subset_contigs, sources=data)
         if args.mode != "plan" and args.fixture_receipt:
             check = json.loads(args.fixture_receipt.read_text())
@@ -3605,60 +3731,67 @@ def main(argv: Sequence[str] | None = None):
         # Bridge live preflight quotas, Flex-Start forecasts, and seeded StockoutLedger into
         # topology planning before launching Wave 1 so shard count and preferred spillover region
         # adapt to real-time GPU availability (#346 Phase 2).
-        from magnetar.topology import TopologyPlanningError, format_topology_plan_table
+        from magnetar.topology import format_topology_plan_table
 
-        try:
-            live_plan = replan_topology_from_live_preflight(
-                preflight,
-                args,
-                input_sizes_bytes=verified_sizes or None,
-                subset_contigs=subset_contigs,
-                stockout_ledger=stockout_ledger,
-            )
-            (root / "topology-plan-live.json").write_text(
-                json.dumps(live_plan.to_dict(), indent=2) + "\n",
-                encoding="utf-8",
-            )
-            new_pref_region = (
-                live_plan.selected.wave2_assignments[0].region
-                if live_plan.selected.wave2_assignments
-                else None
-            )
-            home_reg = region_from_zone(args.zone, default="us-east1")
-            if new_pref_region == home_reg:
-                new_pref_region = None
-            shards_changed = args.somatic_shards is None and live_plan.wave2_shards != somatic_shards
-            region_changed = new_pref_region != getattr(args, "preferred_remote_region", None)
-            if shards_changed or region_changed:
-                if shards_changed:
-                    somatic_shards = live_plan.wave2_shards
-                    roles = (
-                        ultra_roles(somatic_shards)
-                        if args.pipeline_profile == "ultra"
-                        else fast_roles(somatic_shards)
-                    )
-                if region_changed:
-                    args.preferred_remote_region = new_pref_region
-                print("LIVE TOPOLOGY REPLAN (from preflight quotas/forecasts):", flush=True)
-                print(format_topology_plan_table(live_plan), flush=True)
-                spec = build(root, roles, args, meta, patient=patient_cfg)
-                save_workflow_spec(spec, root / "workflow_spec.json")
-                stages = {s.stage_id: s.to_dict() for s in spec.stages}
-                links = handoffs(stages, spec, args)
-                replan_folder = root / "jobs_live"
-                prepare_code(replan_folder, stream_reads=bool(args.stream_reads))
-                functions = {
-                    s.stage_id: bind_stage(
-                        replan_folder, spec, s, args, data, links, stages,
-                        stockout_ledger=stockout_ledger,
-                        reservations=reservations,
-                        egress_budget=egress_budget,
-                        execution_policy=execution_policy,
-                    )
-                    for s in spec.stages
-                }
-        except TopologyPlanningError as exc:
-            LOGGER.warning("Live preflight topology replan skipped (%s); keeping initial topology.", exc)
+        live_plan = replan_topology_from_live_preflight(
+            preflight,
+            args,
+            input_sizes_bytes=verified_sizes or None,
+            subset_contigs=subset_contigs,
+            stockout_ledger=stockout_ledger,
+            assay_kind=assay_kind,
+        )
+        (root / "topology-plan-live.json").write_text(
+            json.dumps(live_plan.to_dict(), indent=2) + "\n",
+            encoding="utf-8",
+        )
+        new_pref_region = (
+            live_plan.selected.wave2_assignments[0].region
+            if live_plan.selected.wave2_assignments
+            else None
+        )
+        home_reg = region_from_zone(args.zone, default="us-east1")
+        if new_pref_region == home_reg:
+            new_pref_region = None
+        shards_changed = args.somatic_shards is None and live_plan.wave2_shards != somatic_shards
+        chunks_changed = live_plan.wave1_chunks_per_dna != wave1_chunks
+        region_changed = new_pref_region != getattr(args, "preferred_remote_region", None)
+        if shards_changed or chunks_changed or region_changed:
+            if shards_changed:
+                somatic_shards = live_plan.wave2_shards
+            if chunks_changed:
+                wave1_chunks = live_plan.wave1_chunks_per_dna
+            if shards_changed or chunks_changed:
+                roles = (
+                    ultra_roles(somatic_shards, wave1_chunks=wave1_chunks)
+                    if args.pipeline_profile == "ultra"
+                    else fast_roles(somatic_shards)
+                )
+            if region_changed:
+                args.preferred_remote_region = new_pref_region
+            save_cloud_budget(root, roles, args, verified_sizes, subset_contigs)
+            print("LIVE TOPOLOGY REPLAN (from preflight quotas/forecasts):", flush=True)
+            print(format_topology_plan_table(live_plan), flush=True)
+            spec = build(root, roles, args, meta, patient=patient_cfg)
+            save_workflow_spec(spec, root / "workflow_spec.json")
+            stages = {s.stage_id: s.to_dict() for s in spec.stages}
+            links = handoffs(stages, spec, args)
+            replan_folder = root / "jobs_live"
+            prepare_code(replan_folder, stream_reads=bool(args.stream_reads))
+            functions = {
+                s.stage_id: bind_stage(
+                    replan_folder, spec, s, args, data, links, stages,
+                    stockout_ledger=stockout_ledger,
+                    reservations=reservations,
+                    egress_budget=egress_budget,
+                    execution_policy=execution_policy,
+                )
+                for s in spec.stages
+            }
+            checked = preflight_gcp_placements(stages, functions, check_forecasts=True, stockout_ledger=stockout_ledger)
+            (root / "preflight-placement-live.json").write_text(json.dumps(checked, indent=2) + "\n")
+            if not checked["ok"]:
+                raise RuntimeError("Live placement check failed: " + "; ".join(checked["errors"]))
     delivery = Delivery(root, links, stages, local)
     invocation = uuid.uuid4().hex
     progress = {"invocation": invocation, "started_at": datetime.now(UTC).isoformat(), "state": "running"}

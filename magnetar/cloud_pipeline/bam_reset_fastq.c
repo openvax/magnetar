@@ -33,9 +33,11 @@ static const char SEQ_COMP[17] = "=TGKCYSBAWRDMHVN";
 
 typedef struct {
     uint64_t total_records;
+    uint64_t total_primary_seen;
     uint64_t emitted_reads;
     uint64_t skipped_secondary;
     uint64_t skipped_supplementary;
+    uint64_t skipped_stride;
     uint64_t already_unaligned_reads;
     uint64_t unmapped_reverse_reads;
     uint64_t reset_forward_reads;
@@ -248,7 +250,7 @@ static void advise_dontneed_path(const char *path) {
 #endif
 }
 
-static int write_reset_qc_json(const char *path, ResetQc *q, char default_qual) {
+static int write_reset_qc_json(const char *path, ResetQc *q, char default_qual, int stride, int offset) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return -1;
     uint32_t n50 = qc_n50(q);
@@ -264,11 +266,15 @@ static int write_reset_qc_json(const char *path, ResetQc *q, char default_qual) 
         "  \"tool\": \"bam_reset_fastq\",\n"
         "  \"io_mode\": \"htslib\",\n"
         "  \"default_qual\": \"%c\",\n"
+        "  \"stride\": %d,\n"
+        "  \"offset\": %d,\n"
         "  \"records\": %llu,\n"
+        "  \"total_primary_seen\": %llu,\n"
         "  \"primary_reads\": %llu,\n"
         "  \"emitted_reads\": %llu,\n"
         "  \"skipped_secondary\": %llu,\n"
         "  \"skipped_supplementary\": %llu,\n"
+        "  \"skipped_stride\": %llu,\n"
         "  \"already_unaligned_reads\": %llu,\n"
         "  \"unmapped_reverse_reads\": %llu,\n"
         "  \"reset_forward_reads\": %llu,\n"
@@ -286,11 +292,15 @@ static int write_reset_qc_json(const char *path, ResetQc *q, char default_qual) 
         "  \"mod_5mc_rate\": %.6f\n"
         "}\n",
         default_qual,
+        stride,
+        offset,
         (unsigned long long)q->total_records,
+        (unsigned long long)q->total_primary_seen,
         (unsigned long long)q->emitted_reads,
         (unsigned long long)q->emitted_reads,
         (unsigned long long)q->skipped_secondary,
         (unsigned long long)q->skipped_supplementary,
+        (unsigned long long)q->skipped_stride,
         (unsigned long long)q->already_unaligned_reads,
         (unsigned long long)q->unmapped_reverse_reads,
         (unsigned long long)q->reset_forward_reads,
@@ -317,6 +327,8 @@ int main(int argc, char **argv) {
     char default_qual = 'B'; /* Match samtools fastq missing-QUAL policy (Phred 33 -> 'B'). */
     int threads = 4;
     int emit_aux = 1;
+    int stride = 1;
+    int offset = 0;
 
     for (int i = 1; i < argc; i++) {
         if ((strcmp(argv[i], "--input") == 0 || strcmp(argv[i], "-i") == 0) && i + 1 < argc) {
@@ -328,6 +340,16 @@ int main(int argc, char **argv) {
         } else if ((strcmp(argv[i], "--threads") == 0 || strcmp(argv[i], "-@") == 0) && i + 1 < argc) {
             threads = atoi(argv[++i]);
             if (threads < 1) threads = 1;
+        } else if ((strcmp(argv[i], "--stride") == 0 || strcmp(argv[i], "--offset") == 0) && i + 1 < argc) {
+            int *target = strcmp(argv[i], "--stride") == 0 ? &stride : &offset;
+            const char *arg = argv[++i];
+            char *end = NULL;
+            long value = strtol(arg, &end, 10);
+            if (end == arg || *end || value < 0 || value > 4) {
+                fprintf(stderr, "bam_reset_fastq: invalid partition parameters\n");
+                return 2;
+            }
+            *target = (int)value;
         } else if (strcmp(argv[i], "--no-aux") == 0) {
             emit_aux = 0;
         } else if (strcmp(argv[i], "--default-qual") == 0 && i + 1 < argc) {
@@ -343,11 +365,21 @@ int main(int argc, char **argv) {
         } else {
             fprintf(
                 stderr,
-                "Usage: %s [--input PATH|-] [--output PATH|-] [--qc-out PATH] [--threads N] [--no-aux] [--default-qual CHAR]\n",
+                "Usage: %s [--input PATH|-] [--output PATH|-] [--qc-out PATH] [--threads N] [--stride N --offset K] [--no-aux] [--default-qual CHAR]\n",
                 argv[0]
             );
             return 2;
         }
+    }
+
+    if (stride < 1 || offset < 0 || offset >= stride) {
+        fprintf(
+            stderr,
+            "bam_reset_fastq: invalid partition parameters --stride %d --offset %d (require stride >= 1 and 0 <= offset < stride)\n",
+            stride,
+            offset
+        );
+        return 2;
     }
 
     samFile *in = sam_open(input_path, "r");
@@ -397,6 +429,15 @@ int main(int argc, char **argv) {
         }
         if (flag & BAM_FSUPPLEMENTARY) {
             qc.skipped_supplementary++;
+            continue;
+        }
+        if (stride > 1 && (flag & BAM_FPAIRED)) {
+            fprintf(stderr, "bam_reset_fastq: paired reads cannot be split by stride\n");
+            return 1;
+        }
+        uint64_t primary_idx = qc.total_primary_seen++;
+        if (stride > 1 && (primary_idx % (uint64_t)stride) != (uint64_t)offset) {
+            qc.skipped_stride++;
             continue;
         }
 
@@ -508,7 +549,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     advise_dontneed_path(output_path);
-    if (qc_path && write_reset_qc_json(qc_path, &qc, default_qual) != 0) {
+    if (qc_path && write_reset_qc_json(qc_path, &qc, default_qual, stride, offset) != 0) {
         fprintf(stderr, "bam_reset_fastq: failed writing QC JSON %s\n", qc_path);
         free(qc.lengths);
         return 1;
