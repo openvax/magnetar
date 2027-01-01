@@ -211,6 +211,9 @@ def build_cloud_workflow_command(
     provisioning = getattr(args, "provisioning", "auto") or "auto"
     if provisioning != "auto":
         argv.extend(["--provisioning", str(provisioning)])
+    optimize = getattr(args, "optimize", "balanced") or "balanced"
+    if optimize != "balanced":
+        argv.extend(["--optimize", str(optimize)])
     if args.pipeline_profile in ("auto", "fast", "ultra") and args.somatic_shards is not None:
         argv.extend(["--somatic-shards", str(args.somatic_shards)])
     if args.remote_subnet:

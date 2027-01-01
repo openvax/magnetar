@@ -71,6 +71,23 @@ FUSED_CALL_PHASE_CONTIG_WEIGHTS: dict[str, float] = {
     for chrom, length in GRCH38_CONTIG_LENGTHS.items()
 }
 
+# Empirically calibrated fused-shard runtime weights blending 65% chromosome length (DV/LP/Severus/I/O)
+# with 35% measured DeepSomatic contig runtime weight (rebalancing the chr4/chr10/chrY outlier observed
+# on shard_04 in whole-genome PacBio HiFi benchmarks, where chr4+chr8+chr13+chr19 ran 1.7x slower than median).
+_TOTAL_GRCH38_BP = float(sum(GRCH38_CONTIG_LENGTHS.values()))
+_TOTAL_DS_WEIGHT = float(sum(DEEPSOMATIC_CONTIG_WEIGHTS.values()))
+CALIBRATED_FUSED_SHARD_WEIGHTS: dict[str, float] = {
+    chrom: round(
+        308.8
+        * (
+            0.65 * (GRCH38_CONTIG_LENGTHS[chrom] / _TOTAL_GRCH38_BP)
+            + 0.35 * (DEEPSOMATIC_CONTIG_WEIGHTS.get(chrom, 2.0) / _TOTAL_DS_WEIGHT)
+        ),
+        2,
+    )
+    for chrom in GRCH38_CONTIG_LENGTHS
+}
+
 # Explicit sub-chromosome cut points (0-based half-open) targeting repeat/centromere pileups.
 _STRAGGLER_SUBINTERVALS: dict[str, tuple[tuple[int, int, float], ...]] = {
     "chr4": (
@@ -302,6 +319,7 @@ def write_shard_bed(shard: SomaticShard, path: str | Path, *, padded: bool = Fal
 
 __all__ = [
     "BGZF_EOF_BLOCK",
+    "CALIBRATED_FUSED_SHARD_WEIGHTS",
     "DEEPSOMATIC_CONTIG_WEIGHTS",
     "FUSED_CALL_PHASE_CONTIG_WEIGHTS",
     "GRCH38_CONTIG_LENGTHS",
