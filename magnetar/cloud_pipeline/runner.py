@@ -1336,6 +1336,7 @@ def extract_patient_config(manifest) -> dict[str, Any]:
     hla_alleles = list(getattr(manifest, "existing_mhc_alleles", ()) or ())
     return {
         "patient_id": patient_id,
+        "dna_platform": tumor_dna.platform if tumor_dna else None,
         "specimen_id": specimen_id,
         "normal_sample_id": (
             (normal_assay.specimen_id or normal_assay.assay_id) if normal_assay else f"{patient_id}_normal"
@@ -1554,6 +1555,9 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None,
         1,
         sum(1 for r in roles if is_align_chunk(r) and align_chunk_assay_and_index(r)[0] == "normal"),
     )
+    dna_platform = patient_cfg.get("dna_platform") or "pacbio_hifi"
+    if dna_platform == "ont" and (not ultra or getattr(args, "gpu_align", False)):
+        raise ValueError("ONT WGS requires the ultra profile and CPU minimap2 alignment")
     if wave1_chunks > 1:
         if not ultra or subset_contigs or getattr(args, "gpu_align", False):
             raise ValueError("Wave 1 chunks require full-genome CPU alignment in the ultra profile")
@@ -1653,6 +1657,8 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None,
             if args.accelerator == "auto" and not local and pkey in PROFILES:
                 options = profiles(role, bool(getattr(args, "remote_subnet", None)))
                 params["placement_shapes"] = ",".join(allocations(g, pipeline_profile=profile)[pkey][0] for g in options)
+        if ultra and role != "rna":
+            params["dna_platform"] = dna_platform
         if role in shard_map:
             params["shard_id"] = shard_map[role].shard_id
             params["shard_regions_json"] = json.dumps(shard_map[role].regions)
@@ -2825,7 +2831,9 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
         raise ValueError("Use --baked-env instead of --native-image / --native-image-id")
     if bool(native_image) != bool(native_image_id):
         raise ValueError("Specify both --native-image and --native-image-id for NativeEnvironment")
-    baked = load_baked_environment(baked_env_path) if (baked_env_path and not local) else None
+    baked = None if local else baked_env_path
+    if isinstance(baked, (str, Path)) and baked:
+        baked = load_baked_environment(baked)
     has_native = bool(baked or (native_image and native_image_id and not local))
     remote = stage.params.get("compute_region")
     provision = "on_demand"
@@ -3671,10 +3679,17 @@ def main(argv: Sequence[str] | None = None):
         patient_cfg = extract_patient_config(manifest_obj)
         if args.mode in ("plan", "full"):
             assay_kind = cloud_dna_assay_kind(manifest_obj)
-            if args.mode == "full" and assay_kind != "hifi_wgs":
-                parser.error("The fused cloud caller requires PacBio HiFi WGS. Use the platform-specific workflow.")
+            if args.mode == "full" and assay_kind not in ("hifi_wgs", "ont_wgs"):
+                parser.error("The fused cloud caller requires paired HiFi or ONT WGS. Use the platform-specific workflow.")
+            if assay_kind == "ont_wgs" and (args.pipeline_profile != "ultra" or getattr(args, "gpu_align", False)):
+                parser.error("ONT WGS requires the ultra profile and CPU minimap2 alignment")
+            if assay_kind in ("hifi_wgs", "ont_wgs") and any(
+                a.is_rna and a.platform != "pacbio_hifi" for a in manifest_obj.assays
+            ):
+                parser.error("The cloud RNA worker requires PacBio Kinnex RNA")
         sample_slug = re.sub(r"[^a-z0-9_-]+", "-", manifest_obj.patient_id.lower()).strip("-_") or "patient"
-    meta = named_run_metadata("pacbio-" + args.mode, sample=sample_slug)
+    platform_name = "ont" if assay_kind == "ont_wgs" else "pacbio"
+    meta = named_run_metadata(f"{platform_name}-{args.mode}", sample=sample_slug)
     root = args.directory.resolve() / meta["run_id"]
     folder = root / "code"
     root.mkdir(parents=True, exist_ok=False)
@@ -3733,6 +3748,9 @@ def main(argv: Sequence[str] | None = None):
                     )
             except ValueError as exc:
                 parser.error(str(exc))
+        # Resolve mutable GCS pointers exactly once per invocation, including live replans.
+        if args.baked_env:
+            args.baked_env = load_baked_environment(args.baked_env)
         data = verify_sources(
             args.manifest,
             args.storage,

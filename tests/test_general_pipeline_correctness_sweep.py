@@ -1455,3 +1455,43 @@ def test_submit_workflow_verifies_requested_vaxrank_construct_deliverables(tmp_p
         design_vaccine=True,
     )
     assert any(p.endswith("vaccine.fasta") for p in res["design_outputs"])
+
+
+def test_selected_vaxrank_executable_uses_complete_help_and_its_own_catalog(tmp_path):
+    from magnetar.assemble import validate_vaxrank_installation
+
+    executable = tmp_path / "vaxrank"
+    executable.write_text(
+        """#!/bin/sh
+case "$*" in
+  --help) echo 'vaxrank help all for every option, vaxrank list-predictors' ;;
+  'help all') echo 'usage: vaxrank --vcf V --output-dir DIR --mhc-predictor NAME --vaccine-type MODE --custom-option' ;;
+  list-predictors) printf 'MHC Class I\\n  random, custom-model\\n' ;;
+  *) exit 3 ;;
+esac
+"""
+    )
+    executable.chmod(0o755)
+    path = str(executable)
+    result = validate_vaxrank_installation(
+        path, extra_args=["--custom-option=fast", "--mhc-predictor", "custom-model", "--vaccine-type", "peptide"],
+    )
+    assert result["predictors"] == ["custom-model"]
+    with pytest.raises(ValueError, match="Unsupported Vaxrank CLI flag"):
+        validate_vaxrank_installation(path, extra_args=["--custom=fast"])
+    with pytest.raises(RuntimeError, match="missing required CLI flag"):
+        validate_vaxrank_installation(path, required_flags=["--output"])
+    with pytest.raises(ValueError, match="Unknown Vaxrank MHC predictor"):
+        validate_vaxrank_installation(path, mhc_predictor="missing")
+    with pytest.raises(ValueError, match="Invalid --vaccine-type"):
+        validate_vaxrank_installation(path, extra_args=["--vaccine-type=missing"])
+
+
+def test_vaxrank_incomplete_help_is_a_failed_probe(tmp_path):
+    from magnetar.assemble import validate_vaxrank_installation
+
+    exe = tmp_path / "vaxrank"
+    exe.write_text('#!/bin/sh\nif [ "$1" = "--help" ]; then echo "vaxrank help all"; else exit 2; fi\n')
+    exe.chmod(0o755)
+    with pytest.raises(RuntimeError, match="help all probe failed"):
+        validate_vaxrank_installation(str(exe))

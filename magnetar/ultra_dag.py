@@ -795,13 +795,19 @@ def build_fused_ultra_workflow(
     if rt.mirror:
         manifest = manifest.with_mirror(rt.mirror)
     tumor_dna, normal_dna, tumor_rna = select_fused_ultra_assays(manifest, allow_realign=allow_realign)
-    if cfg.wave1_chunks > 1:
-        for dna_assay in (normal_dna, tumor_dna):
-            if dna_assay.assay_type != "wgs" or not dna_assay.is_long_read or dna_assay.all_fastq_2:
-                raise ValueError(
-                    "Wave 1 chunking is only supported for independent single-end long-read WGS "
-                    f"(pacbio_hifi or ont), got {dna_assay.assay_id!r}"
-                )
+    if tumor_dna.platform != normal_dna.platform:
+        raise ValueError("The fused caller requires matched DNA platforms")
+    if tumor_dna.platform == "ont" and cfg.gpu_align:
+        raise ValueError("ONT WGS requires CPU minimap2 alignment")
+    for dna_assay in (normal_dna, tumor_dna):
+        if (dna_assay.assay_type != "wgs" or dna_assay.platform not in ("pacbio_hifi", "ont")
+                or dna_assay.all_fastq_2):
+            raise ValueError(
+                "The fused caller is only supported for independent single-end long-read WGS "
+                f"(pacbio_hifi or ont), got {dna_assay.assay_id!r}"
+            )
+    if tumor_rna is not None and tumor_rna.platform != "pacbio_hifi":
+        raise ValueError("The cloud RNA worker requires PacBio Kinnex RNA")
 
     run = named_run_metadata(run_name, sample=manifest.patient_id)
     out_uri = f"{str(output).rstrip('/')}/{run['run_id']}" if run else str(output).rstrip("/")
@@ -876,13 +882,14 @@ def build_fused_ultra_workflow(
             "wgs_format": wgs_fmt,
         }
         assay = normal_dna if fused_role_key(role) == "normal" else tumor_dna
+        if role != "rna":
+            params["dna_platform"] = assay.platform
         if role in call_phase_map:
             params["shard_id"] = call_phase_map[role].shard_id
             params["shard_regions_json"] = json.dumps(call_phase_map[role].regions)
             if cfg.wave1_chunks > 1:
                 params["wave1_chunks"] = str(cfg.wave1_chunks)
         elif role in ("normal", "tumor") or is_align_chunk_role(role):
-            params["dna_platform"] = assay.platform
             if cfg.emit_per_chrom_cram:
                 emit_specs = sharding.per_chromosome_emit_specs(subset_lengths)
                 params["emit_chr_shards_json"] = json.dumps(

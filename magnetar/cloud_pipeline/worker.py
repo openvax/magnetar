@@ -2164,6 +2164,8 @@ def align(
         if devices or not emit_chr_shards:
             raise ValueError("Wave 1 chunking requires CPU alignment and chromosome shard outputs")
     if devices and not tiny:
+        if role != "rna" and dna_platform != "pacbio_hifi":
+            raise ValueError("GPU DNA alignment requires PacBio HiFi reads")
         return align_gpu(
             role,
             out,
@@ -3289,6 +3291,15 @@ def validate_parabricks_flags(
                 raise ValueError(f"Parabricks tool {tool!r} does not support flag {tok!r}")
 
 
+def parabricks_dna_mode(platform: str) -> str:
+    """Select the matched-normal and somatic model family for Parabricks 4.8."""
+    if platform == "pacbio_hifi":
+        return "pacbio"
+    if platform == "ont":
+        return "ont"
+    raise ValueError(f"Unsupported fused DNA platform {platform!r}")
+
+
 def pbrun(
     tool, n, tiny=False, *, host_gib=None, max_partitions=DEFAULT_DV_PARTITIONS, gpu=None, cpus=None,
     interval_bed=None, interval_chroms=None, sharded=False,
@@ -3296,6 +3307,7 @@ def pbrun(
     in_normal: str = "normal.bam",
     in_tumor: str = "tumor.bam",
     cpu_threads_cap: int | None = None,
+    dna_platform: str = "pacbio_hifi",
 ):
     if host_gib is None and (gpu is not None or (tool == "deepvariant" and not tiny)):
         raise ValueError("Missing DeepVariant or DeepSomatic worker shape")
@@ -3315,7 +3327,7 @@ def pbrun(
         "pbrun",
         tool,
         "--mode",
-        "pacbio",
+        parabricks_dna_mode(dna_platform),
         "--num-gpus",
         str(n),
         "--num-streams-per-gpu",
@@ -3479,6 +3491,7 @@ def call(
     in_normal: str = "normal.bam",
     in_tumor: str = "tumor.bam",
     cpu_threads_cap: int | None = None,
+    dna_platform: str = "pacbio_hifi",
 ):
     tool = "deepvariant" if role == "germline" else "deepsomatic"
     plan = caller_plan(
@@ -3488,6 +3501,7 @@ def call(
         tool, n, tiny, host_gib=host_gib, max_partitions=max_partitions, gpu=gpu, cpus=cpus,
         interval_bed=interval_bed, interval_chroms=interval_chroms, sharded=sharded,
         use_gds=use_gds, in_normal=in_normal, in_tumor=in_tumor, cpu_threads_cap=cpu_threads_cap,
+        dna_platform=dna_platform,
     )
     limit = plan["container_gib"]
     docker = [
@@ -3963,6 +3977,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     tiny = config["tiny"]
     host_gib = config["host_gib"]
     gpu = config["gpu"]
+    dna_platform = config.get("dna_platform", "pacbio_hifi")
     overlap_hiphase = should_overlap_hiphase(config, cpus)
     scratch_profile = detect_scratch_storage_profile(Path.cwd())
     wave1_chunks = int(config.get("wave1_chunks", 1))
@@ -4037,6 +4052,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             sharded=True,
             output_vcf_name=f"germline_{sid}.vcf.gz",
             metrics_prefix="deepvariant",
+            dna_platform=dna_platform,
             in_normal=normal_in,
         )
         timings["deepvariant_s"] = round(time.monotonic() - t0, 3)
@@ -4056,7 +4072,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     needs_joint_sv_str = bool(config.get("needs_joint_sv_str_phasing", False))
     prefer_max_n50 = bool(config.get("prefer_max_phase_block_n50", False))
     initial_plan = choose_phasing_plan(
-        platform="pacbio_hifi",
+        platform=dna_platform,
         cpus=cpus,
         overlapped_with_gpu=overlap_hiphase,
         needs_joint_sv_str_phasing=needs_joint_sv_str,
@@ -4068,7 +4084,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
     if overlap_hiphase:
         ds_cpus, hp_cpus = compute_shard_overlap_thread_budget(cpus, n, phasing_tool=initial_plan.tool)
         phasing_plan = choose_phasing_plan(
-            platform="pacbio_hifi",
+            platform=dna_platform,
             cpus=hp_cpus,
             overlapped_with_gpu=True,
             needs_joint_sv_str_phasing=needs_joint_sv_str,
@@ -4113,6 +4129,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
             sharded=True,
             output_vcf_name=f"somatic_{sid}.vcf.gz",
             metrics_prefix="deepsomatic",
+            dna_platform=dna_platform,
             in_normal=normal_in,
             in_tumor=tumor_in,
             cpu_threads_cap=ds_cap,
@@ -4343,6 +4360,7 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
         "sv_count": sv_count,
         "cn_bin_count": cn_bin_count,
         "hiphase_overlapped": overlap_hiphase,
+        "dna_platform": dna_platform,
         "phasing_tool": phasing_plan.tool,
         "phasing_plan": phasing_plan.to_dict(),
         "scratch_storage": scratch_profile.to_dict(),
@@ -6492,7 +6510,7 @@ def rank_unified(
             germline_vcfs=germline_vcfs,
             gene_expression_tsv="expression.tsv",
             output_dir=out / "final",
-            assay_somatic_vcfs={"pacbio": coding},
+            assay_somatic_vcfs={parabricks_dna_mode(config.get("dna_platform", "pacbio_hifi")): coding},
         )
         check_statuses = getattr(final_result, "check_statuses", {}) or {}
         rna_status = (check_statuses.get("rna_expression") or {}).get("status")

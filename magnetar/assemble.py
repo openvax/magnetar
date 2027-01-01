@@ -20,6 +20,7 @@ import gzip
 import importlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1902,18 +1903,20 @@ def _check_predictor_availability(
     extra_args: Sequence[str],
     *,
     check_python_imports: bool = True,
+    executable_predictors: set[str] | None = None,
 ) -> None:
     """Validate predictor names against mhctools/Vaxrank and check runtime availability."""
     import importlib.util
 
-    valid_names: set[str] | None = None
-    try:
-        mhc_args = importlib.import_module("mhctools.cli.args")
-        fn = getattr(mhc_args, "_predictor_names", None)
-        if callable(fn):
-            valid_names = {str(n).strip().lower() for n in fn()}
-    except ImportError:
-        valid_names = None
+    valid_names = executable_predictors
+    if check_python_imports and valid_names is None:
+        try:
+            mhc_args = importlib.import_module("mhctools.cli.args")
+            fn = getattr(mhc_args, "_predictor_names", None)
+            if callable(fn):
+                valid_names = {str(n).strip().lower() for n in fn()}
+        except ImportError:
+            pass
 
     has_explicit_path = any(
         tok.split("=", 1)[0] in ("--mhc-predictor-path", "--predictor-path")
@@ -1954,6 +1957,30 @@ def _check_predictor_availability(
                 )
 
 
+def vaxrank_cli_metadata(executable: str) -> tuple[set[str], set[str] | None]:
+    """Read the selected Vaxrank executable's options and offline predictor catalog."""
+    def probe(*args: str) -> str:
+        proc = subprocess.run([executable, *args], check=False, capture_output=True, text=True, timeout=15)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Vaxrank {' '.join(args)} probe failed (rc={proc.returncode}): {proc.stderr.strip()}")
+        return proc.stdout or proc.stderr
+
+    overview = probe("--help")
+    help_text = probe("help", "all") if "help all" in overview else overview
+    options = set(re.findall(r"(?<![\w-])-{1,2}[a-zA-Z][\w-]*", help_text))
+    names = None
+    if "list-predictors" in overview:
+        names = {
+            name.strip().lower()
+            for line in probe("list-predictors").splitlines()
+            if line.startswith((" ", "\t"))
+            for name in line.split(",") if name.strip()
+        }
+        if not names:
+            raise RuntimeError("Empty Vaxrank predictor catalog")
+    return options, names
+
+
 def validate_vaxrank_installation(
     vaxrank_bin: str | None = None,
     *,
@@ -1979,71 +2006,54 @@ def validate_vaxrank_installation(
     extra_tokens = [str(tok) for tok in extra_args if str(tok)]
     predictors = _extract_predictor_args(extra_tokens, default_predictor=mhc_predictor)
 
-    known_opts: set[str] | None = None
-    try:
-        arg_parser_mod = importlib.import_module("vaxrank.cli.arg_parser")
-        make_parser = getattr(arg_parser_mod, "make_vaxrank_arg_parser", None)
-        if callable(make_parser):
-            parser = make_parser()
-            known_opts = {opt for action in parser._actions for opt in action.option_strings}
-    except ImportError:
-        known_opts = None
+    executable_predictors = None
+    if resolved_exe is not None:
+        known_opts, executable_predictors = vaxrank_cli_metadata(resolved_exe)
+    else:
+        parser = importlib.import_module("vaxrank.cli.arg_parser").make_vaxrank_arg_parser()
+        known_opts = {opt for action in parser._actions for opt in action.option_strings}
 
-    if known_opts is not None:
-        missing_req = [flag for flag in req_flags if flag not in known_opts]
-        if missing_req:
-            raise RuntimeError(
-                f"Installed Vaxrank parser is missing required CLI flag(s): {', '.join(missing_req)}"
-            )
-        magnetar_intercepted = {"--no-vaccine-design", "--no-peptide-design", "--no-mrna-design"}
-        unknown_extra = [
-            tok.split("=", 1)[0]
-            for tok in extra_tokens
-            if tok.startswith("-")
-            and tok.split("=", 1)[0] not in known_opts
-            and tok.split("=", 1)[0] not in magnetar_intercepted
-        ]
-        if unknown_extra:
-            raise ValueError(
-                f"Unsupported Vaxrank CLI flag(s) in vaxrank_extra_args: {', '.join(dict.fromkeys(unknown_extra))}"
-            )
-        # Validate --vaccine-type values up front before spending NGS compute.
-        vt_idx = 0
-        while vt_idx < len(extra_tokens):
-            tok = extra_tokens[vt_idx]
-            if tok == "--vaccine-type":
-                vt_idx += 1
-                while vt_idx < len(extra_tokens) and not extra_tokens[vt_idx].startswith("-"):
-                    if extra_tokens[vt_idx] not in ("peptide", "mrna"):
-                        raise ValueError(f"Invalid --vaccine-type {extra_tokens[vt_idx]!r}; choose 'peptide' or 'mrna'.")
-                    vt_idx += 1
-                continue
-            if tok.startswith("--vaccine-type="):
-                vt_val = tok.split("=", 1)[1]
-                if vt_val not in ("peptide", "mrna"):
-                    raise ValueError(f"Invalid --vaccine-type {vt_val!r}; choose 'peptide' or 'mrna'.")
-            vt_idx += 1
-    elif resolved_exe is not None:
-        proc = subprocess.run(
-            [resolved_exe, "--help"],
-            capture_output=True,
-            text=True,
-            timeout=15,
-            check=False,
+    missing_req = [flag for flag in req_flags if flag not in known_opts]
+    if missing_req:
+        raise RuntimeError(
+            f"Selected Vaxrank is missing required CLI flag(s): {', '.join(missing_req)}"
         )
-        help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
-        if proc.returncode != 0:
-            raise RuntimeError(f"Vaxrank --help probe failed (rc={proc.returncode}): {help_text.strip()}")
-        missing_req = [flag for flag in req_flags if flag not in help_text]
-        if missing_req:
-            raise RuntimeError(
-                f"Vaxrank executable {resolved_exe!r} is missing required CLI flag(s): {', '.join(missing_req)}"
-            )
+    magnetar_intercepted = {"--no-vaccine-design", "--no-peptide-design", "--no-mrna-design"}
+    unknown_extra = [
+        tok.split("=", 1)[0]
+        for tok in extra_tokens
+        if tok.startswith("-")
+        and tok.split("=", 1)[0] not in known_opts
+        and tok.split("=", 1)[0] not in magnetar_intercepted
+    ]
+    if unknown_extra:
+        raise ValueError(
+            f"Unsupported Vaxrank CLI flag(s) in vaxrank_extra_args: {', '.join(dict.fromkeys(unknown_extra))}"
+        )
+    # Validate --vaccine-type values up front before spending NGS compute.
+    vt_idx = 0
+    while vt_idx < len(extra_tokens):
+        tok = extra_tokens[vt_idx]
+        if tok == "--vaccine-type":
+            vt_idx += 1
+            while vt_idx < len(extra_tokens) and not extra_tokens[vt_idx].startswith("-"):
+                if extra_tokens[vt_idx] not in ("peptide", "mrna"):
+                    raise ValueError(f"Invalid --vaccine-type {extra_tokens[vt_idx]!r}; choose 'peptide' or 'mrna'.")
+                vt_idx += 1
+            continue
+        if tok.startswith("--vaccine-type="):
+            vt_val = tok.split("=", 1)[1]
+            if vt_val not in ("peptide", "mrna"):
+                raise ValueError(f"Invalid --vaccine-type {vt_val!r}; choose 'peptide' or 'mrna'.")
+        vt_idx += 1
 
     _check_predictor_availability(
         predictors,
         extra_tokens,
-        check_python_imports=(in_process_entry or known_opts is not None),
+        check_python_imports=in_process_entry or (
+            resolved_exe is not None and Path(resolved_exe).parent == Path(sys.executable).parent
+        ),
+        executable_predictors=executable_predictors,
     )
     return {
         "executable": resolved_exe or f"{sys.executable} -m vaxrank.cli.entry_point",

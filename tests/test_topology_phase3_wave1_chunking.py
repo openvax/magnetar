@@ -1047,3 +1047,121 @@ def test_alignment_chunks_inherit_the_dna_publication_budget(tmp_path):
         return worker.verify_stage_publication_outputs(tmp_path, role=role, required_files=["reads.cram"])["max_bytes"]
 
     assert check("normal_chunk_0") == check("normal") > check("call_phase_shard")
+
+
+@pytest.mark.parametrize("platform,mode", [("pacbio_hifi", "pacbio"), ("ont", "ont")])
+@pytest.mark.parametrize("chunks", [1, 2])
+def test_matched_long_read_driver_selects_models_and_phasing(tmp_path, platform, mode, chunks):
+    manifest = _make_manifest(platform=platform)
+    args = runner.build_parser().parse_args(["plan", "--directory", str(tmp_path), "--pipeline-profile", "ultra"])
+    args.storage = "gs://demo/out"
+    args.wgs_format = "cram"
+    spec = runner.build(
+        tmp_path, runner.ultra_roles(2, wave1_chunks=chunks), args, {"run_id": "r-platform"},
+        patient=runner.extract_patient_config(manifest),
+    )
+    workflow = build_fused_ultra_workflow(manifest, config=UltraDagConfig(shard_count=2, wave1_chunks=chunks))
+    for dag in (spec, workflow):
+        for stage in dag.stages:
+            if stage.stage_id == "rna":
+                assert "dna_platform" not in stage.params
+                continue
+            assert stage.params["dna_platform"] == platform
+            if not runner.is_call_phase_shard(stage.stage_id):
+                continue
+            for tool in ("deepvariant", "deepsomatic"):
+                argv = worker.pbrun(
+                    tool, 2, host_gib=360, gpu="G4", cpus=96, sharded=True,
+                    dna_platform=stage.params["dna_platform"],
+                )
+                assert argv[argv.index("--mode") + 1] == mode
+            plan = worker.choose_phasing_plan(
+                platform=stage.params["dna_platform"], cpus=24, available_tools=("longphase",),
+            )
+            assert ("--ont" if platform == "ont" else "--pb") in str(plan.to_dict())
+
+
+def test_fused_ont_rejects_incompatible_alignment_and_mixed_platforms(tmp_path):
+    ont = _make_manifest(platform="ont")
+    with pytest.raises(ValueError, match="CPU minimap2"):
+        build_fused_ultra_workflow(ont, config=UltraDagConfig(gpu_align=True))
+    with pytest.raises(ValueError, match="matched DNA platforms"):
+        build_fused_ultra_workflow(replace(ont, assays=(_make_manifest().assays[0], *ont.assays[1:])))
+    with pytest.raises(ValueError, match="Unsupported fused DNA"):
+        worker.pbrun("deepvariant", 1, tiny=True, dna_platform="illumina")
+    with pytest.raises(ValueError, match="GPU DNA"):
+        worker.align("normal", tmp_path, 2, False, devices=1, dna_platform="ont")
+
+
+def test_cloud_plan_pins_one_worker_image_per_invocation(tmp_path, monkeypatch):
+    from magnetar import cloud
+
+    reads = []
+
+    def read_receipt(path):
+        reads.append(str(path))
+        return json.dumps({
+            "image_project": "demo",
+            "native_environment": {
+                "image": "worker-image",
+                "image_id": str(120 + len(reads)),
+                "python": "/opt/magnetar-venv/bin/python",
+                "imports": ["runplz"],
+            },
+        }), str(path)
+
+    sizes = {"normal": 55 << 30, "tumor": 55 << 30, "rna": 23 << 30, "ref": 3 << 30, "gtf": 50 << 20}
+    data = {k: {"size": size, "uri": f"gs://demo/{k}", "version": "1"} for k, size in sizes.items()}
+    monkeypatch.setattr(cloud, "_read_receipt_text", read_receipt)
+    monkeypatch.setattr(runner, "verify_sources", lambda *args, **kwargs: data)
+    monkeypatch.setattr(runner, "load_patient_manifest", lambda path: _make_manifest(platform="ont"))
+    for i in range(2):
+        out = runner.main([
+            "plan", "--directory", str(tmp_path), "--manifest", "inputs.yaml", "--subnet", "home",
+            "--storage", "gs://demo/results", "--project", "demo", "--baked-env", "gs://demo/active.yaml",
+            "--remote-subnet", "regions/us-central1/subnetworks/remote",
+            "--wave1-chunks", "2", "--somatic-shards", "4",
+        ])
+        assert reads == ["gs://demo/active.yaml"] * (i + 1)
+        spec = json.loads((out / "workflow_spec.json").read_text())
+        assert all(s["params"]["dna_platform"] == "ont" for s in spec["stages"] if s["stage_id"] != "rna")
+        assert len(list(out.glob("*.plan.json"))) > 8
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_ont_shard_dispatches_both_callers_and_longphase(tmp_path, monkeypatch, overlap):
+    monkeypatch.chdir(tmp_path)
+    for sample in ("tumor", "normal"):
+        for suffix in ("bam", "bam.bai"):
+            Path(f"{sample}_shard_00.{suffix}").touch()
+    models = {}
+
+    def record_caller(role, *args, dna_platform, **kwargs):
+        models[role] = dna_platform
+        return 1
+
+    def record_phasing(*, plan, **kwargs):
+        models["phasing"] = plan.platform
+        raise RuntimeError("probe stopped at phasing")
+
+    monkeypatch.delenv("MAGNETAR_PHASING_TOOL", raising=False)
+    monkeypatch.setattr(worker, "available_worker_phasing_tools", lambda: ("hiphase", "longphase"))
+    monkeypatch.setattr(worker, "call", record_caller)
+    monkeypatch.setattr(worker, "execute_phasing_stage", record_phasing)
+    config = {
+        "shard_id": "shard_00", "shard_regions": [("chr1", 0, 3000)], "devices": 2,
+        "gpu": "G4", "host_gib": 128, "tiny": True, "cpus": 48, "dna_platform": "ont",
+        "overlap_hiphase": overlap,
+    }
+    with pytest.raises(RuntimeError, match="probe stopped"):
+        worker.call_phase_shard(tmp_path, config, {})
+    assert models == {"germline": "ont", "somatic_shard": "ont", "phasing": "ont"}
+
+
+def test_unsharded_fused_inputs_fail_before_placement_for_incompatible_assays():
+    with pytest.raises(ValueError, match="single-end long-read WGS"):
+        build_fused_ultra_workflow(_make_manifest(platform="illumina"))
+    manifest = _make_manifest()
+    rna = replace(manifest.assays[-1], platform="illumina")
+    with pytest.raises(ValueError, match="PacBio Kinnex"):
+        build_fused_ultra_workflow(replace(manifest, assays=(*manifest.assays[:2], rna)))

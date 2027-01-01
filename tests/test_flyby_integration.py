@@ -128,7 +128,9 @@ def test_flyby_worker_pins_and_audit_payload_translation(tmp_path: Path):
         SimpleNamespace(cn_consistent=False),
     )
     fake_rna = SimpleNamespace(
-        source="trufflepig", inferred_cancer_type="SKCM", rna_purity_estimate=0.73, residual_fraction=0.93
+        source="flyby_hpa", cancer_type_hint="SKCM", inferred_cancer_type=None,
+        lineage={"references": {"status": "leading", "matches": [{"cohort": "SKCM", "similarity": 0.815}]}},
+        rna_purity_estimate=0.73, residual_fraction=0.93,
     )
     fake_profile = SimpleNamespace(
         cn=fake_cn,
@@ -151,6 +153,11 @@ def test_flyby_worker_pins_and_audit_payload_translation(tmp_path: Path):
     )
     assert isinstance(out, FlybyProfileOutput)
     assert out.flyby_version == "0.2.1"
+    assert out.flyby_audit["rna_cancer_type_hint"] == "SKCM"
+    assert out.flyby_audit["rna_inferred_cancer_type"] is None
+    assert out.flyby_audit["rna_reference_status"] == "leading"
+    assert out.flyby_audit["rna_top_reference"] == "SKCM"
+    assert out.flyby_audit["rna_top_similarity"] == 0.815
     assert out.cn_result is not None
     assert out.cn_result.purity == pytest.approx(0.95)
     assert out.cn_result.wgd_detected is True
