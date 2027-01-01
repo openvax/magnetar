@@ -20,6 +20,7 @@ import json
 import random
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1264,7 +1265,7 @@ def delivered_workflow(root, chunks=2, fmt="cram"):
     runner.save_cloud_budget(root, roles, args, sizes, ())
     return {
         "root": root, "args": args, "data": data, "delivery": delivery, "functions": dict.fromkeys(roles),
-        "meta": meta, "patient": None, "live_plan": initial, "started": 0.0, "verified_sizes": sizes,
+        "meta": meta, "patient": None, "live_plan": initial, "started": time.monotonic() - 23 * 60, "verified_sizes": sizes,
         "stockout_ledger": StockoutLedger(), "reservations": None, "egress_budget": None, "execution_policy": None,
     }
 
@@ -1355,3 +1356,23 @@ def test_failed_capacity_refresh_never_swaps_delivery_graph(tmp_path, monkeypatc
     assert attempts == [7, 5][:fail_at]
     assert delivery.plans is old_plans
     assert not (tmp_path / "topology-plan-wave2.json").exists()
+
+
+@pytest.mark.parametrize(
+    "elapsed,rna_done,count,shape",
+    [(9, False, 5, "g4-standard-48"), (23, False, 4, "g4-standard-96"), (9, True, 4, "g4-standard-96")],
+)
+def test_measured_replan_accounts_for_remaining_rna_work(tmp_path, elapsed, rna_done, count, shape):
+    request = delivered_workflow(tmp_path)
+    args = request["args"]
+    capacity = runner.cloud_capacity(gpu_check({}, {}), args, request["stockout_ledger"])
+    plan, packed = runner.plan_delivered_chromosomes(
+        args, request["delivery"], runner.wave1_dna_roles(2), capacity, request["live_plan"],
+        elapsed_minutes=elapsed, rna_done=rna_done,
+        prior_budget=json.loads((tmp_path / "budget.json").read_text()),
+    )
+    assert len(packed) == plan.wave2_shards == count
+    assert plan.selected.wave2_assignments[0].machine_type == shape
+    assert plan.selected.wave1_rna_minutes == pytest.approx(
+        0 if rna_done else request["live_plan"].selected.wave1_rna_minutes - elapsed
+    )
