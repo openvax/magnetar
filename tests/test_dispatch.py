@@ -128,3 +128,95 @@ def test_drain_verifies_deliveries_in_completion_order_without_launching_childre
         ("ready", "failed", None) if delivery_error else ("ready", "completed", {"elapsed_s": 45}),
         ("slow", "completed", {"elapsed_s": 100}),
     ]
+
+
+@pytest.mark.parametrize("count", [1, 4, 8])
+@pytest.mark.parametrize("rna_early", [False, True])
+def test_append_pending_jobs_after_delivery_without_resubmitting_active_siblings(count, rna_early):
+    stages = {"normal": {}, "tumor": {}, "rna": {}}
+    calls = []
+    receipts = []
+    rna = Future()
+    if rna_early:
+        rna.set_result({})
+
+    class Handoff:
+        def inputs(self, key, shard):
+            return tuple(receipts)
+
+        def commit(self, key, shard, handle):
+            receipts.append(key)
+
+    class Job:
+        def __init__(self, key):
+            self.key = key
+
+        def spawn(self, inputs):
+            calls.append(self.key)
+            if self.key == "rna":
+                return rna
+            if self.key.startswith("call"):
+                assert {"normal", "tumor"}.issubset(inputs)
+                if not rna.done():
+                    rna.set_result({})
+            if self.key == "rank":
+                assert len(inputs) == 3 + count and "rna" in inputs
+            result = Future()
+            result.set_result({})
+            return result
+
+    def extend(completed):
+        assert completed == set(receipts)
+        assert ("rna" in completed) == rna_early
+        new = {f"call_{i}": {"depends_on": ["normal", "tumor"]} for i in range(count)}
+        new["rank"] = {"depends_on": [*new, "rna"]}
+        return new, {k: Job(k) for k in new}, count + 1
+
+    dispatch_ready(
+        stages, {k: Job(k) for k in stages}, None, 3, handoff=Handoff(),
+        extend_after=(("normal", "tumor"), extend),
+    )
+    assert len(calls) == len(set(calls)) == 4 + count
+    assert calls[-1] == receipts[-1] == "rank"
+
+
+@pytest.mark.parametrize("failure", ["budget", "duplicate", "missing", "mismatch"])
+def test_bad_replan_drains_rna_without_launching_pending_jobs(failure):
+    calls, drained = [], []
+
+    class Job:
+        def __init__(self, key):
+            self.key = key
+
+        def spawn(self, inputs):
+            calls.append(self.key)
+            return self
+
+        def done(self):
+            return self.key != "rna"
+
+        def result(self):
+            drained.append(self.key)
+            return {}
+
+    class Handoff:
+        def inputs(self, key, shard):
+            return {}
+
+        def commit(self, key, shard, handle):
+            pass
+
+    def extend(completed):
+        if failure == "budget":
+            raise ValueError("Budget exceeded")
+        child = "dna" if failure == "duplicate" else "caller"
+        parent = "missing" if failure == "missing" else "dna"
+        return {child: {"depends_on": [parent]}}, {} if failure == "mismatch" else {child: Job(child)}, 2
+
+    stages = {"dna": {}, "rna": {}}
+    with pytest.raises(ValueError, match="Invalid dynamic|Budget exceeded"):
+        dispatch_ready(
+            stages, {k: Job(k) for k in stages}, None, 2, handoff=Handoff(),
+            extend_after=(("dna",), extend),
+        )
+    assert drained == calls == ["dna", "rna"]

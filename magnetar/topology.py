@@ -2170,7 +2170,9 @@ def replan_wave2_from_chrom_crams(
     guardrails: list[str] = ["jit_wave2_replan_from_chrom_crams"]
     max_contigs = len(contigs)
     if obj.fixed_wave2_shards is not None:
-        shard_choices = [min(obj.fixed_wave2_shards, max_contigs)]
+        if obj.fixed_wave2_shards > max_contigs:
+            raise NoFeasibleTopologyError("Fixed shard count exceeds the number of delivered chromosomes")
+        shard_choices = [obj.fixed_wave2_shards]
         guardrails.append(f"fixed_wave2_shards:{shard_choices[0]}")
     else:
         cap_s = min(obj.max_wave2_shards, max_contigs)
@@ -2219,7 +2221,8 @@ def replan_wave2_from_chrom_crams(
             t_sh_bytes = sum(per_chr_t[c] for c in sh_chroms)
             n_sh = (n_sh_bytes / float(1 << 30)) / fmt_scale
             t_sh = (t_sh_bytes / float(1 << 30)) / fmt_scale
-            prewarmed = cap.forecast_wait_minutes <= 5.0
+            # The final workers cannot be prewarmed before measured packing.
+            prewarmed = False
             sh_est = roofline_call_phase_shard_minutes(
                 offering=cap.offering,
                 normal_shard_gib=n_sh,
@@ -2244,7 +2247,7 @@ def replan_wave2_from_chrom_crams(
                 egress_usd += sh_egress * cap.egress_usd_per_gib
 
         w3_cross = not w3_cap.is_home_region
-        w3_prewarmed = max(w2_max_wall_m, rem_rna_m) >= 8.0 and w3_cap.forecast_wait_minutes <= 5.0
+        w3_prewarmed = False
         w3_est = estimate_wave3_rank_minutes(
             offering=w3_cap.offering,
             normal_gib=eff_n_gib,
@@ -2350,7 +2353,7 @@ def replan_wave2_from_chrom_crams(
             worst_case_cost_usd=round(worst_case, 2),
             egress_gib=round(egress_gib, 2),
             total_vms=total_vms,
-            peak_vms=max(s, 1),
+            peak_vms=s + int(rem_rna_m > 0),
             bottleneck_wave=bottleneck,
             feasible=rejection is None,
             rejection_reason=rejection,
