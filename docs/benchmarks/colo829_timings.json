@@ -1,7 +1,7 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.3.23",
-  "updated_date": "2026-12-31",
+  "report_version": "0.3.25",
+  "updated_date": "2027-01-01",
   "engineering_target_seconds": 3600,
   "runs": [
     {
@@ -756,6 +756,84 @@
         "flyby_sv_cn_consistent": 126
       },
       "notes": "First cold sub-60-minute whole-genome COLO829 completion (54m 40s reads-to-Vaxrank-report, 58m 32s DAG, $31.03 actual all-in GCP spend) on v0.3.22 + vx440-fb027 with 6/6 Blackwell g4-standard-96 shards (11m 48s Wave 2 wall) and live flyby 0.2.7 (CN, 41,884-variant Parakeet clonality, RNA SKCM #1/142, and focal PTEN deletion inside chr10q 2+0 LOH). Vaxrank 4.4.0 spent 241s in WeasyPrint rendering all 42,044 WGS clonality rows (openvax/vaxrank#1414, fixed in vaxrank 4.5.2)."
+    },
+    {
+      "run_id": "colo829_ultra_r29_6shard_cram_v0323",
+      "date_utc": "2027-01-01",
+      "status": "completed",
+      "profile": "auto_ultra_cram",
+      "shard_count": 6,
+      "manifest": "benchmarks/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.3.23",
+      "baked_image": "magnetar-worker-grch38-gencode49-pb48-vx452-fb0214-20261231",
+      "runplz_version": "5.31.1",
+      "parabricks_image": "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1",
+      "phasing_tool": "longphase_2.1.2",
+      "wgs_handoff_format": "cram_v3.1",
+      "flyby_version": "0.2.14",
+      "vaxrank_version": "4.5.2",
+      "isovar_version": "2.41.3",
+      "varcode_version": "15.21.15",
+      "topiary_version": "6.73.2",
+      "mhctools_version": "4.55.2",
+      "parakeet_version": "2.3.0",
+      "isobath_version": "0.5.0",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "snv_indel_sv_fusion",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "elapsed_dag_seconds": 4401.0,
+      "elapsed_first_download_to_vaxrank_report_seconds": 4105.4,
+      "elapsed_first_download_to_delivery_seconds": 4197.2,
+      "estimated_cost_usd": 41.75,
+      "scratch_reaped_bytes": 49518063133,
+      "egress_budget": {
+        "actual_egress_gib": 46.12
+      },
+      "stage_worker_seconds": {
+        "tumor": 1380.5,
+        "normal": 1412.9,
+        "rna": 1813.7,
+        "call_phase_shard_01": 671.0,
+        "call_phase_shard_03": 704.8,
+        "call_phase_shard_02": 808.5,
+        "call_phase_shard_00": 875.0,
+        "call_phase_shard_05": 880.4,
+        "call_phase_shard_04": 1034.9,
+        "rank_unified": 880.6
+      },
+      "rank_unified_step_seconds": {
+        "setup_and_transfer": 47.4,
+        "gather_small_variants": 11.9,
+        "filter_for_evidence": 8.3,
+        "gather_germline_archive": 14.7,
+        "parakeet_dna_profile": 28.6,
+        "gather_sv_and_translocations": 132.7,
+        "fusion_reconcile_and_translate": 12.4,
+        "sleuth_and_profiler": 247.3,
+        "vaxrank": 648.1
+      },
+      "verified_counts": {
+        "somatic_small_variants": 42426,
+        "phased_germline": 8084646,
+        "merged_somatic_sv": 163,
+        "translated_rna_fusions": 16,
+        "ranked_windows": 181,
+        "isovar_rows": 650,
+        "epitopes_rows": 197060,
+        "required_controls_recovered": 5,
+        "flyby_cn_purity": 1.0,
+        "flyby_cn_ploidy": 3.118,
+        "flyby_clonality_clusters": 4,
+        "flyby_clonality_variants_fit": 41884,
+        "flyby_clonality_wall_seconds": 0.79,
+        "flyby_clonality_healthy": true,
+        "flyby_sv_cn_consistent": 126,
+        "vaxrank_pdf_seconds": 7.3,
+        "vaxrank_pdf_bytes": 169228
+      },
+      "notes": "Cold 6-shard run on v0.3.23 + vx452-fb0214 (vaxrank 4.5.2, flyby 0.2.14, parakeet 2.3.0, runplz 5.31.1, isobath 0.5.0) with corrected HLA-C*07:01 (#342). us-central1 G4 stockout shifted Wave 2 onto 6x a3-highgpu-2g and Wave 3 onto 1x a3-highgpu-1g (1h 08m 25s reads-to-report, 1h 13m 21s DAG, $41.75). Confirmed vaxrank 4.5.2 PDF speedup (241s/6.48MB -> 7.3s/165KiB, openvax/vaxrank#1414) and flyby 0.2.14 clonality speedup (2.10s -> 0.79s across 41,884 variants)."
     }
   ],
   "sv_ablations_svtype_strict": {
