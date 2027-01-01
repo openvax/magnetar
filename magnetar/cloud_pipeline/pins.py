@@ -22,7 +22,7 @@ PINS = {
     "pyensembl": "2.47.0", "mhcflurry": "2.5.45", "mhctools": "4.31.0", "orfdata": "0.70.0",
 }
 LATEST_PINS = {
-    "vaxrank": "4.13.0", "isovar": "2.47.1", "topiary": "6.74.0", "varcode": "15.21.17",
+    "vaxrank": "4.13.1", "isovar": "2.47.1", "topiary": "6.74.0", "varcode": "15.21.17",
     "pyensembl": "2.48.11", "mhcflurry": "2.5.50", "mhctools": "4.57.1", "orfdata": "0.89.1",
 }
 WORKER_BASE_PINS = {

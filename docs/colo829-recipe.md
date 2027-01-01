@@ -49,7 +49,7 @@ with samtools, minimap2, and `runplz==5.35.1` for the paired test.
   workers and whole-chromosome shards. Each shard runs on one of the
   `call_phase_shard_*` workers (DeepVariant + DeepSomatic + LongPhase/HiPhase + Severus +
   CN bins + `±10 kb` translocation sidecars, with early small-variant
-  checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==4.13.0` pass +
+  checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==4.13.1` pass +
   Sleuth with paired DNA/RNA donor fingerprinting + YAML reports & audit). Post-hoc
   COLO829 DIA-MS peptide recovery (5 confirmed Biognosys DIA-MS epitopes, 274 searched
   candidate proteins / 211 loci, and BRAF/CDKN2A sentinels saved in
@@ -58,7 +58,7 @@ with samtools, minimap2, and `runplz==5.35.1` for the paired test.
   plus optional HLA-LOH counterfactual checks run via
   `python benchmarks/colo829.py evaluate <rank_dir> [--with-subline-loh-check]`.
 - `--pipeline-profile fast` runs whole-genome alignment + sharded `DeepSomatic`
-  -> `somatic_gather` -> single-GPU `rank_unified` (`vaxrank==4.13.0`).
+  -> `somatic_gather` -> single-GPU `rank_unified` (`vaxrank==4.13.1`).
 - `--pipeline-profile legacy` preserves the historical Dec 20 split CPU
   `evidence` -> GPU `rank` parity baseline (`vaxrank==3.134.0`).
 - Active cloud workers run Clara Parabricks `4.8.0-1`
@@ -319,7 +319,7 @@ uses name collation, oarfish genome projection and pbfusion, in parallel
 with DNA processing. Coding ±25 and nearby phased germline ±10 kb filtering precede ranking:
 `legacy` runs split CPU evidence extraction followed by concurrent dual-GPU
 `rank_all5` and `rank_loh` passes (`vaxrank==3.134.0`), whereas `fast` and
-`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==4.13.0`)
+`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==4.13.1`)
 using a single primary `all-five` pass plus native `hla-loh` replay. Active
 workers use Parabricks `4.8.0-1` (`worker.py:IMAGE`; historical Dec 18–20
 runs used Parabricks `4.6.0-1`). See the

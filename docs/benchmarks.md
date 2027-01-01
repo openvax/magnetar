@@ -57,7 +57,7 @@ covers a subset and has no full-genome time.
 
 ### Candidate worker changes in v0.3.32
 
-The refreshed image pins Vaxrank 4.13.0, Isovar 2.47.1 and runplz
+The refreshed image pins Vaxrank 4.13.1, Isovar 2.47.1 and runplz
 5.35.1. Full non-legacy launches report newer releases before provisioning.
 The worker verifies the installed Python versions against the selected
 pins. These changes have no measured COLO829 timing yet.
