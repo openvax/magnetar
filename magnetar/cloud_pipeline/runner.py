@@ -393,14 +393,25 @@ def resolve_execution_profile(
     mode: str = "full",
     somatic_shards: int | None = None,
     subset_contigs: tuple[str, ...] | list[str] | str | None = None,
+    optimize: str | None = None,
+    input_sizes_bytes: Mapping[str, int | float] | None = None,
+    capacity: Any | None = None,
+    limit_usd: float | None = None,
+    prior_usd: float = 0.0,
+    allow_remote: bool = True,
+    accelerator: str = "auto",
+    max_cross_region_gib: float = 512.0,
+    wgs_format: str = "cram",
 ) -> tuple[str, int]:
     """Resolve scheduler-chosen execution topology and shard count (#272).
 
-    When ``pipeline_profile`` is ``"auto"`` (the default), the scheduler selects the
-    balanced 6-shard ``ultra`` DAG automatically on full WGS runs so users do not need
-    to pass manual profile/sharding knobs to reach sub-hour wall clock. When
-    ``subset_contigs`` is supplied (e.g., ``chr20`` for full-depth smoke validation),
-    whole-chromosome ``ultra`` shard count is bounded by ``len(subset_contigs)``.
+    When ``somatic_shards`` is omitted and dataset/capacity/optimization inputs are
+    provided, delegates to :func:`magnetar.topology.plan_optimal_topology` so small
+    inputs (WES, ``chr20`` smoke) stay single-shard, partial GPU stockouts adapt
+    cleanly (e.g. ``4x g4-standard-96`` instead of spilling to H100s), and deep WGS
+    scales up within budget and quota guardrails. When called with no dataset or
+    capacity metadata (e.g. static pre-verification CLI parsing), defaults to the
+    balanced 6-shard ``ultra`` DAG bounded by ``len(subset_contigs)``.
     """
     if mode == "fixture":
         return "legacy", 1
@@ -411,6 +422,22 @@ def resolve_execution_profile(
         raise ValueError(f"Unsupported pipeline_profile: {pipeline_profile!r}")
     if somatic_shards is not None:
         shards = int(somatic_shards)
+    elif resolved in ("fast", "ultra") and (
+        input_sizes_bytes is not None or capacity is not None or optimize is not None
+    ):
+        plan = plan_cloud_topology(
+            input_sizes_bytes=input_sizes_bytes,
+            subset_contigs=parsed_subset,
+            optimize=optimize or "balanced",
+            capacity=capacity,
+            limit_usd=limit_usd,
+            prior_usd=prior_usd,
+            allow_remote=allow_remote,
+            accelerator=accelerator,
+            max_cross_region_gib=max_cross_region_gib,
+            wgs_format=wgs_format,
+        )
+        shards = plan.wave2_shards
     else:
         shards = 6 if resolved in ("fast", "ultra") else 1
     if resolved == "legacy" and shards != 1:
@@ -420,6 +447,94 @@ def resolve_execution_profile(
     if parsed_subset and resolved == "ultra":
         shards = min(shards, len(parsed_subset))
     return resolved, shards
+
+
+def plan_cloud_topology(
+    *,
+    input_sizes_bytes: Mapping[str, int | float] | None = None,
+    subset_contigs: Sequence[str] | None = None,
+    optimize: str = "balanced",
+    capacity: Any | None = None,
+    limit_usd: float | None = None,
+    prior_usd: float = 0.0,
+    allow_remote: bool = True,
+    home_region: str = "us-east1",
+    remote_regions: Sequence[str] = ("us-central1",),
+    accelerator: str = "auto",
+    max_cross_region_gib: float = 512.0,
+    wgs_format: str = "cram",
+    fixed_wave2_shards: int | None = None,
+    allow_wave1_chunking: bool = False,
+) -> Any:
+    """Build a :class:`~magnetar.topology.TopologyPlan` for cloud pipeline execution."""
+    from magnetar.topology import (
+        DatasetProfile,
+        OptimizeMode,
+        TopologyObjective,
+        default_gcp_capacity_snapshot,
+        plan_optimal_topology,
+    )
+
+    parsed_subset = sharding.parse_subset_contigs(subset_contigs)
+    gfrac = subset_genome_fraction(parsed_subset)
+    contig_lengths = (
+        {c: sharding.GRCH38_CONTIG_LENGTHS[c] for c in parsed_subset}
+        if parsed_subset
+        else dict(sharding.GRCH38_CONTIG_LENGTHS)
+    )
+    contig_weights = {
+        c: sharding.CALIBRATED_FUSED_SHARD_WEIGHTS.get(c, round(length / 1e7, 2))
+        for c, length in contig_lengths.items()
+    }
+    has_measured = bool(
+        input_sizes_bytes
+        and any(isinstance(v, (int, float)) and v > 0 for v in input_sizes_bytes.values())
+    )
+    sizes_gib = {
+        **DEFAULT_INPUT_GIB,
+        **{
+            k: round(float(v) / float(1 << 30), 3)
+            for k, v in (input_sizes_bytes or {}).items()
+            if isinstance(v, (int, float)) and v > 0
+        },
+    }
+    dataset = DatasetProfile(
+        normal_dna_gib=sizes_gib["normal"],
+        tumor_dna_gib=sizes_gib["tumor"],
+        rna_gib=sizes_gib["rna"],
+        assay_kind="hifi_wgs",
+        genome_fraction=gfrac,
+        contig_lengths=contig_lengths,
+        contig_weights=contig_weights,
+        wgs_format=wgs_format,
+        size_source="verified" if has_measured else "fallback_default",
+    )
+    cap_snapshot = (
+        capacity
+        if capacity is not None
+        else default_gcp_capacity_snapshot(
+            home_region=home_region,
+            remote_regions=tuple(remote_regions) if allow_remote else (),
+        )
+    )
+    mode_norm = str(optimize or "balanced").strip().lower()
+    if mode_norm not in ("speed", "balanced", "cost"):
+        raise ValueError(f"Unsupported optimize mode: {optimize!r} (expected 'speed', 'balanced', or 'cost')")
+    opt_mode: OptimizeMode = (
+        "speed" if mode_norm == "speed" else ("cost" if mode_norm == "cost" else "balanced")
+    )
+    pinned = None if not accelerator or str(accelerator).lower() == "auto" else str(accelerator)
+    eff_limit = float(limit_usd) if (limit_usd is not None and float(limit_usd) > 0.0) else None
+    objective = TopologyObjective(
+        mode=opt_mode,
+        budget_limit_usd=eff_limit,
+        prior_spend_usd=float(prior_usd),
+        max_cross_region_gib=float(max_cross_region_gib),
+        allow_wave1_chunking=allow_wave1_chunking,
+        pinned_gpu=pinned,
+        fixed_wave2_shards=fixed_wave2_shards,
+    )
+    return plan_optimal_topology(dataset, cap_snapshot, objective)
 
 
 # Hardware preferences are per stage. A low-memory ranking worker is
@@ -711,16 +826,17 @@ def estimate_stage_duration_minutes(
             cpu_speed = effective_parallel_speedup(vcpus, reference_units=224.0, serial_fraction=0.08)
             minutes = 1.2 + rna_gib / (0.80 * cpu_speed) + 0.9 * (rna_gib / 23.0)
     elif pkey == "call_phase_shard":
+        from magnetar.topology import roofline_call_phase_shard_minutes
+
         n_shard = normal_gib / shards
         t_shard = tumor_gib / shards
-        dna_shard = n_shard + t_shard
-        # DeepVariant (GPU) -> max(DeepSomatic GPU, LongPhase CPU) -> Severus + CN + sidecar (CPU).
-        dv_m = n_shard / (9.0 * gpu_speed)
-        ds_m = dna_shard / (5.8 * gpu_speed)
-        lp_cpus = max(4.0, vcpus / 3.0)
-        lp_m = dna_shard / (8.5 * effective_parallel_speedup(lp_cpus, reference_units=32.0, serial_fraction=0.12))
-        sev_m = dna_shard / (9.5 * effective_parallel_speedup(min(vcpus, 64.0), reference_units=64.0, serial_fraction=0.15))
-        minutes = 1.0 + dv_m + max(ds_m, lp_m) + sev_m
+        sh_est = roofline_call_phase_shard_minutes(
+            offering=offering,
+            normal_shard_gib=n_shard,
+            tumor_shard_gib=t_shard,
+            include_lifecycle_overhead=False,
+        )
+        minutes = sh_est["compute_m"]
     elif pkey == "rank_unified":
         # Fixed startup/model load/writers (~2.5m) + Isovar/SV/fusion CPU scaling + batched GPU MHCflurry scoring.
         rank_cpu = effective_parallel_speedup(min(vcpus, 48.0), reference_units=48.0, serial_fraction=0.22)
@@ -1296,7 +1412,11 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None)
     call_phase_map = {}
     chr_shards = ()
     if call_phase_roles:
-        chr_shards = sharding.whole_chromosome_shards(len(call_phase_roles), contig_lengths=subset_lengths)
+        chr_shards = sharding.whole_chromosome_shards(
+            len(call_phase_roles),
+            contig_lengths=subset_lengths,
+            contig_weights=sharding.CALIBRATED_FUSED_SHARD_WEIGHTS,
+        )
         call_phase_map = dict(zip(call_phase_roles, chr_shards, strict=True))
     scratch_base = getattr(args, "scratch_storage", None) or args.storage
     prefix = "/workspace/published" if local else scratch_base.rstrip("/") + "/scratch"
@@ -3289,6 +3409,37 @@ def main(argv: Sequence[str] | None = None):
             for name in ALIGN
             if isinstance(data.get(name), dict) and isinstance(data[name].get("size"), (int, float))
         }
+        if args.pipeline_profile in ("ultra", "fast") and args.mode != "probe":
+            from magnetar.topology import format_topology_plan_table
+
+            remote_regs = (
+                (region_from_subnet(args.remote_subnet, default="us-central1"),)
+                if args.remote_subnet
+                else ()
+            )
+            topo_plan = plan_cloud_topology(
+                input_sizes_bytes=verified_sizes or None,
+                subset_contigs=subset_contigs,
+                optimize=getattr(args, "optimize", "balanced") or "balanced",
+                limit_usd=args.limit_usd,
+                prior_usd=args.prior_usd,
+                allow_remote=bool(args.remote_subnet),
+                home_region=home_region,
+                remote_regions=remote_regs,
+                accelerator=args.accelerator,
+                max_cross_region_gib=float(getattr(args, "max_cross_region_gib", None) or 512.0),
+                wgs_format=args.wgs_format,
+                fixed_wave2_shards=args.somatic_shards,
+            )
+            if args.somatic_shards is None and topo_plan.wave2_shards != somatic_shards:
+                somatic_shards = topo_plan.wave2_shards
+                roles = (
+                    ultra_roles(somatic_shards)
+                    if args.pipeline_profile == "ultra"
+                    else fast_roles(somatic_shards)
+                )
+            (root / "topology-plan.json").write_text(json.dumps(topo_plan.to_dict(), indent=2) + "\n")
+            print(format_topology_plan_table(topo_plan), flush=True)
         cap = budget(
             roles,
             args.accelerator,

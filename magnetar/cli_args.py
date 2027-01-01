@@ -26,6 +26,7 @@ RUN_NAME_HELP = (
 JSON_OUTPUT_HELP = "Emit machine-readable JSON output."
 
 CLOUD_PIPELINE_PROFILES = ("auto", "ultra", "fast", "legacy")
+CLOUD_OPTIMIZE_MODES = ("speed", "balanced", "cost")
 CLOUD_ACCELERATORS = ("auto", "G4", "L4", "A100", "T4", "H100")
 CLOUD_PROVISIONING_MODES = ("auto", "flex_start", "spot", "on_demand")
 
@@ -309,7 +310,13 @@ def add_cloud_pipeline_option_groups(
         "--pipeline-profile",
         choices=CLOUD_PIPELINE_PROFILES,
         default="auto",
-        help="Execution topology: auto (default; scheduler selects balanced 6-shard ultra DAG for full WGS), ultra, fast, or legacy.",
+        help="Execution topology: auto (default; scheduler selects balanced ultra DAG dynamically from dataset size & live capacity), ultra, fast, or legacy.",
+    )
+    g_topo.add_argument(
+        "--optimize",
+        choices=CLOUD_OPTIMIZE_MODES,
+        default="balanced",
+        help="Scheduler time/cost optimization target when choosing shard counts and shapes: balanced (default), speed, or cost.",
     )
     g_topo.add_argument(
         "--accelerator",
@@ -321,7 +328,7 @@ def add_cloud_pipeline_option_groups(
         "--somatic-shards",
         type=int,
         default=None,
-        help="Override scheduler-selected chromosome shard count (default: auto-selected by scheduler, 6 for full WGS).",
+        help="Override scheduler-selected chromosome shard count (default: dynamically chosen by magnetar.topology from input size, quota, and --optimize).",
     )
     g_topo.add_argument(
         "--remote-subnet",

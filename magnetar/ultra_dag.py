@@ -694,7 +694,11 @@ def build_fused_ultra_workflow(
         {c: sharding.GRCH38_CONTIG_LENGTHS[c] for c in subset_contigs} if subset_contigs else None
     )
     eff_shards = min(cfg.shard_count, len(subset_contigs)) if subset_contigs else cfg.shard_count
-    chr_shards = sharding.whole_chromosome_shards(eff_shards, contig_lengths=subset_lengths)
+    chr_shards = sharding.whole_chromosome_shards(
+        eff_shards,
+        contig_lengths=subset_lengths,
+        contig_weights=sharding.CALIBRATED_FUSED_SHARD_WEIGHTS,
+    )
 
     roles = fused_ultra_roles(len(chr_shards), include_rna=(tumor_rna is not None))
     call_phase_roles = tuple(r for r in roles if is_call_phase_shard_role(r))
