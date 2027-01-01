@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.3.29` (updated 2027-01-01)**
+> **Living Technical Report — `magnetar v0.3.30` (updated 2027-01-01)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 >
@@ -92,9 +92,19 @@ run with the same input generations, references, software and shards.
 Compare observed scan rates, elapsed time, billed cost, read counts and
 callsets before using these estimates as benchmark results.
 
-The alignment layer supports HiFi and ONT. The cloud calling command
-still uses PacBio models. Full cloud runs reject incompatible DNA before
-submission pending [platform-specific routing](https://github.com/openvax/magnetar/issues/349).
+In v0.3.30, matched tumor and normal DNA select the platform for alignment,
+[DeepVariant](https://docs.nvidia.com/clara/parabricks/v4.8.0/tool-reference/tools/deepvariant),
+[DeepSomatic](https://docs.nvidia.com/clara/parabricks/v4.8.0/tool-reference/tools/deepsomatic)
+and [LongPhase](https://github.com/twolinin/LongPhase/blob/main/README.md).
+ONT requires the ultra profile and CPU alignment. Tests check the generated
+commands. The cloud benchmarks here use PacBio DNA. ONT accuracy and runtime
+with this combination remain unmeasured.
+
+A local COLO829 planning comparison with 99 placement candidates took
+318.5 s with repeated remote image receipt reads and 22.6 s with one read
+per invocation. Topology and budget outputs matched. This was one pair of
+planning measurements. A launched controller already stages its receipt
+locally, so the difference does not count toward cloud runtime savings.
 
 ## December 24 validation scope
 

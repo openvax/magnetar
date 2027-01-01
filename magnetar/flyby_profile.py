@@ -431,6 +431,10 @@ def build_flyby_audit_payloads(
     ann_svs = tuple(getattr(profile, "annotated_svs", ()) or ())
     rna_ctx = getattr(profile, "rna_context", None)
     pur = getattr(profile, "purity", None)
+    # Flyby suppresses independent inference when the manifest conditions the model.
+    # Preserve the separate cohort comparison, including weak and close results.
+    references = (getattr(rna_ctx, "lineage", None) or {}).get("references") or {}
+    matches = references.get("matches") or []
     flyby_audit: dict[str, Any] = {
         "version": flyby_ver,
         "purity_method": getattr(pur, "method", None) if pur is not None else None,
@@ -438,6 +442,10 @@ def build_flyby_audit_payloads(
         "sv_cn_consistent": sum(1 for s in ann_svs if getattr(s, "cn_consistent", False) is True),
         "disrupted_immune_genes": disrupted_genes,
         "rna_source": getattr(rna_ctx, "source", None) if rna_ctx is not None else None,
+        "rna_cancer_type_hint": getattr(rna_ctx, "cancer_type_hint", None),
+        "rna_reference_status": references.get("status"),
+        "rna_top_reference": matches[0].get("cohort") if matches else None,
+        "rna_top_similarity": matches[0].get("similarity") if matches else None,
         "rna_inferred_cancer_type": getattr(rna_ctx, "inferred_cancer_type", None) if rna_ctx is not None else None,
         "rna_purity_estimate": getattr(rna_ctx, "rna_purity_estimate", None) if rna_ctx is not None else None,
         "rna_residual_fraction": getattr(rna_ctx, "residual_fraction", None) if rna_ctx is not None else None,
