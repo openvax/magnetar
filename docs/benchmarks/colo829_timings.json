@@ -1,6 +1,6 @@
 {
   "schema": "magnetar.colo829_benchmark_summary.v1",
-  "report_version": "0.3.30",
+  "report_version": "0.3.31",
   "updated_date": "2027-01-01",
   "engineering_target_seconds": 3600,
   "runs": [
@@ -834,6 +834,257 @@
         "vaxrank_pdf_bytes": 169228
       },
       "notes": "Cold 6-shard run on v0.3.23 + vx452-fb0214 (vaxrank 4.5.2, flyby 0.2.14, parakeet 2.3.0, runplz 5.31.1, isobath 0.5.0) with corrected HLA-C*07:01 (#342). us-central1 G4 stockout shifted Wave 2 onto 6x a3-highgpu-2g and Wave 3 onto 1x a3-highgpu-1g (1h 08m 25s reads-to-report, 1h 13m 21s DAG, $41.75). Confirmed vaxrank 4.5.2 PDF speedup (241s/6.48MB -> 7.3s/165KiB, openvax/vaxrank#1414) and flyby 0.2.14 clonality speedup (2.10s -> 0.79s across 41,884 variants)."
+    },
+    {
+      "run_id": "colo829_ultra_r30_5shard_cram_v0329",
+      "date_utc": "2027-01-01",
+      "status": "completed",
+      "profile": "auto_ultra_cram",
+      "shard_count": 5,
+      "manifest": "benchmarks/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.3.29",
+      "optimize": "balanced",
+      "emit_per_chrom_cram": false,
+      "worker_count": 11,
+      "machines": {
+        "g4-standard-48": 1,
+        "g4-standard-96": 5,
+        "n2d-standard-224": 5
+      },
+      "worker_stack": "vx452-fb0214",
+      "flyby_version": "0.2.14",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "snv_indel_sv_fusion",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "elapsed_controller_start_to_verified_seconds": 3324.51,
+      "elapsed_dag_seconds": 3139.17,
+      "elapsed_first_download_to_vaxrank_report_seconds": 2715.66,
+      "elapsed_first_download_to_delivery_seconds": 2800.89,
+      "estimated_cost_usd": 30.28,
+      "estimated_cost_components_usd": {
+        "DNA": 12.1359,
+        "RNA": 5.5389,
+        "W2": 10.2785,
+        "W3": 1.1087,
+        "controller": 0.1503,
+        "cross_region_proxy": 1.0693
+      },
+      "remote_handoff_and_publication_bytes": 57406090380,
+      "scratch_reaped_bytes": 49746468028,
+      "critical_path_seconds": {
+        "lead": 338.26,
+        "w1": 964.58,
+        "tail_wait": 129.1,
+        "tail_worker": 604.81,
+        "rna_exposed": 155.39,
+        "w3_wait": 172.57,
+        "w3_active": 689.21,
+        "final": 85.25
+      },
+      "stage_worker_seconds": {
+        "call_phase_shard_00": 542.2,
+        "call_phase_shard_01": 604.8,
+        "call_phase_shard_02": 521.7,
+        "call_phase_shard_03": 550.3,
+        "call_phase_shard_04": 485.7,
+        "normal_chunk_0": 963.7,
+        "normal_chunk_1": 949.5,
+        "rank_unified": 691.5,
+        "rna": 1854.4,
+        "tumor_chunk_0": 960.4,
+        "tumor_chunk_1": 956.7
+      },
+      "rank_unified_step_seconds": {
+        "setup_and_transfer": 40.8,
+        "gather_small_variants": 9.8,
+        "filter_for_evidence": 4.2,
+        "gather_germline_archive": 8.6,
+        "parakeet_dna_profile": 15.9,
+        "gather_sv_and_translocations": 84.6,
+        "fusion_reconcile_and_translate": 8.0,
+        "sleuth_and_profiler": 172.0,
+        "vaxrank": 529.0
+      },
+      "primary_read_accounting": {
+        "normal": {
+          "primary": 9151893,
+          "sharded": 8971214,
+          "unmapped": 350,
+          "other": 180329,
+          "workers": 2
+        },
+        "tumor": {
+          "primary": 8123376,
+          "sharded": 7993478,
+          "unmapped": 315,
+          "other": 129583,
+          "workers": 2
+        }
+      },
+      "verified_counts": {
+        "somatic_small_variants": 42428,
+        "phased_germline": 8084829,
+        "merged_somatic_sv": 163,
+        "translated_rna_fusions": 16,
+        "ranked_windows": 181,
+        "isovar_rows": 650,
+        "epitopes_rows": 197060,
+        "required_controls_recovered": 5,
+        "isovar_assembled_controls": 3,
+        "isovar_predicted_controls": 5,
+        "worker_checks_passed": 7,
+        "offline_checks_passed": 11,
+        "flyby_cn_purity": 1.0,
+        "flyby_cn_ploidy": 3.1176,
+        "flyby_clonality_clusters": 4,
+        "flyby_clonality_variants_fit": 41899
+      },
+      "dia_ms_source_ranks": {
+        "AELLLLHGGAQL": 5,
+        "AEAATLYGI": 2,
+        "FIDSEPALV": 3,
+        "AELLLLHGGA": 5,
+        "LLESGGREDLTY": 28
+      },
+      "overlap_with_r29": {
+        "small_variants": 42412,
+        "sv_records": 153,
+        "ranked_windows_same_rank": 181
+      },
+      "reference_matches": {
+        "dac_small_variants": 849,
+        "smaht_sv": 47,
+        "valle_inclan_sv": 46
+      }
+    },
+    {
+      "run_id": "colo829_ultra_r31_6shard_cram_v0330",
+      "date_utc": "2027-01-01",
+      "status": "completed",
+      "profile": "auto_ultra_cram",
+      "shard_count": 6,
+      "manifest": "benchmarks/colo829-gdc-v49.yaml",
+      "magnetar_revision": "0.3.30",
+      "optimize": "speed",
+      "emit_per_chrom_cram": true,
+      "worker_count": 14,
+      "machines": {
+        "g2-standard-32": 1,
+        "g4-standard-96": 6,
+        "n2d-standard-224": 7
+      },
+      "worker_stack": "vx452-fb0214",
+      "flyby_version": "0.2.14",
+      "cold_run": true,
+      "resumed": false,
+      "ranking_scope": "snv_indel_sv_fusion",
+      "verified_endpoint": "verified_delivery_and_correctness_gates_pass",
+      "correctness_gates_passed": true,
+      "elapsed_controller_start_to_verified_seconds": 4098.44,
+      "elapsed_dag_seconds": 3864.8,
+      "elapsed_first_download_to_vaxrank_report_seconds": 3600.95,
+      "elapsed_first_download_to_delivery_seconds": 3677.84,
+      "estimated_cost_usd": 31.57,
+      "estimated_cost_components_usd": {
+        "DNA": 14.509,
+        "RNA": 5.5644,
+        "W2": 9.535,
+        "W3": 1.051,
+        "controller": 0.1847,
+        "cross_region_proxy": 0.7224
+      },
+      "remote_handoff_and_publication_bytes": 38784437592,
+      "scratch_reaped_bytes": 49926065891,
+      "critical_path_seconds": {
+        "lead": 186.93,
+        "w1": 757.39,
+        "tail_wait": 332.13,
+        "tail_worker": 582.59,
+        "rna_exposed": 182.77,
+        "w3_wait": 351.8,
+        "w3_active": 1394.28,
+        "final": 76.91
+      },
+      "stage_worker_seconds": {
+        "call_phase_shard_00": 582.6,
+        "call_phase_shard_01": 417.7,
+        "call_phase_shard_02": 477.6,
+        "call_phase_shard_03": 463.9,
+        "call_phase_shard_04": 444.3,
+        "call_phase_shard_05": 394.7,
+        "normal_chunk_0": 757.8,
+        "normal_chunk_1": 739.7,
+        "normal_chunk_2": 713.8,
+        "rank_unified": 1399.2,
+        "rna": 1849.0,
+        "tumor_chunk_0": 730.6,
+        "tumor_chunk_1": 734.1,
+        "tumor_chunk_2": 721.7
+      },
+      "rank_unified_step_seconds": {
+        "setup_and_transfer": 24.3,
+        "gather_small_variants": 17.4,
+        "filter_for_evidence": 8.7,
+        "gather_germline_archive": 20.9,
+        "parakeet_dna_profile": 42.4,
+        "gather_sv_and_translocations": 213.5,
+        "fusion_reconcile_and_translate": 18.9,
+        "sleuth_and_profiler": 378.8,
+        "vaxrank": 1111.5
+      },
+      "primary_read_accounting": {
+        "normal": {
+          "primary": 9151893,
+          "sharded": 8971214,
+          "unmapped": 350,
+          "other": 180329,
+          "workers": 3
+        },
+        "tumor": {
+          "primary": 8123376,
+          "sharded": 7993478,
+          "unmapped": 315,
+          "other": 129583,
+          "workers": 3
+        }
+      },
+      "verified_counts": {
+        "somatic_small_variants": 42427,
+        "phased_germline": 8084589,
+        "merged_somatic_sv": 160,
+        "translated_rna_fusions": 16,
+        "ranked_windows": 181,
+        "isovar_rows": 647,
+        "epitopes_rows": 197060,
+        "required_controls_recovered": 5,
+        "isovar_assembled_controls": 3,
+        "isovar_predicted_controls": 5,
+        "worker_checks_passed": 7,
+        "offline_checks_passed": 11,
+        "flyby_cn_purity": 1.0,
+        "flyby_cn_ploidy": 3.1165,
+        "flyby_clonality_clusters": 4,
+        "flyby_clonality_variants_fit": 41894
+      },
+      "dia_ms_source_ranks": {
+        "AELLLLHGGAQL": 5,
+        "AEAATLYGI": 2,
+        "FIDSEPALV": 3,
+        "AELLLLHGGA": 5,
+        "LLESGGREDLTY": 28
+      },
+      "overlap_with_r29": {
+        "small_variants": 42414,
+        "sv_records": 147,
+        "ranked_windows_same_rank": 181
+      },
+      "reference_matches": {
+        "dac_small_variants": 849,
+        "smaht_sv": 48,
+        "valle_inclan_sv": 46
+      }
     }
   ],
   "sv_ablations_svtype_strict": {

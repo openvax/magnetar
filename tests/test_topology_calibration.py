@@ -48,7 +48,7 @@ def test_calibration_matches_observed_colo829_runs_r23_r28_r29():
     colo_dataset = DatasetProfile(
         normal_dna_gib=55.0,
         tumor_dna_gib=55.0,
-        rna_gib=23.0,
+        rna_gib=13_592_276_300 / (1 << 30),
         assay_kind="hifi_wgs",
         contig_weights=sharding.FUSED_CALL_PHASE_CONTIG_WEIGHTS,
     )
@@ -215,3 +215,70 @@ def test_sidecar_and_wave1_merge_overheads_monotone_and_zero_at_unit_count():
     # Verify default GCP capacity snapshot builds cleanly with expected regions.
     snap = default_gcp_capacity_snapshot(home_region="us-east1", remote_regions=("us-central1", "us-east5"))
     assert {o.region for o in snap.offerings} == {"us-east1", "us-central1", "us-east5"}
+
+
+def test_measured_kinnex_bytes_predict_worker_runtime_and_budget():
+    """The verified Kinnex source contains 13,592,276,300 bytes for 17.18M reads."""
+    records = json.loads(TIMINGS_JSON.read_text())["runs"]
+    observed_seconds = [
+        r["stage_worker_seconds"]["rna"] for r in records
+        if r["run_id"].startswith(("colo829_ultra_r28_", "colo829_ultra_r29_"))
+    ]
+    assert len(observed_seconds) == 2
+    n2d = _offering_map()["n2d-standard-224"]
+    sizes = {"normal": 60_229_222_292, "tumor": 59_496_303_291, "rna": 13_592_276_300}
+    estimate, method = runner.estimate_stage_duration_minutes(
+        "rna", offering=n2d, input_gib={k: v / 2**30 for k, v in sizes.items()},
+    )
+    assert method == "throughput_model"
+    for actual in observed_seconds:
+        assert abs(estimate * 60 - actual) / actual < 0.10
+    plan = runner.plan_cloud_topology(input_sizes_bytes=sizes, limit_usd=55)
+    selected = plan.selected
+    assert estimate < selected.wave1_rna_minutes < estimate + 4
+    assert selected.wall_minutes >= selected.wave1_rna_minutes + selected.wave3_minutes
+    assert selected.worst_case_cost_usd <= 55
+    assert selected.total_vms <= 24
+    assert selected.wave2_shards < 6
+    assert selected.wave1_chunks_per_dna == 2
+
+
+def test_ranking_uses_one_visible_device_and_keeps_host_cost_separate():
+    from dataclasses import replace
+
+    machines = _offering_map()
+
+    def estimate(machine):
+        return estimate_wave3_rank_minutes(
+            offering=machine, normal_gib=56, tumor_gib=55, rna_gib=12.659, shard_count=6,
+        )
+
+    for shape in ("g4-standard-48", "g2-standard-48", "a3-highgpu-1g"):
+        host = machines[shape]
+        assert estimate(replace(host, gpu_count=1)) == estimate(replace(host, gpu_count=4))
+    small = estimate(machines["g2-standard-32"])
+    large = estimate(machines["g2-standard-48"])
+    assert 35 < small["mhc_gpu_m"] * 60 < 45
+    assert small["mhc_gpu_m"] == large["mhc_gpu_m"]
+    assert small["vaxrank_cpu_m"] > large["vaxrank_cpu_m"] > estimate(machines["g4-standard-48"])["vaxrank_cpu_m"]
+
+
+def test_multimachine_rank_calibration_against_r30_and_r31():
+    """Compare measured rank work alone, excluding queueing, publication and teardown."""
+    runs = json.loads(TIMINGS_JSON.read_text())["runs"]
+    catalog = _offering_map()
+    for run_id, shape in [
+        ("colo829_ultra_r30_5shard_cram_v0329", "g4-standard-48"),
+        ("colo829_ultra_r31_6shard_cram_v0330", "g2-standard-32"),
+    ]:
+        run = next(r for r in runs if r["run_id"] == run_id)
+        estimate = estimate_wave3_rank_minutes(
+            offering=catalog[shape], normal_gib=56.09, tumor_gib=55.41, rna_gib=12.659,
+            cross_region=shape == "g4-standard-48", shard_count=run["shard_count"],
+            include_lifecycle_overhead=False,
+        )
+        active_s = run["critical_path_seconds"]["w3_active"]
+        predicted_s = 60 * (estimate["compute_m"] - estimate["publish_m"])
+        assert 0.85 < predicted_s / active_s < 1.15
+        vaxrank_s = 60 * (estimate["vaxrank_cpu_m"] + estimate["mhc_gpu_m"])
+        assert 0.85 < vaxrank_s / run["rank_unified_step_seconds"]["vaxrank"] < 1.15

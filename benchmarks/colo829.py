@@ -23,6 +23,7 @@ import argparse
 import csv
 import gzip
 import json
+import math
 import statistics
 import subprocess
 import sys
@@ -270,33 +271,29 @@ def _scan_epitopes_for_peptides(path: Path, query_peptides: set[str]) -> dict[st
     if not path.is_file() or not query_peptides:
         return found
 
-    def _record_hit(pep: str, allele: str, ic50_raw: Any, score_raw: Any) -> None:
+    def number(raw: Any) -> float | None:
         try:
-            score_val = float(score_raw) if score_raw not in (None, "") else None
+            value = float(raw)
         except (TypeError, ValueError):
-            score_val = None
-        try:
-            ic50_val = float(ic50_raw) if ic50_raw not in (None, "") else None
-        except (TypeError, ValueError):
-            ic50_val = None
-        prev = found.get(pep)
-        if prev is None:
-            found[pep] = {
-                "peptide": pep,
-                "alleles": [allele] if allele else [],
-                "best_allele": allele,
-                "best_epitope_score": score_val,
-                "best_ic50_nm": ic50_val,
-            }
-        else:
-            if allele and allele not in prev["alleles"]:
-                prev["alleles"].append(allele)
-            if score_val is not None and (prev["best_epitope_score"] is None or score_val > prev["best_epitope_score"]):
-                prev["best_epitope_score"] = score_val
-                if allele:
-                    prev["best_allele"] = allele
-            if ic50_val is not None and (prev["best_ic50_nm"] is None or ic50_val < prev["best_ic50_nm"]):
-                prev["best_ic50_nm"] = ic50_val
+            return None
+        return value if math.isfinite(value) else None
+
+    def record_hit(pep: str, allele: str, gene: str, source: str, ic50_raw: Any, score_raw: Any) -> None:
+        hit = found.setdefault(pep, {
+            "best_allele": None, "best_epitope_score": None, "affinities": {},
+        })
+        if not allele:
+            return  # An allele-independent processing prediction still establishes sequence presence.
+        score = number(score_raw)
+        if hit["best_allele"] is None or (
+            score is not None and (hit["best_epitope_score"] is None or score > hit["best_epitope_score"])
+        ):
+            hit.update(best_allele=allele, best_epitope_score=score)
+        ic50 = number(ic50_raw)
+        if ic50 is not None and ic50 > 0:
+            key = (allele, gene, source)
+            values = hit["affinities"]
+            values[key] = min(ic50, values.get(key, ic50))
 
     if path.suffix.lower() == ".parquet":
         import importlib
@@ -308,21 +305,25 @@ def _scan_epitopes_for_peptides(path: Path, query_peptides: set[str]) -> dict[st
         pep_col = next((c for c in ("peptide", "peptide_sequence") if c in names), None)
         if pep_col is None:
             return found
-        allele_col = next((c for c in ("allele", "best_allele", "mhc_allele") if c in names), None)
-        ic50_col = next((c for c in ("ic50", "affinity", "value") if c in names), None)
-        score_col = next((c for c in ("epitope_score", "score") if c in names), None)
-        read_cols = [c for c in (pep_col, allele_col, ic50_col, score_col) if c is not None]
-        for rg_idx in range(pf.num_row_groups):
-            tbl = pf.read_row_group(rg_idx, columns=read_cols)
-            peps = tbl.column(pep_col).to_pylist()
-            alleles = tbl.column(allele_col).to_pylist() if allele_col else [None] * len(peps)
-            ic50s = tbl.column(ic50_col).to_pylist() if ic50_col else [None] * len(peps)
-            scores = tbl.column(score_col).to_pylist() if score_col else [None] * len(peps)
-            for pep_raw, allele_raw, ic50_raw, score_raw in zip(peps, alleles, ic50s, scores, strict=True):
-                pep = str(pep_raw or "").strip()
-                if pep not in query_peptides:
-                    continue
-                _record_hit(pep, str(allele_raw or "").strip(), ic50_raw, score_raw)
+        # Generic values can be presentation scores or processing probabilities.
+        # Only explicit affinity fields carry nM units.
+        cols = [
+            next((name for name in choices if name in names), None)
+            for choices in (
+                ("allele", "best_allele", "mhc_allele"), ("gene_name", "gene"),
+                ("source_identifier",), ("ic50", "affinity"), ("epitope_score", "score"),
+            )
+        ]
+        for batch in pf.iter_batches(columns=[pep_col, *(c for c in cols if c)]):
+            peptides = batch.column(pep_col).to_pylist()
+            for i, raw in enumerate(peptides):
+                pep = str(raw or "").strip()
+                if pep in query_peptides:
+                    allele, gene, source, ic50, score = (
+                        batch.column(c)[i].as_py() if c else None for c in cols
+                    )
+                    record_hit(pep, str(allele or "").strip(), str(gene or "").strip(),
+                               str(source or "").strip(), ic50, score)
         return found
 
     opener = gzip.open if path.suffix == ".gz" else Path.open
@@ -335,7 +336,8 @@ def _scan_epitopes_for_peptides(path: Path, query_peptides: set[str]) -> dict[st
             allele = str(row.get("allele") or row.get("best_allele") or row.get("mhc_allele") or "").strip()
             ic50_raw = row.get("ic50") or row.get("affinity") or ""
             score_raw = row.get("epitope_score") or row.get("score") or ""
-            _record_hit(pep, allele, ic50_raw, score_raw)
+            record_hit(pep, allele, (row.get("gene_name") or row.get("gene") or "").strip(),
+                       (row.get("source_identifier") or "").strip(), ic50_raw, score_raw)
     return found
 
 
@@ -427,6 +429,25 @@ def evaluate_ms_and_searched_candidates(
         if best_rank is not None:
             recovered_ranks.append(best_rank)
         ep_hit = epitope_hits.get(pep)
+        affinities = ep_hit["affinities"] if ep_hit else {}
+        best_allele = ep_hit["best_allele"] if ep_hit else None
+        best_ic50 = min((v for (a, _, _), v in affinities.items() if a == best_allele), default=None)
+        expected = normalize_genomic_variant(
+            entry.get("chrom", ""), entry.get("pos", ""), entry.get("ref", ""), entry.get("alt", ""),
+        )
+        # A ranked source may append a transcript to the epitope's genomic identifier.
+        # Keep the historical peptide-only rank distinct from the corroborated one.
+        corroborated = []
+        for rn, row in matched_windows:
+            gene = row.get("gene_name") or row.get("gene")
+            source = row.get("source_identifier") or ""
+            if not gene or gene != entry.get("gene") or not expected or row not in ranked_by_var.get(expected, ()):
+                continue
+            for (allele, symbol, identifier), affinity in affinities.items():
+                if (allele == entry.get("restricted_allele") and symbol == gene and identifier
+                        and (source == identifier or source.startswith(identifier + ":"))):
+                    corroborated.append((rn, affinity))
+        verified_rank, restricted_ic50 = min(corroborated, default=(None, None))
         ms_details.append(
             {
                 "peptide": pep,
@@ -446,13 +467,16 @@ def evaluate_ms_and_searched_candidates(
                 "in_isovar_assembled": any(pep in s for s in isovar_assembled_seqs),
                 "in_isovar_predicted": any(pep in s for s in isovar_predicted_seqs),
                 "in_epitopes_tsv": ep_hit is not None,
-                "epitopes_best_allele": ep_hit.get("best_allele") if ep_hit else None,
-                "epitopes_best_ic50_nm": ep_hit.get("best_ic50_nm") if ep_hit else None,
+                "epitopes_best_allele": best_allele,
+                "epitopes_best_ic50_nm": best_ic50,
+                "matched_source_allele_rank": verified_rank,
+                "restricted_allele_ic50_nm": restricted_ic50,
             }
         )
 
     ms_summary = {
         "total_confirmed_ms_epitopes": len(confirmed_entries),
+        "matched_source_and_allele": sum(d["matched_source_allele_rank"] is not None for d in ms_details),
         "recovered_in_ranked": sum(1 for d in ms_details if d["in_ranked"]),
         "recovered_in_epitopes_tsv": sum(1 for d in ms_details if d["in_epitopes_tsv"]),
         "recovered_in_isovar_assembled": sum(1 for d in ms_details if d["in_isovar_assembled"]),
@@ -846,13 +870,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"(top5={ms['in_top_5']}, top10={ms['in_top_10']}, top30={ms['in_top_30']}, "
                 f"median_rank={ms['median_rank']})"
             )
+            print(
+                f"  Matched peptide, gene, variant and restricted allele "
+                f"{ms['matched_source_and_allele']}/{ms['total_confirmed_ms_epitopes']}"
+            )
             for ep in ms["epitopes"]:
                 rank_str = f"#{ep['ranked_source_rank']}" if ep["ranked_source_rank"] is not None else "MISSED"
                 score_str = f"{ep['ranked_combined_score']}" if ep["ranked_combined_score"] is not None else "-"
                 print(
                     f"    {ep['peptide']:<14} {ep['gene']:<7} {ep['protein_change']:<8} "
                     f"{ep['restricted_allele']:<11} MS={ep['ms_mean_intensity']:<7} "
-                    f"rank={rank_str:<7} score={score_str}"
+                    f"rank={rank_str:<7} score={score_str} "
+                    f"matched_rank={ep['matched_source_allele_rank'] or '-'}"
                 )
             print(
                 f"  Searched candidate loci: called={cov['loci_called']}/{cov['unique_searched_loci']}, "

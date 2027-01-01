@@ -2949,6 +2949,7 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
     if sf_index is not None:
         substep_timings["spearfish_index"] = str(sf_index)
     t_quant0 = time.monotonic()
+    fusions_done = threading.Event()
 
     def expression():
         t_exp0 = time.monotonic()
@@ -2975,6 +2976,11 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
                     reads_fq,
                 )
             substep_timings["bam_reset_s"] = round(time.monotonic() - t_rst0, 3)
+            # Only the final indexed pass is short enough to give a useful
+            # lead for ranking. A slow fusion branch still gates publication.
+            signal_tail = sf_index is not None and fusions_done.is_set()
+            if signal_tail:
+                emit_telemetry("admit", "indexed_rna_quant")
             try:
                 run(
                     *build_rna_quant_command(
@@ -2987,6 +2993,8 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
                     )
                 )
             finally:
+                if signal_tail:
+                    emit_telemetry("release", "indexed_rna_quant")
                 reads_fq.unlink(missing_ok=True)
         else:
             if not Path("collated.bam").is_file():
@@ -3005,6 +3013,7 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
     def _run_fusions():
         t_fus0 = time.monotonic()
         fusions(out, cpus)
+        fusions_done.set()
         substep_timings["pbfusion_s"] = round(time.monotonic() - t_fus0, 3)
 
     parallel(expression, _run_fusions)
@@ -4365,7 +4374,9 @@ def call_phase_shard(out, config, bindings, *, tumor_fetch_future=None):
         "phasing_plan": phasing_plan.to_dict(),
         "scratch_storage": scratch_profile.to_dict(),
         "recover_translocations": recover_translocations,
-        "early_checkpoint_ok": bool(checkpoint_receipt and checkpoint_receipt.get("delivery_ok")),
+        "early_checkpoint_ok": (
+            bool(checkpoint_receipt and checkpoint_receipt.get("delivery_ok")) if shard_checkpoint else None
+        ),
         "transloc_sidecar": transloc_info,
         "deepsomatic_cpus": ds_cpus,
         "hiphase_cpus": hp_cpus,

@@ -215,7 +215,7 @@ def test_monte_carlo_1000_synthetic_worlds_zero_blowups():
 
 def test_monotonicity_across_budget_capacity_and_dataset_scale():
     """Tightening budget never increases cost; shrinking Blackwells never exceeds quota; growing DNA grows shards."""
-    ds = DatasetProfile(normal_dna_gib=55.0, tumor_dna_gib=55.0, rna_gib=23.0)
+    ds = DatasetProfile(normal_dna_gib=55.0, tumor_dna_gib=55.0, rna_gib=13_592_276_300 / (1 << 30))
     cap = default_gcp_capacity_snapshot(
         available_overrides={("us-east1", "n2d-standard-224"): 8, ("us-central1", "g4-standard-96"): 8}
     )

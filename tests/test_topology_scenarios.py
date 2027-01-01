@@ -20,6 +20,7 @@ from magnetar.cloud_pipeline import remote, runner, sharding
 from magnetar.topology import (
     BudgetExceededError,
     DatasetProfile,
+    NoFeasibleTopologyError,
     TopologyObjective,
     default_gcp_capacity_snapshot,
     evaluate_topology_candidate,
@@ -32,7 +33,7 @@ def _colo829_dataset() -> DatasetProfile:
     return DatasetProfile(
         normal_dna_gib=55.0,
         tumor_dna_gib=55.0,
-        rna_gib=23.0,
+        rna_gib=13_592_276_300 / (1 << 30),
         assay_kind="hifi_wgs",
     )
 
@@ -194,7 +195,7 @@ def test_deep_120x_wgs_scales_up_without_timeout():
     ds = DatasetProfile(
         normal_dna_gib=160.0,
         tumor_dna_gib=160.0,
-        rna_gib=30.0,
+        rna_gib=13_592_276_300 / (1 << 30),  # Hold RNA constant as DNA depth triples.
         assay_kind="hifi_wgs",
     )
     cap = default_gcp_capacity_snapshot(
@@ -279,7 +280,9 @@ def test_rna_heavy_cohort_does_not_overspend_on_wave2_gpus():
         assay_kind="hifi_wgs",
     )
     cap = default_gcp_capacity_snapshot()
-    plan = plan_optimal_topology(ds, cap, TopologyObjective(mode="balanced", wave1_timeout_minutes=240.0))
+    with pytest.raises(NoFeasibleTopologyError, match="timeout"):
+        plan_optimal_topology(ds, cap, TopologyObjective(mode="balanced", wave1_timeout_minutes=240.0))
+    plan = plan_optimal_topology(ds, cap, TopologyObjective(mode="balanced", wave1_timeout_minutes=360.0))
     assert plan.selected.bottleneck_wave == "wave1_rna"
     assert plan.wave2_shards == 1
 
@@ -317,7 +320,7 @@ def test_resolve_execution_profile_backward_compat_and_dynamic_dispatch():
     )
     prof_4, shards_4 = runner.resolve_execution_profile(
         "auto",
-        input_sizes_bytes={"normal": 55 << 30, "tumor": 55 << 30, "rna": 23 << 30},
+        input_sizes_bytes={"normal": 55 << 30, "tumor": 55 << 30, "rna": 13_592_276_300},
         capacity=cap_4g4,
         optimize="balanced",
     )

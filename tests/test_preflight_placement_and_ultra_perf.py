@@ -417,3 +417,80 @@ def test_ultra_perf_sort_mem_oarfish_threads_no_redundant_shard_checkpoint_and_s
     lr_cmd = launch_remote.build_cloud_workflow_command(lr_args)
     assert "--scratch-storage gs://zero-softdelete-scratch/patient" in lr_cmd
     assert "--gcs-composite-parts" not in lr_cmd
+
+
+def test_forecast_overlap_preserves_candidate_order_and_skips_exhausted_shapes(tmp_path):
+    from threading import Barrier
+
+    machines = ["g4-standard-96", "g4-standard-48", "g4-standard-192"]
+    stages = {f"call_phase_shard_{i:02d}": {"depends_on": []} for i in range(2)}
+    functions = {}
+    for i, sid in enumerate(stages):
+        zones = ("us-central1-b", "us-central1-c")
+        plans = [
+            _make_gcp_plan(
+                machine=m, region="us-central1", zones=zones if i == 0 else zones[::-1],
+                gpu="G4", gpu_count=g, provisioning="flex_start",
+            )
+            for m, g in zip(machines, (2, 1, 4), strict=True)
+        ]
+        functions[sid] = PlacementPool([(SimpleNamespace(name=sid), p) for p in plans], tmp_path / f"{sid}.jsonl")
+    barrier = Barrier(2, timeout=10)
+    probes = []
+
+    def order(scope, group, *, record):
+        name = group[0]["machine"]
+        probes.append(name)
+        assert name in machines[:2]
+        barrier.wait()
+        if name == machines[1]:
+            raise OSError("forecast unavailable")
+        for c in group:
+            record("catalog listed, Flex-start over 30 min or unknown", zone=c["zone"])
+        return list(group)
+
+    report = preflight_gcp_placements(
+        stages, functions, snapshot_fn=lambda cand: {},
+        assess_fn=lambda cand, snap, **kw: {"status": "fits" if cand["gpu_count"] < 4 else "exhausted"},
+        order_zones_fn=order,
+    )
+    assert sorted(probes) == sorted(machines[:2])
+    forecasts = list(report["forecasts"].values())
+    assert [f["machine"] for f in forecasts] == machines[:2]
+    assert "forecast unavailable" in forecasts[1]["error"]
+    for sid in stages:
+        stage = report["stages"][sid]
+        assert stage["viable_count"] == 2
+        assert stage["non_dry_viable_count"] == 1
+        assert [c["dry_forecast"] for c in stage["candidates"]] == [True, False, False]
+
+
+def test_prefer_topology_per_shard_for_prewarm_and_dispatch_with_fallback(tmp_path):
+    from magnetar.topology import ShardPlacementPlan
+
+    machines = ["g4-standard-96", "g4-standard-48", "g2-standard-48"]
+    functions = {}
+    for sid in ["rank_unified", "call_phase_shard_01", "call_phase_shard_00"]:
+        plans = [
+            _make_gcp_plan(machine=m, gpu=gpu, gpu_count=g)
+            for m, gpu, g in zip(machines, ["G4", "G4", "L4"], [2, 1, 4], strict=True)
+        ]
+        functions[sid] = PlacementPool(
+            [(SimpleNamespace(name=m), p) for m, p in zip(machines, plans, strict=True)],
+            tmp_path / f"{sid}.jsonl", rank_key=lambda c, p: machines.index(c["machine"]),
+        )
+    selection = SimpleNamespace(
+        wave2_assignments=(
+            ShardPlacementPlan("us-east1", machines[1], "G4", 1, 48, 1, 4.74),
+            ShardPlacementPlan("us-east1", machines[0], "G4", 2, 96, 1, 9.24),
+        ),
+        wave3_region="us-east1", wave3_machine=machines[2],
+    )
+    original = {sid: list(pool.remaining) for sid, pool in functions.items()}
+    benchmark.prefer_topology_placements(functions, selection)
+    for sid, i in [("call_phase_shard_00", 1), ("call_phase_shard_01", 0), ("rank_unified", 2)]:
+        pool = functions[sid]
+        expected = [machines[i], *[m for m in machines if m != machines[i]]]
+        assert [fn.name for fn, _ in pool.remaining] == expected
+        dispatch = sorted(original[sid], key=lambda item: pool.rank_key(item[1]["candidates"][0], item[1]))
+        assert [fn.name for fn, _ in dispatch] == expected
