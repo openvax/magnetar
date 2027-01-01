@@ -9,11 +9,27 @@ the [speed plan](archive/colo829-speed-plan.md). This is a research integration 
 
 ## Verify the environment
 
-Use Python 3.12, an editable Magnetar checkout, and `runplz==5.31.1`,
+Use Python 3.12, an editable Magnetar checkout, and `runplz==5.35.1`,
 matching the cloud pipeline workers (`magnetar/cloud_pipeline/runner.py`,
 `magnetar/cloud_pipeline/prebake.sh`) and CI (`.github/workflows/checks.yml`).
 See [tool versions and compatibility](compatibility.md) for the full
 version matrix across install floors, worker pins, and historical runs.
+For a matched r30 comparison, use `--wave1-chunks 2 --somatic-shards 5`
+and leave per-chromosome delivery off. Use a separate output prefix per run.
+Compare the pinned image with and without `--reuse-rna-reads` on the same
+CPU and GPU shapes. The previous worker image requires its matching
+controller revision. A full launch checks for newer Python releases
+without updating packages during the run.
+
+`--reuse-rna-reads` requires CPU RNA alignment and a verified spearfish
+index. It stores an auxiliary-tag-free FASTQ in the worker scratch directory
+until quantification finishes. The copy is limited to the smaller of
+128 GiB and half the initial free scratch space. A failed copy fails the
+stage. The worker still checks the primary read count after alignment.
+Compare transcript and gene counts, junctions, RNA evidence, control
+peptides and ranked source windows before treating a faster run as
+equivalent. The retained FASTQ never enters the published artifacts.
+
 The driver uses a static cost guard.
 GPU placement can wait up to 120 seconds for confirmed capacity shortages
 across eligible zones. Probes return immediately on exhaustion. Jobs that
@@ -23,17 +39,17 @@ from runplz, hashing locally if the transfer lacks a verification record.
 The optional shared quota database applies to generated drivers.
 Run from the repository root. Supply a private output directory outside
 the checkout. Build a [small local Docker image](local-smoke-tests.md)
-with samtools, minimap2, and `runplz==5.31.1` for the paired test.
+with samtools, minimap2, and `runplz==5.35.1` for the paired test.
 
 ## Profile selection (`auto`, `ultra`, `fast`, `legacy`)
 
 - Both `magnetar cloud run` / `benchmarks/colo829.py run` and
   `magnetar cloud launch` / `benchmarks/colo829.py launch` default to `--pipeline-profile auto`,
-  which lets the scheduler select the balanced 6-shard `ultra` DAG automatically
-  for full WGS runs: balanced whole-chromosome sharded alignment -> 6
+  which selects the `ultra` workflow for full WGS runs and plans the DNA
+  workers and whole-chromosome shards. Each shard runs on one of the
   `call_phase_shard_*` workers (DeepVariant + DeepSomatic + LongPhase/HiPhase + Severus +
   CN bins + `±10 kb` translocation sidecars, with early small-variant
-  checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==4.0.0` pass +
+  checkpoints) -> `rank_unified` (single-GPU primary `vaxrank==4.13.0` pass +
   Sleuth with paired DNA/RNA donor fingerprinting + YAML reports & audit). Post-hoc
   COLO829 DIA-MS peptide recovery (5 confirmed Biognosys DIA-MS epitopes, 274 searched
   candidate proteins / 211 loci, and BRAF/CDKN2A sentinels saved in
@@ -42,7 +58,7 @@ with samtools, minimap2, and `runplz==5.31.1` for the paired test.
   plus optional HLA-LOH counterfactual checks run via
   `python benchmarks/colo829.py evaluate <rank_dir> [--with-subline-loh-check]`.
 - `--pipeline-profile fast` runs whole-genome alignment + sharded `DeepSomatic`
-  -> `somatic_gather` -> single-GPU `rank_unified` (`vaxrank==4.0.0`).
+  -> `somatic_gather` -> single-GPU `rank_unified` (`vaxrank==4.13.0`).
 - `--pipeline-profile legacy` preserves the historical Dec 20 split CPU
   `evidence` -> GPU `rank` parity baseline (`vaxrank==3.134.0`).
 - Active cloud workers run Clara Parabricks `4.8.0-1`
@@ -303,7 +319,7 @@ uses name collation, oarfish genome projection and pbfusion, in parallel
 with DNA processing. Coding ±25 and nearby phased germline ±10 kb filtering precede ranking:
 `legacy` runs split CPU evidence extraction followed by concurrent dual-GPU
 `rank_all5` and `rank_loh` passes (`vaxrank==3.134.0`), whereas `fast` and
-`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==4.0.0`)
+`ultra` run `rank_unified` on one GPU (`min_gpus=1`, `vaxrank==4.13.0`)
 using a single primary `all-five` pass plus native `hla-loh` replay. Active
 workers use Parabricks `4.8.0-1` (`worker.py:IMAGE`; historical Dec 18–20
 runs used Parabricks `4.6.0-1`). See the

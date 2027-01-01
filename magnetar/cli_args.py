@@ -407,6 +407,12 @@ def add_cloud_pipeline_option_groups(
         help="Comma-separated GRCh38 contigs (e.g. 'chr20' or 'chr7,chr20') for fast full-depth BAI-sliced smoke validation.",
     )
     g_img.add_argument(
+        "--reuse-rna-reads",
+        action="store_true",
+        help="Reuse primary FASTQ reads from CPU RNA alignment for indexed oarfish quantification. "
+        "Experimental. Requires a transcript index and up to 128 GiB of local scratch.",
+    )
+    g_img.add_argument(
         "--rna-antigen-subset",
         action="store_true",
         help="Opt-in: feed isovar/Vaxrank a semantics-preserving antigen-locus RNA subset BAM paired with 100%%-RNA expression.tsv.",

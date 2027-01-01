@@ -18,7 +18,7 @@ TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
 VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
 PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
 PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
-VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==4.5.2}"
+VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==4.13.0}"
 PREBAKE_PROGRESS_FILE="${PREBAKE_PROGRESS_FILE:-/tmp/prebake-progress.json}"
 PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
 PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
@@ -39,24 +39,24 @@ IMGTHLA_NUC_SHA256="6fc5723d51a650c75ffd631245f1a49e2eead70752cc3bb06f738b027366
 PREBAKE_TOTAL_STEPS=6
 
 VENV_PACKAGES=(
-  "runplz==5.31.1"
+  "runplz==5.35.1"
   "google-crc32c==1.9.1"
-  "parakeet==2.3.0"
+  "parakeet==2.6.0"
   "serializable==2.1.3"
   "datacache==2.1.3"
   "mhcgnomes==3.108.0"
-  "gtfparse==3.4.12"
-  "oncoref==1.68.0"
+  "gtfparse==3.5.0"
+  "oncoref==1.69.3"
   "hitlist==2.226.0"
   "flyby==0.2.14"
   "pyyaml>=6.0"
   "$VAXRANK_PIP_SPEC"
-  "isovar==2.41.3"
-  "topiary==6.73.2"
-  "varcode==15.21.15"
-  "pyensembl==2.48.10"
-  "mhcflurry==2.5.47"
-  "mhctools==4.55.2"
+  "isovar==2.47.1"
+  "topiary==6.74.0"
+  "varcode==15.21.17"
+  "pyensembl==2.48.11"
+  "mhcflurry==2.5.50"
+  "mhctools==4.57.1"
   "orfdata==0.89.1"
   "pirlygenes==6.5.3"
 )
@@ -832,6 +832,7 @@ identity: dict = {
 }
 for pkg in (
     "runplz", "google-crc32c", "parakeet", "flyby", "vaxrank", "isovar",
+    "serializable", "datacache", "mhcgnomes", "gtfparse", "oncoref", "hitlist",
     "topiary", "varcode", "pyensembl", "mhcflurry", "mhctools", "orfdata", "pirlygenes",
 ):
     try:

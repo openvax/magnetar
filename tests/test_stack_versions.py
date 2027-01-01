@@ -79,7 +79,7 @@ def test_collect_stack_versions_offline_and_with_update_checks():
 
     def fake_pypi(pkg: str) -> str:
         if pkg == "vaxrank":
-            return "4.6.0"
+            return "4.14.0"
         if pkg == "pirl-trufflepig":
             raise urllib.error.HTTPError("https://pypi.org/pypi/pirl-trufflepig/json", 404, "Not Found", {}, None)
         return py_map[pkg].pinned_version or "1.0.0"
@@ -98,7 +98,7 @@ def test_collect_stack_versions_offline_and_with_update_checks():
     )
     assert checked.checked_updates is True
     checked_py = {row.name: row for row in checked.python_packages}
-    assert checked_py["vaxrank"].latest_version == "4.6.0"
+    assert checked_py["vaxrank"].latest_version == "4.14.0"
     assert checked_py["vaxrank"].update_available is True
     assert checked_py["flyby"].update_available is False
     assert checked_py["pirl-trufflepig"].latest_version is None
@@ -113,7 +113,7 @@ def test_collect_stack_versions_offline_and_with_update_checks():
     assert "Cloud-worker Python stack" in table
     assert "Cloud-worker prebaked tools & databases" in table
     assert "Workflow container targets" in table
-    assert "4.6.0" in table and "update" in table
+    assert "4.14.0" in table and "update" in table
     assert "Warning:" in table
 
 
@@ -122,7 +122,7 @@ def test_cli_tools_versions_text_json_and_check_updates_guard(capsys):
     text = capsys.readouterr().out
     assert "Cloud-worker Python stack" in text
     assert "flyby" in text and "0.2.14" in text
-    assert "vaxrank" in text and "4.5.2" in text
+    assert "vaxrank" in text and "4.13.0" in text
     assert "clara-parabricks" in text and "4.8.0-1" in text
 
     assert cli_main(["tools", "--versions", "--json"]) == 0
@@ -148,3 +148,26 @@ def test_doctor_reports_installed_optional_package_versions(capsys):
     installed_with_ver = [p for p in report.optional_packages if p.status == "ok" and p.version]
     for item in installed_with_ver:
         assert f"{item.name} {item.version}" in out
+
+
+def test_worker_preflight_reports_only_stale_or_unreachable_pins(monkeypatch, capsys):
+    from magnetar import doctor
+    from magnetar.cloud_pipeline import remote
+
+    installed = pins.WORKER_BASE_PINS | pins.LATEST_PINS
+
+    def release(name, **kwargs):
+        if name == "vaxrank":
+            return "99.0.0"
+        if name == "flyby":
+            raise TimeoutError("offline")
+        return installed.get(name, "1.0")
+
+    monkeypatch.setattr(doctor, "fetch_pypi_latest_version", release)
+    monkeypatch.setattr(doctor, "fetch_github_latest_version", lambda *a, **kw: "1.0")
+    remote.report_worker_releases()
+    output = capsys.readouterr()
+    assert not output.out
+    assert "vaxrank" in output.err and "99.0.0" in output.err
+    assert "flyby" in output.err and "runplz" not in output.err
+    assert installed == pins.WORKER_BASE_PINS | pins.LATEST_PINS

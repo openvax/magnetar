@@ -559,6 +559,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
         "--storage", "gs://openvax-colo829/runs",
         "--zone", "us-east1-b",
         "--controller-name", "colo829-ctrl-test",
+        "--reuse-rna-reads",
         "--controller-max-hours", "3",
         "--remote-subnet", "private-us-central1",
         "--script-dir", str(tmp_path),
@@ -586,6 +587,7 @@ def test_colo829_launch_remote_cli_dry_run(tmp_path: Path, capsys):
     assert "--preferred-gpu" not in payload["startup_script"]
     assert "--provisioning" not in payload["startup_script"]
     assert "--internal-ssh" in payload["startup_script"]
+    assert "--reuse-rna-reads" in payload["startup_script"]
     assert "rsync openssh-client" in payload["startup_script"]
 
     # Verify gcp_sites_for_stage propagates internal_ssh -> iap_tunnel=False on both home and remote sites.

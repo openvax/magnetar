@@ -711,6 +711,7 @@ def test_ultra_cram_and_remote_rank_unified_bind_stage_end_to_end(tmp_path: Path
     args = SimpleNamespace(
         mode="plan",
         pipeline_profile="ultra",
+        reuse_rna_reads=True,
         accelerator="auto",
         preferred_gpu="G4",
         project="demo-proj",
@@ -741,6 +742,11 @@ def test_ultra_cram_and_remote_rank_unified_bind_stage_end_to_end(tmp_path: Path
     }
     code_dir = tmp_path / "code"
     benchmark.prepare_code(code_dir)
+    rna = next(s for s in spec.stages if s.stage_id == "rna")
+    assert rna.params["reuse_rna_reads"] == "true"
+    assert all("reuse_rna_reads" not in s.params for s in spec.stages if s.stage_id != "rna")
+    benchmark.bind(code_dir, spec, rna, args, data, links)
+    assert "'reuse_rna_reads': True" in (code_dir / "job_rna.py").read_text()
     for s in spec.stages:
         if s.stage_id in ("call_phase_shard_00", "rank_unified"):
             benchmark.bind_stage(code_dir, spec, s, args, data, links, stages)
@@ -754,6 +760,16 @@ def test_ultra_cram_and_remote_rank_unified_bind_stage_end_to_end(tmp_path: Path
     rank_plan = json.loads(remote_rank_plans[0].read_text())
     assert "rna.bam" in rank_plan["regional_transfer"]["files"]
     assert "gtf" in rank_plan["regional_transfer"]["files"]
+    # A stale base package must fail before submitting a native ranking worker,
+    # even if Vaxrank and the rest of the ranking libraries already match.
+    from magnetar.cloud_pipeline import pins
+
+    args.native_image = "test-image"
+    args.native_image_id = "123456789"
+    args.baked_bundle_identity = {"ranking_packages": pins.LATEST_PINS | pins.WORKER_BASE_PINS | {"parakeet": "2.3.0"}}
+    rank = next(s for s in spec.stages if s.stage_id == "rank_unified")
+    with pytest.raises(ValueError, match="pin mismatch.*parakeet"):
+        benchmark.bind(code_dir, spec, rank, args, data, links)
 
 
 @pytest.mark.skipif(not (shutil.which("samtools") and shutil.which("minimap2")), reason="requires samtools and minimap2")
