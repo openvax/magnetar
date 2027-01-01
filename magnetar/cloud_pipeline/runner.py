@@ -27,6 +27,7 @@ from runplz import FlexStart, storage
 from runplz.storage import publication
 
 import magnetar
+from magnetar.cli_args import validate_regional_placement
 from magnetar.cloud import (
     DEFAULT_FLEX_START_WAIT_SECONDS,
     GCP_BOOT_DISK_HOURLY_USD,
@@ -1644,6 +1645,10 @@ def build(root, roles, args, metadata, *, patient: dict[str, Any] | None = None,
                 params["placement_shapes"] = ",".join(allocations(g, pipeline_profile=profile)[pkey][0] for g in options)
         if ultra and role != "rna":
             params["dna_platform"] = dna_platform
+        if role == "rna" and getattr(args, "reuse_rna_reads", False):
+            if local or resources.uses_gpu:
+                raise ValueError("--reuse-rna-reads requires cloud CPU RNA alignment")
+            params["reuse_rna_reads"] = "true"
         if role in shard_map:
             params["shard_id"] = shard_map[role].shard_id
             params["shard_regions_json"] = json.dumps(shard_map[role].regions)
@@ -1705,7 +1710,7 @@ def prepare_code(folder, stream_reads=False):
     # Ship the magnetar package (including magnetar/cloud_pipeline worker modules & assets).
     package = Path(magnetar.__file__).parent
     shutil.copytree(package, folder / "magnetar", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".*"))
-    deps = ["runplz==5.31.1"]
+    deps = ["runplz==5.35.1"]
     if stream_reads:
         deps.append("google-crc32c==1.9.1")
     (folder / "pyproject.toml").write_text(
@@ -2386,6 +2391,7 @@ identity: dict = {
 }
 for pkg in (
     "runplz", "google-crc32c", "parakeet", "flyby", "vaxrank", "isovar",
+    "serializable", "datacache", "mhcgnomes", "gtfparse", "oncoref", "hitlist",
     "topiary", "varcode", "pyensembl", "mhcflurry", "mhctools", "orfdata", "pirlygenes",
 ):
     try:
@@ -2951,6 +2957,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     if "wave1_chunk_stride" in stage.params:
         config["wave1_chunk_stride"] = int(stage.params["wave1_chunk_stride"])
         config["wave1_chunk_offset"] = int(stage.params["wave1_chunk_offset"])
+    if role == "rna" and stage.params.get("reuse_rna_reads") == "true":
+        config["reuse_rna_reads"] = True
     if "dna_platform" in stage.params:
         config["dna_platform"] = stage.params["dna_platform"]
     if "wave1_chunks" in stage.params:
@@ -2973,6 +2981,8 @@ def bind(folder, spec, stage, args, data, links, *, suffix="", resolved=None):
     if role in ("rank", "evidence", "rank_unified") or (role == "probe" and has_native):
         use_latest = getattr(args, "pipeline_profile", "legacy") in ("fast", "ultra")
         config["pins"] = pins.LATEST_PINS if use_latest else pins.PINS
+        if use_latest and has_native:
+            config["pins"] = pins.WORKER_BASE_PINS | pins.LATEST_PINS
         if role == "rank_unified":
             config["epitopes_relpath"] = pins.rank_unified_epitopes_relpath(config["pins"].get("vaxrank"))
         baked_pkgs = None
@@ -3649,6 +3659,7 @@ def main(argv: Sequence[str] | None = None):
     args = parser.parse_args(argv)
     local = args.mode == "fixture"
     try:
+        validate_regional_placement(args)
         subset_contigs = sharding.parse_subset_contigs(args.subset_contigs)
         resolved_profile, somatic_shards = resolve_execution_profile(
             args.pipeline_profile,
@@ -3659,11 +3670,6 @@ def main(argv: Sequence[str] | None = None):
     except ValueError as exc:
         parser.error(str(exc))
     args.pipeline_profile = resolved_profile
-    if (
-        (args.accelerator == "H100" and not args.remote_subnet)
-        or (args.remote_subnet and (args.accelerator not in ("H100", "auto") or args.mode == "fixture"))
-    ):
-        parser.error("Remote regional placement requires --remote-subnet and a compatible cloud profile")
     if local:
         roles = (*ALIGN, "verify")
     elif args.mode == "probe":

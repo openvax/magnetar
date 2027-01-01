@@ -1184,3 +1184,90 @@ def test_unsharded_fused_inputs_fail_before_placement_for_incompatible_assays():
     rna = replace(manifest.assays[-1], platform="illumina")
     with pytest.raises(ValueError, match="PacBio Kinnex"):
         build_fused_ultra_workflow(replace(manifest, assays=(*manifest.assays[:2], rna)))
+
+
+@pytest.mark.parametrize("chunk", [1, 2, 17, 32, 1024])
+@pytest.mark.parametrize("newline", [False, True])
+def test_reuse_rna_reads_preserves_primary_order_and_alignment_comments(chunk, newline):
+    rows = [b"@u\tMM:Z:C+m,0;\tML:B:C,123", b"@r", b"@r", b"@q\tMm:Z:C+m,0;"]
+    body = b"\nACGT\n+\nI@+!\n"
+    original = b"".join(row + body for row in rows)
+    expected = b"".join(row.split(b"\t", 1)[0] + body for row in rows)
+    capture = io.BytesIO()
+    queues = [queue.Queue(), queue.Queue()]
+    count = worker.demux_fastq_stream(
+        io.BytesIO(original if newline else original[:-1]), queues, chunk_bytes=chunk, batch_records=2,
+        quant_reads=capture, quant_limit_bytes=len(expected),
+    )
+    assert count == 4
+    assert capture.getvalue() == expected
+    assert b"".join(q.get_nowait() for q in queues) == original
+
+
+@pytest.mark.parametrize("record", [b"@x\nAT\n+\nI\n", b"@x\nAT\n+\n", b"@x\nA\n*\nI\n", b"@x\nAA"])
+def test_rna_capture_rejects_truncated_or_invalid_records(record):
+    with pytest.raises(ValueError, match="FASTQ|quality"):
+        worker.demux_fastq_stream(io.BytesIO(record), [queue.Queue()], quant_reads=io.BytesIO())
+
+
+def test_rna_capture_rejects_partial_samples_and_bounds_disk_writes():
+    src = io.BytesIO(b"@r\nA\n+\nI\n")
+    dst = io.BytesIO()
+    with pytest.raises(ValueError, match="complete input"):
+        worker.demux_fastq_stream(src, [queue.Queue()], quant_reads=dst, read_stride=2)
+    with pytest.raises(OSError, match="scratch budget"):
+        worker.demux_fastq_stream(src, [queue.Queue()], quant_reads=dst, quant_limit_bytes=2)
+    assert dst.tell() == 0
+
+
+@pytest.mark.skipif(not shutil.which("samtools") or not shutil.which("minimap2"), reason="needs alignment tools")
+def test_rna_capture_matches_second_reset_after_spliced_alignment(tmp_path, monkeypatch):
+    """Exercise strand restoration, repeat placements, split reads, unmapped reads and MM/ML tags."""
+    monkeypatch.chdir(tmp_path)
+    reset = _compile_bam_reset_fastq(tmp_path)
+    if reset is None:
+        pytest.skip("requires htslib")
+    ref, bam, _ = _make_synthetic_hifi_fixture(tmp_path)
+    raw = subprocess.check_output([reset, "--input", bam, "--output", "-"])
+    capture = io.BytesIO()
+    queue_out = queue.Queue()
+    worker.demux_fastq_stream(io.BytesIO(raw), [queue_out], chunk_bytes=359, quant_reads=capture)
+    sam = subprocess.check_output(
+        ["minimap2", "-ax", "splice:hq", "-uf", "-y", "-Y", "--secondary=no", ref, "-"],
+        input=b"".join(queue_out.queue),
+    )
+    subprocess.run(["samtools", "sort", "-o", "rna.bam", "-"], input=sam, check=True)
+    baseline = subprocess.check_output([reset, "--input", "rna.bam", "--output", "-", "--no-aux"])
+    assert sorted(_parse_fastq_records(capture.getvalue().decode())) == sorted(_parse_fastq_records(baseline.decode()))
+
+
+@pytest.mark.skipif(not shutil.which("oarfish"), reason="requires oarfish with spearfish")
+def test_indexed_global_rna_quant_is_stable_across_read_order_with_multimappers(tmp_path, monkeypatch):
+    """Quantify unique and shared reads together, including fully ambiguous copies."""
+    monkeypatch.chdir(tmp_path)
+    rng = random.Random(128)
+    sequence = "".join(rng.choices("ACGT", k=3600))
+    first, second = sequence[:2400], sequence[1200:]
+    tx = tmp_path / "transcripts.fa"
+    tx.write_text(f">ENST000001.1|ENSG000001.1\n{first}\n>ENST000002.1|ENSG000002.1\n{second}\n")
+    index = tmp_path / "transcripts.sfi"
+    subprocess.run([
+        "oarfish", "--only-index", "--annotated", tx, "--mapper", "spearfish",
+        "--seq-tech", "pac-bio-hifi", "--gencode", "--index-out", index, "--threads", "2",
+    ], check=True)
+    # Both transcripts have unique support and share 1200 bases.
+    starts = [160, 2600, 1300, 1350, 380, 200] * 60
+    records = [f"@read{i}\n{sequence[j:j + 900]}\n+\n{'I' * 900}\n" for i, j in enumerate(starts)]
+    estimates = []
+    for subdir, order in [("original", range(len(starts))), ("coordinate", sorted(range(len(starts)), key=starts.__getitem__))]:
+        out = tmp_path / subdir
+        out.mkdir()
+        path = out / "reads.fq"
+        path.write_text("".join(records[i] for i in order))
+        subprocess.run(worker.build_rna_quant_command(
+            out, 2, quant_mode="oarfish-reads", reads_fq=path, spearfish_index=index,
+        ), check=True)
+        lines = (out / "oarfish.quant").read_text().splitlines()
+        estimates.append({row.split("\t")[0]: float(row.split("\t")[-1]) for row in lines[1:]})
+    assert len(estimates[0]) == 2 and min(estimates[0].values()) > 0
+    assert estimates[0] == pytest.approx(estimates[1], rel=1e-4, abs=1e-4)

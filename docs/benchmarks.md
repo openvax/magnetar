@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.3.31` (updated 2027-01-01)**
+> **Living Technical Report — `magnetar v0.3.32` (updated 2027-01-01)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 
@@ -9,6 +9,70 @@
 from workflow submission. The estimated cost was **$30.28**. All five
 previously measured DIA-MS peptides matched their expected source and
 restricted allele. [Download the sanitized timing data](benchmarks/colo829_timings.json).
+
+## Full COLO829 run history
+
+All 15 completed whole-genome attempts are shown, including runs recovered
+after a retry. Each GPU column counts devices allocated across stages,
+not peak concurrency. G4 denotes RTX PRO 6000 Blackwell. The first
+four rows used a different workflow. Times use hours, minutes and
+seconds. A dash means the same measurement was unavailable.
+
+| Run | VMs | Calling GPUs | Rank GPUs | Reads → report | Submit → verified | Est. USD | DIA-MS | Main observation |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |
+| v7 | 3 | 8 T4 shared | shared | 6:12:14 | - | 97.61 | 3/5 | DeepSomatic retried after a failed partitioned attempt |
+| T4 #1 | 7 | 8 T4 | 2 T4 | ~4:41 | 4:44:40 | 56.11 | 3/5 | Managed workers, separate fusion correction |
+| T4 #2 | 7 | 8 T4 | 2 T4 | ~4:38 | - | 54.04 | - | Streamed inputs, DeepVariant retry |
+| H100 trial | 9 | 2 H100 + 4 T4 | 2 T4 twice | ~4:08 | 4:09:51 | 61.04 | 3/5 | Faster DeepSomatic, one rank retry |
+| r16 | 10 | 12 H100 | 1 H100 | ~1:54 | 2:07:02 | 49.56 | 3/5 | Six shards, capacity delay before ranking |
+| r21 | 10 | 10 H100 + 1 G4 | 1 H100 | ~1:21 | 1:31:18 | 40.61 | 5/5 | Phasing overlapped calling, both CDKN2A frames recovered |
+| r22 | 10 | 10 H100 | 1 H100 | ~1:29 | 1:33:23 | 35.60 | 5/5 | Smaller CRAM handoff, longer queue |
+| r23 | 10 | 12 G4 | 1 G4 | 1:03:16 | 1:07:20 | 26.63 | 5/5 | Lowest estimated cost |
+| r24 | 10 | 11 G4 | 1 G4 | 1:01:28 | 1:04:40 | 33.53 | 5/5 | Faster Vaxrank, stalled prewarm |
+| r26 | 10 | 11 H100 | 1 G4 | 1:16:26 | 1:20:44 | 38.42 | 5/5 | A single-GPU replacement delayed calling |
+| r27b | 10 | 4 G4 + 8 H100 | 1 G4 | 1:02:13 | 1:08:02 | 39.72 | 5/5 | Mixed GPU placements, warm ranker |
+| r28 | 10 | 12 G4 | 1 G4 | 0:54:38 | 0:58:33 | 29.42 | 5/5 | First report under one hour |
+| r29 | 10 | 12 H100 | 1 H100 | 1:08:25 | 1:13:21 | 42.07 | 5/5 | H100 fallback after G4 shortage |
+| **r30** | **11** | **10 G4** | **1 G4** | **0:45:16** | **0:52:19** | **30.28** | **5/5** | Two DNA workers per sample, five callers |
+| r31 | 14 | 12 G4 | 1 L4 | 1:00:01 | 1:04:25 | 31.57 | 5/5 | Longer wait and a 32-vCPU rank worker |
+
+Times prefixed by ~ are approximate hours and minutes from the earlier
+benchmark summary. For v7 the report endpoint is the ranked CSV. Its
+three tables were verified **6:21:25 after first fetch**. The archived
+[T4 runs](archive/colo829-rerun.md) took 4:42:06 and 4:37:58 from fetch
+to delivery. They used seven principal stages, with separate attempts
+and probes included in the cost where documented. T4 #2 matched all
+209 ranked windows, but the archive gives no independent exact-peptide
+audit. The [H100 trial](archive/colo829-h100.md) counted both ranking
+attempts and recorded three matches in ranked windows. Earlier peptide
+checks used different output columns from the later source and allele
+checks. Early estimates cover different billing windows. Only r28–r31
+share the cost calculation below. These are estimates, not invoices.
+
+The failed whole-genome attempts are also retained in the
+[timing records](benchmarks/colo829_timings.json). r13 failed during
+ranking at 2:16:04, r14 lost a caller at 0:55:35, r25b failed in Isovar
+and r27 failed to provision the callers. The chromosome 20 smoke test
+covers a subset and has no full-genome time.
+
+### Candidate worker changes in v0.3.32
+
+The refreshed image pins Vaxrank 4.13.1, Isovar 2.47.1 and runplz
+5.35.1. Full non-legacy launches report newer releases before provisioning.
+The worker verifies the installed Python versions against the selected
+pins. An explicit G4 request in the ultra profile now covers ranking
+and calling across the approved regions. Automatic placement still
+allows other GPU families. These changes have no measured COLO829 timing yet.
+
+The optional RNA path saves the initial primary FASTQ locally during
+CPU alignment. It strips alignment tag comments only on the quantification
+copy and preserves the input to minimap2. It uses one indexed
+[oarfish pass](https://github.com/COMBINE-lab/oarfish) over the sample.
+This changes the order from coordinate order to input order. Check
+expression, fusion support and ranks on matched inputs before adoption.
+SV recovery and germline archiving now start once phased and somatic
+calls are gathered, overlapping the separate coding filter. The final
+ranking stage still waits for its evidence.
 
 ## Cold runs with dynamic worker counts
 

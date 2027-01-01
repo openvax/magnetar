@@ -20,10 +20,12 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from pathlib import Path
 
+from magnetar.cli_args import validate_regional_placement
 from magnetar.cloud import (
     RemoteControllerHandle,
     RemoteControllerSpec,
@@ -240,6 +242,8 @@ def build_cloud_workflow_command(
     fixture_arg = staged.get("fixture_receipt") or args.fixture_receipt
     if fixture_arg:
         argv.extend(["--fixture-receipt", fixture_arg])
+    if getattr(args, "reuse_rna_reads", False):
+        argv.append("--reuse-rna-reads")
     if getattr(args, "rna_antigen_subset", False):
         argv.append("--rna-antigen-subset")
     if getattr(args, "retain_rna_subset", False):
@@ -286,10 +290,7 @@ def build_controller_spec(
         raise ValueError("Use --baked-env instead of --native-image / --native-image-id")
     if bool(native_image) != bool(native_image_id):
         raise ValueError("Specify both --native-image and --native-image-id for NativeEnvironment")
-    if args.accelerator == "H100" and not getattr(args, "remote_subnet", None):
-        raise ValueError("--accelerator H100 requires --remote-subnet")
-    if getattr(args, "remote_subnet", None) and args.accelerator not in ("H100", "auto"):
-        raise ValueError("--remote-subnet requires --accelerator auto or H100")
+    validate_regional_placement(args)
     max_duration_s = round(float(args.controller_max_hours) * 3600)
     storage_base = args.storage.rstrip("/")
     console_slug = args.controller_name or "latest"
@@ -338,6 +339,24 @@ def format_handle_summary(handle: RemoteControllerHandle) -> str:
     return "\n".join(lines)
 
 
+def report_worker_releases() -> None:
+    """Report stale or unverified pins before provisioning, without changing a run."""
+    from magnetar.doctor import collect_stack_versions
+
+    versions = collect_stack_versions(check_updates=True, timeout_seconds=2.0)
+    for pkg in versions.python_packages:
+        if pkg.scope not in {"worker_base", "ranking"}:
+            continue
+        if pkg.update_available:
+            print(
+                f"Worker image pins {pkg.name} {pkg.pinned_version}. "
+                f"Version {pkg.latest_version} is available for the next image.",
+                file=sys.stderr,
+            )
+        elif pkg.update_available is None:
+            print(f"Could not check the published version of {pkg.name}.", file=sys.stderr)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -355,6 +374,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         rem_sub,
                         role="--remote-subnet",
                     )
+            if args.mode == "full" and args.pipeline_profile != "legacy":
+                report_worker_releases()
             for local_path, dest_uri in local_uploads:
                 subprocess.run(["gcloud", "storage", "cp", str(local_path), dest_uri], check=True)
         handle = launch_remote_controller(

@@ -22,10 +22,10 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, suppress
+from contextlib import ExitStack, closing, nullcontext, suppress
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from magnetar.admission import Task, schedule
 from magnetar.handoff import combine_handoff_metrics, fetch_handoff
@@ -1958,6 +1958,8 @@ def demux_fastq_stream(
     read_stride: int = 1,
     read_offset: int = 0,
     counts: dict[str, int] | None = None,
+    quant_reads: BinaryIO | None = None,
+    quant_limit_bytes: int = 128 << 30,
 ) -> int:
     """Block-buffered round-robin FASTQ demultiplexer feeding parallel minimap2 workers.
 
@@ -1967,12 +1969,15 @@ def demux_fastq_stream(
     When ``read_stride > 1``, emits only records whose 0-based primary index satisfies
     ``index % read_stride == read_offset`` (exact deterministic fallback matching C99
     ``bam_reset_fastq --stride N --offset K``). Aborts immediately if ``cancel_event``
-    is set by a failing consumer (#149).
+    is set by a failing consumer (#149). An optional scratch stream captures
+    complete primary RNA reads without alignment-only FASTQ header comments.
     """
     stride = int(read_stride)
     offset = int(read_offset)
     if not 1 <= stride <= 4 or offset < 0 or offset >= stride:
         raise ValueError(f"Invalid read partition stride={stride} offset={offset}")
+    if quant_reads is not None and stride != 1:
+        raise ValueError("Global RNA quantification requires the complete input")
 
     pieces = len(queues)
     count = 0
@@ -1981,17 +1986,23 @@ def demux_fastq_stream(
     in_batch = 0
     buf = bytearray()
     pending = bytearray()
+    captured = 0
 
     while True:
         if cancel_event is not None and cancel_event.is_set():
             raise RuntimeError("Alignment partition consumer failed; aborting FASTQ producer")
         chunk = stdout.read(chunk_bytes)
-        if not chunk:
+        if not chunk and quant_reads is not None and pending and pending.count(b"\n") == 3:
+            # Route an unterminated final quality line through the same checks.
+            pending.extend(b"\n")
+        elif not chunk:
             break
         pending.extend(chunk)
         data = bytes(pending)
         pos = 0
         batch_start = 0
+        capture_start = 0
+        clean = bytearray()
         n_bytes = len(data)
         while pos < n_bytes:
             if data[pos] != 64:  # '@'
@@ -2012,6 +2023,15 @@ def demux_fastq_stream(
                 raise ValueError("Partial FASTQ record")
             rec_start = pos
             pos = nl4 + 1
+            if quant_reads is not None:
+                if data[nl2 + 1:nl3] != b"+" or nl2 - nl1 != nl4 - nl3:
+                    raise ValueError("Invalid primary RNA sequence or quality length")
+                # The native converter appends MM/ML tags with tabs. Keep
+                # those on minimap2 stdin but match --no-aux for oarfish.
+                tab = data.find(b"\t", rec_start, nl1)
+                if tab >= 0:
+                    clean.extend(data[capture_start:tab])
+                    capture_start = nl1
             rec_idx = seen_records
             seen_records += 1
             if stride > 1:
@@ -2041,9 +2061,20 @@ def demux_fastq_stream(
                 part_idx = (part_idx + 1) % pieces
         if stride == 1 and pos > batch_start:
             buf.extend(data[batch_start:pos])
+        if quant_reads is not None and pos:
+            if capture_start:
+                clean.extend(data[capture_start:pos])
+            block = clean if capture_start else data[:pos]
+            captured += len(block)
+            if captured > quant_limit_bytes:
+                raise OSError("RNA FASTQ exceeds the reserved scratch budget")
+            if quant_reads.write(block) != len(block):
+                raise OSError("Short write to RNA FASTQ")
         del pending[:pos]
 
     if pending:
+        if quant_reads is not None:
+            raise ValueError("Partial FASTQ record")
         # Allow final record without trailing newline, validating exact 4 lines.
         lines = bytes(pending).splitlines(keepends=True)
         if len(lines) % 4 != 0:
@@ -2153,7 +2184,10 @@ def align(
     read_stride: int = 1,
     read_offset: int = 0,
     dna_platform: str = "pacbio_hifi",
+    quant_fastq: Path | None = None,
 ):
+    if quant_fastq is not None and (role != "rna" or devices or tiny):
+        raise ValueError("RNA FASTQ reuse requires a full CPU RNA alignment")
     stride = int(read_stride)
     offset = int(read_offset)
     if not 1 <= stride <= 4 or offset < 0 or offset >= stride:
@@ -2207,7 +2241,15 @@ def align(
         options += " --junc-bed junctions.bed"
     sa_fix_bin = ensure_sa_stream_fix() if (rna and not tiny) else None
     sa_fix_mode = sa_stream_fix_mode(sa_fix_bin) if sa_fix_bin is not None else "none"
-    rna_quant_mode = resolve_rna_quant_strategy(prebaked_dir=prebaked)[0] if (rna and not tiny) else "oarfish"
+    rna_quant_mode, index, _ = (
+        resolve_rna_quant_strategy(prebaked_dir=prebaked) if rna and not tiny else ("oarfish", None, None)
+    )
+    quant_limit = 0
+    if quant_fastq is not None:
+        if rna_quant_mode != "oarfish-reads" or index is None:
+            raise ValueError("RNA FASTQ reuse requires an indexed transcriptome")
+        # Reserve at least half the initial free space for sorts and BAMs.
+        quant_limit = min(128 << 30, shutil.disk_usage(quant_fastq.parent).free // 2)
     skip_collated_bam = rna and (
         rna_quant_mode == "oarfish-reads"
         or os.environ.get("MAGNETAR_SKIP_COLLATED_BAM", "").strip().lower() in ("1", "true", "yes")
@@ -2366,6 +2408,7 @@ def align(
         source_err_path = Path("align_reset.stderr.log")
         with (
             source_err_path.open("wb") as source_err_fh,
+            quant_fastq.open("xb") if quant_fastq is not None else nullcontext() as quant_reads,
             ThreadPoolExecutor(max_workers=1) as writer,
             subprocess.Popen(
                 reset_argv,
@@ -2386,6 +2429,8 @@ def align(
                     read_stride=demux_stride,
                     read_offset=demux_offset,
                     counts=reset_counts,
+                    quant_reads=quant_reads,
+                    quant_limit_bytes=quant_limit,
                 )
             except BaseException as exc:
                 producer_error = exc
@@ -2879,8 +2924,14 @@ def run_worker_probe_canary(
     return report
 
 
-def quantify(out, genes, cpus, *, quant_mode: str | None = None):
+def quantify(out, genes, cpus, *, quant_mode: str | None = None, quant_fastq: Path | None = None):
+    """Quantify one RNA sample, consuming an optional worker-owned scratch FASTQ."""
     mode, sf_index, tx_fa = resolve_rna_quant_strategy(quant_mode=quant_mode)
+    if quant_fastq is not None:
+        if mode != "oarfish-reads" or sf_index is None:
+            raise ValueError("RNA FASTQ reuse requires an indexed transcriptome")
+        if not quant_fastq.is_file() or quant_fastq.stat().st_size == 0:
+            raise ValueError("Missing or empty primary RNA FASTQ")
     # If GPU alignment produced only coordinate-sorted rna.bam (neither collated.bam nor fusion.bam yet),
     # run a single-pass C99 sa_stream_fix over samtools collate to emit BOTH collated.bam and fusion.bam
     # (+ .bai + metrics + inline QC) in one pass — eliminating slow Python fusion_input.py on GPU RNA too!
@@ -2954,10 +3005,12 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
     def expression():
         t_exp0 = time.monotonic()
         if mode == "oarfish-reads":
-            reads_fq = Path("rna_quant_reads.fq")
+            reads_fq = quant_fastq or Path("rna_quant_reads.fq")
             t_rst0 = time.monotonic()
-            reset_bin = ensure_bam_reset_fastq()
-            if reset_bin is not None:
+            reset_bin = ensure_bam_reset_fastq() if quant_fastq is None else None
+            if quant_fastq is not None:
+                substep_timings["reused_fastq_bytes"] = reads_fq.stat().st_size
+            elif reset_bin is not None:
                 run(
                     reset_bin,
                     "--input",
@@ -2975,10 +3028,10 @@ def quantify(out, genes, cpus, *, quant_mode: str | None = None):
                     out / "rna.bam",
                     reads_fq,
                 )
-            substep_timings["bam_reset_s"] = round(time.monotonic() - t_rst0, 3)
-            # Only the final indexed pass is short enough to give a useful
-            # lead for ranking. A slow fusion branch still gates publication.
-            signal_tail = sf_index is not None and fusions_done.is_set()
+            substep_timings["bam_reset_s"] = 0.0 if quant_fastq else round(time.monotonic() - t_rst0, 3)
+            # With retained reads both short tasks start together. Signal
+            # once, while keeping publication gated on BOTH futures.
+            signal_tail = sf_index is not None and (quant_fastq is not None or fusions_done.is_set())
             if signal_tail:
                 emit_telemetry("admit", "indexed_rna_quant")
             try:
@@ -6363,11 +6416,6 @@ def rank_unified(
             )
             st["details"] = {"families": dict(gather_timings)}
 
-    with tlog.step("filter_for_evidence") as st:
-        coding_bed_info = filter_for_evidence(out)
-        st["details"] = {"coding_bed": coding_bed_info}
-        if (out / "coding.vcf.gz").is_file():
-            st["output_bytes"] = (out / "coding.vcf.gz").stat().st_size
     coding = out / "coding.vcf.gz"
     context = out / "germline-context.vcf"
     # Launch SV/translocation recovery and Sleuth + tumor profiling concurrently with Vaxrank!
@@ -6670,6 +6718,14 @@ def rank_unified(
 
         sv_future = side_pool.submit(_timed_sv_gather) if has_ultra_shards else None
         germline_future = side_pool.submit(_timed_germline_gather) if defer_germline_gather else None
+        # Both gathers read the completed shard inputs independently of
+        # coding selection. Start them first, then gate profiling on the
+        # filtered VCFs and keep the downstream SV and RNA barriers intact.
+        with tlog.step("filter_for_evidence") as st:
+            coding_bed_info = filter_for_evidence(out)
+            st["details"] = {"coding_bed": coding_bed_info}
+            if (out / "coding.vcf.gz").is_file():
+                st["output_bytes"] = (out / "coding.vcf.gz").stat().st_size
         dna_profile_future = side_pool.submit(_timed_dna_profile)
         side_future = side_pool.submit(_timed_sleuth_and_hla)
 
@@ -7754,6 +7810,10 @@ def execute(config, bindings):
                 else:
                     genes = {}
                 record["stream_reads"] = bool(stream)
+                quant_fastq = None
+                if base_role == "rna" and config.get("reuse_rna_reads"):
+                    quant_fastq = Path(root) / "primary-rna.fq"
+                    scratch_stack.callback(quant_fastq.unlink, missing_ok=True)
                 emit_telemetry("admit", f"align_{role}", requested={"cpu": cpus, **({"gpu": n} if n else {})})
                 with tlog.step(f"align_{role}") as st:
                     t_aln = time.monotonic()
@@ -7772,13 +7832,14 @@ def execute(config, bindings):
                         read_stride=int(config.get("wave1_chunk_stride", 1) or 1),
                         read_offset=int(config.get("wave1_chunk_offset", 0) or 0),
                         dna_platform=config.get("dna_platform", "pacbio_hifi"),
+                        quant_fastq=quant_fastq,
                     )
                     substep_timings["align_s"] = round(time.monotonic() - t_aln, 3)
                     st["details"] = {"reads": count}
                 emit_telemetry("release", f"align_{role}")
                 if not tiny and base_role == "rna":
                     with tlog.step("quantify_rna") as st:
-                        q_timings = quantify(out, genes, cpus)
+                        q_timings = quantify(out, genes, cpus, quant_fastq=quant_fastq)
                         substep_timings.update(q_timings or {})
                         st["details"] = dict(q_timings or {})
                     shutil.copy(out / "expression.tsv", out / "gene-expression.tsv")

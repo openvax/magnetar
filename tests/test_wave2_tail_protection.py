@@ -326,3 +326,62 @@ def test_rna_worker_signals_only_short_indexed_tail(tmp_path, monkeypatch, index
         assert "BRAF" in Path("expression.tsv").read_text()
     assert events == ([(k, "indexed_rna_quant") for k in ("admit", "release")] if indexed and fusion_first else [])
     assert not Path("rna_quant_reads.fq").exists()
+
+
+@pytest.mark.parametrize("fusion_first", [False, True])
+@pytest.mark.parametrize("fail", ["", "quant", "fusion"])
+def test_rna_reuse_skips_reset_signals_once_and_propagates_failure(tmp_path, monkeypatch, fusion_first, fail):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+    Path("fusion.bam").touch()
+    Path("transcripts.sfi").touch()
+    reads = tmp_path / "primary.fq"
+    reads.write_bytes(b"@a\nAA\n+\n!!\n")
+    events = []
+
+    def run_command(*cmd):
+        assert cmd[0] == "oarfish" and cmd[cmd.index("--reads") + 1] == str(reads)
+        assert Path(cmd[cmd.index("--index") + 1]) == Path("transcripts.sfi")
+        assert events == [("admit", "indexed_rna_quant")]
+        if fail == "quant":
+            raise RuntimeError("quant")
+        Path("oarfish.quant").write_text("tname\tlen\tnum_reads\nENST000001.1\t1000\t50\n")
+
+    def fusion(*args):
+        if fail == "fusion":
+            raise RuntimeError("fusion")
+
+    def both(expression, fusions):
+        # Like the real pool, wait for both branches even on error.
+        first, second = (fusions, expression) if fusion_first else (expression, fusions)
+        try:
+            first()
+        finally:
+            second()
+
+    monkeypatch.setattr(worker, "parallel", both)
+    monkeypatch.setattr(worker, "run", run_command)
+    monkeypatch.setattr(worker, "fusions", fusion)
+    monkeypatch.setattr(worker, "ensure_bam_reset_fastq", lambda: pytest.fail("Unexpected RNA BAM reset"))
+    monkeypatch.setattr(worker, "emit_telemetry", lambda kind, task: events.append((kind, task)))
+    genes = {"ENST000001.1": ("ENSG000001.1", "BRAF")}
+    size = reads.stat().st_size
+    if fail:
+        with pytest.raises(RuntimeError, match=fail):
+            worker.quantify(tmp_path, genes, 224, quant_fastq=reads)
+    else:
+        metrics = worker.quantify(tmp_path, genes, 224, quant_fastq=reads)
+        assert metrics["bam_reset_s"] == 0 and metrics["reused_fastq_bytes"] == size
+        assert "BRAF" in Path("expression.tsv").read_text()
+    assert events == [(k, "indexed_rna_quant") for k in ("admit", "release")]
+    assert not reads.exists()
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+def test_rna_reuse_requires_nonempty_reads_and_index(tmp_path, monkeypatch, indexed):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MAGNETAR_PREBAKED_DIR", raising=False)
+    Path("transcripts.sfi" if indexed else "transcripts.fa").touch()
+    Path("empty.fq").touch()
+    with pytest.raises(ValueError, match="empty primary" if indexed else "indexed transcriptome"):
+        worker.quantify(tmp_path, {}, 16, quant_fastq=Path("empty.fq"))

@@ -7,7 +7,7 @@ import importlib.util
 import json
 import shutil
 import subprocess
-import time
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -525,8 +525,19 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
         (work / f"{name}.vcf.gz").write_bytes(vcf_bytes)
         return 1
 
+    started = threading.Event()
+    filtered = threading.Event()
+
+    def concurrent_filter(od):
+        assert started.wait(5), "SV work should start before coding selection completes"
+        (od / "coding.vcf.gz").write_bytes(gzip.compress(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n"))
+        (od / "germline-context.vcf").write_text("##fileformat=VCFv4.2\n")
+        filtered.set()
+        return {}
+
     def delayed_sv_gather(out_d, cpus, recover_translocations=False, shard_chrom_map=None, **_kw):
-        time.sleep(0.15)
+        started.set()
+        assert filtered.wait(5)
         (out_d / "sv.vcf.gz").write_bytes(
             gzip.compress(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")
         )
@@ -573,10 +584,7 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
     monkeypatch.setattr(worker, "_gather_vcf_family", fake_gather_vcf)
     monkeypatch.setattr(worker, "somatic_fingerprint", lambda p, c: {"count": c, "records_sha256": "0" * 64})
     monkeypatch.setattr(worker, "gather_ultra_sv_and_translocations", delayed_sv_gather)
-    monkeypatch.setattr(worker, "filter_for_evidence", lambda od: (
-        (od / "coding.vcf.gz").write_bytes(gzip.compress(b"##fileformat=VCFv4.2\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n")),
-        (od / "germline-context.vcf").write_text("##fileformat=VCFv4.2\n"),
-    ))
+    monkeypatch.setattr(worker, "filter_for_evidence", concurrent_filter)
     monkeypatch.setattr(worker, "run", fake_run)
     monkeypatch.setattr(rr_mod, "compute_global_alignment_stats", lambda *a, **k: GlobalAlignmentStats(
         schema=GLOBAL_STATS_SCHEMA,
@@ -613,6 +621,8 @@ def test_colo829_ranking_contract_rna_subset_barrier_and_publication_budget(tmp_
         (work / gathered).unlink(missing_ok=True)
         (out / gathered).unlink(missing_ok=True)
     timeline.clear()
+    started.clear()
+    filtered.clear()
     rows = worker.rank_unified(
         out,
         {

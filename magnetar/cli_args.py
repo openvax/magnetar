@@ -31,6 +31,20 @@ CLOUD_ACCELERATORS = ("auto", "G4", "L4", "A100", "T4", "H100")
 CLOUD_PROVISIONING_MODES = ("auto", "flex_start", "spot", "on_demand")
 
 
+def validate_regional_placement(args: argparse.Namespace) -> None:
+    """Validate remote GPU placement before launching or planning a controller."""
+    if not args.remote_subnet:
+        if args.accelerator == "H100":
+            raise ValueError("--accelerator H100 requires --remote-subnet")
+        return
+    if args.mode == "fixture":
+        raise ValueError("Local fixtures cannot use --remote-subnet")
+    if args.accelerator == "G4" and args.pipeline_profile in ("auto", "ultra"):
+        return
+    if args.accelerator not in ("H100", "auto"):
+        raise ValueError("--remote-subnet requires --accelerator auto or H100, or G4 with the auto or ultra profile")
+
+
 def add_manifest_and_mirror_args(
     group: argparse._ActionsContainer,
     *,
@@ -361,7 +375,7 @@ def add_cloud_pipeline_option_groups(
         help=(
             "One or more secondary-region VPC subnets authorizing cross-region GPU spillover "
             "(comma-separated or repeated, e.g. us-central1 and us-east5 for multi-region G4/H100 failover) "
-            "under the run-wide egress budget."
+            "under the run-wide egress budget. With --accelerator G4, use the auto or ultra profile."
         ),
     )
     g_topo.add_argument(
@@ -405,6 +419,12 @@ def add_cloud_pipeline_option_groups(
         "--subset-contigs",
         default=None,
         help="Comma-separated GRCh38 contigs (e.g. 'chr20' or 'chr7,chr20') for fast full-depth BAI-sliced smoke validation.",
+    )
+    g_img.add_argument(
+        "--reuse-rna-reads",
+        action="store_true",
+        help="Reuse primary FASTQ reads from CPU RNA alignment for indexed oarfish quantification. "
+        "Experimental. Requires a transcript index and up to 128 GiB of local scratch.",
     )
     g_img.add_argument(
         "--rna-antigen-subset",

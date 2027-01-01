@@ -561,6 +561,38 @@ def test_remote_build_workflow_command_forwards_multiple_subnets_and_per_chrom_f
     assert "--emit-per-chrom-cram" in cmd
 
 
+@pytest.mark.parametrize("family", ["G4", "auto"])
+def test_ultra_regional_gpu_choices_for_matched_benchmarks(tmp_path, family):
+    args = remote.build_parser().parse_args([
+        "--manifest", "gs://b/m.yaml", "--project", "demo-project",
+        "--subnet", "regions/us-east1/subnetworks/home",
+        "--remote-subnet", "regions/us-central1/subnetworks/secondary",
+        "--storage", "gs://b/run", "--pipeline-profile", "ultra",
+        "--wave1-chunks", "2", "--somatic-shards", "5", "--accelerator", family,
+    ])
+    controller, _ = remote.build_controller_spec(args)
+    assert f"--accelerator {family}" in controller.workflow_command
+    assert "--remote-subnet regions/us-central1/subnetworks/secondary" in controller.workflow_command
+    spec = runner.build(tmp_path, runner.ultra_roles(5, wave1_chunks=2), args, {"run_id": "pinned-g4"})
+    for stage in spec.stages:
+        role = stage.stage_id
+        sites = runner.gcp_sites_for_stage(role, args)
+        if role != "rank_unified" and not role.startswith("call_phase_shard_"):
+            assert [site.region for site in sites] == ["us-east1"]
+            continue
+        candidates, _ = resolve_gcp_candidates(
+            stage.resources, sites, max_per_family=runner.stage_max_per_family(role, "ultra"),
+        )
+        assert {c.site.region for c in candidates} == {"us-east1", "us-central1"}
+        gpus = {c.offering.gpu for c in candidates}
+        if family == "G4":
+            assert gpus == {"G4"}
+            expected = "g4-standard-48" if role == "rank_unified" else "g4-standard-96"
+            assert candidates[0].offering.name == expected
+        else:
+            assert "G4" in gpus and len(gpus) > 1
+
+
 def test_gcp_sites_for_stage_multi_region_and_preferred_region_ordering():
     args = SimpleNamespace(
         project="demo",

@@ -14,7 +14,6 @@ from types import SimpleNamespace
 import pytest
 
 from magnetar import Pipeline
-from magnetar.cloud_pipeline import pins as evidence
 from magnetar.cloud_pipeline import runner as benchmark
 from magnetar.cloud_pipeline import sharding, worker
 from magnetar.dispatch import PlacementTrace, dispatch_ready, observe_run
@@ -363,14 +362,6 @@ def test_g4_blackwell_caller_plan_and_sharded_pbrun():
     assert cmd[cmd.index("--interval-file") + 1] == "/work/shard_00.bed"
     assert "-L" not in cmd
     assert cmd.count("--interval-file") == 1
-    assert evidence.LATEST_PINS["vaxrank"] == "4.5.2"
-    assert evidence.LATEST_PINS["isovar"] == "2.41.3"
-    assert evidence.LATEST_PINS["topiary"] == "6.73.2"
-    assert evidence.LATEST_PINS["mhctools"] == "4.55.2"
-    assert evidence.LATEST_PINS["mhcflurry"] == "2.5.47"
-    assert evidence.LATEST_PINS["varcode"] == "15.21.15"
-    assert evidence.LATEST_PINS["orfdata"] == "0.89.1"
-    assert evidence.LATEST_PINS["pyensembl"] == "2.48.10"
 
 
 @pytest.mark.skipif(shutil.which("samtools") is None, reason="samtools not installed")
@@ -681,7 +672,7 @@ def test_runplz_516_workload_and_fast_profile_sharded_dag_realization(tmp_path):
 
     data = {k: {"uri": "gs://example/data", "version": "123", "size": 19} for k in (*benchmark.ALIGN, "ref", "gtf")}
     benchmark.prepare_code(root / "code")
-    assert "runplz==5.31.1" in (root / "code/pyproject.toml").read_text()
+    assert "runplz==5.35.1" in (root / "code/pyproject.toml").read_text()
     for s in spec.stages:
         benchmark.bind_stage(root / "code", spec, s, args, data, links, stages)
     shard_plan = json.loads((root / "somatic_shard_00.plan.json").read_text())

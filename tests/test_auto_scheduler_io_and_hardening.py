@@ -219,6 +219,8 @@ def test_remote_launcher_upfront_validation_and_relative_local_manifest_staging(
         ([*base, "--baked-env", "gs://b/e.yaml", "--native-image", "img", "--native-image-id", "123"], "Use --baked-env"),
         ([*base, "--accelerator", "H100"], "--accelerator H100 requires --remote-subnet"),
         ([*base, "--accelerator", "L4", "--remote-subnet", "priv-c"], "--remote-subnet requires"),
+        ([*base, "--pipeline-profile", "legacy", "--accelerator", "G4", "--remote-subnet", "priv-c"],
+         "--remote-subnet requires"),
     ):
         with pytest.raises(ValueError, match=err_pat):
             cloud_remote.build_controller_spec(parser.parse_args(bad_args))
