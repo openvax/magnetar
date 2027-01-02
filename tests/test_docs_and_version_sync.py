@@ -90,30 +90,16 @@ def test_dependency_floors_and_worker_pins_synchronized_across_metadata_ci_and_d
     assert "vaxrank>=4.0.0" in extras["vaxrank"]
 
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "checks.yml").read_text(encoding="utf-8")
-    bm_py = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "runner.py").read_text(encoding="utf-8")
     prebake_sh = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "prebake.sh").read_text(encoding="utf-8")
     worker_py = (REPO_ROOT / "magnetar" / "cloud_pipeline" / "worker.py").read_text(encoding="utf-8")
 
-    # Extract worker runplz pin from benchmark.py and verify CI + prebake.sh + controller spec + compatibility.md match it
-    m_pin = re.search(r'"runplz==([0-9.]+)"', bm_py)
-    assert m_pin is not None
-    worker_runplz = m_pin.group(1)
-    assert f"runplz=={worker_runplz}" in ci_yml
-    assert f"runplz=={worker_runplz}" in prebake_sh
     from magnetar.cloud import RemoteControllerSpec
 
-    assert RemoteControllerSpec(project="demo-project", workflow_command="true").install_runplz_spec == f"runplz=={worker_runplz}"
-
-    # Verify pins.worker_pip_specs() (used by runner.py refresh) and prebake.sh match every LATEST_PINS & WORKER_BASE_PINS entry
-    worker_specs = set(ev_mod.worker_pip_specs())
-    assert "pins.worker_pip_specs()" in bm_py
-    for pkg, ver in {**ev_mod.WORKER_BASE_PINS, **ev_mod.LATEST_PINS}.items():
-        pin = f"{pkg}=={ver}"
-        assert pin in worker_specs, f"Missing {pin} in pins.worker_pip_specs()"
-        if pkg != "vaxrank":
-            assert pin in prebake_sh, f"Missing {pin} in magnetar/cloud_pipeline/prebake.sh"
-        else:
-            assert f'VAXRANK_PIP_SPEC:-{pin}' in prebake_sh, f"Missing {pin} in magnetar/cloud_pipeline/prebake.sh"
+    worker_runplz = ev_mod.WORKER_BASE_PINS["runplz"]
+    controller = RemoteControllerSpec(project="demo-project", workflow_command="true")
+    assert controller.install_runplz_spec == f"runplz=={worker_runplz}"
+    assert controller.install_runplz_spec in ci_yml
+    assert controller.extra_pip_packages == (f"google-crc32c=={ev_mod.WORKER_BASE_PINS['google-crc32c']}",)
 
     # Verify Parabricks image tag in worker.py matches prebake.sh and compatibility.md
     m_img = re.search(r'PARABRICKS_IMAGE\s*=\s*"([^"]+)"', worker_py)

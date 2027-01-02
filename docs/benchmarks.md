@@ -1,6 +1,6 @@
 # Living Technical Report & Benchmarks: COLO829 End-to-End Speed and Multi-Modality Accuracy
 
-> **Living Technical Report — `magnetar v0.3.32` (updated 2027-01-01)**
+> **Living Technical Report — `magnetar v0.3.33` (updated 2027-01-01)**
 >
 > **Engineering target:** Process paired tumor/normal PacBio HiFi WGS (~41x/42x) plus tumor PacBio Kinnex RNA (~17M FLNC reads) from cloud object storage (`gs://`, `s3://`, `r2://`) through verified germline/somatic SNV/indel/SV calling, RNA quantification, holistic QC, and `isovar` / `topiary` / `vaxrank` vaccine ranking in **under 60 minutes on GPU**, publishing only curated artifacts.
 
@@ -54,6 +54,16 @@ The failed whole-genome attempts are also retained in the
 ranking at 2:16:04, r14 lost a caller at 0:55:35, r25b failed in Isovar
 and r27 failed to provision the callers. The chromosome 20 smoke test
 covers a subset and has no full-genome time.
+
+### Worker qualification in v0.3.33
+
+[The COLO829 validation and performance plan](colo829-qualification.md)
+sets out the checks required before interpreting new timing results.
+Fresh and refreshed images share the Python package list, annotation
+builder and provenance checks. Refresh preserves the original reference
+size and generation for unchanged files. The candidate pins Vaxrank
+4.13.2, Topiary 6.74.1, Flyby 0.2.37 and Parakeet 2.7.0. The most
+recent measured run remains r31.
 
 ### Candidate worker changes in v0.3.32
 

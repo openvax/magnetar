@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import inspect
 import json
 import shutil
 import subprocess
@@ -344,10 +343,10 @@ def test_prebake_and_refresh_pin_verified_imgthla_3650_fasta():
     assert IMGTHLA_NUC_FASTA_SHA256 in prebake_text
     assert "hla_nuc.fasta" in prebake_text
 
-    refresh_src = inspect.getsource(benchmark.refresh_native_worker_image_stack)
+    refresh_src = (benchmark.HERE / "refresh.sh").read_text(encoding="utf-8")
     assert "IMGTHLA_RELEASE" in refresh_src
-    assert "IMGTHLA_NUC_FASTA_URL" in refresh_src
-    assert "IMGTHLA_NUC_FASTA_SHA256" in refresh_src
+    assert "IMGTHLA_NUC_URL" in refresh_src
+    assert "IMGTHLA_NUC_SHA256" in refresh_src
     assert "hla_nuc.fasta" in refresh_src
     assert benchmark.IMGTHLA_RELEASE == IMGTHLA_RELEASE
     assert benchmark.IMGTHLA_NUC_FASTA_SHA256 == IMGTHLA_NUC_FASTA_SHA256
