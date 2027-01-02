@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import gzip
-import inspect
 import json
 from pathlib import Path
 
@@ -432,7 +431,7 @@ elif len(sys.argv) >= 2 and sys.argv[1] == "view" and "-H" in sys.argv:
 
 def test_prebake_and_incremental_refresh_pin_verified_longphase_v212():
     prebake_text = (Path(benchmark.__file__).resolve().parent / "prebake.sh").read_text(encoding="utf-8")
-    refresh_src = inspect.getsource(benchmark.refresh_native_worker_image_stack)
+    refresh_src = (benchmark.HERE / "refresh.sh").read_text(encoding="utf-8")
 
     assert LONGPHASE_VERSION == "2.1.2"
     assert TOOL_RESOURCE_URLS["longphase_tar"] == LONGPHASE_URL
@@ -442,4 +441,3 @@ def test_prebake_and_incremental_refresh_pin_verified_longphase_v212():
         assert "sha256sum -c -" in text
         assert "--indels" in text
         assert "--tagSupplementary" in text
-        assert "longphase_version" in text

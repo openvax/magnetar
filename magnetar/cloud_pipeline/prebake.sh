@@ -18,7 +18,6 @@ TOOLS_DIR="${MAGNETAR_TOOLS_DIR:-/opt/magnetar-tools}"
 VENV_DIR="${MAGNETAR_VENV_DIR:-/opt/magnetar-venv}"
 PREBAKED_DIR="${MAGNETAR_PREBAKED_DIR:-/opt/magnetar-prebaked}"
 PULL_PARABRICKS="${PULL_PARABRICKS:-1}"
-VAXRANK_PIP_SPEC="${VAXRANK_PIP_SPEC:-vaxrank==4.13.1}"
 PREBAKE_PROGRESS_FILE="${PREBAKE_PROGRESS_FILE:-/tmp/prebake-progress.json}"
 PREBAKE_PROGRESS_GCS_URI="${PREBAKE_PROGRESS_GCS_URI:-}"
 PREBAKE_IMAGE_NAME="${PREBAKE_IMAGE_NAME:-}"
@@ -37,29 +36,6 @@ IMGTHLA_RELEASE="3650"
 IMGTHLA_NUC_URL="https://raw.githubusercontent.com/ANHIG/IMGTHLA/${IMGTHLA_RELEASE}/fasta/hla_nuc.fasta"
 IMGTHLA_NUC_SHA256="6fc5723d51a650c75ffd631245f1a49e2eead70752cc3bb06f738b027366752a"
 PREBAKE_TOTAL_STEPS=6
-
-VENV_PACKAGES=(
-  "runplz==5.35.1"
-  "google-crc32c==1.9.1"
-  "parakeet==2.6.0"
-  "serializable==2.1.3"
-  "datacache==2.1.3"
-  "mhcgnomes==3.108.0"
-  "gtfparse==3.5.0"
-  "oncoref==1.69.3"
-  "hitlist==2.226.0"
-  "flyby==0.2.14"
-  "pyyaml>=6.0"
-  "$VAXRANK_PIP_SPEC"
-  "isovar==2.47.1"
-  "topiary==6.74.0"
-  "varcode==15.21.17"
-  "pyensembl==2.48.11"
-  "mhcflurry==2.5.50"
-  "mhctools==4.57.1"
-  "orfdata==0.89.1"
-  "pirlygenes==6.5.3"
-)
 
 upload_gcs_best_effort() {
   local src="$1"
@@ -307,6 +283,8 @@ PID_MAMBA=$!
 # 2B: Pre-baked Python 3.12 venv (explicitly system /usr/bin/python3, never conda's Python 3.14).
 (
   /usr/bin/python3 -m venv "$VENV_DIR"
+  specs="$("$VENV_DIR/bin/python" "$HERE/worker_image.py" requirements)"
+  mapfile -t VENV_PACKAGES <<< "$specs"
   if command -v uv >/dev/null 2>&1 && uv pip install --python "$VENV_DIR/bin/python" --quiet "${VENV_PACKAGES[@]}"; then
     echo "Python 3.12 venv installed with uv."
   else
@@ -560,158 +538,11 @@ if [[ -n "${GTF_GCS_URI:-}" || -n "${TRANSCRIPTS_GCS_URI:-}" ]]; then
   if [[ -n "$PID_GTF_DL" ]]; then
     wait_checked "$PID_GTF_DL" "gtf-download" /tmp/prebake-job-gtf-dl.log
     emit_prebake_progress 5 "annotation_caches" "GENCODE v49 GTF + pbfusion cache + transcriptome parity" "running" 45 "Validating GTF/FASTA contigs and building pbfusion gff-cache"
-    if [[ -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
-      /usr/bin/python3 - "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR/genes.gtf" <<'PY'
-import sys
-from pathlib import Path
-ref_contigs = {line.split()[0] for line in Path(sys.argv[1]).read_text().splitlines() if line.strip()}
-gtf_contigs = set()
-with open(sys.argv[2], encoding="utf-8") as fh:
-    for line in fh:
-        if not line.startswith("#"):
-            gtf_contigs.add(line.split("\t", 1)[0])
-missing = sorted(gtf_contigs - ref_contigs)
-assert not missing, f"GTF contigs missing from reference FASTA: {missing[:10]}"
-print(f"Verified GTF/FASTA compatibility: all {len(gtf_contigs)} GTF contigs present in reference.")
-PY
-    fi
     ( pbfusion gff-cache --gtf "$PREBAKED_DIR/genes.gtf" --gtf-out "$PREBAKED_DIR/genes.bin" ) >/tmp/prebake-job-pbfusion.log 2>&1 &
     PID_PBFUSION=$!
-    # Pre-generate validated coding.bed, junctions.bed, transcript_to_gene.tsv, and genes_spans.bed (#163).
-    if [[ -f "$PREBAKED_DIR/ref.fa" && -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
-      /usr/bin/python3 - "$PREBAKED_DIR/genes.gtf" "$PREBAKED_DIR/ref.fa" "$PREBAKED_DIR/ref.fa.fai" "$PREBAKED_DIR" <<'PY'
-import hashlib, itertools, json, re, sys
-from collections import defaultdict
-from pathlib import Path
-
-gtf_p, ref_p, fai_p, out_dir = map(Path, sys.argv[1:5])
-bed_p = out_dir / "coding.bed"
-meta_p = out_dir / "coding-bed-identity.json"
-junc_p = out_dir / "junctions.bed"
-t2g_p = out_dir / "transcript_to_gene.tsv"
-gspans_p = out_dir / "genes_spans.bed"
-ann_meta_p = out_dir / "annotation-cache-identity.json"
-ATTR_RE = re.compile(r'(\w+) "([^"]*)"')
-
-
-def sha256_file(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(4 << 20), b""):
-            h.update(chunk)
-    return "sha256:" + h.hexdigest()
-
-
-ref_contigs = {ln.split()[0] for ln in fai_p.read_text(encoding="utf-8").splitlines() if ln.strip()}
-coding = defaultdict(list)
-exons = defaultdict(list)
-genes = {}
-gene_spans = {}
-pad_bp = 25
-with gtf_p.open("r", encoding="utf-8") as fh:
-    for row in fh:
-        if not row or row[0] == "#":
-            continue
-        fields = row.rstrip("\r\n").split("\t")
-        if len(fields) != 9:
-            continue
-        chrom, _, kind, start_s, end_s, _, strand, _, tags = fields
-        assert chrom in ref_contigs, f"GTF contig {chrom!r} missing from ref.fa.fai"
-        if kind in ("CDS", "start_codon", "stop_codon"):
-            coding[chrom].append((max(0, int(start_s) - 1 - pad_bp), int(end_s) + pad_bp))
-        elif kind == "gene":
-            s0, e0 = max(0, int(start_s) - 1), int(end_s)
-            attrs = dict(ATTR_RE.findall(tags))
-            gid = attrs.get("gene_id", "")
-            if gid:
-                prev = gene_spans.get(gid)
-                gene_spans[gid] = (chrom, min(prev[1], s0), max(prev[2], e0)) if prev else (chrom, s0, e0)
-        elif kind in ("exon", "transcript"):
-            attrs = dict(ATTR_RE.findall(tags))
-            tx = attrs.get("transcript_id")
-            if not tx:
-                continue
-            if kind == "exon":
-                exons[(chrom, strand, tx)].append((int(start_s) - 1, int(end_s)))
-            else:
-                raw_gid = attrs.get("gene_id", "")
-                gid_norm = raw_gid.split(".")[0] if ("." in raw_gid and "_PAR_Y" not in raw_gid) else raw_gid
-                genes[tx] = (gid_norm, attrs.get("gene_name", ""))
-
-intervals = 0
-with bed_p.open("w", encoding="utf-8") as out:
-    for chrom in sorted(coding):
-        spans = sorted(coding[chrom])
-        a, b = spans[0]
-        for s, e in spans[1:]:
-            if s > b:
-                out.write(f"{chrom}\t{a}\t{b}\n")
-                intervals += 1
-                a, b = s, e
-            elif e > b:
-                b = e
-        out.write(f"{chrom}\t{a}\t{b}\n")
-        intervals += 1
-
-junctions = set()
-for (chrom, strand, _), spans in exons.items():
-    spans.sort()
-    for (_, left), (right, _) in itertools.pairwise(spans):
-        if right > left:
-            junctions.add((chrom, left, right, strand))
-with junc_p.open("w", encoding="utf-8") as out:
-    for i, (chrom, start, end, strand) in enumerate(sorted(junctions)):
-        a, b = max(0, start - 1), end + 1
-        out.write(f"{chrom}\t{a}\t{b}\tj{i}\t0\t{strand}\t{a}\t{b}\t0\t2\t1,1\t0,{b - a - 1}\n")
-
-with t2g_p.open("w", encoding="utf-8") as out:
-    for tx in sorted(genes):
-        gid, gname = genes[tx]
-        out.write(f"{tx}\t{gid}\t{gname}\n")
-
-with gspans_p.open("w", encoding="utf-8") as out:
-    for gid, (chrom, s0, e0) in sorted(gene_spans.items(), key=lambda kv: (kv[1][0], kv[1][1], kv[1][2])):
-        out.write(f"{chrom}\t{s0}\t{e0}\t{gid}\n")
-
-ref_sha = sha256_file(ref_p)
-gtf_sha = sha256_file(gtf_p)
-meta_p.write_text(
-    json.dumps(
-        {
-            "schema": "magnetar.coding_bed.v1",
-            "ref_sha256": ref_sha,
-            "gtf_sha256": gtf_sha,
-            "bed_sha256": sha256_file(bed_p),
-            "pad_bp": pad_bp,
-            "intervals": intervals,
-        },
-        indent=2,
-        sort_keys=True,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-ann_meta_p.write_text(
-    json.dumps(
-        {
-            "schema": "magnetar.annotation_cache.v1",
-            "ref_sha256": ref_sha,
-            "gtf_sha256": gtf_sha,
-            "junctions_sha256": sha256_file(junc_p),
-            "transcript_to_gene_sha256": sha256_file(t2g_p),
-            "genes_spans_sha256": sha256_file(gspans_p),
-            "junctions": len(junctions),
-            "transcripts": len(genes),
-            "genes": len(gene_spans),
-        },
-        indent=2,
-        sort_keys=True,
-    )
-    + "\n",
-    encoding="utf-8",
-)
-print(f"Pre-baked coding.bed ({intervals}), junctions.bed ({len(junctions)}), transcript_to_gene.tsv ({len(genes)}), genes_spans.bed ({len(gene_spans)}).")
-PY
+    # Validate contigs in the same GTF pass that constructs the annotation cache.
+    if [[ -f "$PREBAKED_DIR/ref.fa" || -f "$PREBAKED_DIR/ref.fa.fai" ]]; then
+      /usr/bin/python3 "$HERE/worker_image.py" annotations "$PREBAKED_DIR"
     fi
   fi
 
@@ -769,161 +600,9 @@ fi
 # Step 6: Bundle identity manifest, permissions, /etc/profile.d, readiness handoff
 # =============================================================================
 emit_prebake_progress 6 "finalize_handoff" "Permissions, /etc/profile.d & readiness handoff" "running" 15 "Recording verified bundle-identity.json for references, indexes, GTF, and ranking pins"
-"$VENV_DIR/bin/python" - "$PREBAKED_DIR" "$TOOLS_DIR" "$PARABRICKS_REF" "${REF_GCS_URI:-}" "${REF_GCS_VERSION:-}" "${REF_SOURCE_SIZE:-}" "${GTF_GCS_URI:-}" "${GTF_GCS_VERSION:-}" "${TRANSCRIPTS_GCS_URI:-}" "${PREBAKE_IMAGE_NAME:-}" <<'PY'
-import hashlib
-import json
-import os
-import subprocess
-import sys
-from importlib.metadata import PackageNotFoundError, version as pkg_version
-from pathlib import Path
-
-prebaked = Path(sys.argv[1])
-tools_dir = Path(sys.argv[2])
-pb_ref = sys.argv[3]
-ref_uri, ref_ver, ref_src_size, gtf_uri, gtf_ver, tx_uri, img_name = sys.argv[4:11]
-
-
-def sha256_file(p: Path) -> str:
-    h = hashlib.sha256()
-    with p.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(4 << 20), b""):
-            h.update(chunk)
-    return "sha256:" + h.hexdigest()
-
-
-def gcs_generation(uri: str, explicit: str) -> str | None:
-    if explicit:
-        return explicit
-    if not uri.startswith("gs://"):
-        return None
-    out = subprocess.check_output(
-        ["gcloud", "storage", "objects", "describe", uri, "--format=value(generation)"],
-        text=True,
-        timeout=20,
-    ).strip()
-    if not out:
-        raise RuntimeError(f"Empty GCS object generation for {uri}")
-    return out
-
-
-def tool_version(argv: list[str]) -> str | None:
-    try:
-        out = subprocess.check_output(argv, text=True, stderr=subprocess.STDOUT, timeout=10).strip()
-        return out.splitlines()[0] if out else None
-    except Exception:
-        return None
-
-
-env_bin = tools_dir / "tools" / "bin"
-mm2_ver = tool_version([str(env_bin / "minimap2"), "--version"]) or tool_version(["minimap2", "--version"])
-pbf_ver = tool_version([str(env_bin / "pbfusion"), "--version"]) or tool_version(["pbfusion", "--version"])
-lp_ver = (
-    tool_version([str(env_bin / "longphase"), "--version"])
-    or ("2.1.2" if (env_bin / "longphase").is_file() else None)
-)
-
-identity: dict = {
-    "schema": "magnetar.prebaked_bundle.v1",
-    "image_name": img_name or None,
-    "parabricks_image": pb_ref,
-    "longphase_version": lp_ver,
-    "ranking_packages": {},
-}
-for pkg in (
-    "runplz", "google-crc32c", "parakeet", "flyby", "vaxrank", "isovar",
-    "serializable", "datacache", "mhcgnomes", "gtfparse", "oncoref", "hitlist",
-    "topiary", "varcode", "pyensembl", "mhcflurry", "mhctools", "orfdata", "pirlygenes",
-):
-    try:
-        identity["ranking_packages"][pkg] = pkg_version(pkg)
-    except PackageNotFoundError:
-        pass
-
-ref_fa = prebaked / "ref.fa"
-ref_fai = prebaked / "ref.fa.fai"
-if ref_fa.is_file() and ref_fai.is_file():
-    contigs = [ln.split()[0] for ln in ref_fai.read_text(encoding="utf-8").splitlines() if ln.strip()]
-    ref_sha = sha256_file(ref_fa)
-    fai_sha = sha256_file(ref_fai)
-    transform = "v7_194_subset" if len(contigs) == 194 else "no_alt_intact"
-    identity["ref"] = {
-        "uri": ref_uri or None,
-        "version": gcs_generation(ref_uri, ref_ver),
-        "source_size": int(ref_src_size) if ref_src_size.isdigit() else ref_fa.stat().st_size,
-        "size": ref_fa.stat().st_size,
-        "sha256": ref_sha,
-        "fai_sha256": fai_sha,
-        "contig_transform": transform,
-        "contig_count": len(contigs),
-    }
-    indexes = {}
-    for preset, fname in (("map-hifi", "ref.map-hifi.mmi"), ("splice:hq", "ref.splice-hq.mmi")):
-        mmi = prebaked / fname
-        if mmi.is_file():
-            indexes[preset] = {
-                "file": fname,
-                "size": mmi.stat().st_size,
-                "ref_sha256": ref_sha,
-                "minimap2_version": mm2_ver,
-            }
-    identity["indexes"] = indexes
-
-gtf_p = prebaked / "genes.gtf"
-if gtf_p.is_file():
-    gtf_sha = sha256_file(gtf_p)
-    identity["gtf"] = {
-        "uri": gtf_uri or None,
-        "version": gcs_generation(gtf_uri, gtf_ver),
-        "size": gtf_p.stat().st_size,
-        "sha256": gtf_sha,
-    }
-    genes_bin = prebaked / "genes.bin"
-    if genes_bin.is_file():
-        identity["pbfusion_cache"] = {
-            "file": "genes.bin",
-            "size": genes_bin.stat().st_size,
-            "gtf_sha256": gtf_sha,
-            "pbfusion_version": pbf_ver,
-        }
-
-tx_p = prebaked / "transcripts.fa"
-if tx_p.is_file():
-    tx_sha = sha256_file(tx_p)
-    tx_entry: dict = {
-        "uri": tx_uri or None,
-        "file": "transcripts.fa",
-        "size": tx_p.stat().st_size,
-        "sha256": tx_sha,
-    }
-    if "gtf" in identity:
-        tx_entry["gtf_sha256"] = identity["gtf"]["sha256"]
-    identity["transcriptome"] = tx_entry
-    sfi_p = prebaked / "transcripts.sfi"
-    if sfi_p.is_file():
-        sf_ver = tool_version([str(env_bin / "spearfish"), "--version"]) or tool_version(["spearfish", "--version"])
-        sfi_entry: dict = {
-            "file": "transcripts.sfi",
-            "size": sfi_p.stat().st_size,
-            "transcriptome_sha256": tx_sha,
-            "spearfish_version": sf_ver,
-        }
-        if "gtf" in identity:
-            sfi_entry["gtf_sha256"] = identity["gtf"]["sha256"]
-        identity["spearfish_index"] = sfi_entry
-
-hla_fa = prebaked / "hla_nuc.fasta"
-if hla_fa.is_file():
-    identity["imgthla"] = {
-        "release": "3650",
-        "file": "hla_nuc.fasta",
-        "size": hla_fa.stat().st_size,
-        "sha256": sha256_file(hla_fa),
-    }
-
-(prebaked / "bundle-identity.json").write_text(json.dumps(identity, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-print(f"Wrote verified bundle identity manifest: {prebaked / 'bundle-identity.json'}")
-PY
+export REF_SOURCE_SIZE REF_GCS_VERSION GTF_GCS_VERSION IMGTHLA_RELEASE
+"$VENV_DIR/bin/python" "$HERE/worker_image.py" bake "$PREBAKED_DIR" "$TOOLS_DIR" "$PARABRICKS_REF" > "$HERE/bundle-identity.json"
+install -m 0644 "$HERE/bundle-identity.json" "$PREBAKED_DIR/bundle-identity.json"
 emit_prebake_progress 6 "finalize_handoff" "Permissions, /etc/profile.d & readiness handoff" "running" 35 "Setting shared permissions and writing /etc/profile.d/magnetar-prebaked.sh"
 sudo chmod -R a+rX "$TOOLS_DIR" "$VENV_DIR" "$PREBAKED_DIR"
 # Allow runtime workers under any UID to persist Vaxrank reference-proteome caches.

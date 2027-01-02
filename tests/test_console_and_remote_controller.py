@@ -797,10 +797,6 @@ def test_prebake_script_syntax_pins_parallelism_and_progress_helper(tmp_path: Pa
     assert "PREBAKE_PROGRESS_FILE" in text
     assert "PREBAKE_PROGRESS_GCS_URI" in text
     assert "PYENSEMBL_CACHE_GCS_URI" in text
-    from magnetar.cloud_pipeline import pins
-
-    for spec in pins.worker_pip_specs():
-        assert spec in text, f"prebake.sh missing pin {spec} from magnetar.cloud_pipeline.pins"
     for marker in (
         "nvcr.io/nvidia/clara/clara-parabricks:4.8.0-1@sha256:44206e2b522e87370c1107c774f52c5859af9b8f3408aa7232de4bbe3c24953c",
         'SPEARFISH_VERSION="0.5.1"',

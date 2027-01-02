@@ -22,20 +22,20 @@ PINS = {
     "pyensembl": "2.47.0", "mhcflurry": "2.5.45", "mhctools": "4.31.0", "orfdata": "0.70.0",
 }
 LATEST_PINS = {
-    "vaxrank": "4.13.1", "isovar": "2.47.1", "topiary": "6.74.0", "varcode": "15.21.17",
+    "vaxrank": "4.13.2", "isovar": "2.47.1", "topiary": "6.74.1", "varcode": "15.21.17",
     "pyensembl": "2.48.11", "mhcflurry": "2.5.50", "mhctools": "4.57.1", "orfdata": "0.89.1",
 }
 WORKER_BASE_PINS = {
     "runplz": "5.35.1",
     "google-crc32c": "1.9.1",
-    "parakeet": "2.6.0",
+    "parakeet": "2.7.0",
     "serializable": "2.1.3",
     "datacache": "2.1.3",
     "mhcgnomes": "3.108.0",
     "gtfparse": "3.5.0",
     "oncoref": "1.69.3",
     "hitlist": "2.226.0",
-    "flyby": "0.2.14",
+    "flyby": "0.2.37",
     "pirlygenes": "6.5.3",
 }
 MAX_EVIDENCE_PAYLOAD_BYTES = 8 << 30
